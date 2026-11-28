@@ -323,16 +323,24 @@ impl ScanAhead {
         self.ahead.set(ReadAhead::new(most));
     }
 
-    /// The frame of the data block at `handle`, the scan's next: out of the
-    /// window, which is read from the block on when it does not hold it.
-    /// `None` leaves the read to the caller: no read-ahead, too few blocks
-    /// read in a row yet, or a file that ends short of the frame, which the
-    /// caller's read reports.
-    fn frame(
+    /// What `take` makes of the frame of the data block at `handle`, the
+    /// scan's next: its bytes in the window, which is read from the block on
+    /// when it does not hold it. `None` leaves the read to the caller: no
+    /// read-ahead, too few blocks read in a row yet, or a file that ends
+    /// short of the frame, which the caller's read reports.
+    ///
+    /// `issue` is told the bytes a window asks of the file just before it
+    /// asks: that request is what the scan reads, not the blocks it then
+    /// takes out of the window, and it is asked whether or not it succeeds.
+    /// `take` borrows the frame, so a caller that needs it owned copies it
+    /// once, into the form it needs.
+    fn frame<T>(
         &self,
         file: &dyn crate::fs::FsFile,
         handle: &BlockHandle,
-    ) -> crate::io::Result<Option<crate::Slice>> {
+        issue: impl FnOnce(u64),
+        take: impl FnOnce(&[u8]) -> T,
+    ) -> crate::io::Result<Option<T>> {
         let mut ahead = self.ahead.get();
         if ahead.most == 0 {
             return Ok(None);
@@ -348,11 +356,11 @@ impl ScanAhead {
             .as_ref()
             .and_then(|window| window.frame(offset, len as usize))
         {
-            let frame = crate::Slice::from(frame);
+            let taken = take(frame);
             ahead.next = end;
             self.ahead.set(ahead);
             self.window.set(window);
-            return Ok(Some(frame));
+            return Ok(Some(taken));
         }
         if ahead.run > 0 && offset == ahead.next {
             if ahead.run < ReadAhead::AFTER {
@@ -382,10 +390,11 @@ impl ScanAhead {
                 start: 0,
             })
         });
+        issue(u64::from(want));
         let read = held.read(file, offset, want as usize);
-        let frame = held.frame(offset, len as usize).map(crate::Slice::from);
+        let taken = held.frame(offset, len as usize).map(take);
         self.window.set(Some(held));
-        read.map(|()| frame)
+        read.map(|()| taken)
     }
 }
 
@@ -805,23 +814,34 @@ pub(crate) fn load_block_ahead(
     // A scan's data block comes out of the window the scan read ahead, when
     // it has one: checked and decoded as a block read by itself is. A paced
     // read is told of each portion it reads, so it reads its own.
-    let frame = match ahead {
+    let verified = match ahead {
         Some(ahead) if block_type == BlockType::Data && pace.is_none() => {
-            ahead.frame(fd, handle)?
+            // Before a window is sized from it, as the read of a block by
+            // itself refuses such a size before it allocates.
+            crate::table::block::check_on_disk_size(u64::from(handle.size()), encryption, ecc)?;
+            ahead.frame(
+                fd,
+                handle,
+                // The window is what is asked of the file, charged as it is
+                // asked; the blocks taken out of it ask nothing.
+                |requested| {
+                    #[cfg(feature = "metrics")]
+                    if charge.is_counted() {
+                        record_block_read(metrics, block_type, requested);
+                    }
+                    #[cfg(not(feature = "metrics"))]
+                    let _ = requested;
+                },
+                |frame| Block::verify_frame_bytes(frame, *handle, identity, &transform),
+            )?
         }
         _ => None,
     };
-    let read = match frame {
-        Some(frame) => {
-            on_issue();
-            Block::verify_frame(&frame, *handle, identity, &transform).and_then(
-                |(header, payload, status, recovery)| {
-                    let data =
-                        Block::decompress_payload(&header, payload, &transform, &mut produced)?;
-                    Ok((Block { header, data }, status, recovery))
-                },
-            )
-        }
+    let read = match verified {
+        Some(verified) => verified.and_then(|(header, payload, status, recovery)| {
+            let data = Block::decompress_payload(&header, payload, &transform, &mut produced)?;
+            Ok((Block { header, data }, status, recovery))
+        }),
         None => Block::from_file_issuing_paced(
             fd,
             *handle,

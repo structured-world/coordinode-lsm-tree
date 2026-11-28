@@ -96,12 +96,14 @@ fn a_scan_reading_ahead_returns_what_one_reading_each_block_does() -> lsm_tree::
     Ok(())
 }
 
-/// The blocks a scan reads are counted one by one however they were read:
-/// reading ahead changes neither how many blocks the scan loaded nor the
-/// bytes of them it asked for.
+/// A scan loads the same blocks however they were read. What it asked of
+/// its files is what it read: the windows, which reach past the blocks the
+/// scan then took out of them (the tail of a window, a block a window ends
+/// inside and the next begins with), so more bytes than the blocks alone.
 #[cfg(feature = "metrics")]
 #[test]
-fn a_scan_reading_ahead_counts_the_blocks_it_took() -> lsm_tree::Result<()> {
+fn a_scan_reading_ahead_counts_the_blocks_it_took_and_the_bytes_it_asked_for()
+-> lsm_tree::Result<()> {
     let (_plain_dir, plain) = tree(0)?;
     let (_dir, ahead) = tree(ReadBudget::DEFAULT_SCAN_READ_AHEAD)?;
     let counted = |tree: &AnyTree| -> lsm_tree::Result<(usize, u64)> {
@@ -119,6 +121,9 @@ fn a_scan_reading_ahead_counts_the_blocks_it_took() -> lsm_tree::Result<()> {
     let (ahead_loads, ahead_bytes) = counted(&ahead)?;
     assert!(plain_loads > 500, "self-check: the scan loads its blocks");
     assert_eq!(ahead_loads, plain_loads);
-    assert_eq!(ahead_bytes, plain_bytes);
+    assert!(
+        ahead_bytes > plain_bytes && ahead_bytes < plain_bytes * 2,
+        "{ahead_bytes} bytes asked for reading ahead, {plain_bytes} without",
+    );
     Ok(())
 }

@@ -497,6 +497,8 @@ fn frame_of(
     let frame = scan.frame(
         file,
         &BlockHandle::new(crate::table::block::BlockOffset(offset), len),
+        |_| {},
+        |bytes| crate::Slice::from(bytes),
     )?;
     if let Some(frame) = &frame {
         assert_eq!(frame.len(), len as usize);
@@ -528,6 +530,70 @@ fn a_scan_reads_ahead_from_its_third_block_in_a_row() -> crate::Result<()> {
     }
     // The block the window ends inside is read with the next window.
     assert!(frame_of(&scan, &file, 10_000, 1_000)?.is_some());
+    Ok(())
+}
+
+/// What a scan asks of its file is the window, when it reads one: it is
+/// told of the window's bytes as the window is asked for, of nothing for a
+/// block it then takes out of the window, and of nothing for a block it
+/// leaves to the read of a block by itself, which counts its own.
+#[cfg(feature = "std")]
+#[test]
+fn a_scan_is_charged_the_window_it_asks_for() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(64 * 1_024)?;
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
+
+    let mut asked = Vec::new();
+    for block in 0..20u64 {
+        let issued = core::cell::Cell::new(None);
+        let frame = scan.frame(
+            &file,
+            &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            |bytes| issued.set(Some(bytes)),
+            <[u8]>::len,
+        )?;
+        assert_eq!(frame.is_some(), block >= 2);
+        asked.push(issued.get());
+    }
+    // Blocks 0 and 1 by themselves; a window of 8 KiB at block 2, which
+    // holds blocks 2 to 9; one of 16 KiB at block 10, to block 25.
+    let expected: Vec<Option<u64>> = (0..20)
+        .map(|block| match block {
+            2 => Some(8 * 1_024),
+            10 => Some(16 * 1_024),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, expected);
+    Ok(())
+}
+
+/// A window asked of a file that fails is still charged: it was asked.
+#[cfg(feature = "std")]
+#[test]
+fn a_window_that_cannot_be_read_was_still_asked_for() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("blocks");
+    std::fs::write(&path, vec![0u8; 16 * 1_024])?;
+    // Opened for writing only: every read of it fails.
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
+
+    let issued = core::cell::Cell::new(0u64);
+    let read = |block: u64| {
+        scan.frame(
+            &file,
+            &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            |bytes| issued.set(issued.get() + bytes),
+            <[u8]>::len,
+        )
+    };
+    assert!(matches!(read(0), Ok(None)));
+    assert!(matches!(read(1), Ok(None)));
+    assert!(read(2).is_err(), "the window's read fails");
+    assert_eq!(issued.get(), 8 * 1_024);
     Ok(())
 }
 

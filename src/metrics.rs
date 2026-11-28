@@ -119,9 +119,10 @@ pub struct Metrics {
     /// Number of data block bytes that were requested from OS or disk.
     ///
     /// Definition: bytes REQUESTED FROM THE `Fs` TRAIT, which is the block's
-    /// on-disk size (`handle.size()`), not device I/O — the OS page cache,
-    /// readahead and request coalescing all sit below this line and are not
-    /// visible to it. Counted only when the block was not served from the
+    /// on-disk size (`handle.size()`), or the window a scan reads ahead in
+    /// place of the blocks it then takes out of it, not device I/O — the OS
+    /// page cache, its readahead and request coalescing all sit below this
+    /// line and are not visible to it. Counted only when the block was not served from the
     /// block cache, so a fully cached read reports zero bytes read, which is
     /// the honest answer to "how much did this read ask the filesystem for".
     pub(crate) data_block_io_requested: AtomicU64,

@@ -1752,6 +1752,40 @@ impl Block {
         }
     }
 
+    /// [`Self::verify_frame`] of a frame borrowed from a larger buffer, as a
+    /// scan's read-ahead window: copied out once, into the form its check
+    /// needs, an owned buffer to decrypt in place or a slice the block keeps.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_frame`].
+    pub(crate) fn verify_frame_bytes(
+        frame: &[u8],
+        handle: BlockHandle,
+        identity: BlockIdentity,
+        transform: &BlockTransform<'_>,
+    ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
+        if frame.len() != handle.size() as usize {
+            return Err(crate::Error::InvalidHeader(
+                "Block: frame length disagrees with its handle",
+            ));
+        }
+        match transform.encryption() {
+            Some(enc) => {
+                let enc_overhead = u64::from(enc.max_overhead());
+                Self::verify_encrypted_frame(
+                    frame.to_vec(),
+                    handle,
+                    identity,
+                    transform,
+                    enc,
+                    enc_overhead,
+                )
+            }
+            None => Self::verify_plain_frame(&Slice::from(frame), handle, identity, transform),
+        }
+    }
+
     /// Verifies and decrypts an encrypted block's frame, read into an owned
     /// buffer so the decrypt can run in place.
     fn verify_encrypted_frame(

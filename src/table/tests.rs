@@ -4805,6 +4805,78 @@ fn load_block_cache_hit_rejects_wrong_block_type() -> crate::Result<()> {
     Ok(())
 }
 
+/// A scan whose read-ahead may take more than a block can be refuses a
+/// handle naming such a size before it asks a window of that size of the
+/// file, as the read of a block by itself refuses it before it allocates:
+/// a corrupt handle is an error, never a request of gigabytes.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_refuses_a_block_size_past_the_cap_before_reading_ahead() -> crate::Result<()> {
+    use crate::{
+        CompressionType,
+        cache::Cache,
+        table::{
+            block::BlockType,
+            util::{ScanAhead, load_block_ahead},
+        },
+    };
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?;
+    writer.write(InternalValue::from_components(
+        b"a",
+        b"v1",
+        1,
+        crate::ValueType::Value,
+    ))?;
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file, checksum))?;
+
+    let cache = Cache::with_capacity_bytes(10_000_000);
+    let ahead = ScanAhead::default();
+    ahead.up_to(u32::MAX);
+    let read = |offset: u64, size: u32| {
+        load_block_ahead(
+            table.global_id(),
+            &table.path,
+            &table.file_accessor,
+            &cache,
+            &BlockHandle::new(crate::table::BlockOffset(offset), size),
+            BlockType::Data,
+            CompressionType::None,
+            None,
+            None,
+            #[cfg(zstd_any)]
+            None,
+            None,
+            &table.metrics,
+            crate::table::util::ReadCharge::Foreground,
+            None,
+            &crate::table::util::LookupFd::default(),
+            Some(&ahead),
+        )
+    };
+
+    // Two reads in a row, each where the one before ended: the next reads
+    // ahead. What they read is no block; that they were read is what counts.
+    let _ = read(1_000, 10);
+    let _ = read(1_010, 10);
+    let before = table.metrics.data_block_io();
+    assert!(matches!(
+        read(1_020, u32::MAX),
+        Err(crate::Error::DecompressedSizeTooLarge { .. })
+    ));
+    assert_eq!(
+        table.metrics.data_block_io(),
+        before,
+        "nothing was asked of the file for a size no block has"
+    );
+    Ok(())
+}
+
 /// A paced block read tells its pacer each portion it reads from the file,
 /// offset and length, before reading it: a block the cache serves is not read,
 /// so not paced, and a handle running past the end is paced for the portion
