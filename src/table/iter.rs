@@ -514,6 +514,9 @@ pub struct Iter {
     /// The table file this iteration's blocks, and the index partitions it
     /// walks, are read through.
     fd: crate::table::util::ScanFd,
+
+    /// The data blocks this iteration reads from the file, read ahead.
+    ahead: crate::table::util::ScanAhead,
 }
 
 impl Iter {
@@ -584,10 +587,11 @@ impl Iter {
             charge: ReadCharge::Foreground,
             read_budget: crate::config::ReadBudget::default(),
             pace: None,
-            fd: {
-                let fd = crate::table::util::ScanFd::default();
-                fd.read_ahead(crate::config::ReadBudget::DEFAULT_SCAN_READ_AHEAD);
-                fd
+            fd: crate::table::util::ScanFd::default(),
+            ahead: {
+                let ahead = crate::table::util::ScanAhead::default();
+                ahead.up_to(crate::config::ReadBudget::DEFAULT_SCAN_READ_AHEAD);
+                ahead
             },
         }
     }
@@ -609,7 +613,7 @@ impl Iter {
     #[must_use]
     pub(crate) fn with_read_budget(mut self, budget: crate::config::ReadBudget) -> Self {
         self.read_budget = budget;
-        self.fd.read_ahead(budget.scan_read_ahead());
+        self.ahead.up_to(budget.scan_read_ahead());
         self
     }
 
@@ -725,7 +729,7 @@ impl Iter {
                 return Err(crate::Error::FeatureUnsupported("columnar"));
             }
         }
-        let raw = crate::table::util::load_block_paced(
+        let raw = crate::table::util::load_block_ahead(
             self.table_id,
             &self.path,
             &self.file_accessor,
@@ -743,6 +747,7 @@ impl Iter {
             self.charge,
             self.pace.as_deref(),
             fd,
+            Some(&self.ahead),
         )?;
         DataBlock::from_loaded(raw, self.has_kv_footer).map(|db| Some(BlockSource::Row(db)))
     }

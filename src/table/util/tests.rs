@@ -486,21 +486,18 @@ fn patterned_file(len: u64) -> crate::Result<(tempfile::TempDir, std::fs::File)>
 }
 
 /// What a scan's read of the `len` bytes at `offset` takes through its
-/// read-ahead, the read handed to the scan and back as each block load does.
+/// read-ahead.
 #[cfg(feature = "std")]
 fn frame_of(
-    scan: &ScanFd,
+    scan: &ScanAhead,
     file: &std::fs::File,
     offset: u64,
     len: u32,
 ) -> crate::Result<Option<crate::Slice>> {
-    let read = scan.lookup();
-    let frame = read.frame_ahead(
+    let frame = scan.frame(
         file,
         &BlockHandle::new(crate::table::block::BlockOffset(offset), len),
-    );
-    scan.keep(read);
-    let frame = frame?;
+    )?;
     if let Some(frame) = &frame {
         assert_eq!(frame.len(), len as usize);
         for (at, byte) in (offset..).zip(frame.iter()) {
@@ -517,8 +514,8 @@ fn frame_of(
 #[test]
 fn a_scan_reads_ahead_from_its_third_block_in_a_row() -> crate::Result<()> {
     let (_dir, file) = patterned_file(64 * 1_024)?;
-    let scan = ScanFd::default();
-    scan.read_ahead(32 * 1_024);
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
 
     assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
     assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
@@ -540,9 +537,9 @@ fn a_scan_reads_ahead_from_its_third_block_in_a_row() -> crate::Result<()> {
 #[test]
 fn a_read_with_no_read_ahead_takes_no_window() -> crate::Result<()> {
     let (_dir, file) = patterned_file(16 * 1_024)?;
-    let off = ScanFd::default();
-    off.read_ahead(0);
-    let plain = ScanFd::default();
+    let off = ScanAhead::default();
+    off.up_to(0);
+    let plain = ScanAhead::default();
     for block in 0..8 {
         assert!(frame_of(&off, &file, block * 1_000, 1_000)?.is_none());
         assert!(frame_of(&plain, &file, block * 1_000, 1_000)?.is_none());
@@ -556,8 +553,8 @@ fn a_read_with_no_read_ahead_takes_no_window() -> crate::Result<()> {
 #[test]
 fn a_block_out_of_order_starts_the_count_again() -> crate::Result<()> {
     let (_dir, file) = patterned_file(64 * 1_024)?;
-    let scan = ScanFd::default();
-    scan.read_ahead(32 * 1_024);
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
 
     assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
     assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
@@ -577,8 +574,8 @@ fn a_block_out_of_order_starts_the_count_again() -> crate::Result<()> {
 #[test]
 fn a_window_doubles_up_to_the_scans_limit() -> crate::Result<()> {
     let (_dir, file) = patterned_file(256 * 1_024)?;
-    let scan = ScanFd::default();
-    scan.read_ahead(16 * 1_024);
+    let scan = ScanAhead::default();
+    scan.up_to(16 * 1_024);
 
     // Blocks of 1 KiB: windows of 8 KiB, then 16 KiB, then 16 KiB again.
     let mut windows = Vec::new();
@@ -612,8 +609,8 @@ fn a_window_doubles_up_to_the_scans_limit() -> crate::Result<()> {
 #[test]
 fn a_window_stops_at_the_end_of_the_file() -> crate::Result<()> {
     let (_dir, file) = patterned_file(5_500)?;
-    let scan = ScanFd::default();
-    scan.read_ahead(32 * 1_024);
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
 
     assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
     assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());

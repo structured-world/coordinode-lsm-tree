@@ -219,10 +219,6 @@ pub(crate) struct LookupFd {
     held: Option<HeldFd>,
     /// The data block this read last took, for the row gate's simulation.
     data_block: core::cell::Cell<Option<crate::row_gate::BlockSeen>>,
-    /// The scan's read-ahead, when this read is a scan's that reads ahead.
-    ahead: core::cell::Cell<ReadAhead>,
-    /// The window that scan read last, once it has read one.
-    window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
 }
 
 /// The data blocks a forward scan reads from its table's file, read ahead.
@@ -238,11 +234,12 @@ pub(crate) struct LookupFd {
 /// table in few requests. A block read out of order, or found in the cache
 /// in between, starts the count again.
 ///
-/// What a scan carries from block to block is these few words; the window
-/// is allocated when the scan first reads ahead, so a seek that reads one
-/// block pays for neither.
+/// The scan holds it beside its descriptor ([`ScanAhead`]) and hands it to
+/// each block load, so a point read, which is no scan, carries none of it.
+/// The window is allocated when the scan first reads ahead: a seek that
+/// reads one block pays for a few words.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ReadAhead {
+struct ReadAhead {
     /// Where the block this scan last read from the file ended.
     next: u64,
     /// The most a window takes: zero for a read that does not read ahead.
@@ -311,13 +308,27 @@ impl ReadAhead {
     }
 }
 
-impl LookupFd {
-    /// The frame of the data block at `handle`, the scan's next, when this
-    /// read is a scan's that reads ahead: out of the window, which is read
-    /// from the block on when it does not hold it. `None` leaves the read to
-    /// the caller: no read-ahead, too few blocks read in a row yet, or a file
-    /// that ends short of the frame, which the caller's read reports.
-    fn frame_ahead(
+/// One scan's read-ahead of its table's data blocks: the count it keeps
+/// from block to block and the window it read last (see [`ReadAhead`]).
+#[derive(Default)]
+pub(crate) struct ScanAhead {
+    ahead: core::cell::Cell<ReadAhead>,
+    window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
+}
+
+impl ScanAhead {
+    /// Has the scan read up to `most` bytes ahead in one read: none for
+    /// zero.
+    pub(crate) fn up_to(&self, most: u32) {
+        self.ahead.set(ReadAhead::new(most));
+    }
+
+    /// The frame of the data block at `handle`, the scan's next: out of the
+    /// window, which is read from the block on when it does not hold it.
+    /// `None` leaves the read to the caller: no read-ahead, too few blocks
+    /// read in a row yet, or a file that ends short of the frame, which the
+    /// caller's read reports.
+    fn frame(
         &self,
         file: &dyn crate::fs::FsFile,
         handle: &BlockHandle,
@@ -501,13 +512,7 @@ impl LookupFd {
 /// from the descriptor cache once, rather than once per block it reads from
 /// the file, and takes it again only when it is no longer current.
 #[derive(Default)]
-pub(crate) struct ScanFd {
-    held: core::cell::Cell<Option<HeldFd>>,
-    /// The scan's read-ahead and the window it read last, carried from
-    /// block to block as the descriptor is.
-    ahead: core::cell::Cell<ReadAhead>,
-    window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
-}
+pub(crate) struct ScanFd(core::cell::Cell<Option<HeldFd>>);
 
 impl ScanFd {
     /// The read of the scan's next block (or index partition), starting from
@@ -515,32 +520,16 @@ impl ScanFd {
     pub(crate) fn lookup(&self) -> LookupFd {
         LookupFd {
             fd: core::cell::OnceCell::new(),
-            held: self.held.take(),
+            held: self.0.take(),
             data_block: core::cell::Cell::new(None),
-            ahead: core::cell::Cell::new(self.ahead.get()),
-            window: core::cell::Cell::new(self.window.take()),
         }
-    }
-
-    /// Has the scan read its data blocks ahead, up to `most` bytes in one
-    /// read: none for zero.
-    pub(crate) fn read_ahead(&self, most: u32) {
-        self.ahead.set(ReadAhead::new(most));
     }
 
     /// Keeps the descriptor `read` resolved for the scan's later reads, or the
     /// one it started from when it needed none (its block came from the
     /// cache).
     pub(crate) fn keep(&self, read: LookupFd) {
-        let LookupFd {
-            fd,
-            held,
-            ahead,
-            window,
-            ..
-        } = read;
-        self.ahead.set(ahead.get());
-        self.window.set(window.into_inner());
+        let LookupFd { fd, held, .. } = read;
         let kept = match (fd.into_inner(), held) {
             // The read went through the descriptor it started from: kept as
             // it is, without touching its reference counts again.
@@ -556,7 +545,7 @@ impl ScanFd {
             }),
             (None, held) => held,
         };
-        self.held.set(kept);
+        self.0.set(kept);
     }
 }
 
@@ -624,6 +613,7 @@ pub fn load_block(
     clippy::too_many_arguments,
     reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
 )]
+#[inline]
 pub(crate) fn load_block_paced(
     table_id: GlobalTableId,
     path: &Path,
@@ -640,6 +630,53 @@ pub(crate) fn load_block_paced(
     charge: ReadCharge,
     pace: Option<&dyn ReadPacer>,
     fd: &LookupFd,
+) -> crate::Result<Block> {
+    load_block_ahead(
+        table_id,
+        path,
+        file_accessor,
+        cache,
+        handle,
+        block_type,
+        compression,
+        encryption,
+        ecc,
+        #[cfg(zstd_any)]
+        zstd_dict,
+        heal_hints,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+        pace,
+        fd,
+        None,
+    )
+}
+
+/// [`load_block_paced`] for a scan's block: a data block the scan has to
+/// read from the file is taken through `ahead`, the scan's read-ahead, when
+/// it has one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
+)]
+pub(crate) fn load_block_ahead(
+    table_id: GlobalTableId,
+    path: &Path,
+    file_accessor: &FileAccessor,
+    cache: &Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    compression: CompressionType,
+    encryption: Option<&dyn EncryptionProvider>,
+    ecc: Option<crate::table::block::EccParams>,
+    #[cfg(zstd_any)] zstd_dict: Option<&crate::compression::ZstdDictionary>,
+    heal_hints: Option<&crate::heal_hints::HealHints>,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+    pace: Option<&dyn ReadPacer>,
+    fd: &LookupFd,
+    ahead: Option<&ScanAhead>,
 ) -> crate::Result<Block> {
     log::trace!("load {block_type:?} block {handle:?}");
 
@@ -733,8 +770,7 @@ pub(crate) fn load_block_paced(
     // Timed from here, where it no longer waits on anything but the read and
     // decode, for the estimate that decides whether misses share loads.
     let timer = crate::cache::Cache::time_load();
-    let lookup = fd;
-    let fd = lookup.resolve(
+    let fd = fd.resolve(
         file_accessor,
         &table_id,
         path,
@@ -769,12 +805,13 @@ pub(crate) fn load_block_paced(
     // A scan's data block comes out of the window the scan read ahead, when
     // it has one: checked and decoded as a block read by itself is. A paced
     // read is told of each portion it reads, so it reads its own.
-    let ahead = if block_type == BlockType::Data && pace.is_none() {
-        lookup.frame_ahead(fd, handle)?
-    } else {
-        None
+    let frame = match ahead {
+        Some(ahead) if block_type == BlockType::Data && pace.is_none() => {
+            ahead.frame(fd, handle)?
+        }
+        _ => None,
     };
-    let read = match ahead {
+    let read = match frame {
         Some(frame) => {
             on_issue();
             Block::verify_frame(&frame, *handle, identity, &transform).and_then(
