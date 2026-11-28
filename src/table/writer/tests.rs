@@ -383,6 +383,10 @@ fn a_row_block_closes_before_the_entry_that_would_pass_its_size() -> crate::Resu
         );
     }
     assert_eq!(writer.meta.data_block_count, 1_000 / 14);
+    // What is counted bounds what is encoded: every block written holds the
+    // same fourteen entries, and none is larger than the size asked for.
+    let encoded = writer.meta.uncompressed_size / writer.meta.data_block_count as u64;
+    assert!(encoded <= 4_096, "{encoded} bytes encoded a block");
     Ok(())
 }
 
