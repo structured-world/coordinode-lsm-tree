@@ -634,37 +634,34 @@ fn a_block_out_of_order_starts_the_count_again() -> crate::Result<()> {
     Ok(())
 }
 
-/// A block the scan found in the cache starts the count again, though the
-/// blocks after it are still taken out of the window read before it: the
-/// next window waits for blocks read in a row again, and starts small.
+/// A block the cache held inside the window leaves the scan reading ahead:
+/// the blocks after it are in the window, and the next window follows them.
+/// A block the cache held past the window's end leaves a gap, and the block
+/// after it starts the count again.
 #[cfg(feature = "std")]
 #[test]
-fn a_block_found_in_the_cache_starts_the_count_again() -> crate::Result<()> {
+fn a_block_from_the_cache_stops_the_read_ahead_only_past_the_window() -> crate::Result<()> {
     let (_dir, file) = patterned_file(64 * 1_024)?;
     let scan = ScanAhead::default();
     scan.up_to(32 * 1_024);
 
     assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
     assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
-    // A window of 8 KiB from block 2 on: blocks 2 to 9.
+    // A window of 8 KiB from block 2 on: blocks 2 to 9. Block 3 comes from
+    // the cache and is not asked of the read-ahead.
     assert!(frame_of(&scan, &file, 2_000, 1_000)?.is_some());
-    // Block 3 comes from the cache.
-    scan.interrupted();
     for block in 4..10 {
         assert!(frame_of(&scan, &file, block * 1_000, 1_000)?.is_some());
     }
-    // Past the window: read by itself, twice, before the next window.
-    assert!(frame_of(&scan, &file, 10_000, 1_000)?.is_none());
-    assert!(frame_of(&scan, &file, 11_000, 1_000)?.is_none());
-    let issued = core::cell::Cell::new(None);
-    let frame = scan.frame(
-        &file,
-        &BlockHandle::new(crate::table::block::BlockOffset(12_000), 1_000),
-        |bytes| issued.set(Some(bytes)),
-        <[u8]>::len,
-    )?;
-    assert_eq!(frame, Some(1_000));
-    assert_eq!(issued.get(), Some(8 * 1_024), "the first window's size");
+    // The next window follows on, at twice the size: blocks 10 to 25.
+    assert!(frame_of(&scan, &file, 10_000, 1_000)?.is_some());
+    assert!(frame_of(&scan, &file, 25_000, 1_000)?.is_some());
+
+    // Block 26 comes from the cache, past the window: block 27 is one in a
+    // row again, read by itself, and so is block 28.
+    assert!(frame_of(&scan, &file, 27_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 28_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 29_000, 1_000)?.is_some());
     Ok(())
 }
 

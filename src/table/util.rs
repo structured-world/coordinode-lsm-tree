@@ -231,8 +231,13 @@ pub(crate) struct LookupFd {
 /// reaches them. The window starts at
 /// [`ReadAhead::FIRST`] and doubles a read up to the scan's limit, so a scan
 /// of a few blocks reads nothing it does not use, and a long one reads its
-/// table in few requests. A block read out of order, or found in the cache
-/// in between, starts the count again.
+/// table in few requests. A block read where the one before did not end
+/// starts the count again: a block out of order, or the block after one the
+/// cache held past the window's end. A block the cache held inside the
+/// window leaves the count as it is, since the blocks after it are in the
+/// window already: starting it again there asked a twentieth fewer bytes of
+/// the file through a cache holding most of the table, and took 1 to 3%
+/// longer, for the blocks read one at a time until the next window.
 ///
 /// The scan holds it beside its descriptor ([`ScanAhead`]) and hands it to
 /// each block load, so a point read, which is no scan, carries none of it.
@@ -321,19 +326,6 @@ impl ScanAhead {
     /// zero.
     pub(crate) fn up_to(&self, most: u32) {
         self.ahead.set(ReadAhead::new(most));
-    }
-
-    /// Notes a block the scan found in the cache: the blocks it reads from
-    /// the file are no longer in a row. What the window holds stays for the
-    /// blocks after it; the count and the window's growth start again, so
-    /// the next window is read only once the scan has again read blocks in
-    /// a row, and a scan through a cache that holds most of its blocks does
-    /// not read windows of bytes it mostly has.
-    pub(crate) fn interrupted(&self) {
-        let mut ahead = self.ahead.get();
-        ahead.run = 0;
-        ahead.len = ReadAhead::FIRST;
-        self.ahead.set(ahead);
     }
 
     /// Drops the window and starts the count again, the limit kept: for a
@@ -742,9 +734,6 @@ pub(crate) fn load_block_ahead(
             record_block_load_cached(metrics, block_type);
         }
 
-        if let Some(ahead) = ahead {
-            ahead.interrupted();
-        }
         return Ok(block);
     }
 
@@ -778,9 +767,6 @@ pub(crate) fn load_block_ahead(
                 if !cache.has_block(table_id, handle.offset()) {
                     cache.insert_block(table_id, handle.offset(), block.clone());
                 }
-                if let Some(ahead) = ahead {
-                    ahead.interrupted();
-                }
                 return Ok(block);
             }
             crate::cache::BlockClaim::Lead(lead) => {
@@ -794,9 +780,6 @@ pub(crate) fn load_block_ahead(
                         record_block_load_cached(metrics, block_type);
                     }
                     lead.publish(&block);
-                    if let Some(ahead) = ahead {
-                        ahead.interrupted();
-                    }
                     return Ok(block);
                 }
                 Some(lead)
