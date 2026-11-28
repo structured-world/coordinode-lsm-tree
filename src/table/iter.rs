@@ -390,7 +390,7 @@ impl DoubleEndedIterator for BlockReader {
 
 /// The most a scan of a table reads ahead in one request (see
 /// [`crate::table::util::ReadAhead`]).
-const READ_AHEAD_MOST: usize = 256 * 1_024;
+const READ_AHEAD_MOST: u32 = 256 * 1_024;
 
 fn create_data_block_reader(
     source: BlockSource,

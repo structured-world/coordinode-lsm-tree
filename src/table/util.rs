@@ -220,7 +220,9 @@ pub(crate) struct LookupFd {
     /// The data block this read last took, for the row gate's simulation.
     data_block: core::cell::Cell<Option<crate::row_gate::BlockSeen>>,
     /// The scan's read-ahead, when this read is a scan's that reads ahead.
-    ahead: core::cell::Cell<Option<ReadAhead>>,
+    ahead: core::cell::Cell<ReadAhead>,
+    /// The window that scan read last, once it has read one.
+    window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
 }
 
 /// The data blocks a forward scan reads from its table's file, read ahead.
@@ -235,85 +237,47 @@ pub(crate) struct LookupFd {
 /// of a few blocks reads nothing it does not use, and a long one reads its
 /// table in few requests. A block read out of order, or found in the cache
 /// in between, starts the count again.
+///
+/// What a scan carries from block to block is these few words; the window
+/// is allocated when the scan first reads ahead, so a seek that reads one
+/// block pays for neither.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ReadAhead {
-    /// The window read last; empty until the scan reads ahead.
-    window: alloc::vec::Vec<u8>,
-    /// The file offset of the window's first byte.
-    start: u64,
     /// Where the block this scan last read from the file ended.
     next: u64,
+    /// The most a window takes: zero for a read that does not read ahead.
+    most: u32,
+    /// Bytes the next window takes.
+    len: u32,
     /// Blocks read from the file in a row, each where the one before ended,
     /// counted up to [`ReadAhead::AFTER`].
     run: u8,
-    /// Bytes the next window takes.
-    len: usize,
-    /// The most a window takes.
-    most: usize,
 }
 
-impl ReadAhead {
-    /// Bytes of the first window: two blocks of the default size.
-    const FIRST: usize = 8 * 1_024;
+/// The bytes a scan read ahead, from the file offset `start` on.
+struct Window {
+    bytes: alloc::vec::Vec<u8>,
+    start: u64,
+}
 
-    /// The block in a row, counted from one, whose read is the first to read
-    /// ahead.
-    const AFTER: u8 = 3;
-
-    const fn new(most: usize) -> Self {
-        Self {
-            window: alloc::vec::Vec::new(),
-            start: 0,
-            next: 0,
-            run: 0,
-            len: Self::FIRST,
-            most,
-        }
+impl Window {
+    /// The `len` bytes at `offset`, when the window holds them all.
+    fn frame(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let at = usize::try_from(offset.checked_sub(self.start)?).ok()?;
+        self.bytes.get(at..)?.get(..len)
     }
 
-    /// The `len` bytes at `offset` of `file`, the frame of the scan's next
-    /// data block, when the scan reads ahead: out of the window, which is
-    /// read from `offset` on when it does not hold them. `None` leaves the
-    /// read to the caller: the scan has not read enough blocks in a row, or
-    /// the file ended short of the frame, which the caller's read reports.
-    fn frame(
+    /// Reads up to `want` bytes of `file` from `offset` on, in place of what
+    /// the window held: fewer where the file ends first.
+    fn read(
         &mut self,
         file: &dyn crate::fs::FsFile,
         offset: u64,
-        len: usize,
-    ) -> crate::io::Result<Option<crate::Slice>> {
-        let end = offset.checked_add(len as u64);
-        let held = offset
-            .checked_sub(self.start)
-            .and_then(|at| usize::try_from(at).ok())
-            .and_then(|at| self.window.get(at..)?.get(..len));
-        if let (Some(frame), Some(end)) = (held, end) {
-            self.next = end;
-            return Ok(Some(crate::Slice::from(frame)));
-        }
-        if offset == self.next && self.run > 0 {
-            if self.run < Self::AFTER {
-                self.run += 1;
-            }
-        } else {
-            self.run = 1;
-            self.len = Self::FIRST;
-        }
-        // A frame that would end past the largest offset is no frame of the
-        // file: the caller's read refuses it.
-        let Some(end) = end else {
-            self.run = 0;
-            return Ok(None);
-        };
-        self.next = end;
-        if self.run < Self::AFTER || len > self.most {
-            self.window.clear();
-            return Ok(None);
-        }
-
-        let want = self.len.max(len).min(self.most);
-        self.window.clear();
-        self.window.reserve(want);
-        let (spare, _) = self.window.spare_capacity_mut().split_at_mut(want);
+        want: usize,
+    ) -> crate::io::Result<()> {
+        self.bytes.clear();
+        self.bytes.reserve(want);
+        let (spare, _) = self.bytes.spare_capacity_mut().split_at_mut(want);
         let mut target = crate::fs::ReadBuf::uninit(spare);
         file.read_at_buf(&mut target, offset)?;
         let filled = target.filled();
@@ -321,32 +285,96 @@ impl ReadAhead {
         // the spare capacity it was given.
         #[expect(unsafe_code, reason = "see safety")]
         unsafe {
-            self.window.set_len(filled);
+            self.bytes.set_len(filled);
         }
         self.start = offset;
-        self.len = if self.len <= self.most / 2 {
-            self.len * 2
-        } else {
-            self.most
-        };
-        Ok(self.window.get(..len).map(crate::Slice::from))
+        Ok(())
+    }
+}
+
+impl ReadAhead {
+    /// Bytes of the first window: two blocks of the default size.
+    const FIRST: u32 = 8 * 1_024;
+
+    /// The block in a row, counted from one, whose read is the first to read
+    /// ahead.
+    const AFTER: u8 = 3;
+
+    /// A scan that reads up to `most` bytes ahead in one read.
+    const fn new(most: u32) -> Self {
+        Self {
+            next: 0,
+            most,
+            len: Self::FIRST,
+            run: 0,
+        }
     }
 }
 
 impl LookupFd {
-    /// The frame of the data block at `handle`, taken through the scan's
-    /// read-ahead when this read is such a scan's; see [`ReadAhead::frame`].
+    /// The frame of the data block at `handle`, the scan's next, when this
+    /// read is a scan's that reads ahead: out of the window, which is read
+    /// from the block on when it does not hold it. `None` leaves the read to
+    /// the caller: no read-ahead, too few blocks read in a row yet, or a file
+    /// that ends short of the frame, which the caller's read reports.
     fn frame_ahead(
         &self,
         file: &dyn crate::fs::FsFile,
         handle: &BlockHandle,
     ) -> crate::io::Result<Option<crate::Slice>> {
-        let Some(mut ahead) = self.ahead.take() else {
+        let mut ahead = self.ahead.get();
+        if ahead.most == 0 {
+            return Ok(None);
+        }
+        let (offset, len) = (*handle.offset(), handle.size());
+        // A frame that would end past the largest offset is no frame of the
+        // file: the caller's read refuses it.
+        let Some(end) = offset.checked_add(u64::from(len)) else {
             return Ok(None);
         };
-        let frame = ahead.frame(file, *handle.offset(), handle.size() as usize);
-        self.ahead.set(Some(ahead));
-        frame
+        let mut window = self.window.take();
+        if let Some(frame) = window
+            .as_ref()
+            .and_then(|window| window.frame(offset, len as usize))
+        {
+            let frame = crate::Slice::from(frame);
+            ahead.next = end;
+            self.ahead.set(ahead);
+            self.window.set(window);
+            return Ok(Some(frame));
+        }
+        if ahead.run > 0 && offset == ahead.next {
+            if ahead.run < ReadAhead::AFTER {
+                ahead.run += 1;
+            }
+        } else {
+            ahead.run = 1;
+            ahead.len = ReadAhead::FIRST;
+        }
+        ahead.next = end;
+        if ahead.run < ReadAhead::AFTER || len > ahead.most {
+            self.ahead.set(ahead);
+            self.window.set(window);
+            return Ok(None);
+        }
+
+        let want = ahead.len.max(len).min(ahead.most);
+        ahead.len = if ahead.len <= ahead.most / 2 {
+            ahead.len * 2
+        } else {
+            ahead.most
+        };
+        self.ahead.set(ahead);
+        let mut held = window.take().unwrap_or_else(|| {
+            alloc::boxed::Box::new(Window {
+                bytes: alloc::vec::Vec::new(),
+                start: 0,
+            })
+        });
+        let read = held.read(file, offset, want as usize);
+        let frame = held.frame(offset, len as usize).map(crate::Slice::from);
+        self.window.set(Some(held));
+        read.map(|()| frame)
     }
 }
 
@@ -473,10 +501,13 @@ impl LookupFd {
 /// from the descriptor cache once, rather than once per block it reads from
 /// the file, and takes it again only when it is no longer current.
 #[derive(Default)]
-pub(crate) struct ScanFd(
-    core::cell::Cell<Option<HeldFd>>,
-    core::cell::Cell<Option<ReadAhead>>,
-);
+pub(crate) struct ScanFd {
+    held: core::cell::Cell<Option<HeldFd>>,
+    /// The scan's read-ahead and the window it read last, carried from
+    /// block to block as the descriptor is.
+    ahead: core::cell::Cell<ReadAhead>,
+    window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
+}
 
 impl ScanFd {
     /// The read of the scan's next block (or index partition), starting from
@@ -484,16 +515,17 @@ impl ScanFd {
     pub(crate) fn lookup(&self) -> LookupFd {
         LookupFd {
             fd: core::cell::OnceCell::new(),
-            held: self.0.take(),
+            held: self.held.take(),
             data_block: core::cell::Cell::new(None),
-            ahead: core::cell::Cell::new(self.1.take()),
+            ahead: core::cell::Cell::new(self.ahead.get()),
+            window: core::cell::Cell::new(self.window.take()),
         }
     }
 
     /// Has the scan read its data blocks ahead, up to `most` bytes in one
     /// read: none for zero.
-    pub(crate) fn read_ahead(&self, most: usize) {
-        self.1.set((most > 0).then(|| ReadAhead::new(most)));
+    pub(crate) fn read_ahead(&self, most: u32) {
+        self.ahead.set(ReadAhead::new(most));
     }
 
     /// Keeps the descriptor `read` resolved for the scan's later reads, or the
@@ -501,9 +533,14 @@ impl ScanFd {
     /// cache).
     pub(crate) fn keep(&self, read: LookupFd) {
         let LookupFd {
-            fd, held, ahead, ..
+            fd,
+            held,
+            ahead,
+            window,
+            ..
         } = read;
-        self.1.set(ahead.into_inner());
+        self.ahead.set(ahead.get());
+        self.window.set(window.into_inner());
         let kept = match (fd.into_inner(), held) {
             // The read went through the descriptor it started from: kept as
             // it is, without touching its reference counts again.
@@ -519,7 +556,7 @@ impl ScanFd {
             }),
             (None, held) => held,
         };
-        self.0.set(kept);
+        self.held.set(kept);
     }
 }
 
