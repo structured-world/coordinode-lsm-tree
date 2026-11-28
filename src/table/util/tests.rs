@@ -467,3 +467,162 @@ fn test_compare_prefixed_slice_custom_comparator() {
         compare_prefixed_slice(b"a", b"", b"", &ReverseComparator)
     );
 }
+
+/// The byte the read-ahead tests' file holds at offset `at`: its offset's
+/// low byte times seven, so a frame's bytes tell where it came from.
+#[cfg(feature = "std")]
+fn patterned(at: u64) -> u8 {
+    u8::try_from(at & 0xFF).unwrap_or(0).wrapping_mul(7)
+}
+
+/// A file of `len` [`patterned`] bytes.
+#[cfg(feature = "std")]
+fn patterned_file(len: u64) -> crate::Result<(tempfile::TempDir, std::fs::File)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("blocks");
+    let bytes: Vec<u8> = (0..len).map(patterned).collect();
+    std::fs::write(&path, &bytes)?;
+    Ok((dir, std::fs::File::open(&path)?))
+}
+
+/// What a scan's read of the `len` bytes at `offset` takes through its
+/// read-ahead, the read handed to the scan and back as each block load does.
+#[cfg(feature = "std")]
+fn frame_of(
+    scan: &ScanFd,
+    file: &std::fs::File,
+    offset: u64,
+    len: u32,
+) -> crate::Result<Option<crate::Slice>> {
+    let read = scan.lookup();
+    let frame = read.frame_ahead(
+        file,
+        &BlockHandle::new(crate::table::block::BlockOffset(offset), len),
+    );
+    scan.keep(read);
+    let frame = frame?;
+    if let Some(frame) = &frame {
+        assert_eq!(frame.len(), len as usize);
+        for (at, byte) in (offset..).zip(frame.iter()) {
+            assert_eq!(*byte, patterned(at));
+        }
+    }
+    Ok(frame)
+}
+
+/// A scan reads its first two blocks by themselves and takes the third,
+/// and the blocks after it, out of a window read from the third on: a seek
+/// that reads a block or two reads nothing ahead.
+#[cfg(feature = "std")]
+#[test]
+fn a_scan_reads_ahead_from_its_third_block_in_a_row() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(64 * 1_024)?;
+    let scan = ScanFd::default();
+    scan.read_ahead(32 * 1_024);
+
+    assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
+    // The first window is 8 KiB from the third block on: eight blocks.
+    for block in 2..10 {
+        assert!(
+            frame_of(&scan, &file, block * 1_000, 1_000)?.is_some(),
+            "block {block}"
+        );
+    }
+    // The block the window ends inside is read with the next window.
+    assert!(frame_of(&scan, &file, 10_000, 1_000)?.is_some());
+    Ok(())
+}
+
+/// A scan with no read-ahead, and a read that is no scan's, read every
+/// block by itself.
+#[cfg(feature = "std")]
+#[test]
+fn a_read_with_no_read_ahead_takes_no_window() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(16 * 1_024)?;
+    let off = ScanFd::default();
+    off.read_ahead(0);
+    let plain = ScanFd::default();
+    for block in 0..8 {
+        assert!(frame_of(&off, &file, block * 1_000, 1_000)?.is_none());
+        assert!(frame_of(&plain, &file, block * 1_000, 1_000)?.is_none());
+    }
+    Ok(())
+}
+
+/// A block read where the one before did not end starts the count again:
+/// the scan was not reading its table in order.
+#[cfg(feature = "std")]
+#[test]
+fn a_block_out_of_order_starts_the_count_again() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(64 * 1_024)?;
+    let scan = ScanFd::default();
+    scan.read_ahead(32 * 1_024);
+
+    assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
+    // A gap, as a block found in the cache leaves: one in a row again.
+    assert!(frame_of(&scan, &file, 3_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 4_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 5_000, 1_000)?.is_some());
+    // Backward from inside the window is served; before it is not.
+    assert!(frame_of(&scan, &file, 6_000, 1_000)?.is_some());
+    assert!(frame_of(&scan, &file, 2_000, 1_000)?.is_none());
+    Ok(())
+}
+
+/// A window doubles a read up to the scan's limit and no further, and a
+/// block larger than the limit is read by itself.
+#[cfg(feature = "std")]
+#[test]
+fn a_window_doubles_up_to_the_scans_limit() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(256 * 1_024)?;
+    let scan = ScanFd::default();
+    scan.read_ahead(16 * 1_024);
+
+    // Blocks of 1 KiB: windows of 8 KiB, then 16 KiB, then 16 KiB again.
+    let mut windows = Vec::new();
+    for block in 0..60u64 {
+        let before = scan.window.take();
+        let start = before.as_ref().map(|window| window.start);
+        scan.window.set(before);
+        assert_eq!(
+            frame_of(&scan, &file, block * 1_024, 1_024)?.is_some(),
+            block >= 2
+        );
+        let after = scan.window.take();
+        if let Some(window) = &after
+            && Some(window.start) != start
+        {
+            windows.push(window.bytes.len());
+        }
+        scan.window.set(after);
+    }
+    assert_eq!(windows.first(), Some(&(8 * 1_024)));
+    assert!(windows.iter().skip(1).all(|len| *len == 16 * 1_024));
+
+    // A block of 20 KiB does not fit a window of 16 KiB.
+    assert!(frame_of(&scan, &file, 60 * 1_024, 20 * 1_024)?.is_none());
+    Ok(())
+}
+
+/// A window that reaches the end of the file holds what there is, and a
+/// frame that would end past the file is left to the read that reports it.
+#[cfg(feature = "std")]
+#[test]
+fn a_window_stops_at_the_end_of_the_file() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(5_500)?;
+    let scan = ScanFd::default();
+    scan.read_ahead(32 * 1_024);
+
+    assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 2_000, 1_000)?.is_some());
+    assert!(frame_of(&scan, &file, 3_000, 1_000)?.is_some());
+    assert!(frame_of(&scan, &file, 4_000, 1_000)?.is_some());
+    // 5,000..6,000 runs past the 5,500 bytes there are.
+    assert!(frame_of(&scan, &file, 5_000, 1_000)?.is_none());
+    // An offset no file has.
+    assert!(frame_of(&scan, &file, u64::MAX - 10, 1_000)?.is_none());
+    Ok(())
+}

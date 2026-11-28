@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026-present, Dmitry Prudnikov
+
+//! A scan that reads its data blocks ahead returns what one that reads each
+//! block by itself returns: the read-ahead changes how many requests bring
+//! the blocks, never which entries the scan sees or in what order.
+
+use lsm_tree::config::ReadBudget;
+use lsm_tree::{AbstractTree, AnyTree, Cache, Config, Guard, SeqNo, SequenceNumberCounter};
+use std::sync::Arc;
+use test_log::test;
+
+const KEYS: u64 = 20_000;
+
+fn key(i: u64) -> Vec<u8> {
+    format!("key-{i:08}").into_bytes()
+}
+
+fn value(i: u64) -> Vec<u8> {
+    let mut value = vec![(i % 251) as u8; 200];
+    value[..8].copy_from_slice(&i.to_le_bytes());
+    value
+}
+
+/// A tree of [`KEYS`] entries in a few tables, behind a cache that holds a
+/// fiftieth of them, so a scan reads nearly every block from its file. It
+/// reads up to `ahead` bytes ahead.
+fn tree(ahead: u32) -> lsm_tree::Result<(tempfile::TempDir, AnyTree)> {
+    let dir = tempfile::tempdir()?;
+    let tree = Config::new(
+        dir.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .use_cache(Arc::new(Cache::with_capacity_bytes(128 * 1_024)))
+    .columnar_read_budget(ReadBudget::default().with_scan_read_ahead(ahead))
+    .open()?;
+    for i in 0..KEYS {
+        tree.insert(key(i), value(i), 0);
+        if i % 6_000 == 5_999 {
+            tree.flush_active_memtable(0)?;
+        }
+    }
+    tree.flush_active_memtable(0)?;
+    Ok((dir, tree))
+}
+
+/// Every key and value a scan of `tree` over `range` returns, in its order.
+fn scanned(
+    tree: &AnyTree,
+    range: std::ops::Range<u64>,
+    reverse: bool,
+) -> lsm_tree::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let range = key(range.start)..key(range.end);
+    let entries = tree.range(range, SeqNo::MAX, None).map(|guard| {
+        let (key, value) = guard.into_inner()?;
+        Ok((key.to_vec(), value.to_vec()))
+    });
+    if reverse {
+        entries.rev().collect()
+    } else {
+        entries.collect()
+    }
+}
+
+/// A full scan, forward and backward, and ranges that start and end inside
+/// blocks, with the read-ahead at its default, at one block's worth, and off.
+#[test]
+fn a_scan_reading_ahead_returns_what_one_reading_each_block_does() -> lsm_tree::Result<()> {
+    let (_plain_dir, plain) = tree(0)?;
+    let expected: Vec<_> = (0..KEYS).map(|i| (key(i), value(i))).collect();
+    assert_eq!(scanned(&plain, 0..KEYS, false)?, expected);
+
+    for ahead in [ReadBudget::DEFAULT_SCAN_READ_AHEAD, 4 * 1_024, 9_000] {
+        let (_dir, tree) = tree(ahead)?;
+        // Twice: the second scan finds some blocks in the cache between the
+        // ones it reads, which breaks its runs of blocks read in a row.
+        for _ in 0..2 {
+            assert_eq!(scanned(&tree, 0..KEYS, false)?, expected, "ahead {ahead}");
+        }
+        let mut backward = expected.clone();
+        backward.reverse();
+        assert_eq!(scanned(&tree, 0..KEYS, true)?, backward, "ahead {ahead}");
+
+        for range in [17..18, 500..1_733, 5_990..6_010, 11_999..19_998] {
+            let want = expected
+                .get(range.start as usize..range.end as usize)
+                .expect("a range of the keys");
+            assert_eq!(scanned(&tree, range.clone(), false)?, want, "ahead {ahead}");
+            assert_eq!(
+                scanned(&tree, range.clone(), false)?,
+                scanned(&plain, range, false)?,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The blocks a scan reads are counted one by one however they were read:
+/// reading ahead changes neither how many blocks the scan loaded nor the
+/// bytes of them it asked for.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_reading_ahead_counts_the_blocks_it_took() -> lsm_tree::Result<()> {
+    let (_plain_dir, plain) = tree(0)?;
+    let (_dir, ahead) = tree(ReadBudget::DEFAULT_SCAN_READ_AHEAD)?;
+    let counted = |tree: &AnyTree| -> lsm_tree::Result<(usize, u64)> {
+        let (loads, bytes) = (
+            tree.metrics().data_block_load_count(),
+            tree.metrics().data_block_io(),
+        );
+        assert_eq!(scanned(tree, 0..KEYS, false)?.len(), KEYS as usize);
+        Ok((
+            tree.metrics().data_block_load_count() - loads,
+            tree.metrics().data_block_io() - bytes,
+        ))
+    };
+    let (plain_loads, plain_bytes) = counted(&plain)?;
+    let (ahead_loads, ahead_bytes) = counted(&ahead)?;
+    assert!(plain_loads > 500, "self-check: the scan loads its blocks");
+    assert_eq!(ahead_loads, plain_loads);
+    assert_eq!(ahead_bytes, plain_bytes);
+    Ok(())
+}

@@ -388,10 +388,6 @@ impl DoubleEndedIterator for BlockReader {
     }
 }
 
-/// The most a scan of a table reads ahead in one request (see
-/// [`crate::table::util::ReadAhead`]).
-const READ_AHEAD_MOST: u32 = 256 * 1_024;
-
 fn create_data_block_reader(
     source: BlockSource,
     comparator: SharedComparator,
@@ -590,7 +586,7 @@ impl Iter {
             pace: None,
             fd: {
                 let fd = crate::table::util::ScanFd::default();
-                fd.read_ahead(READ_AHEAD_MOST);
+                fd.read_ahead(crate::config::ReadBudget::DEFAULT_SCAN_READ_AHEAD);
                 fd
             },
         }
@@ -613,6 +609,7 @@ impl Iter {
     #[must_use]
     pub(crate) fn with_read_budget(mut self, budget: crate::config::ReadBudget) -> Self {
         self.read_budget = budget;
+        self.fd.read_ahead(budget.scan_read_ahead());
         self
     }
 
