@@ -634,6 +634,60 @@ fn a_block_out_of_order_starts_the_count_again() -> crate::Result<()> {
     Ok(())
 }
 
+/// A block the scan found in the cache starts the count again, though the
+/// blocks after it are still taken out of the window read before it: the
+/// next window waits for blocks read in a row again, and starts small.
+#[cfg(feature = "std")]
+#[test]
+fn a_block_found_in_the_cache_starts_the_count_again() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(64 * 1_024)?;
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
+
+    assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
+    // A window of 8 KiB from block 2 on: blocks 2 to 9.
+    assert!(frame_of(&scan, &file, 2_000, 1_000)?.is_some());
+    // Block 3 comes from the cache.
+    scan.interrupted();
+    for block in 4..10 {
+        assert!(frame_of(&scan, &file, block * 1_000, 1_000)?.is_some());
+    }
+    // Past the window: read by itself, twice, before the next window.
+    assert!(frame_of(&scan, &file, 10_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 11_000, 1_000)?.is_none());
+    let issued = core::cell::Cell::new(None);
+    let frame = scan.frame(
+        &file,
+        &BlockHandle::new(crate::table::block::BlockOffset(12_000), 1_000),
+        |bytes| issued.set(Some(bytes)),
+        <[u8]>::len,
+    )?;
+    assert_eq!(frame, Some(1_000));
+    assert_eq!(issued.get(), Some(8 * 1_024), "the first window's size");
+    Ok(())
+}
+
+/// A scan that forgets its window reads the block again from the file, and
+/// keeps its limit.
+#[cfg(feature = "std")]
+#[test]
+fn a_forgotten_window_is_read_again_from_the_file() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(64 * 1_024)?;
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
+
+    assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 2_000, 1_000)?.is_some());
+    scan.forget();
+    // Block 3 was in the window: now it is the first of a new count.
+    assert!(frame_of(&scan, &file, 3_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 4_000, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 5_000, 1_000)?.is_some());
+    Ok(())
+}
+
 /// A window doubles a read up to the scan's limit and no further, and a
 /// block larger than the limit is read by itself.
 #[cfg(feature = "std")]

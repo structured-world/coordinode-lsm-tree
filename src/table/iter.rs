@@ -786,6 +786,8 @@ impl Iter {
         // A fresh `table.range()` would produce a non-poisoned iterator; match
         // that so a re-seek past a previously-corrupt block can make progress
         // again (the block is re-read, and re-poisons only if still corrupt).
+        // The block that failed is not in a window either: the load that
+        // failed it dropped the window it came out of.
         self.poisoned = false;
         // Rewind the front (and back) index cursor to the first block. An empty
         // needle is `<=` every key, so `seek_lower` positions at the start and

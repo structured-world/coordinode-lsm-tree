@@ -323,6 +323,28 @@ impl ScanAhead {
         self.ahead.set(ReadAhead::new(most));
     }
 
+    /// Notes a block the scan found in the cache: the blocks it reads from
+    /// the file are no longer in a row. What the window holds stays for the
+    /// blocks after it; the count and the window's growth start again, so
+    /// the next window is read only once the scan has again read blocks in
+    /// a row, and a scan through a cache that holds most of its blocks does
+    /// not read windows of bytes it mostly has.
+    pub(crate) fn interrupted(&self) {
+        let mut ahead = self.ahead.get();
+        ahead.run = 0;
+        ahead.len = ReadAhead::FIRST;
+        self.ahead.set(ahead);
+    }
+
+    /// Drops the window and starts the count again, the limit kept: for a
+    /// block out of the window that failed its checks, so a retry reads the
+    /// file, where the block may have been repaired since, and not the
+    /// bytes that failed.
+    pub(crate) fn forget(&self) {
+        self.ahead.set(ReadAhead::new(self.ahead.get().most));
+        self.window.set(None);
+    }
+
     /// What `take` makes of the frame of the data block at `handle`, the
     /// scan's next: its bytes in the window, which is read from the block on
     /// when it does not hold it. `None` leaves the read to the caller: no
@@ -720,6 +742,9 @@ pub(crate) fn load_block_ahead(
             record_block_load_cached(metrics, block_type);
         }
 
+        if let Some(ahead) = ahead {
+            ahead.interrupted();
+        }
         return Ok(block);
     }
 
@@ -753,6 +778,9 @@ pub(crate) fn load_block_ahead(
                 if !cache.has_block(table_id, handle.offset()) {
                     cache.insert_block(table_id, handle.offset(), block.clone());
                 }
+                if let Some(ahead) = ahead {
+                    ahead.interrupted();
+                }
                 return Ok(block);
             }
             crate::cache::BlockClaim::Lead(lead) => {
@@ -766,6 +794,9 @@ pub(crate) fn load_block_ahead(
                         record_block_load_cached(metrics, block_type);
                     }
                     lead.publish(&block);
+                    if let Some(ahead) = ahead {
+                        ahead.interrupted();
+                    }
                     return Ok(block);
                 }
                 Some(lead)
@@ -838,10 +869,20 @@ pub(crate) fn load_block_ahead(
         _ => None,
     };
     let read = match verified {
-        Some(verified) => verified.and_then(|(header, payload, status, recovery)| {
-            let data = Block::decompress_payload(&header, payload, &transform, &mut produced)?;
-            Ok((Block { header, data }, status, recovery))
-        }),
+        Some(verified) => {
+            let read = verified.and_then(|(header, payload, status, recovery)| {
+                let data = Block::decompress_payload(&header, payload, &transform, &mut produced)?;
+                Ok((Block { header, data }, status, recovery))
+            });
+            // A block that failed out of the window is read from the file
+            // when it is read again: the window is not kept to fail it twice.
+            if read.is_err()
+                && let Some(ahead) = ahead
+            {
+                ahead.forget();
+            }
+            read
+        }
         None => Block::from_file_issuing_paced(
             fd,
             *handle,
