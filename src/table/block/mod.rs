@@ -1753,8 +1753,9 @@ impl Block {
     }
 
     /// [`Self::verify_frame`] of a frame borrowed from a larger buffer, as a
-    /// scan's read-ahead window: copied out once, into the form its check
-    /// needs, an owned buffer to decrypt in place or a slice the block keeps.
+    /// scan's read-ahead window: checked where it lies, and copied out once,
+    /// an encrypted frame into the buffer it is decrypted in, a plain one's
+    /// payload alone into the slice the block keeps.
     ///
     /// # Errors
     ///
@@ -1782,7 +1783,10 @@ impl Block {
                     enc_overhead,
                 )
             }
-            None => Self::verify_plain_frame(&Slice::from(frame), handle, identity, transform),
+            None => Self::verify_plain_bytes(frame, handle, identity, transform, |payload| {
+                #[expect(clippy::indexing_slicing, reason = "the range the check read")]
+                Slice::from(&frame[payload])
+            }),
         }
     }
 
@@ -1937,6 +1941,22 @@ impl Block {
         identity: BlockIdentity,
         transform: &BlockTransform<'_>,
     ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
+        Self::verify_plain_bytes(buf, handle, identity, transform, |payload| {
+            buf.slice(payload)
+        })
+    }
+
+    /// [`Self::verify_plain_frame`] of the frame's bytes wherever they lie.
+    /// `keep` makes the slice the block keeps of a clean payload with no
+    /// parity after it, given its range in `buf`: a view of the read buffer,
+    /// or a copy out of a buffer that holds more than the frame.
+    fn verify_plain_bytes(
+        buf: &[u8],
+        handle: BlockHandle,
+        identity: BlockIdentity,
+        transform: &BlockTransform<'_>,
+        keep: impl FnOnce(core::ops::Range<usize>) -> Slice,
+    ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
         {
             let parsed_header = Header::decode_from(&mut &buf[..])?;
             refuse_encrypted_without_provider(&parsed_header)?;
@@ -2005,7 +2025,7 @@ impl Block {
                             "Checksum mismatch for block {handle:?}, got={checksum}, expected={expected}",
                         );
                     })?;
-                (buf.slice(header_len..header_len + actual_data_len), None)
+                (keep(header_len..header_len + actual_data_len), None)
             } else {
                 // Resident-frame verify: the checksum runs in place over the
                 // read buffer (no cursor copy of payload + parity). The clean

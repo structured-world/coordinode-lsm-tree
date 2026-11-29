@@ -343,18 +343,26 @@ impl ScanAhead {
     /// read-ahead, too few blocks read in a row yet, or a file that ends
     /// short of the frame, which the caller's read reports.
     ///
+    /// `admit` refuses a handle no block can have, and is asked only where
+    /// the frame is taken here, before a window is sized from the handle: a
+    /// block left to the caller's read is checked by that read, once.
     /// `issue` is told the bytes a window asks of the file just before it
     /// asks: that request is what the scan reads, not the blocks it then
     /// takes out of the window, and it is asked whether or not it succeeds.
     /// `take` borrows the frame, so a caller that needs it owned copies it
     /// once, into the form it needs.
+    ///
+    /// A window the file fails to read is dropped and the block left to the
+    /// caller's read: the window reaches past the block, so its failure does
+    /// not say the block cannot be read.
     fn frame<T>(
         &self,
         file: &dyn crate::fs::FsFile,
         handle: &BlockHandle,
+        admit: impl FnOnce() -> crate::Result<()>,
         issue: impl FnOnce(u64),
         take: impl FnOnce(&[u8]) -> T,
-    ) -> crate::io::Result<Option<T>> {
+    ) -> crate::Result<Option<T>> {
         let mut ahead = self.ahead.get();
         if ahead.most == 0 {
             return Ok(None);
@@ -370,11 +378,13 @@ impl ScanAhead {
             .as_ref()
             .and_then(|window| window.frame(offset, len as usize))
         {
-            let taken = take(frame);
-            ahead.next = end;
-            self.ahead.set(ahead);
+            let taken = admit().map(|()| take(frame));
+            if taken.is_ok() {
+                ahead.next = end;
+                self.ahead.set(ahead);
+            }
             self.window.set(window);
-            return Ok(Some(taken));
+            return taken.map(Some);
         }
         if ahead.run > 0 && offset == ahead.next {
             if ahead.run < ReadAhead::AFTER {
@@ -385,10 +395,14 @@ impl ScanAhead {
             ahead.len = ReadAhead::FIRST;
         }
         ahead.next = end;
+        self.ahead.set(ahead);
         if ahead.run < ReadAhead::AFTER || len > ahead.most {
-            self.ahead.set(ahead);
             self.window.set(window);
             return Ok(None);
+        }
+        if let Err(refused) = admit() {
+            self.window.set(window);
+            return Err(refused);
         }
 
         let want = ahead.len.max(len).min(ahead.most);
@@ -405,10 +419,14 @@ impl ScanAhead {
             })
         });
         issue(u64::from(want));
-        let read = held.read(file, offset, want as usize);
+        if let Err(failed) = held.read(file, offset, want as usize) {
+            log::debug!("read-ahead of {want} bytes at {offset} failed: {failed}");
+            self.ahead.set(ReadAhead::new(ahead.most));
+            return Ok(None);
+        }
         let taken = held.frame(offset, len as usize).map(take);
         self.window.set(Some(held));
-        read.map(|()| taken)
+        Ok(taken)
     }
 }
 
@@ -830,12 +848,19 @@ pub(crate) fn load_block_ahead(
     // read is told of each portion it reads, so it reads its own.
     let verified = match ahead {
         Some(ahead) if block_type == BlockType::Data && pace.is_none() => {
-            // Before a window is sized from it, as the read of a block by
-            // itself refuses such a size before it allocates.
-            crate::table::block::check_on_disk_size(u64::from(handle.size()), encryption, ecc)?;
             ahead.frame(
                 fd,
                 handle,
+                // Asked before a window is sized from the handle, as the read
+                // of a block by itself refuses such a size before it
+                // allocates; a block left to that read is checked there.
+                || {
+                    crate::table::block::check_on_disk_size(
+                        u64::from(handle.size()),
+                        encryption,
+                        ecc,
+                    )
+                },
                 // The window is what is asked of the file, charged as it is
                 // asked; the blocks taken out of it ask nothing.
                 |requested| {

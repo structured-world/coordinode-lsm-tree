@@ -497,6 +497,7 @@ fn frame_of(
     let frame = scan.frame(
         file,
         &BlockHandle::new(crate::table::block::BlockOffset(offset), len),
+        || Ok(()),
         |_| {},
         |bytes| crate::Slice::from(bytes),
     )?;
@@ -536,7 +537,9 @@ fn a_scan_reads_ahead_from_its_third_block_in_a_row() -> crate::Result<()> {
 /// What a scan asks of its file is the window, when it reads one: it is
 /// told of the window's bytes as the window is asked for, of nothing for a
 /// block it then takes out of the window, and of nothing for a block it
-/// leaves to the read of a block by itself, which counts its own.
+/// leaves to the read of a block by itself, which counts its own. The
+/// handle's size is checked here only for a block taken here: the read of a
+/// block by itself checks its own.
 #[cfg(feature = "std")]
 #[test]
 fn a_scan_is_charged_the_window_it_asks_for() -> crate::Result<()> {
@@ -547,13 +550,19 @@ fn a_scan_is_charged_the_window_it_asks_for() -> crate::Result<()> {
     let mut asked = Vec::new();
     for block in 0..20u64 {
         let issued = core::cell::Cell::new(None);
+        let checked = core::cell::Cell::new(0u32);
         let frame = scan.frame(
             &file,
             &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            || {
+                checked.set(checked.get() + 1);
+                Ok(())
+            },
             |bytes| issued.set(Some(bytes)),
             <[u8]>::len,
         )?;
         assert_eq!(frame.is_some(), block >= 2);
+        assert_eq!(checked.get(), u32::from(block >= 2), "block {block}");
         asked.push(issued.get());
     }
     // Blocks 0 and 1 by themselves; a window of 8 KiB at block 2, which
@@ -569,10 +578,13 @@ fn a_scan_is_charged_the_window_it_asks_for() -> crate::Result<()> {
     Ok(())
 }
 
-/// A window asked of a file that fails is still charged: it was asked.
+/// A window asked of a file that fails is still charged, since it was
+/// asked, and leaves its block to the read of a block by itself: the window
+/// reaches past the block, so its failure does not say the block cannot be
+/// read. The scan then counts its blocks afresh before it reads ahead again.
 #[cfg(feature = "std")]
 #[test]
-fn a_window_that_cannot_be_read_was_still_asked_for() -> crate::Result<()> {
+fn a_window_that_cannot_be_read_leaves_its_block_to_its_own_read() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("blocks");
     std::fs::write(&path, vec![0u8; 16 * 1_024])?;
@@ -586,14 +598,62 @@ fn a_window_that_cannot_be_read_was_still_asked_for() -> crate::Result<()> {
         scan.frame(
             &file,
             &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            || Ok(()),
             |bytes| issued.set(issued.get() + bytes),
             <[u8]>::len,
         )
     };
     assert!(matches!(read(0), Ok(None)));
     assert!(matches!(read(1), Ok(None)));
-    assert!(read(2).is_err(), "the window's read fails");
+    assert!(matches!(read(2), Ok(None)), "the window's read fails");
     assert_eq!(issued.get(), 8 * 1_024);
+    // Two more blocks by themselves, then a window again, of the first size.
+    assert!(matches!(read(3), Ok(None)));
+    assert!(matches!(read(4), Ok(None)));
+    assert_eq!(issued.get(), 8 * 1_024);
+    assert!(matches!(read(5), Ok(None)));
+    assert_eq!(issued.get(), 16 * 1_024);
+    Ok(())
+}
+
+/// A handle whose size no block can have is refused before a window is
+/// asked for it, and the window the scan holds is kept.
+#[cfg(feature = "std")]
+#[test]
+fn a_refused_handle_asks_no_window_and_keeps_the_one_held() -> crate::Result<()> {
+    let (_dir, file) = patterned_file(64 * 1_024)?;
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
+    let issued = core::cell::Cell::new(0u64);
+    let refused = |offset: u64| {
+        scan.frame(
+            &file,
+            &BlockHandle::new(crate::table::block::BlockOffset(offset), 1_000),
+            || Err(crate::Error::InvalidHeader("refused")),
+            |bytes| issued.set(issued.get() + bytes),
+            <[u8]>::len,
+        )
+    };
+
+    assert!(frame_of(&scan, &file, 0, 1_000)?.is_none());
+    assert!(frame_of(&scan, &file, 1_000, 1_000)?.is_none());
+    assert!(refused(2_000).is_err(), "refused before its window");
+    assert_eq!(issued.get(), 0);
+
+    let scan = ScanAhead::default();
+    scan.up_to(32 * 1_024);
+    for block in 0..3 {
+        frame_of(&scan, &file, block * 1_000, 1_000)?;
+    }
+    let refused = scan.frame(
+        &file,
+        &BlockHandle::new(crate::table::block::BlockOffset(3_000), 1_000),
+        || Err(crate::Error::InvalidHeader("refused")),
+        |_| {},
+        <[u8]>::len,
+    );
+    assert!(refused.is_err(), "refused inside the window");
+    assert!(frame_of(&scan, &file, 3_000, 1_000)?.is_some());
     Ok(())
 }
 
