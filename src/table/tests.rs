@@ -4839,12 +4839,13 @@ fn a_scan_refuses_a_block_size_past_the_cap_before_reading_ahead() -> crate::Res
     let ahead = ScanAhead::default();
     ahead.up_to(u32::MAX);
     let read = |offset: u64, size: u32| {
+        let handle = BlockHandle::new(crate::table::BlockOffset(offset), size);
         load_block_ahead(
             table.global_id(),
             &table.path,
             &table.file_accessor,
             &cache,
-            &BlockHandle::new(crate::table::BlockOffset(offset), size),
+            &handle,
             BlockType::Data,
             CompressionType::None,
             None,
@@ -4856,7 +4857,7 @@ fn a_scan_refuses_a_block_size_past_the_cap_before_reading_ahead() -> crate::Res
             crate::table::util::ReadCharge::Foreground,
             None,
             &crate::table::util::LookupFd::default(),
-            Some(&ahead),
+            Some(ahead.plan(&handle, u64::MAX)),
         )
     };
 
@@ -4940,7 +4941,7 @@ fn a_block_that_failed_out_of_a_window_is_read_again_from_the_file() -> crate::R
             crate::table::util::ReadCharge::Foreground,
             None,
             &crate::table::util::LookupFd::default(),
-            Some(&ahead),
+            Some(ahead.plan(handle, u64::MAX)),
         )
     };
     let block = |at: usize| *handles.get(at).expect("a block of the table");

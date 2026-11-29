@@ -494,10 +494,11 @@ fn frame_of(
     offset: u64,
     len: u32,
 ) -> crate::Result<Option<crate::Slice>> {
-    scan.reach(offset, u64::MAX);
+    let handle = BlockHandle::new(crate::table::block::BlockOffset(offset), len);
     let frame = scan.frame(
         file,
-        &BlockHandle::new(crate::table::block::BlockOffset(offset), len),
+        &handle,
+        (scan.step(&handle), u64::MAX),
         || Ok(()),
         |_| {},
         |bytes| crate::Slice::from(bytes),
@@ -552,10 +553,11 @@ fn a_scan_is_charged_the_window_it_asks_for() -> crate::Result<()> {
     for block in 0..20u64 {
         let issued = core::cell::Cell::new(None);
         let checked = core::cell::Cell::new(0u32);
-        scan.reach(block * 1_000, u64::MAX);
+        let handle = BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000);
         let frame = scan.frame(
             &file,
-            &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            &handle,
+            (scan.step(&handle), u64::MAX),
             || {
                 checked.set(checked.get() + 1);
                 Ok(())
@@ -597,10 +599,11 @@ fn a_window_that_cannot_be_read_leaves_its_block_to_its_own_read() -> crate::Res
 
     let issued = core::cell::Cell::new(0u64);
     let read = |block: u64| {
-        scan.reach(block * 1_000, u64::MAX);
+        let handle = BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000);
         scan.frame(
             &file,
-            &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            &handle,
+            (scan.step(&handle), u64::MAX),
             || Ok(()),
             |bytes| issued.set(issued.get() + bytes),
             <[u8]>::len,
@@ -629,10 +632,11 @@ fn a_refused_handle_asks_no_window_and_keeps_the_one_held() -> crate::Result<()>
     scan.up_to(32 * 1_024);
     let issued = core::cell::Cell::new(0u64);
     let refused = |offset: u64| {
-        scan.reach(offset, u64::MAX);
+        let handle = BlockHandle::new(crate::table::block::BlockOffset(offset), 1_000);
         scan.frame(
             &file,
-            &BlockHandle::new(crate::table::block::BlockOffset(offset), 1_000),
+            &handle,
+            (scan.step(&handle), u64::MAX),
             || Err(crate::Error::InvalidHeader("refused")),
             |bytes| issued.set(issued.get() + bytes),
             <[u8]>::len,
@@ -649,9 +653,11 @@ fn a_refused_handle_asks_no_window_and_keeps_the_one_held() -> crate::Result<()>
     for block in 0..3 {
         frame_of(&scan, &file, block * 1_000, 1_000)?;
     }
+    let inside = BlockHandle::new(crate::table::block::BlockOffset(3_000), 1_000);
     let refused = scan.frame(
         &file,
-        &BlockHandle::new(crate::table::block::BlockOffset(3_000), 1_000),
+        &inside,
+        (scan.step(&inside), u64::MAX),
         || Err(crate::Error::InvalidHeader("refused")),
         |_| {},
         <[u8]>::len,
@@ -661,86 +667,96 @@ fn a_refused_handle_asks_no_window_and_keeps_the_one_held() -> crate::Result<()>
     Ok(())
 }
 
-/// A window ends where the scan said its blocks stop: it asks the file for
-/// the bytes up to there and no more, the block there is read by itself, and
-/// a block nothing was said of reads no window at all.
+/// A window ends where the scan says its blocks stop: it asks the file for
+/// the bytes up to there and no more, and a block the scan has no block to
+/// read after is read by itself.
 #[cfg(feature = "std")]
 #[test]
-fn a_window_reaches_no_further_than_the_scan_said() -> crate::Result<()> {
+fn a_window_reaches_no_further_than_the_scan_says() -> crate::Result<()> {
     let (_dir, file) = patterned_file(64 * 1_024)?;
     let scan = ScanAhead::default();
     scan.up_to(32 * 1_024);
     let issued = core::cell::Cell::new(0u64);
-    let read = |block: u64, reach: Option<u64>| {
-        if let Some(reach) = reach {
-            scan.reach(block * 1_000, reach);
-        }
+    let read = |block: u64, reach: u64| {
+        let handle = BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000);
         scan.frame(
             &file,
-            &BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000),
+            &handle,
+            (scan.step(&handle), reach),
             || Ok(()),
             |bytes| issued.set(issued.get() + bytes),
             <[u8]>::len,
         )
     };
 
-    assert!(read(0, None)?.is_none());
-    assert!(read(1, None)?.is_none());
+    assert!(read(0, u64::MAX)?.is_none());
+    assert!(read(1, u64::MAX)?.is_none());
     // Three blocks from the third on, where a window of its size holds eight.
-    assert!(read(2, Some(5_000))?.is_some());
+    assert!(read(2, 5_000)?.is_some());
     assert_eq!(issued.get(), 3_000);
-    assert!(read(3, None)?.is_some());
-    assert!(read(4, None)?.is_some());
-    // The block where the window ended: nothing said of it, so no window.
-    assert!(read(5, None)?.is_none());
+    // A block the window holds comes out of it, whatever reach is said then.
+    assert!(read(3, 0)?.is_some());
+    assert!(read(4, 0)?.is_some());
+    // A reach that ends with the block itself is no window, nor is one that
+    // ends before it.
+    assert!(read(5, 6_000)?.is_none());
+    assert!(read(6, 0)?.is_none());
     assert_eq!(issued.get(), 3_000);
-    // A reach that ends with the block itself is no window either.
-    assert!(read(6, Some(7_000))?.is_none());
-    assert_eq!(issued.get(), 3_000);
-    // What was said of another block says nothing of this one.
-    scan.reach(1_000, u64::MAX);
-    assert!(read(7, None)?.is_none());
-    assert_eq!(issued.get(), 3_000);
-    assert!(read(8, Some(10_000))?.is_some());
+    assert!(read(7, 9_000)?.is_some());
     assert_eq!(issued.get(), 5_000);
     Ok(())
 }
 
-/// A scan is told the window a block's read would ask for exactly where that
-/// read then asks for one: not for its first two blocks, not for a block the
-/// window holds, not out of order, and never with the read-ahead off.
+/// What the read of a scan's block does is decided in one place, as the
+/// block is counted: read by itself for the scan's first two blocks and for a
+/// block out of order, out of the window for a block the window holds, and
+/// with a window of the scan's next size where one is due. With the
+/// read-ahead off every block is read by itself.
 #[cfg(feature = "std")]
 #[test]
-fn a_scan_learns_of_a_window_where_its_read_takes_one() -> crate::Result<()> {
+fn a_scan_decides_a_blocks_read_as_it_counts_the_block() -> crate::Result<()> {
+    use super::Step;
+
     let (_dir, file) = patterned_file(64 * 1_024)?;
     let scan = ScanAhead::default();
     scan.up_to(32 * 1_024);
-    let handle =
-        |block: u64| BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000);
+    // The step a block's read takes, the read then made as that step says.
+    let stepped = |scan: &ScanAhead, block: u64| -> crate::Result<Step> {
+        let handle = BlockHandle::new(crate::table::block::BlockOffset(block * 1_000), 1_000);
+        let step = scan.step(&handle);
+        scan.frame(
+            &file,
+            &handle,
+            (step, u64::MAX),
+            || Ok(()),
+            |_| {},
+            <[u8]>::len,
+        )?;
+        Ok(step)
+    };
 
-    for block in 0..2 {
-        assert_eq!(scan.wants(&handle(block)), None, "block {block}");
-        assert!(frame_of(&scan, &file, block * 1_000, 1_000)?.is_none());
-    }
-    assert_eq!(scan.wants(&handle(7)), None, "out of order");
-    assert_eq!(scan.wants(&handle(2)), Some(8 * 1_024));
-    assert_eq!(
-        scan.wants(&handle(2)),
-        Some(8 * 1_024),
-        "asking changes nothing"
-    );
-    assert!(frame_of(&scan, &file, 2_000, 1_000)?.is_some());
+    assert_eq!(stepped(&scan, 0)?, Step::Alone);
+    assert_eq!(stepped(&scan, 1)?, Step::Alone);
+    assert_eq!(stepped(&scan, 2)?, Step::Window(8 * 1_024));
     for block in 3..10 {
-        assert_eq!(scan.wants(&handle(block)), None, "held, block {block}");
-        assert!(frame_of(&scan, &file, block * 1_000, 1_000)?.is_some());
+        assert_eq!(stepped(&scan, block)?, Step::Held, "block {block}");
     }
-    assert_eq!(scan.wants(&handle(10)), Some(16 * 1_024));
+    assert_eq!(stepped(&scan, 10)?, Step::Window(16 * 1_024));
+    assert_eq!(stepped(&scan, 40)?, Step::Alone, "out of order");
+    assert_eq!(stepped(&scan, 41)?, Step::Alone);
+    assert_eq!(
+        stepped(&scan, 42)?,
+        Step::Window(8 * 1_024),
+        "counted afresh"
+    );
+    // A block that would end past the largest offset is no block of a file.
+    let past = BlockHandle::new(crate::table::block::BlockOffset(u64::MAX - 10), 1_000);
+    assert_eq!(scan.step(&past), Step::Alone);
 
     let off = ScanAhead::default();
     off.up_to(0);
     for block in 0..4 {
-        assert_eq!(off.wants(&handle(block)), None);
-        assert!(frame_of(&off, &file, block * 1_000, 1_000)?.is_none());
+        assert_eq!(stepped(&off, block)?, Step::Alone);
     }
     Ok(())
 }

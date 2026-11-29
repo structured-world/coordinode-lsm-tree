@@ -234,7 +234,7 @@ pub(crate) struct LookupFd {
 /// table in few requests.
 ///
 /// A window holds only blocks the scan is to read from the file: the scan
-/// says where they stop following one another ([`ScanAhead::reach`]), which
+/// says where they stop following one another ([`Planned::reach`]), which
 /// is at the last block of its range, before a block the cache holds, and at
 /// the last whole block the window has room for. So a window asks the file
 /// for no byte past the range, none the cache already has, and none twice.
@@ -324,9 +324,31 @@ impl ReadAhead {
 pub(crate) struct ScanAhead {
     ahead: core::cell::Cell<ReadAhead>,
     window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
-    /// How far a window read from the block at the first offset may reach:
-    /// the second, a file offset (see [`Self::reach`]).
-    reach: core::cell::Cell<(u64, u64)>,
+}
+
+/// What the read of a scan's data block does about reading ahead, decided
+/// once, when the block has missed the cache (see [`ScanAhead::step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The block is read by itself.
+    Alone,
+    /// The block is in the window the scan holds.
+    Held,
+    /// A window of up to this many bytes is read from the block on.
+    Window(u32),
+}
+
+/// A scan's read-ahead for the load of one of its data blocks: what the
+/// block's read does, and where a window read for it is to end.
+#[derive(Clone, Copy)]
+pub(crate) struct Planned<'a> {
+    pub scan: &'a ScanAhead,
+    pub step: Step,
+    /// For [`Step::Window`]: the file offset where the blocks the scan is to
+    /// read from the file next stop following one another. A window is read
+    /// no further; an offset at or before the block's own end leaves the
+    /// block to the read of a block by itself.
+    pub reach: u64,
 }
 
 impl ScanAhead {
@@ -345,49 +367,66 @@ impl ScanAhead {
         self.window.set(None);
     }
 
-    /// The bytes a window read from the data block at `handle` on would ask
-    /// for at most, when the read of that block is one that reads ahead:
-    /// what [`Self::frame`] decides, asked before it so the scan can say how
-    /// far its blocks go (see [`Self::reach`]). Changes nothing.
-    #[inline]
-    pub(crate) fn wants(&self, handle: &BlockHandle) -> Option<u32> {
-        let ahead = self.ahead.get();
-        let (offset, len) = (*handle.offset(), handle.size());
-        if ahead.most == 0
-            || ahead.run + 1 < ReadAhead::AFTER
-            || offset != ahead.next
-            || len > ahead.most
-        {
-            return None;
+    /// Counts the data block at `handle`, the scan's next and one that
+    /// missed the cache, and says what its read does: the one place the scan
+    /// decides it, so a block the cache held costs the read-ahead nothing.
+    pub(crate) fn step(&self, handle: &BlockHandle) -> Step {
+        let mut ahead = self.ahead.get();
+        if ahead.most == 0 {
+            return Step::Alone;
         }
+        let (offset, len) = (*handle.offset(), handle.size());
+        // A frame that would end past the largest offset is no frame of the
+        // file: the read of a block by itself refuses it.
+        let Some(end) = offset.checked_add(u64::from(len)) else {
+            return Step::Alone;
+        };
         let window = self.window.take();
         let held = window
             .as_ref()
             .is_some_and(|window| window.frame(offset, len as usize).is_some());
         self.window.set(window);
         if held {
-            return None;
+            ahead.next = end;
+            self.ahead.set(ahead);
+            return Step::Held;
         }
-        Some(ahead.len.max(len).min(ahead.most))
+        if ahead.run > 0 && offset == ahead.next {
+            if ahead.run < ReadAhead::AFTER {
+                ahead.run += 1;
+            }
+        } else {
+            ahead.run = 1;
+            ahead.len = ReadAhead::FIRST;
+        }
+        ahead.next = end;
+        self.ahead.set(ahead);
+        if ahead.run < ReadAhead::AFTER || len > ahead.most {
+            return Step::Alone;
+        }
+        Step::Window(ahead.len.max(len).min(ahead.most))
     }
 
-    /// Has a window read from the block at `offset` on end at `end`, a file
-    /// offset: where the blocks the scan is to read from the file next stop
-    /// following one another. A window is read no further than it was told
-    /// to reach, and not at all for a block nothing was said of.
-    pub(crate) fn reach(&self, offset: u64, end: u64) {
-        self.reach.set((offset, end));
+    /// The read-ahead for the load of the block at `handle`, with a window
+    /// free to reach as far as `reach`: [`Self::step`] of it.
+    #[cfg(test)]
+    pub(crate) fn plan(&self, handle: &BlockHandle, reach: u64) -> Planned<'_> {
+        Planned {
+            scan: self,
+            step: self.step(handle),
+            reach,
+        }
     }
 
-    /// What `take` makes of the frame of the data block at `handle`, the
-    /// scan's next: its bytes in the window, which is read from the block on
-    /// when it does not hold it, as far as [`Self::reach`] said. `None`
-    /// leaves the read to the caller: no read-ahead, too few blocks read in a
-    /// row yet, no block to read after this one, or a file that ends short of
-    /// the frame, which the caller's read reports.
+    /// What `take` makes of the frame of the data block at `handle`, as
+    /// `step` said of it ([`Self::step`]): its bytes in the window the scan
+    /// holds, or in one read from the block on as far as `reach`, a file
+    /// offset. `None` leaves the read to the caller: a block read by itself,
+    /// no block to read after this one, or a file that ends short of the
+    /// frame, which the caller's read reports.
     ///
     /// `admit` refuses a handle no block can have, and is asked only where
-    /// the frame is taken here, before a window is sized from the handle: a
+    /// the frame is taken here, before a window is read for the handle: a
     /// block left to the caller's read is checked by that read, once.
     /// `issue` is told the bytes a window asks of the file just before it
     /// asks: that request is what the scan reads, not the blocks it then
@@ -402,67 +441,43 @@ impl ScanAhead {
         &self,
         file: &dyn crate::fs::FsFile,
         handle: &BlockHandle,
+        (step, reach): (Step, u64),
         admit: impl FnOnce() -> crate::Result<()>,
         issue: impl FnOnce(u64),
         take: impl FnOnce(&[u8]) -> T,
     ) -> crate::Result<Option<T>> {
-        let mut ahead = self.ahead.get();
-        if ahead.most == 0 {
-            return Ok(None);
-        }
         let (offset, len) = (*handle.offset(), handle.size());
-        // A frame that would end past the largest offset is no frame of the
-        // file: the caller's read refuses it.
-        let Some(end) = offset.checked_add(u64::from(len)) else {
-            return Ok(None);
-        };
-        let mut window = self.window.take();
-        if let Some(frame) = window
-            .as_ref()
-            .and_then(|window| window.frame(offset, len as usize))
-        {
-            let taken = admit().map(|()| take(frame));
-            if taken.is_ok() {
-                ahead.next = end;
-                self.ahead.set(ahead);
+        let want = match step {
+            Step::Alone => return Ok(None),
+            Step::Held => {
+                let window = self.window.take();
+                let taken = window
+                    .as_ref()
+                    .and_then(|window| window.frame(offset, len as usize))
+                    .map(|frame| admit().map(|()| take(frame)));
+                self.window.set(window);
+                return taken.transpose();
             }
-            self.window.set(window);
-            return taken.map(Some);
-        }
-        if ahead.run > 0 && offset == ahead.next {
-            if ahead.run < ReadAhead::AFTER {
-                ahead.run += 1;
-            }
-        } else {
-            ahead.run = 1;
-            ahead.len = ReadAhead::FIRST;
-        }
-        ahead.next = end;
-        self.ahead.set(ahead);
-        // The bytes from this block to where the scan said its blocks stop: a
-        // window of this block alone is the read of a block by itself.
-        let room = match self.reach.get() {
-            (planned, reach) if planned == offset && reach > end => reach - offset,
-            _ => 0,
+            Step::Window(want) => want,
         };
-        if ahead.run < ReadAhead::AFTER || len > ahead.most || room == 0 {
-            self.window.set(window);
+        // The bytes from this block to where the scan says its blocks stop: a
+        // window of this block alone is the read of a block by itself. The
+        // block's end was summed when the read was decided.
+        let end = offset + u64::from(len);
+        if reach <= end {
             return Ok(None);
         }
-        if let Err(refused) = admit() {
-            self.window.set(window);
-            return Err(refused);
-        }
+        admit()?;
+        let want = u32::try_from(reach - offset).map_or(want, |room| room.min(want));
 
-        let want = ahead.len.max(len).min(ahead.most);
-        let want = u32::try_from(room).map_or(want, |room| room.min(want));
+        let mut ahead = self.ahead.get();
         ahead.len = if ahead.len <= ahead.most / 2 {
             ahead.len * 2
         } else {
             ahead.most
         };
         self.ahead.set(ahead);
-        let mut held = window.take().unwrap_or_else(|| {
+        let mut held = self.window.take().unwrap_or_else(|| {
             alloc::boxed::Box::new(Window {
                 bytes: alloc::vec::Vec::new(),
                 start: 0,
@@ -767,8 +782,53 @@ pub(crate) fn load_block_ahead(
     charge: ReadCharge,
     pace: Option<&dyn ReadPacer>,
     fd: &LookupFd,
-    ahead: Option<&ScanAhead>,
+    ahead: Option<Planned<'_>>,
 ) -> crate::Result<Block> {
+    if let Some(block) = cached_block(
+        table_id,
+        cache,
+        handle,
+        block_type,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+    )? {
+        return Ok(block);
+    }
+    load_block_missed(
+        table_id,
+        path,
+        file_accessor,
+        cache,
+        handle,
+        block_type,
+        compression,
+        encryption,
+        ecc,
+        #[cfg(zstd_any)]
+        zstd_dict,
+        heal_hints,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+        pace,
+        fd,
+        ahead,
+    )
+}
+
+/// The first half of a block's load: the block out of the cache, when the
+/// cache holds it, its role checked and the hit counted. `None` leaves the
+/// block to [`load_block_missed`].
+#[inline]
+pub(crate) fn cached_block(
+    table_id: GlobalTableId,
+    cache: &Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+) -> crate::Result<Option<Block>> {
     log::trace!("load {block_type:?} block {handle:?}");
 
     // Invariant: manifest Blocks have their own reader path and
@@ -802,9 +862,37 @@ pub(crate) fn load_block_ahead(
             record_block_load_cached(metrics, block_type);
         }
 
-        return Ok(block);
+        return Ok(Some(block));
     }
+    Ok(None)
+}
 
+/// The second half of a block's load, for a block [`cached_block`] did not
+/// find: read from the file, or taken from a read of it already under way,
+/// then checked, decoded, counted and cached. A scan's data block is taken
+/// through `ahead`, as the scan decided once the cache had missed it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
+)]
+pub(crate) fn load_block_missed(
+    table_id: GlobalTableId,
+    path: &Path,
+    file_accessor: &FileAccessor,
+    cache: &Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    compression: CompressionType,
+    encryption: Option<&dyn EncryptionProvider>,
+    ecc: Option<crate::table::block::EccParams>,
+    #[cfg(zstd_any)] zstd_dict: Option<&crate::compression::ZstdDictionary>,
+    heal_hints: Option<&crate::heal_hints::HealHints>,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+    pace: Option<&dyn ReadPacer>,
+    fd: &LookupFd,
+    ahead: Option<Planned<'_>>,
+) -> crate::Result<Block> {
     // A read that leaves the cache as it found it loads alone: it must not
     // take a block a foreground read decoded, and its own read verifies
     // the disk afresh. So does a paced read: its pacer may hold it on a rate
@@ -898,9 +986,10 @@ pub(crate) fn load_block_ahead(
     // read is told of each portion it reads, so it reads its own.
     let decoded = match ahead {
         Some(ahead) if block_type == BlockType::Data && pace.is_none() => {
-            ahead.frame(
+            ahead.scan.frame(
                 fd,
                 handle,
+                (ahead.step, ahead.reach),
                 // Asked before a window is sized from the handle, as the read
                 // of a block by itself refuses such a size before it
                 // allocates; a block left to that read is checked there.
@@ -937,7 +1026,7 @@ pub(crate) fn load_block_ahead(
             if read.is_err()
                 && let Some(ahead) = ahead
             {
-                ahead.forget();
+                ahead.scan.forget();
             }
             read
         }

@@ -671,18 +671,28 @@ impl Iter {
     /// read and decoded into its row entries; a row SST's is a data block,
     /// loaded directly. Returns `Ok(None)` when a columnar group is wholly
     /// deleted by the positional mask, so the caller skips it.
-    fn load_and_resolve(&self, handle: &BlockHandle) -> crate::Result<Option<BlockSource>> {
+    ///
+    /// `front` says the block is the front's next: a read of it that takes a
+    /// read-ahead window is told where the window ends (see
+    /// [`Self::window_end`]). The back reads towards the start of the file
+    /// and reads nothing ahead.
+    fn load_and_resolve(
+        &mut self,
+        handle: &BlockHandle,
+        front: bool,
+    ) -> crate::Result<Option<BlockSource>> {
         let read = self.fd.lookup();
-        let block = self.load_and_resolve_through(handle, &read)?;
+        let block = self.load_and_resolve_through(handle, &read, front)?;
         self.fd.keep(read);
         Ok(block)
     }
 
     /// [`Self::load_and_resolve`], the block read from the file through `fd`.
     fn load_and_resolve_through(
-        &self,
+        &mut self,
         handle: &BlockHandle,
         fd: &crate::table::util::LookupFd,
+        front: bool,
     ) -> crate::Result<Option<BlockSource>> {
         if self.columnar {
             #[cfg(feature = "columnar")]
@@ -751,27 +761,146 @@ impl Iter {
                 return Err(crate::Error::FeatureUnsupported("columnar"));
             }
         }
-        let raw = crate::table::util::load_block_ahead(
+        use crate::table::util::{Planned, Step, cached_block, load_block_missed};
+
+        let cached = cached_block(
             self.table_id,
-            &self.path,
-            &self.file_accessor,
             &self.cache,
             handle,
             crate::table::block::BlockType::Data,
-            self.compression,
-            self.encryption.as_deref(),
-            self.ecc,
-            #[cfg(zstd_any)]
-            self.zstd_dictionary.as_deref(),
-            self.heal_hints.as_ref().map(AsRef::as_ref),
             #[cfg(feature = "metrics")]
             &self.metrics,
             self.charge,
-            self.pace.as_deref(),
-            fd,
-            Some(&self.ahead),
         )?;
+        let raw = if let Some(block) = cached {
+            block
+        } else {
+            // Decided here, once the cache has missed the block: a block out
+            // of the cache, as most of a seek's are through a cache that
+            // holds its data, costs the read-ahead nothing. A paced read is
+            // told of each portion it reads, so it reads its own.
+            let ahead = if self.pace.is_none() {
+                let step = self.ahead.step(handle);
+                let reach = if let Step::Window(want) = step
+                    && front
+                {
+                    Self::window_end(
+                        &mut self.index_iter,
+                        &mut self.front_held,
+                        &self.cache,
+                        self.table_id,
+                        fd,
+                        handle,
+                        want,
+                    )
+                } else {
+                    0
+                };
+                Some(Planned {
+                    scan: &self.ahead,
+                    step,
+                    reach,
+                })
+            } else {
+                None
+            };
+            load_block_missed(
+                self.table_id,
+                &self.path,
+                &self.file_accessor,
+                &self.cache,
+                handle,
+                crate::table::block::BlockType::Data,
+                self.compression,
+                self.encryption.as_deref(),
+                self.ecc,
+                #[cfg(zstd_any)]
+                self.zstd_dictionary.as_deref(),
+                self.heal_hints.as_ref().map(AsRef::as_ref),
+                #[cfg(feature = "metrics")]
+                &self.metrics,
+                self.charge,
+                self.pace.as_deref(),
+                fd,
+                ahead,
+            )?
+        };
         DataBlock::from_loaded(raw, self.has_kv_footer).map(|db| Some(BlockSource::Row(db)))
+    }
+
+    /// Where a window that has reached `end` goes on to with the block at
+    /// `next`, when that block starts where the window ends and ends within
+    /// `limit`: the block's end. A handle read from an index is not trusted
+    /// to name a place in the file, so its end is summed with a check.
+    fn follows(end: u64, limit: u64, next: &BlockHandle) -> Option<u64> {
+        if *next.offset() != end {
+            return None;
+        }
+        let next_end = end.checked_add(u64::from(next.size()))?;
+        if next_end > limit {
+            return None;
+        }
+        Some(next_end)
+    }
+
+    /// Where a read-ahead window of up to `want` bytes, read from the data
+    /// block at `handle` on, is to end: where the blocks the scan reads from
+    /// the file next stop following one another. That is at the last block
+    /// of the range, before a block the cache holds, before a block that does
+    /// not start where the one before ended, and at the last whole block the
+    /// window has room for. Nothing past the scan's range is read, nothing
+    /// the cache already holds, and no part of a block.
+    ///
+    /// The handles it looks at are taken from the index and held in `held`
+    /// for the scan to read in their turn. The queue is made by the first
+    /// read that takes a window: a scan of a block or two, a seek's, carries
+    /// a word for it and nothing to drop.
+    #[expect(
+        clippy::box_collection,
+        reason = "the form the iterator holds it in: see `Iter::front_held`"
+    )]
+    fn window_end(
+        index_iter: &mut BlockIndexIterImpl,
+        held: &mut Option<
+            alloc::boxed::Box<
+                alloc::collections::VecDeque<crate::Result<crate::table::KeyedBlockHandle>>,
+            >,
+        >,
+        cache: &Cache,
+        table_id: GlobalTableId,
+        fd: &crate::table::util::LookupFd,
+        handle: &BlockHandle,
+        want: u32,
+    ) -> u64 {
+        let start = *handle.offset();
+        // The block's own end was summed, with a check, when its read was
+        // found to take a window.
+        let mut end = start + u64::from(handle.size());
+        let Some(limit) = start.checked_add(u64::from(want)) else {
+            return end;
+        };
+        let mut looked = 0;
+        let held = held.get_or_insert_default();
+        while end < limit {
+            if looked == held.len() {
+                let Some(next) = index_iter.next_with(fd) else {
+                    break;
+                };
+                held.push_back(next);
+            }
+            let Some(Ok(next)) = held.get(looked) else {
+                break;
+            };
+            let Some(next_end) = Self::follows(end, limit, next.as_ref()) else {
+                break;
+            };
+            if cache.has_block(table_id, next.offset()) {
+                break;
+            }
+            end = next_end;
+            looked += 1;
+        }
+        end
     }
 
     pub fn set_lower_bound(&mut self, bound: Bound) {
@@ -1178,75 +1307,10 @@ impl Iter {
         handle.or_else(|| self.front_held.as_mut().and_then(|held| held.pop_back()))
     }
 
-    /// Before the front reads the data block at `handle` from the file: when
-    /// that read is one that reads ahead, tells the read-ahead where its
-    /// window is to end. That is where the blocks the scan reads from the
-    /// file next stop following one another: at the last block of the range,
-    /// before a block the cache holds, before a block that does not start
-    /// where the one before ended, and at the last whole block the window has
-    /// room for. Nothing past the scan's range is read, nothing the cache
-    /// already holds, and no part of a block.
-    ///
-    /// The handles it looks at are taken from the index and held for the
-    /// front to read in their turn.
-    #[inline]
-    fn plan_read_ahead(&mut self, handle: &BlockHandle) {
-        // A row group is read through its directory, and takes no window.
-        if self.columnar {
-            return;
-        }
-        if let Some(want) = self.ahead.wants(handle) {
-            self.plan_window(handle, want);
-        }
-    }
-
-    /// [`Self::plan_read_ahead`] for a read that takes a window of up to
-    /// `want` bytes.
-    #[inline(never)]
-    fn plan_window(&mut self, handle: &BlockHandle, want: u32) {
-        // The block the cache holds is not read, and reads nothing ahead.
-        if self.cache.has_block(self.table_id, handle.offset()) {
-            return;
-        }
-        let start = *handle.offset();
-        // Sums of offsets and sizes the index holds: of blocks inside one
-        // file, so far below the largest offset.
-        let limit = start + u64::from(want);
-        let mut end = start + u64::from(handle.size());
-        let mut looked = 0;
-        // Made by the first read that takes a window: a scan of a block or
-        // two, a seek's, carries a word for it and nothing to drop.
-        let held = self.front_held.get_or_insert_default();
-        while end < limit {
-            if looked == held.len() {
-                let read = self.fd.lookup();
-                let next = self.index_iter.next_with(&read);
-                self.fd.keep(read);
-                let Some(next) = next else {
-                    break;
-                };
-                held.push_back(next);
-            }
-            let Some(Ok(next)) = held.get(looked) else {
-                break;
-            };
-            let next_end = *next.offset() + u64::from(next.size());
-            if *next.offset() != end
-                || next_end > limit
-                || self.cache.has_block(self.table_id, next.offset())
-            {
-                break;
-            }
-            end = next_end;
-            looked += 1;
-        }
-        self.ahead.reach(start, end);
-    }
-
     /// The reader of the data block `handle` names, clamped to the range;
     /// `None` when a delete mask leaves nothing of it.
     fn open_front_block(
-        &self,
+        &mut self,
         handle: &crate::table::KeyedBlockHandle,
     ) -> crate::Result<Option<BlockReader>> {
         // Partial-decode fast path: for a large multi-inner-block zstd block
@@ -1266,7 +1330,7 @@ impl Iter {
         let block = if let Some(db) = partial {
             BlockSource::Row(db)
         } else {
-            match self.load_and_resolve(handle.as_ref())? {
+            match self.load_and_resolve(handle.as_ref(), true)? {
                 Some(b) => b,
                 None => return Ok(None),
             }
@@ -1289,7 +1353,7 @@ impl Iter {
     /// The reader of the data block `handle` names for the back, clamped to
     /// the range; `None` when a delete mask leaves nothing of it.
     fn open_back_block(
-        &self,
+        &mut self,
         handle: &crate::table::KeyedBlockHandle,
     ) -> crate::Result<Option<BlockReader>> {
         // Partial-decode fast path: for a large multi-inner-block zstd block
@@ -1309,7 +1373,7 @@ impl Iter {
         let block = if let Some(db) = partial {
             BlockSource::Row(db)
         } else {
-            match self.load_and_resolve(handle.as_ref())? {
+            match self.load_and_resolve(handle.as_ref(), false)? {
                 Some(b) => b,
                 None => return Ok(None),
             }
@@ -1461,7 +1525,6 @@ impl Iter {
             if self.comparator.compare(handle.end_key(), key) != core::cmp::Ordering::Greater {
                 continue;
             }
-            self.plan_read_ahead(handle.as_ref());
             let mut reader = match self.open_front_block(&handle) {
                 Ok(Some(reader)) => reader,
                 Ok(None) => continue,
@@ -1542,7 +1605,6 @@ impl Iterator for Iter {
                 Err(e) => return self.poison(e),
             };
 
-            self.plan_read_ahead(handle.as_ref());
             let mut reader = match self.open_front_block(&handle) {
                 Ok(Some(reader)) => reader,
                 // The block was wholly deleted by the mask; skip to the next.
@@ -1667,3 +1729,7 @@ impl DoubleEndedIterator for Iter {
 
 #[cfg(all(test, feature = "zstd"))]
 mod promote_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod tests;
