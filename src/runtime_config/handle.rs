@@ -66,6 +66,10 @@ pub(crate) struct RuntimeConfigHandle {
     /// nothing holds any more drops out.
     #[cfg(zstd_any)]
     replaced: Mutex<alloc::vec::Vec<alloc::sync::Weak<RuntimeConfig>>>,
+    /// The published snapshot's `scan_read_ahead`, for the scan that opens
+    /// an iterator over each table it reads: one word to load there, where a
+    /// load of the snapshot would cost the scan more than the word tells it.
+    scan_read_ahead: core::sync::atomic::AtomicU32,
 }
 
 impl RuntimeConfigHandle {
@@ -73,6 +77,7 @@ impl RuntimeConfigHandle {
     #[must_use]
     pub(crate) fn new(initial: RuntimeConfig) -> Self {
         Self {
+            scan_read_ahead: core::sync::atomic::AtomicU32::new(initial.scan_read_ahead),
             #[cfg(feature = "std")]
             inner: ArcSwap::from_pointee(initial),
             #[cfg(not(feature = "std"))]
@@ -145,6 +150,15 @@ impl RuntimeConfigHandle {
             next.io = io;
             *current = Arc::new(next);
         }
+    }
+
+    /// The most a scan opened now reads ahead in one request: the published
+    /// snapshot's [`RuntimeConfig::scan_read_ahead`]. Relaxed: a scan opened
+    /// beside an update takes either limit, and both are a limit a caller set.
+    #[inline]
+    pub(crate) fn scan_read_ahead(&self) -> u32 {
+        self.scan_read_ahead
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Load the current snapshot as an owned `Arc`.
@@ -304,6 +318,12 @@ impl RuntimeConfigHandle {
             next.io = current.io;
             *current = Arc::new(next);
         }
+        // After the swap, from the snapshot now published: updates a caller
+        // serializes, as it must, leave the word at the last one's limit.
+        self.scan_read_ahead.store(
+            self.load().scan_read_ahead,
+            core::sync::atomic::Ordering::Relaxed,
+        );
         Ok(())
     }
 }

@@ -535,6 +535,7 @@ fn bind_blob_files(index: &crate::Tree, blob_files: &[crate::BlobFile]) {
             deletion_pause: &index.deletion_pause,
             heal_hints: &index.heal_hints,
             read_budget: index.config.columnar_read_budget,
+            runtime_config: &index.runtime_config,
             #[cfg(feature = "std")]
             background_deleter: &index.background_deleter,
             // A blob file has no filter.

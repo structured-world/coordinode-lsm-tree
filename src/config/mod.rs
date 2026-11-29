@@ -67,9 +67,6 @@ pub const DEFAULT_COLUMNAR_PAGE_SIZE: u32 = 4_096;
 /// How a columnar read fetches the pages it wants: how much one request may
 /// ask for, and how many requests it keeps in flight at once.
 ///
-/// It also says how far a scan of a row table reads ahead
-/// ([`Self::with_scan_read_ahead`]).
-///
 /// A property of the reader, not of the file: the same table reads under any
 /// budget and returns the same rows, and a larger budget takes the pages in
 /// fewer requests, because a column's pages lie next to each other and a run
@@ -90,14 +87,9 @@ pub const DEFAULT_COLUMNAR_PAGE_SIZE: u32 = 4_096;
 pub struct ReadBudget {
     io_buffer: u32,
     in_flight: u16,
-    scan_read_ahead: u32,
 }
 
 impl ReadBudget {
-    /// The most a scan of a row table reads ahead in one request unless
-    /// [`Self::with_scan_read_ahead`] says otherwise.
-    pub const DEFAULT_SCAN_READ_AHEAD: u32 = 256 * 1_024;
-
     /// The least a request may ask for: a block header's worth, below which
     /// no request holds even the header of the block it reads.
     pub const MIN_IO_BUFFER: u32 = 64;
@@ -119,43 +111,7 @@ impl ReadBudget {
                 io_buffer
             },
             in_flight: if in_flight == 0 { 1 } else { in_flight },
-            scan_read_ahead: Self::DEFAULT_SCAN_READ_AHEAD,
         }
-    }
-
-    /// The budget with a scan of a row table reading up to `bytes` ahead in
-    /// one request, and nothing ahead for zero.
-    ///
-    /// A scan that finds its data blocks in the cache reads nothing. One that
-    /// misses reads each block by a request of its own until it has read two
-    /// in a row; from the third on it takes a window of bytes, 8 KiB at first
-    /// and twice as much each time up to `bytes`, and takes the blocks in it
-    /// out of the window. A scan of a table far larger than the cache then
-    /// reads it in a few requests a megabyte, where a request a block costs
-    /// more than the bytes it brings. A seek that reads a block or two reads
-    /// as it would without.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use lsm_tree::config::ReadBudget;
-    ///
-    /// let budget = ReadBudget::default().with_scan_read_ahead(64 * 1_024);
-    /// assert_eq!(budget.scan_read_ahead(), 64 * 1_024);
-    /// // No read-ahead at all.
-    /// assert_eq!(budget.with_scan_read_ahead(0).scan_read_ahead(), 0);
-    /// ```
-    #[must_use]
-    pub const fn with_scan_read_ahead(mut self, bytes: u32) -> Self {
-        self.scan_read_ahead = bytes;
-        self
-    }
-
-    /// The most a scan of a row table reads ahead in one request; zero when
-    /// it reads nothing ahead.
-    #[must_use]
-    pub const fn scan_read_ahead(&self) -> u32 {
-        self.scan_read_ahead
     }
 
     /// Bytes one request may ask for.
@@ -2642,6 +2598,41 @@ impl Config {
     #[must_use]
     pub fn blob_cache_fill(mut self, fill: BlobCacheFill) -> Self {
         self.initial_runtime_config.blob_cache_fill = fill;
+        self
+    }
+
+    /// Sets the most a scan of a row table reads ahead of itself in one
+    /// request, in bytes: zero for scans that read nothing ahead. 256 KiB
+    /// unless set.
+    ///
+    /// The initial value of
+    /// [`RuntimeConfig::scan_read_ahead`](crate::runtime_config::RuntimeConfig::scan_read_ahead),
+    /// which says what a scan reads ahead and which a live tree changes with
+    /// [`crate::Tree::update_runtime_config`]: the scans opened after the
+    /// change read by the new limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AnyTree, Config, SequenceNumberCounter};
+    ///
+    /// # let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(&folder, SequenceNumberCounter::default(), SequenceNumberCounter::default())
+    ///     .scan_read_ahead(64 * 1_024)
+    ///     .open()?;
+    /// let AnyTree::Standard(tree) = tree else {
+    ///     unreachable!("a tree with no key-value separation");
+    /// };
+    /// assert_eq!(tree.runtime_config().scan_read_ahead, 64 * 1_024);
+    ///
+    /// // No read-ahead from here on, with the tree open.
+    /// tree.update_runtime_config(|runtime| runtime.scan_read_ahead = 0)?;
+    /// assert_eq!(tree.runtime_config().scan_read_ahead, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn scan_read_ahead(mut self, bytes: u32) -> Self {
+        self.initial_runtime_config.scan_read_ahead = bytes;
         self
     }
 

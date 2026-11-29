@@ -905,6 +905,24 @@ pub struct RuntimeConfig {
     /// standard tree. Default: [`crate::config::BlobCacheFill::Never`].
     pub blob_cache_fill: crate::config::BlobCacheFill,
 
+    /// The most a scan of a row table reads ahead of itself in one request,
+    /// in bytes; zero for a scan that reads nothing ahead.
+    ///
+    /// A scan that finds its data blocks in the cache reads nothing. One that
+    /// misses reads each block by a request of its own until it has read two
+    /// in a row; from the third on it takes a window of bytes, 8 KiB at first
+    /// and twice as much each time up to this many, and takes the blocks in
+    /// it out of the window. A scan of a table far larger than the cache then
+    /// reads it in a few requests a megabyte, where a request a block costs
+    /// more than the bytes it brings. A seek that reads a block or two reads
+    /// as it would without.
+    ///
+    /// It saves the requests, whatever the device under the file does on its
+    /// own. Takes effect on the next scan a caller opens; one already open
+    /// keeps the limit it started with. Default:
+    /// [`Self::DEFAULT_SCAN_READ_AHEAD`].
+    pub scan_read_ahead: u32,
+
     /// Index-size threshold (bytes) at or below which an SST's block index
     /// is written single-level; above it the index spills to a two-level
     /// (partitioned) layout. A single-level index is one block reached by a
@@ -1054,6 +1072,7 @@ impl Default for RuntimeConfig {
             #[cfg(not(feature = "lz4"))]
             blob_compression: crate::CompressionType::None,
             blob_cache_fill: crate::config::BlobCacheFill::Never,
+            scan_read_ahead: Self::DEFAULT_SCAN_READ_AHEAD,
             index_partition_spill_threshold: crate::table::writer::DEFAULT_SPILL_THRESHOLD,
             disable_cow_on_sst_files: true,
             use_reflink_for_checkpoint: true,
@@ -1067,6 +1086,10 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// The most a scan of a row table reads ahead in one request unless
+    /// [`Self::scan_read_ahead`] says otherwise.
+    pub const DEFAULT_SCAN_READ_AHEAD: u32 = 256 * 1_024;
+
     /// Effective Page ECC setting for data Blocks: the per-scope
     /// override when set, else the global [`Self::page_ecc`] default.
     #[must_use]

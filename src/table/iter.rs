@@ -590,7 +590,7 @@ impl Iter {
             fd: crate::table::util::ScanFd::default(),
             ahead: {
                 let ahead = crate::table::util::ScanAhead::default();
-                ahead.up_to(crate::config::ReadBudget::DEFAULT_SCAN_READ_AHEAD);
+                ahead.up_to(crate::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD);
                 ahead
             },
         }
@@ -613,7 +613,14 @@ impl Iter {
     #[must_use]
     pub(crate) fn with_read_budget(mut self, budget: crate::config::ReadBudget) -> Self {
         self.read_budget = budget;
-        self.ahead.up_to(budget.scan_read_ahead());
+        self
+    }
+
+    /// Reads this iteration's data blocks up to `most` bytes ahead in one
+    /// request: nothing ahead for zero.
+    #[must_use]
+    pub(crate) fn with_read_ahead(self, most: u32) -> Self {
+        self.ahead.up_to(most);
         self
     }
 

@@ -872,6 +872,7 @@ impl<'a> Ingestion<'a> {
                 deletion_pause: &tree.deletion_pause,
                 heal_hints: &tree.heal_hints,
                 read_budget: tree.config.columnar_read_budget,
+                runtime_config: &tree.runtime_config,
                 #[cfg(feature = "std")]
                 background_deleter: &tree.background_deleter,
                 track_filter_probes: tree.config.filter_advisor.is_some(),

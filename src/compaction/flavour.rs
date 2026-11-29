@@ -1009,6 +1009,7 @@ pub(super) fn install_merge(
         deletion_pause: &opts.deletion_pause,
         heal_hints: &opts.heal_hints,
         read_budget: opts.config.columnar_read_budget,
+        runtime_config: &opts.runtime_config,
         #[cfg(feature = "std")]
         background_deleter: &opts.background_deleter,
         track_filter_probes: opts.config.filter_advisor.is_some(),
