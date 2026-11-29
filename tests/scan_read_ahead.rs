@@ -110,7 +110,8 @@ fn a_scan_reading_ahead_returns_what_one_reading_each_block_does() -> lsm_tree::
 /// A block taken out of a window is decoded where it lies in it, whatever
 /// form it was stored in: uncompressed, compressed by each codec, encrypted,
 /// followed by parity, and those together. The scan returns what the entries
-/// were, forward and backward.
+/// were, forward and backward, and so does one that reads each block by
+/// itself.
 #[test]
 fn a_scan_reading_ahead_decodes_every_stored_form_of_a_block() -> lsm_tree::Result<()> {
     use lsm_tree::{CompressionType, config::CompressionPolicy};
@@ -131,28 +132,31 @@ fn a_scan_reading_ahead_decodes_every_stored_form_of_a_block() -> lsm_tree::Resu
             if encrypted && !cfg!(feature = "encryption") || parity && !cfg!(feature = "page_ecc") {
                 continue;
             }
-            let (_dir, tree) = tree_stored(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD, |config| {
-                #[cfg_attr(
-                    not(any(feature = "encryption", feature = "page_ecc")),
-                    expect(unused_mut, reason = "set only under encryption or page_ecc")
-                )]
-                let mut config =
-                    config.data_block_compression_policy(CompressionPolicy::all(codec));
-                #[cfg(feature = "encryption")]
-                if encrypted {
-                    config = config.with_encryption(Some(Arc::new(
-                        lsm_tree::Aes256GcmProvider::new(&[0x42; 32]),
-                    )));
-                }
-                #[cfg(feature = "page_ecc")]
-                if parity {
-                    config = config.page_ecc(true);
-                }
-                config
-            })?;
-            let form = format!("{codec:?}, encrypted {encrypted}, parity {parity}");
-            assert_eq!(scanned(&tree, 0..KEYS, false)?, expected, "{form}");
-            assert_eq!(scanned(&tree, 0..KEYS, true)?, backward, "{form}");
+            for ahead in [RuntimeConfig::DEFAULT_SCAN_READ_AHEAD, 0] {
+                let (_dir, tree) = tree_stored(ahead, |config| {
+                    #[cfg_attr(
+                        not(any(feature = "encryption", feature = "page_ecc")),
+                        expect(unused_mut, reason = "set only under encryption or page_ecc")
+                    )]
+                    let mut config =
+                        config.data_block_compression_policy(CompressionPolicy::all(codec));
+                    #[cfg(feature = "encryption")]
+                    if encrypted {
+                        config = config.with_encryption(Some(Arc::new(
+                            lsm_tree::Aes256GcmProvider::new(&[0x42; 32]),
+                        )));
+                    }
+                    #[cfg(feature = "page_ecc")]
+                    if parity {
+                        config = config.page_ecc(true);
+                    }
+                    config
+                })?;
+                let form =
+                    format!("{codec:?}, encrypted {encrypted}, parity {parity}, ahead {ahead}");
+                assert_eq!(scanned(&tree, 0..KEYS, false)?, expected, "{form}");
+                assert_eq!(scanned(&tree, 0..KEYS, true)?, backward, "{form}");
+            }
         }
     }
     Ok(())

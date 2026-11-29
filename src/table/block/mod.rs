@@ -1978,26 +1978,26 @@ impl Block {
         let (header, payload, status, recovery) =
             Self::verify_plain_bytes(buf, handle, identity, transform)?;
         let payload = match payload {
-            PlainPayload::InFrame {
-                range,
-                parity: false,
-            } => buf.slice(range),
-            // DETACHED into its own allocation rather than served as a view
-            // of `buf`: a view would keep the whole frame alive, parity
-            // trailer included, for as long as the block sits in the block
-            // cache, whose weight charges only header + payload. That would
-            // let the cache overshoot its capacity by the parity ratio (12.5%
-            // SEC-DED, 50% RS(4,2)). One payload copy per disk read is the
-            // price of exact cache accounting; the parity bytes are never
-            // copied or touched.
+            // An uncompressed payload with parity after it is DETACHED into
+            // its own allocation rather than served as a view of `buf`: it is
+            // the block's data, and a view would keep the whole frame alive,
+            // parity trailer included, for as long as the block sits in the
+            // block cache, whose weight charges only header + payload. That
+            // would let the cache overshoot its capacity by the parity ratio
+            // (12.5% SEC-DED, 50% RS(4,2)). One payload copy per disk read is
+            // the price of exact cache accounting; the parity bytes are never
+            // copied or touched. A compressed payload is only what a codec
+            // reads the block's data out of, and is dropped with the frame
+            // when it has: a view of it costs the cache nothing.
             PlainPayload::InFrame {
                 range,
                 parity: true,
-            } =>
+            } if matches!(transform.compression(), CompressionType::None) =>
             {
                 #[expect(clippy::indexing_slicing, reason = "the range the check read")]
                 Slice::from(&buf[range])
             }
+            PlainPayload::InFrame { range, .. } => buf.slice(range),
             PlainPayload::Healed(healed) => healed,
         };
         Ok((header, payload, status, recovery))
