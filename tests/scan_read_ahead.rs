@@ -107,6 +107,38 @@ fn a_scan_reading_ahead_returns_what_one_reading_each_block_does() -> lsm_tree::
     Ok(())
 }
 
+/// A scan read from both ends returns every entry once: the block handles
+/// its front took from the index ahead of itself, to learn how far a window
+/// may reach, are read by the back when it comes to them.
+#[test]
+fn a_scan_reading_ahead_from_the_front_is_finished_from_the_back() -> lsm_tree::Result<()> {
+    let (_dir, tree) = tree(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD)?;
+    let entry = |guard: lsm_tree::IterGuardImpl| -> lsm_tree::Result<(Vec<u8>, Vec<u8>)> {
+        let (key, value) = guard.into_inner()?;
+        Ok((key.to_vec(), value.to_vec()))
+    };
+
+    // Far enough from the front for windows, stopping inside a table and at
+    // a table's first entries, then the rest from the back.
+    for front in [300, 2_750, 6_003, 17_000] {
+        let mut scan = tree.range(key(0)..key(KEYS), SeqNo::MAX, None);
+        let mut seen = Vec::new();
+        for _ in 0..front {
+            seen.push(entry(scan.next().expect("an entry from the front"))?);
+        }
+        let mut back = Vec::new();
+        while let Some(guard) = scan.next_back() {
+            back.push(entry(guard)?);
+        }
+        back.reverse();
+        seen.append(&mut back);
+        let expected: Vec<_> = (0..KEYS).map(|i| (key(i), value(i))).collect();
+        assert_eq!(seen.len(), expected.len(), "front {front}");
+        assert_eq!(seen, expected, "front {front}");
+    }
+    Ok(())
+}
+
 /// A block taken out of a window is decoded where it lies in it, whatever
 /// form it was stored in: uncompressed, compressed by each codec, encrypted,
 /// followed by parity, and those together. The scan returns what the entries
@@ -162,19 +194,37 @@ fn a_scan_reading_ahead_decodes_every_stored_form_of_a_block() -> lsm_tree::Resu
     Ok(())
 }
 
-/// The data blocks a full scan of `tree` loads and the bytes it asks of its
-/// files for them.
+/// What a scan read from its files: the data blocks it loaded, the bytes it
+/// asked for, and the requests that asked.
 #[cfg(feature = "metrics")]
-fn counted(tree: &AnyTree) -> lsm_tree::Result<(usize, u64)> {
-    let (loads, bytes) = (
-        tree.metrics().data_block_load_count(),
-        tree.metrics().data_block_io(),
-    );
-    assert_eq!(scanned(tree, 0..KEYS, false)?.len(), KEYS as usize);
-    Ok((
-        tree.metrics().data_block_load_count() - loads,
-        tree.metrics().data_block_io() - bytes,
-    ))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    loads: usize,
+    bytes: u64,
+    requests: u64,
+}
+
+/// What a full scan of `tree` reads from its files.
+#[cfg(feature = "metrics")]
+fn counted(tree: &AnyTree) -> lsm_tree::Result<Read> {
+    counted_over(tree, 0..KEYS)
+}
+
+/// What a scan of `tree` over `range` reads from its files.
+#[cfg(feature = "metrics")]
+fn counted_over(tree: &AnyTree, range: std::ops::Range<u64>) -> lsm_tree::Result<Read> {
+    let before = Read {
+        loads: tree.metrics().data_block_load_count(),
+        bytes: tree.metrics().data_block_io(),
+        requests: tree.metrics().data_block_io_requests(),
+    };
+    let entries = (range.end - range.start) as usize;
+    assert_eq!(scanned(tree, range, false)?.len(), entries);
+    Ok(Read {
+        loads: tree.metrics().data_block_load_count() - before.loads,
+        bytes: tree.metrics().data_block_io() - before.bytes,
+        requests: tree.metrics().data_block_io_requests() - before.requests,
+    })
 }
 
 /// The read-ahead is turned off and on with the tree open: the scans opened
@@ -190,43 +240,98 @@ fn a_live_tree_turns_its_read_ahead_off_and_on() -> lsm_tree::Result<()> {
         unreachable!("a tree with no key-value separation");
     };
 
-    let (plain_loads, plain_bytes) = counted(&plain)?;
-    let (ahead_loads, ahead_bytes) = counted(&live)?;
-    assert_eq!(ahead_loads, plain_loads);
-    assert!(ahead_bytes > plain_bytes, "self-check: it reads ahead");
+    let without = counted(&plain)?;
+    let ahead = counted(&live)?;
+    assert_eq!(ahead.loads, without.loads);
+    assert!(
+        ahead.requests * 4 < without.requests,
+        "self-check: it reads ahead, {ahead:?} against {without:?}",
+    );
 
     handle.update_runtime_config(|runtime| runtime.scan_read_ahead = 0)?;
     // Both trees have been scanned once: their caches hold the same blocks.
     assert_eq!(counted(&live)?, counted(&plain)?, "turned off");
 
     handle.update_runtime_config(|runtime| runtime.scan_read_ahead = 64 * 1_024)?;
-    let (again_loads, again_bytes) = counted(&live)?;
-    let (plain_loads, plain_bytes) = counted(&plain)?;
-    assert_eq!(again_loads, plain_loads);
+    let again = counted(&live)?;
+    let without = counted(&plain)?;
+    assert_eq!(again.loads, without.loads);
     assert!(
-        again_bytes > plain_bytes,
-        "{again_bytes} bytes asked for reading ahead again, {plain_bytes} without",
+        again.requests * 2 < without.requests,
+        "reading ahead again, {again:?} against {without:?}",
     );
     Ok(())
 }
 
-/// A scan loads the same blocks however they were read. What it asked of
-/// its files is what it read: the windows, which reach past the blocks the
-/// scan then took out of them (the tail of a window, a block a window ends
-/// inside and the next begins with), so more bytes than the blocks alone.
+/// A scan that reads ahead asks its files for the blocks it loads and for
+/// nothing else, in far fewer requests: a window ends with a whole block, so
+/// no byte is asked for twice and none that the scan does not take.
 #[cfg(feature = "metrics")]
 #[test]
-fn a_scan_reading_ahead_counts_the_blocks_it_took_and_the_bytes_it_asked_for()
--> lsm_tree::Result<()> {
+fn a_scan_reading_ahead_asks_for_the_blocks_it_loads_and_no_more() -> lsm_tree::Result<()> {
     let (_plain_dir, plain) = tree(0)?;
     let (_dir, ahead) = tree(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD)?;
-    let (plain_loads, plain_bytes) = counted(&plain)?;
-    let (ahead_loads, ahead_bytes) = counted(&ahead)?;
-    assert!(plain_loads > 500, "self-check: the scan loads its blocks");
-    assert_eq!(ahead_loads, plain_loads);
+    let without = counted(&plain)?;
+    let with = counted(&ahead)?;
+    assert!(without.loads > 500, "self-check: the scan loads its blocks");
+    assert_eq!(without.requests, without.loads as u64, "a request a block");
+    assert_eq!(with.loads, without.loads);
+    assert_eq!(with.bytes, without.bytes);
     assert!(
-        ahead_bytes > plain_bytes && ahead_bytes < plain_bytes * 2,
-        "{ahead_bytes} bytes asked for reading ahead, {plain_bytes} without",
+        with.requests * 10 < without.requests,
+        "{with:?} reading ahead, {without:?} without",
+    );
+    Ok(())
+}
+
+/// A scan over part of a table reads nothing past its range: a window ends
+/// with the last block the range reaches, though the table goes on after it.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_reading_ahead_reads_nothing_past_its_range() -> lsm_tree::Result<()> {
+    let (_plain_dir, plain) = tree(0)?;
+    let (_dir, ahead) = tree(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD)?;
+    // Each inside one table of the tree, ending well before the table does;
+    // the last is a few blocks long.
+    for range in [100..2_500, 6_100..9_000, 12_050..12_120] {
+        let without = counted_over(&plain, range.clone())?;
+        let with = counted_over(&ahead, range.clone())?;
+        assert!(without.loads >= 3, "self-check: {range:?} reads blocks");
+        assert_eq!(with.loads, without.loads, "{range:?}");
+        assert_eq!(with.bytes, without.bytes, "{range:?}");
+        assert!(with.requests < without.requests, "{range:?}");
+    }
+    Ok(())
+}
+
+/// A scan does not read again a block the cache holds: a window ends before
+/// it, and the scan reads on after it. Behind a cache that holds everything
+/// it is given, a few blocks are read first by point reads; the scan then
+/// asks its files for the other blocks alone.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_reading_ahead_reads_no_block_the_cache_holds() -> lsm_tree::Result<()> {
+    let roomy = |config: Config| config.use_cache(Arc::new(Cache::with_capacity_bytes(64 << 20)));
+    let (_plain_dir, plain) = tree_stored(0, roomy)?;
+    let (_dir, ahead) = tree_stored(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD, roomy)?;
+
+    let mut reads = Vec::new();
+    for tree in [&plain, &ahead] {
+        // Blocks apart from one another, and two next to each other.
+        for i in [40, 700, 713, 3_000, 9_500, 9_501, 15_000, 19_990] {
+            assert_eq!(tree.get(key(i), SeqNo::MAX)?.as_deref(), Some(&*value(i)));
+        }
+        reads.push(counted(tree)?);
+    }
+    let [without, with] = reads[..] else {
+        unreachable!("two trees");
+    };
+    assert!(without.loads > 500, "self-check: the scan loads its blocks");
+    assert_eq!(with.loads, without.loads);
+    assert_eq!(with.bytes, without.bytes);
+    assert!(
+        with.requests * 5 < without.requests,
+        "{with:?} reading ahead, {without:?} without",
     );
     Ok(())
 }

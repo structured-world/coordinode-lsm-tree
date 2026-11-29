@@ -491,6 +491,12 @@ pub struct Iter {
     /// before going on to the index.
     back_held: Option<crate::table::KeyedBlockHandle>,
 
+    /// Block handles taken from the front of the index ahead of the block
+    /// the front reads, to learn how far a read-ahead window may reach: in
+    /// the index's order, before everything the index has left. Either end
+    /// reads them, the front first of all, the back last.
+    front_held: alloc::collections::VecDeque<crate::Result<crate::table::KeyedBlockHandle>>,
+
     range: Bounds,
 
     /// Set on unrecoverable block-init error so subsequent `next()` /
@@ -578,6 +584,7 @@ impl Iter {
             hi_data_block: None,
 
             back_held: None,
+            front_held: alloc::collections::VecDeque::new(),
 
             range: (None, None),
             poisoned: false,
@@ -790,6 +797,7 @@ impl Iter {
         // A handle a backward jump held belongs to the previous pass: either
         // end would read it before the index and replay a block out of range.
         self.back_held = None;
+        self.front_held.clear();
         // A fresh `table.range()` would produce a non-poisoned iterator; match
         // that so a re-seek past a previously-corrupt block can make progress
         // again (the block is re-read, and re-poisons only if still corrupt).
@@ -1137,6 +1145,9 @@ impl Iter {
     /// The next block handle the front reads: from the index, then the one a
     /// backward jump holds, which lies after everything the index has left.
     fn next_front_handle(&mut self) -> Option<crate::Result<crate::table::KeyedBlockHandle>> {
+        if let Some(handle) = self.front_held.pop_front() {
+            return Some(handle);
+        }
         let read = self.fd.lookup();
         let handle = self.index_iter.next_with(&read);
         self.fd.keep(read);
@@ -1144,7 +1155,7 @@ impl Iter {
     }
 
     /// The next block handle the back reads: the one a backward jump holds,
-    /// then the index.
+    /// then the index, then the ones the front looked at ahead of itself.
     fn next_back_handle(&mut self) -> Option<crate::Result<crate::table::KeyedBlockHandle>> {
         if let Some(handle) = self.back_held.take() {
             return Some(Ok(handle));
@@ -1152,7 +1163,62 @@ impl Iter {
         let read = self.fd.lookup();
         let handle = self.index_iter.next_back_with(&read);
         self.fd.keep(read);
-        handle
+        handle.or_else(|| self.front_held.pop_back())
+    }
+
+    /// Before the front reads the data block at `handle` from the file: when
+    /// that read is one that reads ahead, tells the read-ahead where its
+    /// window is to end. That is where the blocks the scan reads from the
+    /// file next stop following one another: at the last block of the range,
+    /// before a block the cache holds, before a block that does not start
+    /// where the one before ended, and at the last whole block the window has
+    /// room for. Nothing past the scan's range is read, nothing the cache
+    /// already holds, and no part of a block.
+    ///
+    /// The handles it looks at are taken from the index and held for the
+    /// front to read in their turn.
+    fn plan_read_ahead(&mut self, handle: &BlockHandle) {
+        // A row group is read through its directory, and takes no window.
+        if self.columnar {
+            return;
+        }
+        let Some(want) = self.ahead.wants(handle) else {
+            return;
+        };
+        // The block the cache holds is not read, and reads nothing ahead.
+        if self.cache.has_block(self.table_id, handle.offset()) {
+            return;
+        }
+        let start = *handle.offset();
+        // Sums of offsets and sizes the index holds: of blocks inside one
+        // file, so far below the largest offset.
+        let limit = start + u64::from(want);
+        let mut end = start + u64::from(handle.size());
+        let mut looked = 0;
+        while end < limit {
+            if looked == self.front_held.len() {
+                let read = self.fd.lookup();
+                let next = self.index_iter.next_with(&read);
+                self.fd.keep(read);
+                let Some(next) = next else {
+                    break;
+                };
+                self.front_held.push_back(next);
+            }
+            let Some(Ok(next)) = self.front_held.get(looked) else {
+                break;
+            };
+            let next_end = *next.offset() + u64::from(next.size());
+            if *next.offset() != end
+                || next_end > limit
+                || self.cache.has_block(self.table_id, next.offset())
+            {
+                break;
+            }
+            end = next_end;
+            looked += 1;
+        }
+        self.ahead.reach(start, end);
     }
 
     /// The reader of the data block `handle` names, clamped to the range;
@@ -1373,6 +1439,7 @@ impl Iter {
             if self.comparator.compare(handle.end_key(), key) != core::cmp::Ordering::Greater {
                 continue;
             }
+            self.plan_read_ahead(handle.as_ref());
             let mut reader = match self.open_front_block(&handle) {
                 Ok(Some(reader)) => reader,
                 Ok(None) => continue,
@@ -1453,6 +1520,7 @@ impl Iterator for Iter {
                 Err(e) => return self.poison(e),
             };
 
+            self.plan_read_ahead(handle.as_ref());
             let mut reader = match self.open_front_block(&handle) {
                 Ok(Some(reader)) => reader,
                 // The block was wholly deleted by the mask; skip to the next.

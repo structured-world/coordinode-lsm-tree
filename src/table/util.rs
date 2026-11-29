@@ -227,17 +227,22 @@ pub(crate) struct LookupFd {
 /// and at a few kilobytes a block the request costs more than the bytes.
 /// Once the scan has read two blocks in a row from the file, each where the
 /// one before ended, the read of the third takes a window of bytes from
-/// there, and the blocks inside it are copied out of the window as the scan
+/// there, and the blocks inside it are decoded out of the window as the scan
 /// reaches them. The window starts at
 /// [`ReadAhead::FIRST`] and doubles a read up to the scan's limit, so a scan
 /// of a few blocks reads nothing it does not use, and a long one reads its
-/// table in few requests. A block read where the one before did not end
-/// starts the count again: a block out of order, or the block after one the
-/// cache held past the window's end. A block the cache held inside the
-/// window leaves the count as it is, since the blocks after it are in the
-/// window already: starting it again there asked a twentieth fewer bytes of
-/// the file through a cache holding most of the table, and took 1 to 3%
-/// longer, for the blocks read one at a time until the next window.
+/// table in few requests.
+///
+/// A window holds only blocks the scan is to read from the file: the scan
+/// says where they stop following one another ([`ScanAhead::reach`]), which
+/// is at the last block of its range, before a block the cache holds, and at
+/// the last whole block the window has room for. So a window asks the file
+/// for no byte past the range, none the cache already has, and none twice.
+///
+/// A block read where the one before did not end starts the count again: a
+/// block out of order, or the block after one the cache held. A block of
+/// the window that another read cached since the window was read leaves the
+/// count as it is, since the blocks after it are in the window already.
 ///
 /// The scan holds it beside its descriptor ([`ScanAhead`]) and hands it to
 /// each block load, so a point read, which is no scan, carries none of it.
@@ -319,6 +324,9 @@ impl ReadAhead {
 pub(crate) struct ScanAhead {
     ahead: core::cell::Cell<ReadAhead>,
     window: core::cell::Cell<Option<alloc::boxed::Box<Window>>>,
+    /// How far a window read from the block at the first offset may reach:
+    /// the second, a file offset (see [`Self::reach`]).
+    reach: core::cell::Cell<(u64, u64)>,
 }
 
 impl ScanAhead {
@@ -337,11 +345,45 @@ impl ScanAhead {
         self.window.set(None);
     }
 
+    /// The bytes a window read from the data block at `handle` on would ask
+    /// for at most, when the read of that block is one that reads ahead:
+    /// what [`Self::frame`] decides, asked before it so the scan can say how
+    /// far its blocks go (see [`Self::reach`]). Changes nothing.
+    pub(crate) fn wants(&self, handle: &BlockHandle) -> Option<u32> {
+        let ahead = self.ahead.get();
+        let (offset, len) = (*handle.offset(), handle.size());
+        if ahead.most == 0
+            || ahead.run + 1 < ReadAhead::AFTER
+            || offset != ahead.next
+            || len > ahead.most
+        {
+            return None;
+        }
+        let window = self.window.take();
+        let held = window
+            .as_ref()
+            .is_some_and(|window| window.frame(offset, len as usize).is_some());
+        self.window.set(window);
+        if held {
+            return None;
+        }
+        Some(ahead.len.max(len).min(ahead.most))
+    }
+
+    /// Has a window read from the block at `offset` on end at `end`, a file
+    /// offset: where the blocks the scan is to read from the file next stop
+    /// following one another. A window is read no further than it was told
+    /// to reach, and not at all for a block nothing was said of.
+    pub(crate) fn reach(&self, offset: u64, end: u64) {
+        self.reach.set((offset, end));
+    }
+
     /// What `take` makes of the frame of the data block at `handle`, the
     /// scan's next: its bytes in the window, which is read from the block on
-    /// when it does not hold it. `None` leaves the read to the caller: no
-    /// read-ahead, too few blocks read in a row yet, or a file that ends
-    /// short of the frame, which the caller's read reports.
+    /// when it does not hold it, as far as [`Self::reach`] said. `None`
+    /// leaves the read to the caller: no read-ahead, too few blocks read in a
+    /// row yet, no block to read after this one, or a file that ends short of
+    /// the frame, which the caller's read reports.
     ///
     /// `admit` refuses a handle no block can have, and is asked only where
     /// the frame is taken here, before a window is sized from the handle: a
@@ -396,7 +438,13 @@ impl ScanAhead {
         }
         ahead.next = end;
         self.ahead.set(ahead);
-        if ahead.run < ReadAhead::AFTER || len > ahead.most {
+        // The bytes from this block to where the scan said its blocks stop: a
+        // window of this block alone is the read of a block by itself.
+        let room = match self.reach.get() {
+            (planned, reach) if planned == offset && reach > end => reach - offset,
+            _ => 0,
+        };
+        if ahead.run < ReadAhead::AFTER || len > ahead.most || room == 0 {
             self.window.set(window);
             return Ok(None);
         }
@@ -406,6 +454,7 @@ impl ScanAhead {
         }
 
         let want = ahead.len.max(len).min(ahead.most);
+        let want = u32::try_from(room).map_or(want, |room| room.min(want));
         ahead.len = if ahead.len <= ahead.most / 2 {
             ahead.len * 2
         } else {
@@ -1084,6 +1133,7 @@ pub(crate) fn record_block_read(metrics: &Metrics, block_type: BlockType, on_dis
         }
         BlockType::RangeTombstone => &metrics.range_tombstone_block_io_requested,
         BlockType::Data | BlockType::Meta | BlockType::ColumnPage => {
+            metrics.data_block_io_requests.fetch_add(1, Relaxed);
             &metrics.data_block_io_requested
         }
         // Manifest variants never reach a table read path; the remaining
