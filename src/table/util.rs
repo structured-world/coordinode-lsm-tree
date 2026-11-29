@@ -349,6 +349,7 @@ impl ScanAhead {
     /// for at most, when the read of that block is one that reads ahead:
     /// what [`Self::frame`] decides, asked before it so the scan can say how
     /// far its blocks go (see [`Self::reach`]). Changes nothing.
+    #[inline]
     pub(crate) fn wants(&self, handle: &BlockHandle) -> Option<u32> {
         let ahead = self.ahead.get();
         let (offset, len) = (*handle.offset(), handle.size());

@@ -495,7 +495,15 @@ pub struct Iter {
     /// the front reads, to learn how far a read-ahead window may reach: in
     /// the index's order, before everything the index has left. Either end
     /// reads them, the front first of all, the back last.
-    front_held: alloc::collections::VecDeque<crate::Result<crate::table::KeyedBlockHandle>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "one word in an iterator most scans never read ahead with, moved and dropped as one"
+    )]
+    front_held: Option<
+        alloc::boxed::Box<
+            alloc::collections::VecDeque<crate::Result<crate::table::KeyedBlockHandle>>,
+        >,
+    >,
 
     range: Bounds,
 
@@ -584,7 +592,7 @@ impl Iter {
             hi_data_block: None,
 
             back_held: None,
-            front_held: alloc::collections::VecDeque::new(),
+            front_held: None,
 
             range: (None, None),
             poisoned: false,
@@ -797,7 +805,9 @@ impl Iter {
         // A handle a backward jump held belongs to the previous pass: either
         // end would read it before the index and replay a block out of range.
         self.back_held = None;
-        self.front_held.clear();
+        if let Some(held) = &mut self.front_held {
+            held.clear();
+        }
         // A fresh `table.range()` would produce a non-poisoned iterator; match
         // that so a re-seek past a previously-corrupt block can make progress
         // again (the block is re-read, and re-poisons only if still corrupt).
@@ -1145,7 +1155,9 @@ impl Iter {
     /// The next block handle the front reads: from the index, then the one a
     /// backward jump holds, which lies after everything the index has left.
     fn next_front_handle(&mut self) -> Option<crate::Result<crate::table::KeyedBlockHandle>> {
-        if let Some(handle) = self.front_held.pop_front() {
+        if let Some(held) = &mut self.front_held
+            && let Some(handle) = held.pop_front()
+        {
             return Some(handle);
         }
         let read = self.fd.lookup();
@@ -1163,7 +1175,7 @@ impl Iter {
         let read = self.fd.lookup();
         let handle = self.index_iter.next_back_with(&read);
         self.fd.keep(read);
-        handle.or_else(|| self.front_held.pop_back())
+        handle.or_else(|| self.front_held.as_mut().and_then(|held| held.pop_back()))
     }
 
     /// Before the front reads the data block at `handle` from the file: when
@@ -1177,14 +1189,21 @@ impl Iter {
     ///
     /// The handles it looks at are taken from the index and held for the
     /// front to read in their turn.
+    #[inline]
     fn plan_read_ahead(&mut self, handle: &BlockHandle) {
         // A row group is read through its directory, and takes no window.
         if self.columnar {
             return;
         }
-        let Some(want) = self.ahead.wants(handle) else {
-            return;
-        };
+        if let Some(want) = self.ahead.wants(handle) {
+            self.plan_window(handle, want);
+        }
+    }
+
+    /// [`Self::plan_read_ahead`] for a read that takes a window of up to
+    /// `want` bytes.
+    #[inline(never)]
+    fn plan_window(&mut self, handle: &BlockHandle, want: u32) {
         // The block the cache holds is not read, and reads nothing ahead.
         if self.cache.has_block(self.table_id, handle.offset()) {
             return;
@@ -1195,17 +1214,20 @@ impl Iter {
         let limit = start + u64::from(want);
         let mut end = start + u64::from(handle.size());
         let mut looked = 0;
+        // Made by the first read that takes a window: a scan of a block or
+        // two, a seek's, carries a word for it and nothing to drop.
+        let held = self.front_held.get_or_insert_default();
         while end < limit {
-            if looked == self.front_held.len() {
+            if looked == held.len() {
                 let read = self.fd.lookup();
                 let next = self.index_iter.next_with(&read);
                 self.fd.keep(read);
                 let Some(next) = next else {
                     break;
                 };
-                self.front_held.push_back(next);
+                held.push_back(next);
             }
-            let Some(Ok(next)) = self.front_held.get(looked) else {
+            let Some(Ok(next)) = held.get(looked) else {
                 break;
             };
             let next_end = *next.offset() + u64::from(next.size());
