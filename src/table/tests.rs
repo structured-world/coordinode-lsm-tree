@@ -4856,10 +4856,7 @@ fn a_scan_refuses_a_block_size_past_the_cap_before_reading_ahead() -> crate::Res
             crate::table::util::ReadCharge::Foreground,
             None,
             &crate::table::util::LookupFd::default(),
-            Some(crate::table::util::Ahead {
-                scan: &ahead,
-                reach: |_| u64::MAX,
-            }),
+            Some(&ahead),
         )
     };
 
@@ -4943,10 +4940,7 @@ fn a_block_that_failed_out_of_a_window_is_read_again_from_the_file() -> crate::R
             crate::table::util::ReadCharge::Foreground,
             None,
             &crate::table::util::LookupFd::default(),
-            Some(crate::table::util::Ahead {
-                scan: &ahead,
-                reach: |_| u64::MAX,
-            }),
+            Some(&ahead),
         )
     };
     let block = |at: usize| *handles.get(at).expect("a block of the table");
