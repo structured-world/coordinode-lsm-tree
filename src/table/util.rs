@@ -795,7 +795,7 @@ pub(crate) fn load_block_ahead(
     )? {
         return Ok(block);
     }
-    load_block_missed(
+    missed_block(
         table_id,
         path,
         file_accessor,
@@ -820,7 +820,16 @@ pub(crate) fn load_block_ahead(
 /// The first half of a block's load: the block out of the cache, when the
 /// cache holds it, its role checked and the hit counted. `None` leaves the
 /// block to [`load_block_missed`].
-#[inline]
+///
+/// Always inlined, as the second half is into [`load_block_ahead`]: a load
+/// that is not a scan's runs the two as the one function they were, and
+/// counted in instructions a point read ran 0.3% more of them with a call
+/// between the halves.
+#[expect(
+    clippy::inline_always,
+    reason = "every block load starts here: a point read's, an index walk's, a scan's"
+)]
+#[inline(always)]
 pub(crate) fn cached_block(
     table_id: GlobalTableId,
     cache: &Cache,
@@ -871,11 +880,64 @@ pub(crate) fn cached_block(
 /// find: read from the file, or taken from a read of it already under way,
 /// then checked, decoded, counted and cached. A scan's data block is taken
 /// through `ahead`, as the scan decided once the cache had missed it.
+///
+/// The scan's entry to it: a function of its own, called between the scan's
+/// look in the cache and its read.
 #[expect(
     clippy::too_many_arguments,
     reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
 )]
 pub(crate) fn load_block_missed(
+    table_id: GlobalTableId,
+    path: &Path,
+    file_accessor: &FileAccessor,
+    cache: &Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    compression: CompressionType,
+    encryption: Option<&dyn EncryptionProvider>,
+    ecc: Option<crate::table::block::EccParams>,
+    #[cfg(zstd_any)] zstd_dict: Option<&crate::compression::ZstdDictionary>,
+    heal_hints: Option<&crate::heal_hints::HealHints>,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+    pace: Option<&dyn ReadPacer>,
+    fd: &LookupFd,
+    ahead: Option<Planned<'_>>,
+) -> crate::Result<Block> {
+    missed_block(
+        table_id,
+        path,
+        file_accessor,
+        cache,
+        handle,
+        block_type,
+        compression,
+        encryption,
+        ecc,
+        #[cfg(zstd_any)]
+        zstd_dict,
+        heal_hints,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+        pace,
+        fd,
+        ahead,
+    )
+}
+
+/// [`load_block_missed`], inlined into each of its two callers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
+)]
+#[expect(
+    clippy::inline_always,
+    reason = "the load of a block that is not a scan's stays one function, with no call between its halves"
+)]
+#[inline(always)]
+fn missed_block(
     table_id: GlobalTableId,
     path: &Path,
     file_accessor: &FileAccessor,
