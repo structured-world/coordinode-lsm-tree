@@ -407,6 +407,20 @@ impl ScanAhead {
         Step::Window(ahead.len.max(len).min(ahead.most))
     }
 
+    /// The most bytes a window of this scan takes.
+    pub(crate) fn most(&self) -> u32 {
+        self.ahead.get().most
+    }
+
+    /// Whether the scan holds a window.
+    #[cfg(test)]
+    pub(crate) fn holds_window(&self) -> bool {
+        let window = self.window.take();
+        let held = window.is_some();
+        self.window.set(window);
+        held
+    }
+
     /// The read-ahead for the load of the block at `handle`, with a window
     /// free to reach as far as `reach`: [`Self::step`] of it.
     #[cfg(test)]
@@ -468,9 +482,15 @@ impl ScanAhead {
             return Ok(None);
         }
         admit()?;
-        let want = u32::try_from(reach - offset).map_or(want, |room| room.min(want));
-
         let mut ahead = self.ahead.get();
+        // To where the scan said, when that is a window the scan may take:
+        // it is the scan that knows where a whole block ends, and that the
+        // block after this one fits no window of the size reached so far.
+        let want = match u32::try_from(reach - offset) {
+            Ok(room) if room <= ahead.most => room,
+            _ => want,
+        };
+
         ahead.len = if ahead.len <= ahead.most / 2 {
             ahead.len * 2
         } else {

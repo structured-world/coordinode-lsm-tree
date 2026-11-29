@@ -284,6 +284,99 @@ fn a_scan_reading_ahead_asks_for_the_blocks_it_loads_and_no_more() -> lsm_tree::
     Ok(())
 }
 
+/// A table of blocks larger than the first window is read ahead as any
+/// other: a window has room for the block it starts with and the one after
+/// it, whatever their size, and grows from there. The bytes asked for stay
+/// those of the blocks loaded.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_reads_ahead_through_blocks_larger_than_its_first_window() -> lsm_tree::Result<()> {
+    use lsm_tree::config::BlockSizePolicy;
+
+    for block in [8 * 1_024, 16 * 1_024, 48 * 1_024] {
+        let sized = |config: Config| config.data_block_size_policy(BlockSizePolicy::all(block));
+        let (_plain_dir, plain) = tree_stored(0, sized)?;
+        let (_dir, ahead) = tree_stored(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD, sized)?;
+        let without = counted(&plain)?;
+        let with = counted(&ahead)?;
+        assert!(without.loads >= 60, "self-check: {without:?} at {block}");
+        assert_eq!(with.loads, without.loads, "blocks of {block}");
+        assert_eq!(with.bytes, without.bytes, "blocks of {block}");
+        assert!(
+            with.requests * 2 < without.requests,
+            "blocks of {block}: {with:?} reading ahead, {without:?} without",
+        );
+    }
+    Ok(())
+}
+
+/// A scan does not read ahead a block it would pass on the index alone: a
+/// key with versions enough to fill blocks leaves blocks that hold only its
+/// older versions, which the scan steps over without loading. A window ends
+/// before such a block, so the bytes asked for stay those of the blocks
+/// loaded. The tree is runs of keys written once, each run long enough for
+/// the scan to read ahead, with a key of many versions after each.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_reading_ahead_reads_no_block_of_older_versions_alone() -> lsm_tree::Result<()> {
+    const RUNS: u64 = 30;
+    const RUN: u64 = 120;
+    const VERSIONS: u64 = 80;
+    // The keys of a run, then the key of many versions.
+    const KEYS: u64 = RUNS * (RUN + 1);
+    let versions = |i: u64| if i % (RUN + 1) == RUN { VERSIONS } else { 1 };
+
+    let build = |ahead: u32| -> lsm_tree::Result<(tempfile::TempDir, AnyTree)> {
+        let dir = tempfile::tempdir()?;
+        let tree = Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .use_cache(Arc::new(Cache::with_capacity_bytes(128 * 1_024)))
+        .scan_read_ahead(ahead)
+        .open()?;
+        for i in 0..KEYS {
+            for version in 0..versions(i) {
+                tree.insert(key(i), value(i + version), version);
+            }
+        }
+        tree.flush_active_memtable(0)?;
+        Ok((dir, tree))
+    };
+    let read = |tree: &AnyTree| -> lsm_tree::Result<Read> {
+        let before = Read {
+            loads: tree.metrics().data_block_load_count(),
+            bytes: tree.metrics().data_block_io(),
+            requests: tree.metrics().data_block_io_requests(),
+        };
+        // The newest version of each key.
+        let newest: Vec<_> = (0..KEYS)
+            .map(|i| (key(i), value(i + versions(i) - 1)))
+            .collect();
+        assert_eq!(scanned(tree, 0..KEYS, false)?, newest);
+        Ok(Read {
+            loads: tree.metrics().data_block_load_count() - before.loads,
+            bytes: tree.metrics().data_block_io() - before.bytes,
+            requests: tree.metrics().data_block_io_requests() - before.requests,
+        })
+    };
+
+    let (_plain_dir, plain) = build(0)?;
+    let (_dir, ahead) = build(RuntimeConfig::DEFAULT_SCAN_READ_AHEAD)?;
+    let without = read(&plain)?;
+    let with = read(&ahead)?;
+    assert!(without.loads >= 150, "self-check: {without:?}");
+    // Fewer requests, though each key of many versions ends a window.
+    assert!(
+        with.requests * 4 < without.requests * 3,
+        "self-check: it reads ahead, {with:?} against {without:?}",
+    );
+    assert_eq!(with.loads, without.loads);
+    assert_eq!(with.bytes, without.bytes);
+    Ok(())
+}
+
 /// A scan over part of a table reads nothing past its range: a window ends
 /// with the last block the range reaches, though the table goes on after it.
 #[cfg(feature = "metrics")]

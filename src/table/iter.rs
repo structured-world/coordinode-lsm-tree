@@ -631,6 +631,19 @@ impl Iter {
         self
     }
 
+    /// Has the iteration read its blocks as ones that end in a per-entry
+    /// checksum footer, or as ones that do not, whatever the table says.
+    #[cfg(test)]
+    pub(crate) fn expect_kv_footer(&mut self, has: bool) {
+        self.has_kv_footer = has;
+    }
+
+    /// Whether the iteration holds a window it read ahead.
+    #[cfg(test)]
+    pub(crate) fn holds_window(&self) -> bool {
+        self.ahead.holds_window()
+    }
+
     /// Reads this iteration's data blocks up to `most` bytes ahead in one
     /// request: nothing ahead for zero.
     #[must_use]
@@ -672,14 +685,14 @@ impl Iter {
     /// loaded directly. Returns `Ok(None)` when a columnar group is wholly
     /// deleted by the positional mask, so the caller skips it.
     ///
-    /// `front` says the block is the front's next: a read of it that takes a
-    /// read-ahead window is told where the window ends (see
-    /// [`Self::window_end`]). The back reads towards the start of the file
-    /// and reads nothing ahead.
+    /// `front` is given for the front's next block, with the key the block
+    /// ends with: a read of it that takes a read-ahead window is told where
+    /// the window ends (see [`Self::window_end`]). The back reads towards
+    /// the start of the file and reads nothing ahead.
     fn load_and_resolve(
         &mut self,
         handle: &BlockHandle,
-        front: bool,
+        front: Option<&[u8]>,
     ) -> crate::Result<Option<BlockSource>> {
         let read = self.fd.lookup();
         let block = self.load_and_resolve_through(handle, &read, front)?;
@@ -692,7 +705,7 @@ impl Iter {
         &mut self,
         handle: &BlockHandle,
         fd: &crate::table::util::LookupFd,
-        front: bool,
+        front: Option<&[u8]>,
     ) -> crate::Result<Option<BlockSource>> {
         if self.columnar {
             #[cfg(feature = "columnar")]
@@ -782,16 +795,17 @@ impl Iter {
             let ahead = if self.pace.is_none() {
                 let step = self.ahead.step(handle);
                 let reach = if let Step::Window(want) = step
-                    && front
+                    && let Some(ends_with) = front
                 {
                     Self::window_end(
                         &mut self.index_iter,
                         &mut self.front_held,
                         &self.cache,
+                        &self.comparator,
                         self.table_id,
                         fd,
-                        handle,
-                        want,
+                        (handle, ends_with),
+                        (want, self.ahead.most()),
                     )
                 } else {
                     0
@@ -851,6 +865,17 @@ impl Iter {
     /// window has room for. Nothing past the scan's range is read, nothing
     /// the cache already holds, and no part of a block.
     ///
+    /// It is also before a block that ends with the key the block before it
+    /// ends with, `ends_with` for the block the window starts at. Such a
+    /// block holds nothing but older versions of that key, and a scan that
+    /// has the key's version steps over it on the index alone, never loading
+    /// it: a window that took it in would read what the scan does not.
+    ///
+    /// The block after the one the window starts with has room whatever the
+    /// window's size, short of `most`, the most a window of the scan takes:
+    /// a table of blocks larger than the scan's first window would otherwise
+    /// never be read ahead, each window holding the one block it starts with.
+    ///
     /// The handles it looks at are taken from the index and held in `held`
     /// for the scan to read in their turn. The queue is made by the first
     /// read that takes a window: a scan of a block or two, a seek's, carries
@@ -858,6 +883,10 @@ impl Iter {
     #[expect(
         clippy::box_collection,
         reason = "the form the iterator holds it in: see `Iter::front_held`"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of the iteration it reads, apart from the ones the load it runs inside holds"
     )]
     fn window_end(
         index_iter: &mut BlockIndexIterImpl,
@@ -867,21 +896,25 @@ impl Iter {
             >,
         >,
         cache: &Cache,
+        comparator: &SharedComparator,
         table_id: GlobalTableId,
         fd: &crate::table::util::LookupFd,
-        handle: &BlockHandle,
-        want: u32,
+        (handle, ends_with): (&BlockHandle, &[u8]),
+        (want, most): (u32, u32),
     ) -> u64 {
         let start = *handle.offset();
         // The block's own end was summed, with a check, when its read was
         // found to take a window.
         let mut end = start + u64::from(handle.size());
-        let Some(limit) = start.checked_add(u64::from(want)) else {
+        let (Some(limit), Some(at_most)) = (
+            start.checked_add(u64::from(want)),
+            start.checked_add(u64::from(most)),
+        ) else {
             return end;
         };
         let mut looked = 0;
         let held = held.get_or_insert_default();
-        while end < limit {
+        while end < limit || looked == 0 {
             if looked == held.len() {
                 let Some(next) = index_iter.next_with(fd) else {
                     break;
@@ -891,10 +924,19 @@ impl Iter {
             let Some(Ok(next)) = held.get(looked) else {
                 break;
             };
-            let Some(next_end) = Self::follows(end, limit, next.as_ref()) else {
+            let room = if looked == 0 { at_most } else { limit };
+            let Some(next_end) = Self::follows(end, room, next.as_ref()) else {
                 break;
             };
-            if cache.has_block(table_id, next.offset()) {
+            // The key the block before this one ends with.
+            let before = match looked.checked_sub(1).map(|at| held.get(at)) {
+                None => ends_with,
+                Some(Some(Ok(before))) => before.end_key(),
+                Some(_) => break,
+            };
+            if comparator.compare(next.end_key(), before) == core::cmp::Ordering::Equal
+                || cache.has_block(table_id, next.offset())
+            {
                 break;
             }
             end = next_end;
@@ -940,8 +982,13 @@ impl Iter {
         // A fresh `table.range()` would produce a non-poisoned iterator; match
         // that so a re-seek past a previously-corrupt block can make progress
         // again (the block is re-read, and re-poisons only if still corrupt).
-        // The block that failed is not in a window either: the load that
-        // failed it dropped the window it came out of.
+        // Re-read from the file, so the window goes too: the load drops the
+        // window a block failed out of, but a block can come out of its
+        // window whole and fail a check made of it afterwards. An iteration
+        // that did not fail keeps its window, and the buffer it is read into.
+        if self.poisoned {
+            self.ahead.forget();
+        }
         self.poisoned = false;
         // Rewind the front (and back) index cursor to the first block. An empty
         // needle is `<=` every key, so `seek_lower` positions at the start and
@@ -1330,7 +1377,7 @@ impl Iter {
         let block = if let Some(db) = partial {
             BlockSource::Row(db)
         } else {
-            match self.load_and_resolve(handle.as_ref(), true)? {
+            match self.load_and_resolve(handle.as_ref(), Some(handle.end_key()))? {
                 Some(b) => b,
                 None => return Ok(None),
             }
@@ -1373,7 +1420,7 @@ impl Iter {
         let block = if let Some(db) = partial {
             BlockSource::Row(db)
         } else {
-            match self.load_and_resolve(handle.as_ref(), false)? {
+            match self.load_and_resolve(handle.as_ref(), None)? {
                 Some(b) => b,
                 None => return Ok(None),
             }

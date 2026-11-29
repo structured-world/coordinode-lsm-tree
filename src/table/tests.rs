@@ -4973,6 +4973,62 @@ fn a_block_that_failed_out_of_a_window_is_read_again_from_the_file() -> crate::R
     Ok(())
 }
 
+/// A block that came out of a window whole and then failed a check made of
+/// it afterwards, its per-entry checksum footer, is read again from the file
+/// when the iteration is set to read again: the window is not kept to fail
+/// the block with the same bytes. An iteration that did not fail keeps its
+/// window across the same reset.
+#[test]
+fn a_block_that_failed_its_footer_out_of_a_window_is_read_again_from_the_file() -> crate::Result<()>
+{
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?
+        .use_data_block_compression(crate::CompressionType::None);
+    for i in 0..400u64 {
+        writer.write(InternalValue::from_components(
+            i.to_be_bytes().to_vec(),
+            vec![7u8; 500],
+            1,
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file, checksum))?;
+
+    // Far enough for the scan to hold a window, and still inside it.
+    let reading_ahead = || -> crate::Result<crate::table::iter::Iter> {
+        let mut scan = table.range_iter(..);
+        let mut read = 0;
+        while !scan.holds_window() {
+            scan.next().expect("an entry of the table")?;
+            read += 1;
+            assert!(read < 100, "self-check: the scan reads ahead");
+        }
+        Ok(scan)
+    };
+
+    let mut whole = reading_ahead()?;
+    whole.reset_for_reseek();
+    assert!(whole.holds_window(), "an iteration that did not fail");
+
+    // The table's blocks end in no footer: read as ones that do, the next
+    // block out of the window fails, though its frame passed every check.
+    let mut scan = reading_ahead()?;
+    scan.expect_kv_footer(true);
+    let failed = scan.find_map(Result::err);
+    assert!(
+        failed.is_some(),
+        "self-check: a block out of the window fails"
+    );
+    assert!(scan.holds_window(), "self-check: its load kept the window");
+    scan.reset_for_reseek();
+    assert!(!scan.holds_window(), "the window that held it is dropped");
+    Ok(())
+}
+
 /// A paced block read tells its pacer each portion it reads from the file,
 /// offset and length, before reading it: a block the cache serves is not read,
 /// so not paced, and a handle running past the end is paced for the portion
