@@ -846,7 +846,7 @@ pub(crate) fn load_block_ahead(
     // A scan's data block comes out of the window the scan read ahead, when
     // it has one: checked and decoded as a block read by itself is. A paced
     // read is told of each portion it reads, so it reads its own.
-    let verified = match ahead {
+    let decoded = match ahead {
         Some(ahead) if block_type == BlockType::Data && pace.is_none() => {
             ahead.frame(
                 fd,
@@ -871,17 +871,17 @@ pub(crate) fn load_block_ahead(
                     #[cfg(not(feature = "metrics"))]
                     let _ = requested;
                 },
-                |frame| Block::verify_frame_bytes(frame, *handle, identity, &transform),
+                // Decoded while the window is borrowed: a compressed block
+                // is decompressed out of the window itself.
+                |frame| {
+                    Block::decode_frame_bytes(frame, *handle, identity, &transform, &mut produced)
+                },
             )?
         }
         _ => None,
     };
-    let read = match verified {
-        Some(verified) => {
-            let read = verified.and_then(|(header, payload, status, recovery)| {
-                let data = Block::decompress_payload(&header, payload, &transform, &mut produced)?;
-                Ok((Block { header, data }, status, recovery))
-            });
+    let read = match decoded {
+        Some(read) => {
             // A block that failed out of the window is read from the file
             // when it is read again: the window is not kept to fail it twice.
             if read.is_err()

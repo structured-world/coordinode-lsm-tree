@@ -582,6 +582,18 @@ pub enum EccRecoveryKind {
     Shard,
 }
 
+/// Where the payload of a verified unencrypted frame lies.
+enum PlainPayload {
+    /// In the frame it was checked in, at `range`; `parity` when a parity
+    /// trailer follows it there.
+    InFrame {
+        range: core::ops::Range<usize>,
+        parity: bool,
+    },
+    /// Rebuilt from parity into a buffer of its own.
+    Healed(Slice),
+}
+
 #[derive(Clone)]
 pub struct Block {
     pub header: Header,
@@ -1189,7 +1201,10 @@ impl Block {
     /// arm to be added to two of them.
     ///
     /// `payload` is post-checksum, post-ECC and post-decrypt: whatever the
-    /// writer compressed, exactly as it compressed it.
+    /// writer compressed, exactly as it compressed it. A codec reads it where
+    /// it lies, so bytes borrowed from a larger buffer are decoded with no
+    /// copy of them; only an uncompressed payload, which is the block's data
+    /// itself, is turned into the slice the block keeps.
     ///
     /// `produced` receives the length the transform produced as soon as it
     /// exists, so a caller charging decode work sees it even when the length
@@ -1203,12 +1218,15 @@ impl Block {
     /// disagrees with that length, and
     /// [`crate::Error::ZstdDictMismatch`] when the block names a dictionary
     /// the transform does not carry.
-    pub(crate) fn decompress_payload(
+    pub(crate) fn decompress_payload<P>(
         header: &Header,
-        payload: Slice,
+        payload: P,
         transform: &BlockTransform<'_>,
         produced: &mut usize,
-    ) -> crate::Result<Slice> {
+    ) -> crate::Result<Slice>
+    where
+        P: core::ops::Deref<Target = [u8]> + Into<Slice>,
+    {
         let compression = transform.compression();
         #[cfg(zstd_any)]
         let zstd_dict = transform.zstd_dict();
@@ -1223,7 +1241,7 @@ impl Block {
                     return Err(crate::Error::InvalidHeader("Block"));
                 }
 
-                Ok(payload)
+                Ok(payload.into())
             }
 
             #[cfg(feature = "lz4")]
@@ -1752,42 +1770,58 @@ impl Block {
         }
     }
 
-    /// [`Self::verify_frame`] of a frame borrowed from a larger buffer, as a
-    /// scan's read-ahead window: checked where it lies, and copied out once,
-    /// an encrypted frame into the buffer it is decrypted in, a plain one's
-    /// payload alone into the slice the block keeps.
+    /// The block in a frame borrowed from a larger buffer, as a scan's
+    /// read-ahead window: [`Self::verify_frame`] and
+    /// [`Self::decompress_payload`] of it where it lies. A plain frame's
+    /// compressed payload is decoded out of the buffer and never copied; what
+    /// is copied, once, is an encrypted frame into the buffer it is decrypted
+    /// in, and an uncompressed payload into the slice the block keeps.
+    ///
+    /// `produced` is as for [`Self::decompress_payload`].
     ///
     /// # Errors
     ///
-    /// As [`Self::verify_frame`].
-    pub(crate) fn verify_frame_bytes(
+    /// As [`Self::verify_frame`] and [`Self::decompress_payload`].
+    pub(crate) fn decode_frame_bytes(
         frame: &[u8],
         handle: BlockHandle,
         identity: BlockIdentity,
         transform: &BlockTransform<'_>,
-    ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
+        produced: &mut usize,
+    ) -> crate::Result<(Self, EccStatus, Option<EccRecoveryKind>)> {
         if frame.len() != handle.size() as usize {
             return Err(crate::Error::InvalidHeader(
                 "Block: frame length disagrees with its handle",
             ));
         }
-        match transform.encryption() {
-            Some(enc) => {
-                let enc_overhead = u64::from(enc.max_overhead());
-                Self::verify_encrypted_frame(
-                    frame.to_vec(),
-                    handle,
-                    identity,
-                    transform,
-                    enc,
-                    enc_overhead,
-                )
-            }
-            None => Self::verify_plain_bytes(frame, handle, identity, transform, |payload| {
-                #[expect(clippy::indexing_slicing, reason = "the range the check read")]
-                Slice::from(&frame[payload])
-            }),
-        }
+        let (header, data, status, recovery) = if let Some(enc) = transform.encryption() {
+            let enc_overhead = u64::from(enc.max_overhead());
+            let (header, payload, status, recovery) = Self::verify_encrypted_frame(
+                frame.to_vec(),
+                handle,
+                identity,
+                transform,
+                enc,
+                enc_overhead,
+            )?;
+            let data = Self::decompress_payload(&header, payload, transform, produced)?;
+            (header, data, status, recovery)
+        } else {
+            let (header, payload, status, recovery) =
+                Self::verify_plain_bytes(frame, handle, identity, transform)?;
+            let data = match payload {
+                PlainPayload::InFrame { range, .. } => {
+                    #[expect(clippy::indexing_slicing, reason = "the range the check read")]
+                    let payload = &frame[range];
+                    Self::decompress_payload(&header, payload, transform, produced)?
+                }
+                PlainPayload::Healed(payload) => {
+                    Self::decompress_payload(&header, payload, transform, produced)?
+                }
+            };
+            (header, data, status, recovery)
+        };
+        Ok((Self { header, data }, status, recovery))
     }
 
     /// Verifies and decrypts an encrypted block's frame, read into an owned
@@ -1941,22 +1975,43 @@ impl Block {
         identity: BlockIdentity,
         transform: &BlockTransform<'_>,
     ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
-        Self::verify_plain_bytes(buf, handle, identity, transform, |payload| {
-            buf.slice(payload)
-        })
+        let (header, payload, status, recovery) =
+            Self::verify_plain_bytes(buf, handle, identity, transform)?;
+        let payload = match payload {
+            PlainPayload::InFrame {
+                range,
+                parity: false,
+            } => buf.slice(range),
+            // DETACHED into its own allocation rather than served as a view
+            // of `buf`: a view would keep the whole frame alive, parity
+            // trailer included, for as long as the block sits in the block
+            // cache, whose weight charges only header + payload. That would
+            // let the cache overshoot its capacity by the parity ratio (12.5%
+            // SEC-DED, 50% RS(4,2)). One payload copy per disk read is the
+            // price of exact cache accounting; the parity bytes are never
+            // copied or touched.
+            PlainPayload::InFrame {
+                range,
+                parity: true,
+            } =>
+            {
+                #[expect(clippy::indexing_slicing, reason = "the range the check read")]
+                Slice::from(&buf[range])
+            }
+            PlainPayload::Healed(healed) => healed,
+        };
+        Ok((header, payload, status, recovery))
     }
 
-    /// [`Self::verify_plain_frame`] of the frame's bytes wherever they lie.
-    /// `keep` makes the slice the block keeps of a clean payload with no
-    /// parity after it, given its range in `buf`: a view of the read buffer,
-    /// or a copy out of a buffer that holds more than the frame.
+    /// Checks an unencrypted frame's bytes wherever they lie, and says where
+    /// its payload is: the caller makes of it the form it needs, a view of
+    /// the read buffer, a copy, or nothing but the input of a decoder.
     fn verify_plain_bytes(
         buf: &[u8],
         handle: BlockHandle,
         identity: BlockIdentity,
         transform: &BlockTransform<'_>,
-        keep: impl FnOnce(core::ops::Range<usize>) -> Slice,
-    ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
+    ) -> crate::Result<(Header, PlainPayload, EccStatus, Option<EccRecoveryKind>)> {
         {
             let parsed_header = Header::decode_from(&mut &buf[..])?;
             refuse_encrypted_without_provider(&parsed_header)?;
@@ -2010,48 +2065,48 @@ impl Block {
             // opaque trailer); recognized-ECC blocks go through the
             // recovery-capable helper. The checksum covers exactly the
             // `data_length` payload bytes, so an opaque trailer is excluded.
-            let (payload_slice, payload_corrected): (Slice, Option<EccRecoveryKind>) = if ecc_length
-                == 0
-            {
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "actual_data_len <= post-header len"
-                )]
-                let checksum = Checksum::from_raw(crate::hash::hash128(
-                    &buf[header_len..header_len + actual_data_len],
-                ));
-                checksum.check(expected).inspect_err(|_| {
+            let (payload_slice, payload_corrected): (PlainPayload, Option<EccRecoveryKind>) =
+                if ecc_length == 0 {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "actual_data_len <= post-header len"
+                    )]
+                    let checksum = Checksum::from_raw(crate::hash::hash128(
+                        &buf[header_len..header_len + actual_data_len],
+                    ));
+                    checksum.check(expected).inspect_err(|_| {
                         log::error!(
                             "Checksum mismatch for block {handle:?}, got={checksum}, expected={expected}",
                         );
                     })?;
-                (keep(header_len..header_len + actual_data_len), None)
-            } else {
-                // Resident-frame verify: the checksum runs in place over the
-                // read buffer (no cursor copy of payload + parity). The clean
-                // payload is then DETACHED into its own allocation rather
-                // than served as a view of `buf`: a view would keep the whole
-                // frame alive, parity trailer included, for as long as the
-                // block sits in the block cache, whose weight charges only
-                // header + payload. That would let the cache overshoot its
-                // capacity by the parity ratio (12.5% SEC-DED, 50% RS(4,2)).
-                // One payload copy per disk read is the price of exact cache
-                // accounting; the parity bytes are never copied or touched.
-                #[expect(clippy::indexing_slicing, reason = "header was decoded from buf")]
-                match Self::verify_resident_payload(
-                    &buf[header_len..],
-                    parsed_header.data_length,
-                    ecc_length,
-                    expected,
-                    block_ecc_params(&parsed_header, transform),
-                )? {
-                    None => (
-                        Slice::from(&buf[header_len..header_len + actual_data_len]),
+                    (
+                        PlainPayload::InFrame {
+                            range: header_len..header_len + actual_data_len,
+                            parity: false,
+                        },
                         None,
-                    ),
-                    Some((healed, kind)) => (healed, Some(kind)),
-                }
-            };
+                    )
+                } else {
+                    // Resident-frame verify: the checksum runs in place over the
+                    // read buffer (no cursor copy of payload + parity).
+                    #[expect(clippy::indexing_slicing, reason = "header was decoded from buf")]
+                    match Self::verify_resident_payload(
+                        &buf[header_len..],
+                        parsed_header.data_length,
+                        ecc_length,
+                        expected,
+                        block_ecc_params(&parsed_header, transform),
+                    )? {
+                        None => (
+                            PlainPayload::InFrame {
+                                range: header_len..header_len + actual_data_len,
+                                parity: true,
+                            },
+                            None,
+                        ),
+                        Some((healed, kind)) => (PlainPayload::Healed(healed), Some(kind)),
+                    }
+                };
             // Fold a successful ECC repair into the status; the recovery
             // mechanism is carried out separately as `payload_corrected`.
             let ecc_status = if payload_corrected.is_some() {
