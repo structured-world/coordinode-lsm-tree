@@ -801,7 +801,6 @@ impl Iter {
                         &mut self.index_iter,
                         &mut self.front_held,
                         &self.cache,
-                        &self.comparator,
                         self.table_id,
                         fd,
                         (handle, ends_with),
@@ -884,10 +883,6 @@ impl Iter {
         clippy::box_collection,
         reason = "the form the iterator holds it in: see `Iter::front_held`"
     )]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parts of the iteration it reads, apart from the ones the load it runs inside holds"
-    )]
     fn window_end(
         index_iter: &mut BlockIndexIterImpl,
         held: &mut Option<
@@ -896,7 +891,6 @@ impl Iter {
             >,
         >,
         cache: &Cache,
-        comparator: &SharedComparator,
         table_id: GlobalTableId,
         fd: &crate::table::util::LookupFd,
         (handle, ends_with): (&BlockHandle, &[u8]),
@@ -934,9 +928,11 @@ impl Iter {
                 Some(Some(Ok(before))) => before.end_key(),
                 Some(_) => break,
             };
-            if comparator.compare(next.end_key(), before) == core::cmp::Ordering::Equal
-                || cache.has_block(table_id, next.offset())
-            {
+            // The same bytes, which any comparator calls the same key. Keys a
+            // comparator alone calls equal are not looked for: asking it of
+            // every block of every window costs each scan more than the
+            // block read for nothing there saves.
+            if **next.end_key() == *before || cache.has_block(table_id, next.offset()) {
                 break;
             }
             end = next_end;
