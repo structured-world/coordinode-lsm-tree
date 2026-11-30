@@ -797,6 +797,19 @@ impl Iter {
                 let reach = if let Step::Window(want) = step
                     && let Some(ends_with) = front
                 {
+                    // The block the partial tier takes, at the end of the
+                    // range, is read by that tier, which does not look in a
+                    // window: a window that held it would read it twice.
+                    #[cfg(feature = "zstd")]
+                    let partial = Self::partial_upper(
+                        self.compression,
+                        self.encryption.is_some(),
+                        self.columnar,
+                        self.charge,
+                        &self.range,
+                    );
+                    #[cfg(feature = "zstd")]
+                    let (block_layout, comparator) = (&self.block_layout, &self.comparator);
                     Self::window_end(
                         &mut self.index_iter,
                         &mut self.front_held,
@@ -805,6 +818,18 @@ impl Iter {
                         fd,
                         (handle, ends_with),
                         (want, self.ahead.most()),
+                        |next| {
+                            #[cfg(feature = "zstd")]
+                            let read_elsewhere = partial.is_some_and(|upper| {
+                                Self::partial_ends(block_layout, comparator, upper, next).is_some()
+                            });
+                            #[cfg(not(feature = "zstd"))]
+                            let read_elsewhere = {
+                                let _ = next;
+                                false
+                            };
+                            read_elsewhere
+                        },
                     )
                 } else {
                     0
@@ -875,13 +900,23 @@ impl Iter {
     /// a table of blocks larger than the scan's first window would otherwise
     /// never be read ahead, each window holding the one block it starts with.
     ///
+    /// And it is before a block `read_elsewhere` says the scan reads by a
+    /// path that takes nothing from a window.
+    ///
     /// The handles it looks at are taken from the index and held in `held`
     /// for the scan to read in their turn. The queue is made by the first
     /// read that takes a window: a scan of a block or two, a seek's, carries
-    /// a word for it and nothing to drop.
+    /// a word for it and nothing to drop. Room for a handle is made before
+    /// the handle is taken from the index: a queue that cannot grow ends the
+    /// window with the handle still the index's next, where an allocation
+    /// that failed after taking it would have lost the block to the scan.
     #[expect(
         clippy::box_collection,
         reason = "the form the iterator holds it in: see `Iter::front_held`"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of the iteration it reads, apart from the ones the load it runs inside holds"
     )]
     fn window_end(
         index_iter: &mut BlockIndexIterImpl,
@@ -895,6 +930,7 @@ impl Iter {
         fd: &crate::table::util::LookupFd,
         (handle, ends_with): (&BlockHandle, &[u8]),
         (want, most): (u32, u32),
+        read_elsewhere: impl Fn(&crate::table::KeyedBlockHandle) -> bool,
     ) -> u64 {
         let start = *handle.offset();
         // The block's own end was summed, with a check, when its read was
@@ -910,6 +946,9 @@ impl Iter {
         let held = held.get_or_insert_default();
         while end < limit || looked == 0 {
             if looked == held.len() {
+                if held.try_reserve(1).is_err() {
+                    break;
+                }
                 let Some(next) = index_iter.next_with(fd) else {
                     break;
                 };
@@ -932,7 +971,10 @@ impl Iter {
             // comparator alone calls equal are not looked for: asking it of
             // every block of every window costs each scan more than the
             // block read for nothing there saves.
-            if **next.end_key() == *before || cache.has_block(table_id, next.offset()) {
+            if **next.end_key() == *before
+                || read_elsewhere(next)
+                || cache.has_block(table_id, next.offset())
+            {
                 break;
             }
             end = next_end;
@@ -993,6 +1035,62 @@ impl Iter {
         self.index_iter.seek_lower(&[], u64::MAX);
     }
 
+    /// The upper bound of the range, when the partial tier may take a block
+    /// of an iteration set up this way: [`Self::try_partial_block`]'s gate on
+    /// the iteration, apart from the block. The read-ahead asks it too, to
+    /// leave the tier's block out of a window.
+    #[cfg(feature = "zstd")]
+    fn partial_upper(
+        compression: CompressionType,
+        encrypted: bool,
+        columnar: bool,
+        charge: ReadCharge,
+        range: &Bounds,
+    ) -> Option<&UserKey> {
+        if !partial_decode_enabled()
+            || !matches!(compression, CompressionType::Zstd(_))
+            || encrypted
+            // Columnar blocks have a different on-disk shape and are
+            // reconstructed whole, so the inner-block partial decode never
+            // applies to them.
+            || columnar
+            // The tier lives in the block cache (inserts, hit bumps,
+            // promotion), so a read that must leave no trace there skips it.
+            || !charge.touches_cache()
+        {
+            return None;
+        }
+        match &range.1 {
+            Some(Bound::Included(upper) | Bound::Excluded(upper)) => Some(upper),
+            None => None,
+        }
+    }
+
+    /// The inner-block ends of the block at `handle`, when the partial tier
+    /// may take it for a range that ends at `upper`:
+    /// [`Self::try_partial_block`]'s gate on the block.
+    #[cfg(feature = "zstd")]
+    fn partial_ends<'a>(
+        block_layout: &'a crate::table::block_layout::BlockLayoutMap,
+        comparator: &SharedComparator,
+        upper: &[u8],
+        handle: &KeyedBlockHandle,
+    ) -> Option<&'a [u32]> {
+        // The block sits entirely below the bound: decoded whole.
+        if comparator.compare(upper, handle.end_key()) == core::cmp::Ordering::Greater {
+            return None;
+        }
+        let ends = block_layout.ends_for(*handle.offset())?;
+        // Cold-block gate: only engage on genuinely large blocks (the cold tier
+        // runs multi-MB blocks) where decoding a fraction saves far more than the
+        // per-call setup. The total decompressed size is the last cumulative end.
+        let total_bytes = ends.last().copied().unwrap_or(0) as usize;
+        if total_bytes < PARTIAL_MIN_BLOCK_BYTES {
+            return None;
+        }
+        Some(ends)
+    }
+
     /// Adaptive partial-tier read for `handle`: keep a cold block only partially
     /// decoded (the touched fraction) instead of materializing the whole block,
     /// and promote it to a full resident block once access justifies the memory.
@@ -1013,36 +1111,20 @@ impl Iter {
     /// extent + access stats for the next read.
     #[cfg(feature = "zstd")]
     fn try_partial_block(&self, handle: &KeyedBlockHandle) -> crate::Result<Option<DataBlock>> {
-        if !partial_decode_enabled()
-            || !matches!(self.compression, CompressionType::Zstd(_))
-            || self.encryption.is_some()
-            // Columnar blocks have a different on-disk shape and are
-            // reconstructed whole, so the inner-block partial decode never
-            // applies to them.
-            || self.columnar
-            // The tier lives in the block cache (inserts, hit bumps,
-            // promotion), so a read that must leave no trace there skips it.
-            || !self.charge.touches_cache()
-        {
-            return Ok(None);
-        }
-        let Some(Bound::Included(upper) | Bound::Excluded(upper)) = &self.range.1 else {
+        let Some(upper) = Self::partial_upper(
+            self.compression,
+            self.encryption.is_some(),
+            self.columnar,
+            self.charge,
+            &self.range,
+        ) else {
             return Ok(None);
         };
-        if self.comparator.compare(upper, handle.end_key()) == std::cmp::Ordering::Greater {
-            return Ok(None);
-        }
-        let Some(ends) = self.block_layout.ends_for(*handle.offset()) else {
+        let Some(ends) = Self::partial_ends(&self.block_layout, &self.comparator, upper, handle)
+        else {
             return Ok(None);
         };
         let offset = BlockOffset(*handle.offset());
-        // Cold-block gate: only engage on genuinely large blocks (the cold tier
-        // runs multi-MB blocks) where decoding a fraction saves far more than the
-        // per-call setup. The total decompressed size is the last cumulative end.
-        let total_bytes = ends.last().copied().unwrap_or(0) as usize;
-        if total_bytes < PARTIAL_MIN_BLOCK_BYTES {
-            return Ok(None);
-        }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "inner-block count is bounded well within u32"

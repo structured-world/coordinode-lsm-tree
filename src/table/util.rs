@@ -407,6 +407,17 @@ impl ScanAhead {
         Step::Window(ahead.len.max(len).min(ahead.most))
     }
 
+    /// Takes back the count of a block [`Self::step`] counted as read from
+    /// the file and that then came from elsewhere: another read's load of
+    /// it, or the cache, where a read put it in between. The count starts
+    /// again with the block after it, as after a block the cache held, so a
+    /// window still follows two blocks the scan read from the file itself.
+    pub(crate) fn uncount(&self) {
+        let mut ahead = self.ahead.get();
+        ahead.run = 0;
+        self.ahead.set(ahead);
+    }
+
     /// The most bytes a window of this scan takes.
     pub(crate) fn most(&self) -> u32 {
         self.ahead.get().most
@@ -1005,6 +1016,11 @@ fn missed_block(
                 if !cache.has_block(table_id, handle.offset()) {
                     cache.insert_block(table_id, handle.offset(), block.clone());
                 }
+                // Counted as the scan's next read from the file, and not
+                // read by it after all.
+                if let Some(ahead) = ahead {
+                    ahead.scan.uncount();
+                }
                 return Ok(block);
             }
             crate::cache::BlockClaim::Lead(lead) => {
@@ -1018,6 +1034,9 @@ fn missed_block(
                         record_block_load_cached(metrics, block_type);
                     }
                     lead.publish(&block);
+                    if let Some(ahead) = ahead {
+                        ahead.scan.uncount();
+                    }
                     return Ok(block);
                 }
                 Some(lead)

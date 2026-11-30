@@ -1480,6 +1480,100 @@ fn an_untraced_bounded_range_leaves_no_partial_block_in_the_cache() -> crate::Re
     Ok(())
 }
 
+/// The block the partial decode path takes, where a bounded range ends
+/// inside a large zstd block, is read by that path and by nothing else: a
+/// scan that reads ahead ends its window before it, and asks its file for
+/// the bytes a scan that reads each block by itself asks for. The partial
+/// path takes nothing from a window, so a window that held the block read
+/// it a second time.
+#[cfg(all(feature = "zstd", feature = "std", feature = "metrics"))]
+#[test]
+fn a_scan_reading_ahead_leaves_the_partially_decoded_block_to_its_own_read() -> crate::Result<()> {
+    use crate::{
+        AbstractTree, CompressionType, SequenceNumberCounter,
+        config::{BlockSizePolicy, CompressionPolicy},
+    };
+
+    super::iter::force_partial_decode_on_this_thread();
+
+    // The bytes a scan that ends a few entries into the table's block `at`
+    // asks of its file, the blocks it loads, and whether the partial path
+    // took that block.
+    let read = |ahead: u32, at: usize| -> crate::Result<(u64, usize, bool)> {
+        let dir = tempdir()?;
+        let crate::AnyTree::Standard(tree) = crate::Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .data_block_compression_policy(CompressionPolicy::all(CompressionType::zstd(3)?))
+        .data_block_size_policy(BlockSizePolicy::all(512 * 1024))
+        .scan_read_ahead(ahead)
+        .open()?
+        else {
+            unreachable!("standard tree configured");
+        };
+        for i in 0u64..150_000 {
+            tree.insert(
+                format!("key-{i:08}"),
+                format!("value-{i:08}-padding-padding"),
+                0,
+            );
+        }
+        tree.flush_active_memtable(0)?;
+        let binding = tree.version_history.read().latest_version();
+        let Some(table) = binding.version.iter_tables().next() else {
+            unreachable!("flush produced one table");
+        };
+        let handles: Vec<_> = table.untraced_index_walk().collect::<crate::Result<_>>()?;
+        assert!(handles.len() > at, "self-check: {} blocks", handles.len());
+        let last = handles
+            .get(at)
+            .expect("the block the range ends in")
+            .offset();
+        // Thirty entries past the last key of the block before it.
+        let before = handles.get(at - 1).expect("the block before it");
+        let before: u64 = std::str::from_utf8(before.end_key().get(4..).expect("a key"))
+            .expect("a key of digits")
+            .parse()
+            .expect("a key of digits");
+        let upper = format!("key-{:08}", before + 30);
+
+        let range = ..crate::UserKey::from(upper.as_bytes());
+        let asked = tree.metrics().data_block_io();
+        let loads = tree.metrics().data_block_load_count();
+        for kv in table.range_iter(range) {
+            kv?;
+        }
+        Ok((
+            tree.metrics().data_block_io() - asked,
+            tree.metrics().data_block_load_count() - loads,
+            table
+                .cache
+                .peek_partial_block(table.global_id(), last)
+                .is_some(),
+        ))
+    };
+
+    // Ranges that end in different blocks of the table, so the block each
+    // ends in falls at different places of a window.
+    for at in [3, 4, 5, 6, 7] {
+        let (plain_bytes, plain_loads, plain_partial) = read(0, at)?;
+        let (ahead_bytes, ahead_loads, ahead_partial) = read(
+            crate::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD,
+            at,
+        )?;
+        assert_eq!(plain_loads, at, "self-check: the blocks before it loaded");
+        assert!(
+            plain_partial && ahead_partial,
+            "self-check: block {at} is taken by the partial path, {plain_partial} {ahead_partial}",
+        );
+        assert_eq!(ahead_loads, plain_loads, "block {at}");
+        assert_eq!(ahead_bytes, plain_bytes, "block {at}");
+    }
+    Ok(())
+}
+
 /// An `Fs` that forwards to `MemFs` but reports the CONFIGURED hard-link count
 /// for every file, so the punch path's shared-inode guard can be exercised —
 /// including a checkpoint's link later disappearing (MemFs copies on
@@ -4970,6 +5064,100 @@ fn a_block_that_failed_out_of_a_window_is_read_again_from_the_file() -> crate::R
     // Repaired in the file: the retry reads it there.
     disk.write_all_at(&byte, at)?;
     read(&damaged)?;
+    Ok(())
+}
+
+/// A block the scan counted as its next read from the file, and then took
+/// from the cache instead (another read cached it in between), does not
+/// count towards reading ahead: the scan reads two more blocks from the file
+/// before it takes a window, as after any block the cache held.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_block_taken_from_the_cache_after_all_starts_the_read_ahead_count_again() -> crate::Result<()> {
+    use crate::{
+        CompressionType,
+        cache::Cache,
+        table::{
+            block::BlockType,
+            util::{LookupFd, Planned, ReadCharge, ScanAhead, load_block_ahead, load_block_missed},
+        },
+    };
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?
+        .use_data_block_compression(CompressionType::None);
+    for i in 0..400u64 {
+        writer.write(InternalValue::from_components(
+            i.to_be_bytes().to_vec(),
+            vec![7u8; 500],
+            1,
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file, checksum))?;
+    let handles: Vec<BlockHandle> = table
+        .data_block_handles()
+        .map(|handle| handle.map(|handle| *handle.as_ref()))
+        .collect::<crate::Result<_>>()?;
+    assert!(handles.len() >= 6, "self-check: {} blocks", handles.len());
+    let block = |at: usize| *handles.get(at).expect("a block of the table");
+
+    // Its misses share every load, however quick: a load that claims a block
+    // looks in the cache again before it reads.
+    let cache = Cache::with_capacity_bytes(10_000_000)
+        .with_load_coalescing_after(core::time::Duration::ZERO);
+    let ahead = ScanAhead::default();
+    ahead.up_to(256 * 1_024);
+    // A load of the block: its whole load, or the half of it that follows a
+    // miss of the cache.
+    let load = |handle: &BlockHandle, ahead: Option<Planned<'_>>, missed: bool| {
+        let whole = if missed {
+            load_block_missed
+        } else {
+            load_block_ahead
+        };
+        whole(
+            table.global_id(),
+            &table.path,
+            &table.file_accessor,
+            &cache,
+            handle,
+            BlockType::Data,
+            CompressionType::None,
+            None,
+            None,
+            #[cfg(zstd_any)]
+            None,
+            None,
+            &table.metrics,
+            ReadCharge::Foreground,
+            None,
+            &LookupFd::default(),
+            ahead,
+        )
+    };
+
+    // Two blocks read from the file in a row.
+    load(&block(0), Some(ahead.plan(&block(0), u64::MAX)), false)?;
+    load(&block(1), Some(ahead.plan(&block(1), u64::MAX)), false)?;
+    // The third missed the cache when the scan looked, and is in it by the
+    // time its load takes it: a point read cached it in between.
+    let third = ahead.plan(&block(2), u64::MAX);
+    load(&block(2), None, false)?;
+    load(&block(2), Some(third), true)?;
+
+    // The fourth is read by itself: the count started again at the third.
+    let asked = table.metrics.data_block_io();
+    load(&block(3), Some(ahead.plan(&block(3), u64::MAX)), false)?;
+    assert_eq!(
+        table.metrics.data_block_io() - asked,
+        u64::from(block(3).size()),
+        "the fourth block is asked of the file alone",
+    );
     Ok(())
 }
 
