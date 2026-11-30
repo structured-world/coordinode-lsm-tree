@@ -1856,5 +1856,4 @@ impl DoubleEndedIterator for Iter {
 mod promote_tests;
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod tests;
