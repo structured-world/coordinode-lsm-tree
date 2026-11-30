@@ -1588,6 +1588,13 @@ fn point_read_cold_variant(
                         drop_page_cache(dir.path());
                         let mut nanos = cold_reads(engine, compression, dir.path(), inputs);
                         total += Duration::from_nanos(nanos.iter().sum());
+                        // With `COMPARE_COLD_TRACE` set, the pass's reads in
+                        // the order they were made, in microseconds: which
+                        // reads are the slow ones is lost in the quantiles.
+                        if std::env::var_os("COMPARE_COLD_TRACE").is_some() {
+                            let micros: Vec<u64> = nanos.iter().map(|n| n / 1_000).collect();
+                            eprintln!("cold trace {}: {micros:?}", engine.label());
+                        }
                         sample.set(ColdSample {
                             read_p50_us: quantile_us(&mut nanos, 500),
                             read_p99_us: quantile_us(&mut nanos, 990),
