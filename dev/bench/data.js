@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795889190723,
+  "lastUpdate": 1796071783887,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105070,6 +105070,90 @@ window.BENCHMARK_DATA = {
             "value": 338215.6092479938,
             "unit": "ops/sec",
             "extra": "P50: 2.4us | P99: 11.6us | P99.9: 95.1us\nthreads: 1 | elapsed: 0.59s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "51aaf63f42a6e40501c3527d4e9260edabe6f978",
+          "message": "perf(table): read a scan's data blocks ahead (#1120)\n\n## Summary\n\n- A scan reads its data blocks ahead: where it reads its table from the\nfile, a few requests bring what took a request a block, and they ask for\nthe bytes of the blocks the scan loads and no others.\n- `RuntimeConfig::scan_read_ahead` bounds it, 256 KiB unless set, zero\nfor none: seeded by `Config::scan_read_ahead` and changed on an open\ntree with `update_runtime_config`.\n- CI runs the Linux test suite once, in the coverage job.\n\n## Changes\n\n- `src/table/util.rs`: `ScanAhead`, one scan's read-ahead. After two\ndata blocks read in a row from the file, each where the one before\nended, the read of the third takes a window of bytes from there: 8 KiB\nat first, twice as much each read up to the limit, and no further than\nthe scan says its blocks go: a window ends at the last block of the\nscan's range, before a block the cache holds, before a block of nothing\nbut older versions of the key the block before it ends with (the scan\nsteps over those on the index alone), before the block the partial\ndecode tier reads by itself, and with a whole block. A block the scan\ntook from another read's load, or from the cache after it had missed it,\ndoes not count as read from the file. The block after the one a window\nstarts with has room whatever the window's size, so a table of blocks\nlarger than the first window is read ahead as well. A block inside the\nwindow is checked and decoded where it lies, and cached as a block read\nby itself is: a compressed payload is decompressed out of the window, an\nuncompressed one copied out of it once. A block read where the one\nbefore did not end starts the count again (a block out of order, or the\none after a block the cache held past the window's end); a block that\nfails its checks out of a window drops the window, so a retry reads the\nfile, and a window the file fails to read leaves its block to the read\nof a block by itself. A handle's size is checked against the block cap\nbefore a window is sized from it. The bytes asked of the file are the\nwindow's, charged as it is asked. `load_block_ahead` takes the\nread-ahead for a scan's data block; a point read's load takes none.\n- `src/table/block/mod.rs`: `Block::decode_frame_bytes` checks and\ndecodes a frame where it lies in a larger buffer;\n`Block::decompress_payload` takes its payload owned or borrowed, and\nonly an uncompressed one becomes the slice the block keeps. A compressed\npayload with parity after it is read by the codec out of its frame,\nwhere it was copied first.\n- `src/table/iter.rs`: a table's iterator holds its read-ahead beside\nits descriptor, sized from the tree's limit as it stands when the scan\nopens. A block's load is in two halves, the look in the cache and the\nread of a block the cache missed, and the scan decides between them,\nonce: whether the read is of the block alone, out of the window held, or\nof a new window, and for a new window where it ends, from the block\nhandles ahead of it in the index. The handles are held for the scan to\nread in their turn, from either end. A block out of the cache costs the\nread-ahead nothing.\n- `src/metrics.rs`: `Metrics::data_block_io_requests`, the requests\nbehind `data_block_io`: one for a block read by itself, one for a\nwindow. A paced read, as a compaction's, reads its own blocks.\n- `src/runtime_config`, `src/config/mod.rs`:\n`RuntimeConfig::scan_read_ahead` and `DEFAULT_SCAN_READ_AHEAD`,\n`Config::scan_read_ahead`. A table holds its tree's configuration\nhandle, which keeps the limit in a word of its own for the scan to load.\n- `src/table/writer/tests.rs`: the block size test also holds that no\nblock is encoded larger than the size asked for.\n- `.github/workflows/coordinode-ci.yml`: the `test` job leaves the suite\nand the doc tests on Linux to the `codecov` job, which ran them a second\ntime built for coverage, and `tools` leaves it the converter's tests;\n`codecov` runs the suite under the `ci` nextest profile. About nine\nminutes of a runner a push.\n\n## Measurements\n\nLinux bench host, comparison harness, 70,000 keys, ns an operation, five\nalternated rounds against `main`.\n\nA 1 MiB cache, nearly every block read from the file:\n\n| Group | Before | After | RocksDB |\n|---|---:|---:|---:|\n| `range_scan` | 379.0 | 271.0 | 532 |\n| `range_scan_zstd22` | 955.4 | 825.5 | 1,091 |\n| `seek_random` | 6,520 | 6,492 | 14,264 |\n\nA 16 MiB cache, which holds most of the data:\n\n| Group | Before | After |\n|---|---:|---:|\n| `range_scan` | 286.2 | 287.3 |\n| `seek_random` | 4,631 | 4,604 |\n| `point_read`, the tree's row share | 4,316 | 4,216 |\n| `point_read`, every key in the row cache | 4,523 | 4,485 |\n| `point_read`, no rows | 4,133 | 4,056 |\n| `point_read_uniform`, the tree's row share | 3,068 | 3,006 |\n| `point_read_uniform`, every key in the row cache | 3,739 | 3,765 |\n| `point_read_uniform`, no rows | 2,989 | 2,938 |\n\nThrough the 16 MiB cache two thirds of a scan's blocks are found in the\ncache and the ones read are scattered among them, so few are read in a\nrow and the scan reads as before.\n\n## Testing\n\n- The read-ahead: the window starts at the third block read in a row,\ndoubles to the limit, stops at the end of the file; a block out of order\nstarts the count again, and so does one after a block the cache held\npast the window; a window is charged as it is asked, also when its read\nfails, and a failed one leaves its block to its own read; a scan with\nnone reads every block by itself.\n- A scan over every stored form of a block, through a window and reading\neach block by itself: each codec, encrypted, followed by parity, and\nthose together.\n- The limit turned off and on with the tree open: the scans after each\nchange read by it.\n- A block size past the cap is refused before a window is asked for it;\na block that failed out of a window and was repaired in the file is read\non the retry.\n- A tree behind a cache of a fiftieth of its data: a scan that reads\nahead returns what one that does not returns, forward, backward, from\nboth ends and over ranges that start and end inside blocks, loads the\nsame blocks, and asks its files for the same bytes in a tenth of the\nrequests.\n- A scan over part of a table asks for no byte past its range; a scan\npast blocks the cache holds asks for none of them; a scan past keys of\nmany versions asks for no block it steps over; a bounded scan with the\npartial decode tier on asks for the block its range ends in once.\n- Tables of 8, 16 and 48 KiB blocks are read ahead. A handle an index\nnames past the largest offset ends the window. An iteration reset after\na block failed reads the block from the file again.\n- Tests with every feature, clippy with every feature and with the\ndefaults, the documentation build, the no-std check and the `sst-dump`\nbuild pass locally on macOS; CI runs the suite on every platform.\n\nCloses #1118\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Row-table scans now read ahead by default, using a maximum window of\n256 KiB per request. Configure the limit or set it to zero to disable\nread-ahead; changes apply to scans opened afterward.\n* Added a metric that counts data-block I/O requests, including\nread-ahead window requests.\n\n* **Bug Fixes**\n* Read-ahead scans preserve results across forward, reverse, ranged,\nrepeated, and mixed-direction traversal, including when compression,\nencryption, or parity is used.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-11-30T21:02:19+02:00",
+          "tree_id": "17fc74453930d0cc8e1958297bdddaab59da2ad6",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/51aaf63f42a6e40501c3527d4e9260edabe6f978"
+        },
+        "date": 1796071782700,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 138374.3763223339,
+            "unit": "ops/sec",
+            "extra": "P50: 0.5us | P99: 20.5us | P99.9: 41.1us\nthreads: 1 | elapsed: 3.87s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3140900.070458241,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.9us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 938973.8764838364,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 446449.1738620991,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.0us | P99.9: 26.0us\nthreads: 1 | elapsed: 0.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3598151.528811407,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.9us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 325083.8273347809,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.2us | P99.9: 15.0us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 193320.32181241355,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 13.1us | P99.9: 31.4us\nthreads: 1 | elapsed: 1.03s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 940093.9866483904,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1055289.1413628294,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.3us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 394870.6047824165,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.6us | P99.9: 35.5us\nthreads: 1 | elapsed: 0.51s | num: 200000 | iterations: 3"
           }
         ]
       }
