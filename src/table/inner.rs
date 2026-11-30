@@ -312,6 +312,12 @@ pub struct Inner {
     /// default budget. Not a property of the file, so it is the tree's to set.
     pub(crate) read_budget: once_cell::race::OnceBox<crate::config::ReadBudget>,
 
+    /// The live configuration of the tree this table joined, for what a scan
+    /// of it reads by: a setting changed on the open tree reaches the scans
+    /// opened after. A table no tree owns reads by the defaults.
+    pub(crate) runtime_config:
+        once_cell::race::OnceBox<Arc<crate::runtime_config::handle::RuntimeConfigHandle>>,
+
     /// Serializes concurrent in-place heal passes of THIS table, held by the
     /// patrol scrub across the WHOLE scan-to-reconcile span. Two overlapping
     /// heals race in two ways without it: through the link-count probe (one

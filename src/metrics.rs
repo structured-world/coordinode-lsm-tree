@@ -119,12 +119,18 @@ pub struct Metrics {
     /// Number of data block bytes that were requested from OS or disk.
     ///
     /// Definition: bytes REQUESTED FROM THE `Fs` TRAIT, which is the block's
-    /// on-disk size (`handle.size()`), not device I/O — the OS page cache,
-    /// readahead and request coalescing all sit below this line and are not
-    /// visible to it. Counted only when the block was not served from the
+    /// on-disk size (`handle.size()`), or the window a scan reads ahead in
+    /// place of the blocks it then takes out of it, not device I/O — the OS
+    /// page cache, its readahead and request coalescing all sit below this
+    /// line and are not visible to it. Counted only when the block was not served from the
     /// block cache, so a fully cached read reports zero bytes read, which is
     /// the honest answer to "how much did this read ask the filesystem for".
     pub(crate) data_block_io_requested: AtomicU64,
+
+    /// Requests that asked the `Fs` trait for the bytes
+    /// `data_block_io_requested` counts: one for a block read by itself, one
+    /// for a window a scan reads ahead, however many blocks it then holds.
+    pub(crate) data_block_io_requests: AtomicU64,
 
     /// Blob record bytes requested from the `Fs` trait: the on-disk span of
     /// the records a read or a prefetch asked for, gaps merged into a
@@ -375,6 +381,14 @@ impl Metrics {
     /// monitoring reads are not. See [`Self::bytes_read`].
     pub fn data_block_io(&self) -> u64 {
         self.data_block_io_requested.load(Relaxed)
+    }
+
+    /// Requests that asked the `Fs` trait for the bytes
+    /// [`Self::data_block_io`] counts. A scan that reads ahead asks for many
+    /// blocks in one request, so the bytes a request brings say how much of
+    /// its reading the read-ahead carried.
+    pub fn data_block_io_requests(&self) -> u64 {
+        self.data_block_io_requests.load(Relaxed)
     }
 
     /// Index block bytes requested from the `Fs` trait, on the same terms as

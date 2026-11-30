@@ -285,6 +285,8 @@ pub(crate) struct TableSinks<'a> {
     pub heal_hints: &'a Arc<crate::heal_hints::HealHints>,
     /// How the tree's columnar reads fetch their pages.
     pub read_budget: crate::config::ReadBudget,
+    /// The tree's live configuration, for what a scan of the table reads by.
+    pub runtime_config: &'a Arc<crate::runtime_config::handle::RuntimeConfigHandle>,
     /// Moves an obsolete table's `unlink` off the foreground path.
     #[cfg(feature = "std")]
     pub background_deleter: &'a Arc<crate::BackgroundDeleter>,
@@ -9493,7 +9495,8 @@ impl Table {
             #[cfg(feature = "metrics")]
             self.metrics.clone(),
         )
-        .with_read_budget(self.read_budget());
+        .with_read_budget(self.read_budget())
+        .with_read_ahead(self.scan_read_ahead());
 
         match range.start_bound() {
             Bound::Included(key) => iter.set_lower_bound(iter::Bound::Included(key.clone())),
@@ -10694,6 +10697,7 @@ impl Table {
                 heal_hints: once_cell::race::OnceBox::new(),
 
                 read_budget: once_cell::race::OnceBox::new(),
+                runtime_config: once_cell::race::OnceBox::new(),
 
                 #[cfg(all(feature = "std", feature = "page_ecc"))]
                 heal_lock: once_cell::race::OnceBox::new(),
@@ -10871,6 +10875,12 @@ impl Table {
         // default budget whatever the tree was configured with.
         if let Some(budget) = self.0.read_budget.get() {
             reopened.0.read_budget.get_or_init(|| Box::new(*budget));
+        }
+        if let Some(runtime) = self.0.runtime_config.get() {
+            reopened
+                .0
+                .runtime_config
+                .get_or_init(|| Box::new(Arc::clone(runtime)));
         }
         // The deferred-sync failure state is not carried: the view is installed
         // by a persist that first syncs this file if a deferred flush left it
@@ -11222,6 +11232,10 @@ impl Table {
         self.install_heal_hints(Arc::clone(sinks.heal_hints));
         // A second bind keeps the first budget, like the other sinks.
         let _ = self.0.read_budget.set(Box::new(sinks.read_budget));
+        let _ = self
+            .0
+            .runtime_config
+            .set(Box::new(Arc::clone(sinks.runtime_config)));
         #[cfg(feature = "std")]
         self.install_background_deleter(Arc::clone(sinks.background_deleter));
         // A second bind keeps the counts the first one started.
@@ -11400,6 +11414,16 @@ impl Table {
     /// bound it with, or the default for a table no tree owns.
     pub(crate) fn read_budget(&self) -> crate::config::ReadBudget {
         self.0.read_budget.get().copied().unwrap_or_default()
+    }
+
+    /// The most a scan of this table opened now reads ahead in one request:
+    /// its tree's limit as it stands, or the default for a table no tree
+    /// owns.
+    fn scan_read_ahead(&self) -> u32 {
+        self.0.runtime_config.get().map_or(
+            crate::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD,
+            |runtime| runtime.scan_read_ahead(),
+        )
     }
 
     /// The installed heal-hint sink, exposed so tests outside this module can

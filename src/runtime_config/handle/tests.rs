@@ -267,6 +267,40 @@ fn update_applies_mutation_visible_on_next_load() {
     assert_eq!(snap.block_checksum_algo, ChecksumAlgorithm::Crc32c);
 }
 
+/// The read-ahead limit a scan loads from the handle is the published
+/// snapshot's: the one the handle was built with, then each update's, and
+/// unchanged by an update that was refused or by a new flush strategy.
+#[test]
+fn the_scan_read_ahead_word_follows_the_published_snapshot() {
+    let handle = RuntimeConfigHandle::new(RuntimeConfig {
+        scan_read_ahead: 4_096,
+        ..RuntimeConfig::default()
+    });
+    assert_eq!(handle.scan_read_ahead(), 4_096);
+
+    handle.try_update(|cfg| cfg.scan_read_ahead = 0).unwrap();
+    assert_eq!(handle.scan_read_ahead(), 0);
+    assert_eq!(handle.load().scan_read_ahead, 0);
+
+    // Refused: single-parity Reed-Solomon is no scheme the writer emits.
+    let refused = handle.try_update(|cfg| {
+        cfg.scan_read_ahead = 1 << 20;
+        cfg.page_ecc = true;
+        cfg.ecc_scheme = crate::runtime_config::EccScheme::ReedSolomon {
+            data_shards: 4,
+            parity_shards: 1,
+        };
+    });
+    assert!(refused.is_err());
+    assert_eq!(handle.scan_read_ahead(), 0);
+
+    handle.set_io_strategy(crate::io_policy::IoStrategy::NONE);
+    handle
+        .try_update(|cfg| cfg.scan_read_ahead = 8_192)
+        .unwrap();
+    assert_eq!(handle.scan_read_ahead(), 8_192);
+}
+
 #[test]
 fn snapshot_held_during_update_is_unchanged() {
     // A snapshot captured before update() must remain at the

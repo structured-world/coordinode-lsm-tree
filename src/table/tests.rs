@@ -1480,6 +1480,100 @@ fn an_untraced_bounded_range_leaves_no_partial_block_in_the_cache() -> crate::Re
     Ok(())
 }
 
+/// The block the partial decode path takes, where a bounded range ends
+/// inside a large zstd block, is read by that path and by nothing else: a
+/// scan that reads ahead ends its window before it, and asks its file for
+/// the bytes a scan that reads each block by itself asks for. The partial
+/// path takes nothing from a window, so a window that held the block read
+/// it a second time.
+#[cfg(all(feature = "zstd", feature = "std", feature = "metrics"))]
+#[test]
+fn a_scan_reading_ahead_leaves_the_partially_decoded_block_to_its_own_read() -> crate::Result<()> {
+    use crate::{
+        AbstractTree, CompressionType, SequenceNumberCounter,
+        config::{BlockSizePolicy, CompressionPolicy},
+    };
+
+    super::iter::force_partial_decode_on_this_thread();
+
+    // The bytes a scan that ends a few entries into the table's block `at`
+    // asks of its file, the blocks it loads, and whether the partial path
+    // took that block.
+    let read = |ahead: u32, at: usize| -> crate::Result<(u64, usize, bool)> {
+        let dir = tempdir()?;
+        let crate::AnyTree::Standard(tree) = crate::Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .data_block_compression_policy(CompressionPolicy::all(CompressionType::zstd(3)?))
+        .data_block_size_policy(BlockSizePolicy::all(512 * 1024))
+        .scan_read_ahead(ahead)
+        .open()?
+        else {
+            unreachable!("standard tree configured");
+        };
+        for i in 0u64..150_000 {
+            tree.insert(
+                format!("key-{i:08}"),
+                format!("value-{i:08}-padding-padding"),
+                0,
+            );
+        }
+        tree.flush_active_memtable(0)?;
+        let binding = tree.version_history.read().latest_version();
+        let Some(table) = binding.version.iter_tables().next() else {
+            unreachable!("flush produced one table");
+        };
+        let handles: Vec<_> = table.untraced_index_walk().collect::<crate::Result<_>>()?;
+        assert!(handles.len() > at, "self-check: {} blocks", handles.len());
+        let last = handles
+            .get(at)
+            .expect("the block the range ends in")
+            .offset();
+        // Thirty entries past the last key of the block before it.
+        let before = handles.get(at - 1).expect("the block before it");
+        let before: u64 = std::str::from_utf8(before.end_key().get(4..).expect("a key"))
+            .expect("a key of digits")
+            .parse()
+            .expect("a key of digits");
+        let upper = format!("key-{:08}", before + 30);
+
+        let range = ..crate::UserKey::from(upper.as_bytes());
+        let asked = tree.metrics().data_block_io();
+        let loads = tree.metrics().data_block_load_count();
+        for kv in table.range_iter(range) {
+            kv?;
+        }
+        Ok((
+            tree.metrics().data_block_io() - asked,
+            tree.metrics().data_block_load_count() - loads,
+            table
+                .cache
+                .peek_partial_block(table.global_id(), last)
+                .is_some(),
+        ))
+    };
+
+    // Ranges that end in different blocks of the table, so the block each
+    // ends in falls at different places of a window.
+    for at in [3, 4, 5, 6, 7] {
+        let (plain_bytes, plain_loads, plain_partial) = read(0, at)?;
+        let (ahead_bytes, ahead_loads, ahead_partial) = read(
+            crate::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD,
+            at,
+        )?;
+        assert_eq!(plain_loads, at, "self-check: the blocks before it loaded");
+        assert!(
+            plain_partial && ahead_partial,
+            "self-check: block {at} is taken by the partial path, {plain_partial} {ahead_partial}",
+        );
+        assert_eq!(ahead_loads, plain_loads, "block {at}");
+        assert_eq!(ahead_bytes, plain_bytes, "block {at}");
+    }
+    Ok(())
+}
+
 /// An `Fs` that forwards to `MemFs` but reports the CONFIGURED hard-link count
 /// for every file, so the punch path's shared-inode guard can be exercised —
 /// including a checkpoint's link later disappearing (MemFs copies on
@@ -4802,6 +4896,324 @@ fn load_block_cache_hit_rejects_wrong_block_type() -> crate::Result<()> {
         "expected InvalidTag for block type mismatch on cache hit, got Ok or wrong Err",
     );
 
+    Ok(())
+}
+
+/// A scan whose read-ahead may take more than a block can be refuses a
+/// handle naming such a size before it asks a window of that size of the
+/// file, as the read of a block by itself refuses it before it allocates:
+/// a corrupt handle is an error, never a request of gigabytes.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_scan_refuses_a_block_size_past_the_cap_before_reading_ahead() -> crate::Result<()> {
+    use crate::{
+        CompressionType,
+        cache::Cache,
+        table::{
+            block::BlockType,
+            util::{ScanAhead, load_block_ahead},
+        },
+    };
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?;
+    writer.write(InternalValue::from_components(
+        b"a",
+        b"v1",
+        1,
+        crate::ValueType::Value,
+    ))?;
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file, checksum))?;
+
+    let cache = Cache::with_capacity_bytes(10_000_000);
+    let ahead = ScanAhead::default();
+    ahead.up_to(u32::MAX);
+    let read = |offset: u64, size: u32| {
+        let handle = BlockHandle::new(crate::table::BlockOffset(offset), size);
+        load_block_ahead(
+            table.global_id(),
+            &table.path,
+            &table.file_accessor,
+            &cache,
+            &handle,
+            BlockType::Data,
+            CompressionType::None,
+            None,
+            None,
+            #[cfg(zstd_any)]
+            None,
+            None,
+            &table.metrics,
+            crate::table::util::ReadCharge::Foreground,
+            None,
+            &crate::table::util::LookupFd::default(),
+            Some(ahead.plan(&handle, u64::MAX)),
+        )
+    };
+
+    // Two reads in a row, each where the one before ended: the next reads
+    // ahead. What they read is no block; that they were read is what counts.
+    let _ = read(1_000, 10);
+    let _ = read(1_010, 10);
+    let before = table.metrics.data_block_io();
+    assert!(matches!(
+        read(1_020, u32::MAX),
+        Err(crate::Error::DecompressedSizeTooLarge { .. })
+    ));
+    assert_eq!(
+        table.metrics.data_block_io(),
+        before,
+        "nothing was asked of the file for a size no block has"
+    );
+    Ok(())
+}
+
+/// A block that fails its checks out of a scan's window is read from the
+/// file when it is read again. Kept, the window answered the retry with the
+/// bytes that had failed, and a block repaired in the file since stayed
+/// unreadable to the scan.
+// The test rewrites a byte of the table in place, by a positioned write.
+#[cfg(unix)]
+#[test]
+fn a_block_that_failed_out_of_a_window_is_read_again_from_the_file() -> crate::Result<()> {
+    use crate::{
+        CompressionType,
+        cache::Cache,
+        table::{
+            block::BlockType,
+            util::{ScanAhead, load_block_ahead},
+        },
+    };
+    use std::os::unix::fs::FileExt as _;
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?
+        .use_data_block_compression(CompressionType::None);
+    for i in 0..200u64 {
+        writer.write(InternalValue::from_components(
+            i.to_be_bytes().to_vec(),
+            vec![7u8; 500],
+            1,
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file.clone(), checksum))?;
+    let handles: Vec<BlockHandle> = table
+        .data_block_handles()
+        .map(|handle| handle.map(|handle| *handle.as_ref()))
+        .collect::<crate::Result<_>>()?;
+    assert!(handles.len() >= 6, "self-check: {} blocks", handles.len());
+
+    // A cache that keeps nothing: every load reads the file.
+    let cache = Cache::with_capacity_bytes(0);
+    let ahead = ScanAhead::default();
+    ahead.up_to(256 * 1_024);
+    let read = |handle: &BlockHandle| {
+        load_block_ahead(
+            table.global_id(),
+            &table.path,
+            &table.file_accessor,
+            &cache,
+            handle,
+            BlockType::Data,
+            CompressionType::None,
+            None,
+            None,
+            #[cfg(zstd_any)]
+            None,
+            None,
+            #[cfg(feature = "metrics")]
+            &table.metrics,
+            crate::table::util::ReadCharge::Foreground,
+            None,
+            &crate::table::util::LookupFd::default(),
+            Some(ahead.plan(handle, u64::MAX)),
+        )
+    };
+    let block = |at: usize| *handles.get(at).expect("a block of the table");
+
+    // One byte of the fourth block's payload flipped in the file.
+    let damaged = block(3);
+    let at = *damaged.offset() + u64::from(damaged.size()) - 5;
+    let disk = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)?;
+    let mut byte = [0u8; 1];
+    disk.read_exact_at(&mut byte, at)?;
+    disk.write_all_at(&[byte[0] ^ 0xFF], at)?;
+
+    // Two blocks by themselves, the third with a window that holds the
+    // fourth, which fails its checksum out of it.
+    read(&block(0))?;
+    read(&block(1))?;
+    read(&block(2))?;
+    assert!(
+        read(&damaged).is_err(),
+        "the damaged block fails its checks"
+    );
+
+    // Repaired in the file: the retry reads it there.
+    disk.write_all_at(&byte, at)?;
+    read(&damaged)?;
+    Ok(())
+}
+
+/// A block the scan counted as its next read from the file, and then took
+/// from the cache instead (another read cached it in between), does not
+/// count towards reading ahead: the scan reads two more blocks from the file
+/// before it takes a window, as after any block the cache held.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_block_taken_from_the_cache_after_all_starts_the_read_ahead_count_again() -> crate::Result<()> {
+    use crate::{
+        CompressionType,
+        cache::Cache,
+        table::{
+            block::BlockType,
+            util::{LookupFd, Planned, ReadCharge, ScanAhead, load_block_ahead, load_block_missed},
+        },
+    };
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?
+        .use_data_block_compression(CompressionType::None);
+    for i in 0..400u64 {
+        writer.write(InternalValue::from_components(
+            i.to_be_bytes().to_vec(),
+            vec![7u8; 500],
+            1,
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file, checksum))?;
+    let handles: Vec<BlockHandle> = table
+        .data_block_handles()
+        .map(|handle| handle.map(|handle| *handle.as_ref()))
+        .collect::<crate::Result<_>>()?;
+    assert!(handles.len() >= 6, "self-check: {} blocks", handles.len());
+    let block = |at: usize| *handles.get(at).expect("a block of the table");
+
+    // Its misses share every load, however quick: a load that claims a block
+    // looks in the cache again before it reads.
+    let cache = Cache::with_capacity_bytes(10_000_000)
+        .with_load_coalescing_after(core::time::Duration::ZERO);
+    let ahead = ScanAhead::default();
+    ahead.up_to(256 * 1_024);
+    // A load of the block: its whole load, or the half of it that follows a
+    // miss of the cache.
+    let load = |handle: &BlockHandle, ahead: Option<Planned<'_>>, missed: bool| {
+        let whole = if missed {
+            load_block_missed
+        } else {
+            load_block_ahead
+        };
+        whole(
+            table.global_id(),
+            &table.path,
+            &table.file_accessor,
+            &cache,
+            handle,
+            BlockType::Data,
+            CompressionType::None,
+            None,
+            None,
+            #[cfg(zstd_any)]
+            None,
+            None,
+            &table.metrics,
+            ReadCharge::Foreground,
+            None,
+            &LookupFd::default(),
+            ahead,
+        )
+    };
+
+    // Two blocks read from the file in a row.
+    load(&block(0), Some(ahead.plan(&block(0), u64::MAX)), false)?;
+    load(&block(1), Some(ahead.plan(&block(1), u64::MAX)), false)?;
+    // The third missed the cache when the scan looked, and is in it by the
+    // time its load takes it: a point read cached it in between.
+    let third = ahead.plan(&block(2), u64::MAX);
+    load(&block(2), None, false)?;
+    load(&block(2), Some(third), true)?;
+
+    // The fourth is read by itself: the count started again at the third.
+    let asked = table.metrics.data_block_io();
+    load(&block(3), Some(ahead.plan(&block(3), u64::MAX)), false)?;
+    assert_eq!(
+        table.metrics.data_block_io() - asked,
+        u64::from(block(3).size()),
+        "the fourth block is asked of the file alone",
+    );
+    Ok(())
+}
+
+/// A block that came out of a window whole and then failed a check made of
+/// it afterwards, its per-entry checksum footer, is read again from the file
+/// when the iteration is set to read again: the window is not kept to fail
+/// the block with the same bytes. An iteration that did not fail keeps its
+/// window across the same reset.
+#[test]
+fn a_block_that_failed_its_footer_out_of_a_window_is_read_again_from_the_file() -> crate::Result<()>
+{
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?
+        .use_data_block_compression(crate::CompressionType::None);
+    for i in 0..400u64 {
+        writer.write(InternalValue::from_components(
+            i.to_be_bytes().to_vec(),
+            vec![7u8; 500],
+            1,
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer
+        .finish()?
+        .expect("finish() returns Some after writing data items");
+    let table = Table::recover(test_recover_params(file, checksum))?;
+
+    // Far enough for the scan to hold a window, and still inside it.
+    let reading_ahead = || -> crate::Result<crate::table::iter::Iter> {
+        let mut scan = table.range_iter(..);
+        let mut read = 0;
+        while !scan.holds_window() {
+            scan.next().expect("an entry of the table")?;
+            read += 1;
+            assert!(read < 100, "self-check: the scan reads ahead");
+        }
+        Ok(scan)
+    };
+
+    let mut whole = reading_ahead()?;
+    whole.reset_for_reseek();
+    assert!(whole.holds_window(), "an iteration that did not fail");
+
+    // The table's blocks end in no footer: read as ones that do, the next
+    // block out of the window fails, though its frame passed every check.
+    let mut scan = reading_ahead()?;
+    scan.expect_kv_footer(true);
+    let failed = scan.find_map(Result::err);
+    assert!(
+        failed.is_some(),
+        "self-check: a block out of the window fails"
+    );
+    assert!(scan.holds_window(), "self-check: its load kept the window");
+    scan.reset_for_reseek();
+    assert!(!scan.holds_window(), "the window that held it is dropped");
     Ok(())
 }
 

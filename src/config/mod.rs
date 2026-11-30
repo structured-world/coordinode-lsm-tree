@@ -2601,6 +2601,41 @@ impl Config {
         self
     }
 
+    /// Sets the most a scan of a row table reads ahead of itself in one
+    /// request, in bytes: zero for scans that read nothing ahead. 256 KiB
+    /// unless set.
+    ///
+    /// The initial value of
+    /// [`RuntimeConfig::scan_read_ahead`](crate::runtime_config::RuntimeConfig::scan_read_ahead),
+    /// which says what a scan reads ahead and which a live tree changes with
+    /// [`crate::Tree::update_runtime_config`]: the scans opened after the
+    /// change read by the new limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AnyTree, Config, SequenceNumberCounter};
+    ///
+    /// # let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(&folder, SequenceNumberCounter::default(), SequenceNumberCounter::default())
+    ///     .scan_read_ahead(64 * 1_024)
+    ///     .open()?;
+    /// let AnyTree::Standard(tree) = tree else {
+    ///     unreachable!("a tree with no key-value separation");
+    /// };
+    /// assert_eq!(tree.runtime_config().scan_read_ahead, 64 * 1_024);
+    ///
+    /// // No read-ahead from here on, with the tree open.
+    /// tree.update_runtime_config(|runtime| runtime.scan_read_ahead = 0)?;
+    /// assert_eq!(tree.runtime_config().scan_read_ahead, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn scan_read_ahead(mut self, bytes: u32) -> Self {
+        self.initial_runtime_config.scan_read_ahead = bytes;
+        self
+    }
+
     // TODO: level count is fixed to 7 right now
     // /// Sets the number of levels of the LSM tree (depth of tree).
     // ///

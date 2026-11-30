@@ -1491,6 +1491,7 @@ impl AbstractTree for Tree {
             deletion_pause: &self.deletion_pause,
             heal_hints: &self.heal_hints,
             read_budget: self.config.columnar_read_budget,
+            runtime_config: &self.runtime_config,
             #[cfg(feature = "std")]
             background_deleter: &self.background_deleter,
             track_filter_probes: self.config.filter_advisor.is_some(),
@@ -6349,6 +6350,7 @@ impl Tree {
             deletion_pause: &deletion_pause,
             heal_hints: &heal_hints,
             read_budget: inner.config.columnar_read_budget,
+            runtime_config: &inner.runtime_config,
             #[cfg(feature = "std")]
             background_deleter: &background_deleter,
             track_filter_probes: inner.config.filter_advisor.is_some(),
