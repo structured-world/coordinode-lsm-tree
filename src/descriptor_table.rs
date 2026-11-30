@@ -95,6 +95,7 @@ impl DescriptorTable {
     }
 
     pub fn insert_for_table(&self, id: GlobalTableId, item: Item) {
+        crate::file_accessor::advise_lookups(item.as_ref());
         let key = CacheKey(TAG_BLOCK, id.tree_id(), id.table_id());
         self.inner.insert(key, item);
     }
@@ -106,6 +107,7 @@ impl DescriptorTable {
     }
 
     pub fn insert_for_blob_file(&self, id: GlobalTableId, item: Item) {
+        crate::file_accessor::advise_lookups(item.as_ref());
         let key = CacheKey(TAG_BLOB, id.tree_id(), id.table_id());
         self.inner.insert(key, item);
     }

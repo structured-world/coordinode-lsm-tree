@@ -267,7 +267,7 @@ pub(crate) fn recover_blob_files(
                     fs: fs.clone(),
                 }
             } else {
-                FileAccessor::File(Arc::from(file))
+                FileAccessor::pinned(Arc::from(file))
             };
 
             blob_files.push(BlobFile(Arc::new(BlobFileInner {
@@ -458,7 +458,7 @@ pub(crate) fn recover_blob_file_cached(
                 fs: fs.clone(),
             }
         }
-        None => FileAccessor::File(file),
+        None => FileAccessor::pinned(file),
     };
     Ok(BlobFile(Arc::new(BlobFileInner {
         id,

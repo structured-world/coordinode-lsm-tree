@@ -1074,7 +1074,7 @@ impl MultiWriter {
                     fs: fs.clone(),
                 }
             } else {
-                FileAccessor::File(file.clone())
+                FileAccessor::pinned(file.clone())
             };
             file_accessor.insert_for_blob_file((tree_id, blob_file_id).into(), file);
 

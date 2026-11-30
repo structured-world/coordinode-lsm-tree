@@ -6,8 +6,22 @@ use crate::GlobalTableId;
 use crate::descriptor_table::DescriptorTable;
 use alloc::sync::Arc;
 
-use crate::fs::{Fs, FsFile, FsOpenOptions};
+use crate::fs::{FileHint, Fs, FsFile, FsOpenOptions};
 use crate::path::Path;
+
+/// Tells the kernel `file` is read where a lookup lands, never onward from
+/// there: a block or a value, at an offset the read before it says nothing
+/// about. Left on its default the kernel reads ahead of each such read, by up
+/// to the device's readahead window, and the lookup waits for bytes nothing
+/// asked for. A scan reads ahead by its own requests and a compaction reads
+/// through a descriptor of its own, so neither loses anything.
+///
+/// Advisory: a backend that refuses the hint keeps its default policy.
+pub(crate) fn advise_lookups(file: &dyn FsFile) {
+    if let Err(e) = file.hint(FileHint::Random) {
+        log::debug!("file accessor: random-access hint refused: {e}");
+    }
+}
 
 /// Allows accessing a file (either cached or pinned)
 #[derive(Clone)]
@@ -33,6 +47,14 @@ pub enum FileAccessor {
 }
 
 impl FileAccessor {
+    /// A pinned descriptor: `file` held open for every lookup of its table or
+    /// blob file, advised as lookups read it.
+    #[must_use]
+    pub(crate) fn pinned(file: Arc<dyn FsFile>) -> Self {
+        advise_lookups(file.as_ref());
+        Self::File(file)
+    }
+
     #[must_use]
     pub fn as_descriptor_table(&self) -> Option<&DescriptorTable> {
         match self {
@@ -96,10 +118,15 @@ impl FileAccessor {
     ) -> crate::io::Result<Arc<dyn FsFile>> {
         match self {
             Self::File(fd) => Ok(fd.clone()),
-            Self::DescriptorTable { table, fs } => match table.peek_for_table(table_id) {
-                Some(fd) => Ok(fd),
-                None => Ok(Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?)),
-            },
+            Self::DescriptorTable { table, fs } => {
+                if let Some(fd) = table.peek_for_table(table_id) {
+                    return Ok(fd);
+                }
+                let fd: Arc<dyn FsFile> =
+                    Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
+                advise_lookups(fd.as_ref());
+                Ok(fd)
+            }
             Self::Closed => Err(crate::io::Error::other("file accessor closed")),
         }
     }
@@ -153,6 +180,9 @@ impl FileAccessor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 impl core::fmt::Debug for FileAccessor {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
