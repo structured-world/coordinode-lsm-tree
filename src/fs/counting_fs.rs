@@ -1042,6 +1042,14 @@ impl FsFile for CountingFile {
         result
     }
 
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.reserve(offset, len)
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.release_reserved(offset, len)
+    }
+
     fn set_write_lifetime(&self, lifetime: WriteLifetime) -> io::Result<()> {
         self.inner.set_write_lifetime(lifetime)
     }

@@ -1675,6 +1675,14 @@ impl FsFile for FaultFile {
         }
         self.inner.start_writeback(offset, len)
     }
+
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.reserve(offset, len)
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.release_reserved(offset, len)
+    }
 }
 
 #[cfg(test)]

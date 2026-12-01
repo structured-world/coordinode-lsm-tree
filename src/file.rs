@@ -403,6 +403,7 @@ pub fn read_exact(file: &dyn FsFile, offset: u64, size: usize) -> crate::io::Res
 
 /// The fewest bytes a cold read is issued in parts for: below it the threads
 /// cost what the parts save.
+#[cfg(feature = "std")]
 pub(crate) const SPLIT_MIN: usize = 1 << 20;
 
 /// The parts a split read is issued as.
@@ -419,7 +420,7 @@ pub(crate) fn is_cold(file: &dyn FsFile, offset: u64) -> bool {
 }
 
 /// Elsewhere nothing tells, and no read is taken for a cold one.
-#[cfg(not(all(feature = "std", target_os = "linux")))]
+#[cfg(all(feature = "std", not(target_os = "linux")))]
 pub(crate) fn is_cold(_file: &dyn FsFile, _offset: u64) -> bool {
     false
 }

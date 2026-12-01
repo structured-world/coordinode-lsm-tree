@@ -1116,6 +1116,38 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
         Ok(())
     }
 
+    /// Reserves the device's blocks for the `len` bytes at `offset`, ahead of
+    /// writing them, without changing the file's size: a file written back a
+    /// range at a time while other files are written beside it is otherwise
+    /// placed a range at a time, between theirs, and a read across two of its
+    /// ranges seeks on rotating storage.
+    ///
+    /// The default is a no-op; the std backend issues
+    /// `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call. A reservation is advisory, so
+    /// a caller treats a refusal as "no reservation", never as a failed write.
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
+    /// Gives back blocks [`Self::reserve`] took past the file's end, the
+    /// `len` bytes at `offset`, without changing its size.
+    ///
+    /// The default is a no-op; the std backend issues
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call.
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
     /// Tells the device how long the data written through this handle is
     /// expected to live (see [`WriteLifetime`]).
     ///
@@ -1134,9 +1166,23 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
 
 /// How a file's writer asks for writeback as it writes: every `bytes` it
 /// wrote (`0` for never), until a request is refused.
+///
+/// A file written back a range at a time is placed on the device a range at
+/// a time, between the ranges of the files written beside it (a flush writes
+/// a table and a blob file at once): a 64 MiB file came out in 46 to 63
+/// pieces against one without writeback, and a cold 1 MiB read across two
+/// of them seeked on rotating storage. So the file's blocks are reserved
+/// ahead of each request, `reserve` bytes at a time (the size the file is
+/// cut at), and what it did not fill is given back when it is finished
+/// ([`Self::release`]), as `RocksDB` does for its outputs.
 pub(crate) struct Writeback {
     /// The bytes written between two requests, `0` for no requests.
     pub(crate) bytes: u64,
+    /// The bytes reserved at a time, `0` for no reservation.
+    reserve: u64,
+    /// The end of what is reserved, as asked (a reservation made on a
+    /// worker is asked here first).
+    reserved: u64,
     /// Set by a refused request made on the calling thread.
     refused: bool,
     /// Set by a refused request made on a worker: made once the writer hands
@@ -1147,13 +1193,44 @@ pub(crate) struct Writeback {
 }
 
 impl Writeback {
-    /// Requests every `bytes` written, `0` for none.
+    /// Requests every `bytes` written, `0` for none, reserving nothing.
     pub(crate) const fn every(bytes: u64) -> Self {
         Self {
             bytes,
+            reserve: 0,
+            reserved: 0,
             refused: false,
             #[cfg(feature = "std")]
             refused_on_worker: None,
+        }
+    }
+
+    /// Precedes each request by reserving the file's blocks `reserve` bytes
+    /// at a time past what is reserved, `0` for none.
+    pub(crate) const fn set_reserve(&mut self, reserve: u64) {
+        self.reserve = reserve;
+    }
+
+    /// The range to reserve before a request for the bytes up to `end`:
+    /// whole steps of [`Self::reserve`] past what is reserved, or none.
+    fn reservation(&mut self, end: u64) -> Option<(u64, u64)> {
+        if self.reserve == 0 || end <= self.reserved {
+            return None;
+        }
+        let to = end.div_ceil(self.reserve).checked_mul(self.reserve)?;
+        let from = core::mem::replace(&mut self.reserved, to);
+        Some((from, to - from))
+    }
+
+    /// Gives back what was reserved past `end`, the file's length once it
+    /// is finished, on `file`, which every write has reached. A refusal is
+    /// logged and costs only the space until the file is removed.
+    pub(crate) fn release(&self, file: &dyn FsFile, end: u64) {
+        if self.reserved <= end {
+            return;
+        }
+        if let Err(error) = file.release_reserved(end, self.reserved - end) {
+            log::warn!("blocks reserved past a finished file's end not given back: {error}");
         }
     }
 
@@ -1184,9 +1261,17 @@ impl Writeback {
             self.bytes = 0;
             return Ok(());
         }
+        let reservation = offset
+            .checked_add(len)
+            .and_then(|end| self.reservation(end));
         if writer.writes_here() {
             // Made here, once what was written before it reached the file.
-            let refused = writer.with_inner(|file| file.start_writeback(offset, len))?;
+            let refused = writer.with_inner(|file| {
+                if let Some((from, size)) = reservation {
+                    reserve_blocks(&**file, from, size);
+                }
+                file.start_writeback(offset, len)
+            })?;
             if let Err(error) = refused {
                 log::warn!(
                     "writeback hint refused, the file is written back by its final sync: {error}"
@@ -1205,6 +1290,9 @@ impl Writeback {
         }
         let refused = alloc::sync::Arc::clone(refused);
         writer.after_writes(move |file| {
+            if let Some((from, size)) = reservation {
+                reserve_blocks(&**file, from, size);
+            }
             // A request queued before an earlier one was refused is not made.
             if refused.load(Relaxed) {
                 return;
@@ -1236,8 +1324,14 @@ impl Writeback {
             self.bytes = 0;
             return Ok(());
         }
+        let reservation = offset
+            .checked_add(len)
+            .and_then(|end| self.reservation(end));
         let refused = &mut self.refused;
         writer.after_writes(|file| {
+            if let Some((from, size)) = reservation {
+                reserve_blocks(&**file, from, size);
+            }
             if let Err(error) = file.start_writeback(offset, len) {
                 log::warn!(
                     "writeback hint refused, the file is written back by its final sync: {error}"
@@ -1246,6 +1340,15 @@ impl Writeback {
             }
         })?;
         Ok(())
+    }
+}
+
+/// Reserves `len` bytes of `file`'s blocks at `from` ([`FsFile::reserve`]).
+/// Advisory: a file system that cannot, or a device too full to, leaves the
+/// file placed as its writes come.
+fn reserve_blocks(file: &dyn FsFile, from: u64, len: u64) {
+    if let Err(error) = file.reserve(from, len) {
+        log::debug!("blocks not reserved ahead of a file's writeback: {error}");
     }
 }
 

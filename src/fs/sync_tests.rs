@@ -876,6 +876,76 @@ fn a_refused_writeback_request_turns_the_requests_off() -> crate::Result<()> {
     Ok(())
 }
 
+/// A writeback request reserves the file's blocks in whole steps past what
+/// is reserved, once its range reaches past them, and never with no step:
+/// a file is reserved a target size at a time, not a writeback at a time.
+#[test]
+fn a_writeback_reserves_whole_steps_past_what_is_reserved() {
+    let mut writeback = Writeback::every(4);
+    assert_eq!(writeback.reservation(100), None, "no step, no reservation");
+
+    writeback.set_reserve(10);
+    assert_eq!(writeback.reservation(4), Some((0, 10)));
+    assert_eq!(writeback.reservation(8), None, "within what is reserved");
+    assert_eq!(writeback.reservation(10), None, "up to its end");
+    assert_eq!(writeback.reservation(12), Some((10, 10)));
+    assert_eq!(
+        writeback.reservation(35),
+        Some((20, 20)),
+        "every step it crosses"
+    );
+}
+
+/// A file written back a range at a time holds its reservation while it is
+/// written, and gives back what it did not fill once it is finished: its
+/// blocks are then about its length, not the step. Linux, where the std
+/// backend reserves (`fallocate`). Guards against a finished file keeping a
+/// target size of blocks however short it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_file_gives_back_what_it_reserved_past_its_end() -> crate::Result<()> {
+    use super::StdFs;
+
+    const STEP: u64 = 8 << 20;
+    const LEN: usize = 3 << 20;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reserved");
+    let file = StdFs.open(&path, &FsOpenOptions::new().write(true).create_new(true))?;
+    let mut writer = crate::io::FileWriter::for_file(1 << 16, file, true);
+    let mut writeback = Writeback::every(1 << 20);
+    writeback.set_reserve(STEP);
+
+    let chunk = vec![0x5a_u8; 1 << 20];
+    for at in 0..(LEN >> 20) as u64 {
+        writer.write_all(&chunk)?;
+        writeback.hint(&mut writer, at << 20, 1 << 20)?;
+    }
+    writer.flush()?;
+    let Some(held) = StdFs.allocated_size(&path)? else {
+        // A file system that reports no allocation cannot show either side.
+        return Ok(());
+    };
+    // A file system that cannot reserve leaves the file as it was written.
+    if held < STEP {
+        return Ok(());
+    }
+    writer.with_inner(|file| writeback.release(&**file, LEN as u64))?;
+    let Some(after) = StdFs.allocated_size(&path)? else {
+        panic!("the file system reported its allocation a moment ago");
+    };
+    assert!(
+        after < STEP && after >= LEN as u64,
+        "{after} bytes held after the release, {held} before, {LEN} written"
+    );
+    assert_eq!(
+        std::fs::metadata(&path)?.len(),
+        LEN as u64,
+        "the size is kept"
+    );
+    Ok(())
+}
+
 /// A failed batch converts to the error of the sync that failed, whichever
 /// error type its caller returns.
 #[test]

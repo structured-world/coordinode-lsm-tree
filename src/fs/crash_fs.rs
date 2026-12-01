@@ -1500,6 +1500,15 @@ impl FsFile for CrashFile {
         self.inner.start_writeback(offset, len)
     }
 
+    // A reservation changes neither the file's size nor its bytes.
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.reserve(offset, len)
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.release_reserved(offset, len)
+    }
+
     fn metadata(&self) -> io::Result<FsMetadata> {
         self.inner.metadata()
     }

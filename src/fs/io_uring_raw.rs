@@ -1473,6 +1473,32 @@ fn punch_hole_raw(path: &core::ffi::CStr, offset: u64, len: u64) -> Result<(), E
     Ok(())
 }
 
+/// `fallocate(fd, mode, offset, len)` on a descriptor the caller holds open,
+/// `mode` carrying `FALLOC_FL_KEEP_SIZE`; an empty range is no call.
+///
+/// # Errors
+/// Returns an [`Error`] if `fallocate` fails (e.g. `EOPNOTSUPP`).
+#[cfg(target_pointer_width = "64")]
+fn fallocate_fd_raw(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    let (off, length, _) = extent(offset, len)?;
+    // SAFETY: `fd` is a descriptor the caller holds open; mode and range are
+    // plain values the kernel checks.
+    unsafe {
+        syscall4(
+            Sysno::fallocate,
+            fd as usize,
+            mode as usize,
+            off as usize,
+            length as usize,
+        )
+    }
+    .map_err(|e| err("fallocate", e))?;
+    Ok(())
+}
+
 /// Whether `[offset, offset + len)` of the file at `path` is entirely a hole:
 /// `lseek(SEEK_DATA)` finds the next byte backed by data, and the range is a
 /// hole when that lies at or past its end. `ENXIO` (no data follows) is a hole
@@ -1915,6 +1941,24 @@ impl FsFile for IoUringRawFile {
     #[cfg(target_pointer_width = "64")]
     fn start_writeback(&self, offset: u64, len: u64) -> crate::io::Result<()> {
         start_writeback_raw(self.fd, offset, len)
+    }
+
+    // 32-bit targets keep the no-op defaults, as for `start_writeback`.
+    #[cfg(target_pointer_width = "64")]
+    fn reserve(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        fallocate_fd_raw(self.fd, FALLOC_FL_KEEP_SIZE, offset, len)?;
+        Ok(())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn release_reserved(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        fallocate_fd_raw(
+            self.fd,
+            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        )?;
+        Ok(())
     }
 
     fn set_write_lifetime(&self, lifetime: super::WriteLifetime) -> crate::io::Result<()> {

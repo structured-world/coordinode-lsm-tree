@@ -260,6 +260,31 @@ impl FsFile for File {
         }
     }
 
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            fallocate_keep_size(self, 0, offset, len)
+        }
+        // Elsewhere the file's blocks are placed as its data is written.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            fallocate_keep_size(self, libc::FALLOC_FL_PUNCH_HOLE, offset, len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
     fn set_write_lifetime(&self, lifetime: super::WriteLifetime) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -272,6 +297,38 @@ impl FsFile for File {
             let _ = lifetime;
             Ok(())
         }
+    }
+}
+
+/// `fallocate(fd, FALLOC_FL_KEEP_SIZE | mode, offset, len)`: the file's size
+/// stays as it is; with `mode` 0 the range's blocks are reserved, with
+/// `FALLOC_FL_PUNCH_HOLE` they are given back.
+#[cfg(target_os = "linux")]
+fn fallocate_keep_size(file: &File, mode: libc::c_int, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if len == 0 {
+        return Ok(());
+    }
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved range past the largest file offset",
+        ));
+    };
+    // SAFETY: `fd` is a valid open descriptor for the lifetime of `file`; the
+    // mode, offset and length are plain integers.
+    let rc = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_KEEP_SIZE | mode,
+            offset,
+            len,
+        )
+    };
+    if rc == -1 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        Ok(())
     }
 }
 

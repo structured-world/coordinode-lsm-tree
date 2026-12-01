@@ -678,6 +678,14 @@ impl FsFile for IoUringFile {
         FsFile::start_writeback(&self.file, offset, len)
     }
 
+    fn reserve(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        FsFile::reserve(&self.file, offset, len)
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        FsFile::release_reserved(&self.file, offset, len)
+    }
+
     fn set_write_lifetime(&self, lifetime: super::WriteLifetime) -> crate::io::Result<()> {
         FsFile::set_write_lifetime(&self.file, lifetime)
     }
