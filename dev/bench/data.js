@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796071794960,
+  "lastUpdate": 1796122203695,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105154,6 +105154,90 @@ window.BENCHMARK_DATA = {
             "value": 394870.6047824165,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.6us | P99.9: 35.5us\nthreads: 1 | elapsed: 0.51s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "255865126+sw-release-bot[bot]@users.noreply.github.com",
+            "name": "sw-release-bot[bot]",
+            "username": "sw-release-bot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c6ad71ec163cc5c1136d8135490bcb8f2a776df",
+          "message": "chore: release v8.0.0 (#1041)\n\n## 🤖 New release\n\n* `coordinode-lsm-tree`: 7.6.0 -> 8.0.0\n\n<details><summary><i><b>Changelog</b></i></summary><p>\n\n<blockquote>\n\n##\n[8.0.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v7.6.0...v8.0.0)\n- 2026-11-30\n\n### Added\n\n- *(ingest)* replace a tree's content with an ingestion\n([#1109](https://github.com/structured-world/coordinode-lsm-tree/pull/1109))\n- *(cache)* resize a live block cache\n([#1104](https://github.com/structured-world/coordinode-lsm-tree/pull/1104))\n- *(bench)* race the blob tree against RocksDB blob files\n([#1049](https://github.com/structured-world/coordinode-lsm-tree/pull/1049))\n- opt-in mimalloc global allocator\n([#1047](https://github.com/structured-world/coordinode-lsm-tree/pull/1047))\n\n### Fixed\n\n- *(version)* leave the visible seqno to the writer\n([#1115](https://github.com/structured-world/coordinode-lsm-tree/pull/1115))\n- *(repair)* prove a replace's install by one mark\n([#1112](https://github.com/structured-world/coordinode-lsm-tree/pull/1112))\n- *(table)* build the longest-prefix kernels for soft-float targets\n([#1111](https://github.com/structured-world/coordinode-lsm-tree/pull/1111))\n- *(close)* hold the directory lock until the tree is closed\n([#1103](https://github.com/structured-world/coordinode-lsm-tree/pull/1103))\n- *(persist)* never acknowledge a deferred file whose sync failed\n([#1086](https://github.com/structured-world/coordinode-lsm-tree/pull/1086))\n- *(repair)* report a lost manifest as an unscopable loss\n([#1084](https://github.com/structured-world/coordinode-lsm-tree/pull/1084))\n- *(flush)* remove a failed flush's files before it returns\n([#1076](https://github.com/structured-world/coordinode-lsm-tree/pull/1076))\n- *(fs)* [**breaking**] read into ReadBuf memory without a byte slice\n([#1051](https://github.com/structured-world/coordinode-lsm-tree/pull/1051))\n\n### Performance\n\n- *(table)* read a scan's data blocks ahead\n([#1120](https://github.com/structured-world/coordinode-lsm-tree/pull/1120))\n- *(merge,cache)* tournament merge, lock-free block cache, row gate\n([#1119](https://github.com/structured-world/coordinode-lsm-tree/pull/1119))\n- *(columnar)* hand a point read its value as a page view\n([#1116](https://github.com/structured-world/coordinode-lsm-tree/pull/1116))\n- *(checksum)* own xxh3 with a run-time kernel, check blob frames in two\nparts\n([#1107](https://github.com/structured-world/coordinode-lsm-tree/pull/1107))\n- *(memtable)* skip shared key prefixes in skiplist searches\n([#1096](https://github.com/structured-world/coordinode-lsm-tree/pull/1096))\n- *(memtable)* [**breaking**] keep written values in the memtable arena\nand trim the flush\n([#1094](https://github.com/structured-world/coordinode-lsm-tree/pull/1094))\n- *(write)* speed up the overwrite path\n([#1092](https://github.com/structured-world/coordinode-lsm-tree/pull/1092))\n- *(blob)* compress chunks in parallel, a dictionary per class, copy\nblocks whole\n([#1071](https://github.com/structured-world/coordinode-lsm-tree/pull/1071))\n- *(blob)* [**breaking**] store values in frames by size class\n([#1063](https://github.com/structured-world/coordinode-lsm-tree/pull/1063))\n- *(memtable)* leave a value segment's memory as it comes\n([#1059](https://github.com/structured-world/coordinode-lsm-tree/pull/1059))\n- *(fs)* [**breaking**] fill batched reads in place and keep values\ncached\n([#1044](https://github.com/structured-world/coordinode-lsm-tree/pull/1044))\n- *(table)* split blocks no cache shard can keep\n([#1040](https://github.com/structured-world/coordinode-lsm-tree/pull/1040))\n\n### Bench\n\n- measure against read-tuned rocksdb\n([#1101](https://github.com/structured-world/coordinode-lsm-tree/pull/1101))\n- *(compare)* measure the overwrite path in parts\n([#1093](https://github.com/structured-world/coordinode-lsm-tree/pull/1093))\n- *(compare)* take blob trees against RocksDB blob files\n([#1055](https://github.com/structured-world/coordinode-lsm-tree/pull/1055))\n</blockquote>\n\n\n</p></details>\n\n---\nThis PR was generated with\n[release-plz](https://github.com/release-plz/release-plz/).\n\nCo-authored-by: sw-release-bot[bot] <255865126+sw-release-bot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-01T11:02:13+02:00",
+          "tree_id": "5be32435a0bac8dfa846695a07925b9b8add34ff",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2c6ad71ec163cc5c1136d8135490bcb8f2a776df"
+        },
+        "date": 1796122201674,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 143270.09642159665,
+            "unit": "ops/sec",
+            "extra": "P50: 0.5us | P99: 16.0us | P99.9: 30.0us\nthreads: 1 | elapsed: 3.74s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3032610.847157717,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.7us | P99.9: 1.9us\nthreads: 1 | elapsed: 0.07s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 875698.441752419,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.2us | P99.9: 12.4us\nthreads: 1 | elapsed: 0.23s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 434572.260605962,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.1us | P99.9: 25.6us\nthreads: 1 | elapsed: 0.46s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3551349.179749319,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.0us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 303730.8531809841,
+            "unit": "ops/sec",
+            "extra": "P50: 2.9us | P99: 7.7us | P99.9: 15.7us\nthreads: 1 | elapsed: 0.66s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 198110.09879789257,
+            "unit": "ops/sec",
+            "extra": "P50: 4.3us | P99: 9.5us | P99.9: 20.3us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 897831.8608546646,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.2us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1057790.3948665434,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 409303.5482377247,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.6us | P99.9: 32.2us\nthreads: 1 | elapsed: 0.49s | num: 200000 | iterations: 3"
           }
         ]
       }
