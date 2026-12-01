@@ -1068,15 +1068,19 @@ impl MultiWriter {
 
             let file: Arc<dyn FsFile> =
                 Arc::from(fs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?);
+            let read_ahead = crate::file_accessor::ReadAhead::for_values(
+                metadata.item_count,
+                metadata.total_compressed_bytes,
+            );
             let file_accessor = if let Some(dt) = descriptor_table {
                 FileAccessor::DescriptorTable {
                     table: dt,
                     fs: fs.clone(),
                 }
             } else {
-                FileAccessor::pinned(file.clone())
+                FileAccessor::pinned_blob_file(file.clone(), read_ahead)
             };
-            file_accessor.insert_for_blob_file((tree_id, blob_file_id).into(), file);
+            file_accessor.insert_for_blob_file((tree_id, blob_file_id).into(), file, read_ahead);
 
             let blob_file = BlobFile(Arc::new(BlobFileInner {
                 checksum,

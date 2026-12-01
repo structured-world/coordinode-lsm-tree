@@ -9,17 +9,47 @@ use alloc::sync::Arc;
 use crate::fs::{FileHint, Fs, FsFile, FsOpenOptions};
 use crate::path::Path;
 
-/// Tells the kernel `file` is read where a lookup lands, never onward from
-/// there: a block or a value, at an offset the read before it says nothing
-/// about. Left on its default the kernel reads ahead of each such read, by up
-/// to the device's readahead window, and the lookup waits for bytes nothing
-/// asked for. A scan reads ahead by its own requests and a compaction reads
-/// through a descriptor of its own, so neither loses anything.
+/// Who reads ahead of a lookup's read of a blob file.
 ///
-/// Advisory: a backend that refuses the hint keeps its default policy.
-pub(crate) fn advise_lookups(file: &dyn FsFile) {
-    if let Err(e) = file.hint(FileHint::Random) {
-        log::debug!("file accessor: random-access hint refused: {e}");
+/// The kernel reads ahead of a read that lands away from the one before it by
+/// a window sized from the request, up to the device's readahead limit: twice
+/// the request once it is a quarter of the limit, the whole limit past half
+/// of it. Around a small value that brings in its neighbours, which the next
+/// lookups and a scan read. Around a value the size of the window it reads as
+/// much again that nothing asked for, and the next lookup's read waits behind
+/// it: with an 8 MiB limit a cold 4 MiB value took 14 ms at p99 against 9 ms
+/// read alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadAhead {
+    /// The kernel, by its own policy.
+    Kernel,
+    /// Nobody: a read takes its own bytes.
+    Off,
+}
+
+impl ReadAhead {
+    /// The mean on-disk bytes of a file's values from which a lookup reads
+    /// them with the kernel's readahead off.
+    pub(crate) const LARGE_VALUE_BYTES: u64 = 256 * 1024;
+
+    /// For a blob file of `items` values taking `on_disk_bytes` in all.
+    #[must_use]
+    pub(crate) const fn for_values(items: u64, on_disk_bytes: u64) -> Self {
+        if items > 0 && on_disk_bytes / items >= Self::LARGE_VALUE_BYTES {
+            Self::Off
+        } else {
+            Self::Kernel
+        }
+    }
+
+    /// Advises `file`, just opened for lookups. Advisory: a backend that
+    /// refuses the hint keeps its default policy.
+    pub(crate) fn advise(self, file: &dyn FsFile) {
+        if self == Self::Off
+            && let Err(e) = file.hint(FileHint::Random)
+        {
+            log::debug!("file accessor: random-access hint refused: {e}");
+        }
     }
 }
 
@@ -47,11 +77,11 @@ pub enum FileAccessor {
 }
 
 impl FileAccessor {
-    /// A pinned descriptor: `file` held open for every lookup of its table or
-    /// blob file, advised as lookups read it.
+    /// A pinned descriptor of a blob file: `file` held open for every lookup
+    /// of it, advised as `read_ahead` says.
     #[must_use]
-    pub(crate) fn pinned(file: Arc<dyn FsFile>) -> Self {
-        advise_lookups(file.as_ref());
+    pub(crate) fn pinned_blob_file(file: Arc<dyn FsFile>, read_ahead: ReadAhead) -> Self {
+        read_ahead.advise(file.as_ref());
         Self::File(file)
     }
 
@@ -118,27 +148,24 @@ impl FileAccessor {
     ) -> crate::io::Result<Arc<dyn FsFile>> {
         match self {
             Self::File(fd) => Ok(fd.clone()),
-            Self::DescriptorTable { table, fs } => {
-                if let Some(fd) = table.peek_for_table(table_id) {
-                    return Ok(fd);
-                }
-                let fd: Arc<dyn FsFile> =
-                    Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
-                advise_lookups(fd.as_ref());
-                Ok(fd)
-            }
+            Self::DescriptorTable { table, fs } => match table.peek_for_table(table_id) {
+                Some(fd) => Ok(fd),
+                None => Ok(Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?)),
+            },
             Self::Closed => Err(crate::io::Error::other("file accessor closed")),
         }
     }
 
-    /// Returns a blob file FD, opening via [`Fs`] on descriptor-table cache miss.
+    /// Returns a blob file FD, opening via [`Fs`] on descriptor-table cache
+    /// miss; a descriptor opened here is advised as `read_ahead` says.
     ///
     /// See [`get_or_open_table`](Self::get_or_open_table) for
     /// semantics of the `Option<bool>` cache-hit indicator.
-    pub fn get_or_open_blob_file(
+    pub(crate) fn get_or_open_blob_file(
         &self,
         table_id: &GlobalTableId,
         path: &Path,
+        read_ahead: ReadAhead,
     ) -> crate::io::Result<(Arc<dyn FsFile>, Option<bool>)> {
         match self {
             Self::File(fd) => Ok((fd.clone(), None)),
@@ -148,6 +175,7 @@ impl FileAccessor {
                 }
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
+                read_ahead.advise(fd.as_ref());
                 table.insert_for_blob_file(*table_id, fd.clone());
                 Ok((fd, Some(false)))
             }
@@ -155,9 +183,16 @@ impl FileAccessor {
         }
     }
 
-    /// Pre-populates the blob file FD cache after creating a new blob file.
-    pub fn insert_for_blob_file(&self, table_id: GlobalTableId, fd: Arc<dyn FsFile>) {
+    /// Pre-populates the blob file FD cache after creating a new blob file,
+    /// its descriptor advised as `read_ahead` says.
+    pub(crate) fn insert_for_blob_file(
+        &self,
+        table_id: GlobalTableId,
+        fd: Arc<dyn FsFile>,
+        read_ahead: ReadAhead,
+    ) {
         if let Self::DescriptorTable { table, .. } = self {
+            read_ahead.advise(fd.as_ref());
             table.insert_for_blob_file(table_id, fd);
         }
     }

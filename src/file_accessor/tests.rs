@@ -85,21 +85,68 @@ impl FsFile for HintSpy {
     }
 }
 
-/// A descriptor pinned for a file's lookups is advised random access: left on
-/// the kernel's default, each lookup would wait for readahead past its bytes.
+/// A blob file whose values average the large size or more on disk is read
+/// with the kernel's readahead off; one of smaller values, or of none, keeps
+/// it.
 #[test]
-fn pinned_descriptor_is_advised_random() {
+fn read_ahead_for_values_turns_off_at_the_large_mean() {
+    let large = ReadAhead::LARGE_VALUE_BYTES;
+
+    assert_eq!(ReadAhead::for_values(16, 16 * large), ReadAhead::Off);
+    assert_eq!(ReadAhead::for_values(1, 64 * large), ReadAhead::Off);
+    assert_eq!(ReadAhead::for_values(16, 16 * large - 1), ReadAhead::Kernel);
+    assert_eq!(ReadAhead::for_values(1_000, 256_000), ReadAhead::Kernel);
+    assert_eq!(ReadAhead::for_values(0, 0), ReadAhead::Kernel);
+}
+
+/// A descriptor pinned for a file of large values is advised random access:
+/// left on the kernel's default, each lookup would wait for readahead past
+/// its value.
+#[test]
+fn pinned_blob_file_of_large_values_is_advised_random() {
     let spy = Arc::new(HintSpy::default());
-    let accessor = FileAccessor::pinned(spy.clone());
+    let accessor = FileAccessor::pinned_blob_file(spy.clone(), ReadAhead::Off);
 
     assert!(matches!(accessor, FileAccessor::File(_)));
     assert_eq!(spy.hints(), [FileHint::Random]);
 }
 
-/// A table descriptor entering the cache every lookup shares is advised
-/// random access, whoever opened it.
+/// A descriptor pinned for a file of small values is left on the kernel's
+/// policy: its readahead brings in the values the next lookups read.
 #[test]
-fn cached_table_descriptor_is_advised_random() {
+fn pinned_blob_file_of_small_values_is_not_advised() {
+    let spy = Arc::new(HintSpy::default());
+    let accessor = FileAccessor::pinned_blob_file(spy.clone(), ReadAhead::Kernel);
+
+    assert!(matches!(accessor, FileAccessor::File(_)));
+    assert_eq!(spy.hints(), []);
+}
+
+/// A blob file descriptor placed in the cache every lookup shares is advised
+/// by the file's values, as a pinned one is.
+#[test]
+fn cached_blob_descriptor_is_advised_by_its_values() {
+    let descriptors = Arc::new(DescriptorTable::new(4));
+    let accessor = FileAccessor::DescriptorTable {
+        table: Arc::clone(&descriptors),
+        fs: Arc::new(crate::fs::StdFs),
+    };
+    let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
+    let (large_id, small_id) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
+
+    accessor.insert_for_blob_file(large_id, large.clone(), ReadAhead::Off);
+    accessor.insert_for_blob_file(small_id, small.clone(), ReadAhead::Kernel);
+
+    assert!(descriptors.access_for_blob_file(&large_id).is_some());
+    assert!(descriptors.access_for_blob_file(&small_id).is_some());
+    assert_eq!(large.hints(), [FileHint::Random]);
+    assert_eq!(small.hints(), []);
+}
+
+/// A table descriptor keeps the kernel's readahead, in the cache or out of
+/// it: a lookup's block brings in the blocks beside it.
+#[test]
+fn table_descriptor_is_not_advised() {
     let spy = Arc::new(HintSpy::default());
     let descriptors = DescriptorTable::new(4);
     let id = GlobalTableId::from((0, 7));
@@ -107,19 +154,5 @@ fn cached_table_descriptor_is_advised_random() {
     descriptors.insert_for_table(id, spy.clone());
 
     assert!(descriptors.access_for_table(&id).is_some());
-    assert_eq!(spy.hints(), [FileHint::Random]);
-}
-
-/// A blob file descriptor entering the cache is advised the same way: a
-/// value's read takes its frames and nothing after them.
-#[test]
-fn cached_blob_descriptor_is_advised_random() {
-    let spy = Arc::new(HintSpy::default());
-    let descriptors = DescriptorTable::new(4);
-    let id = GlobalTableId::from((0, 7));
-
-    descriptors.insert_for_blob_file(id, spy.clone());
-
-    assert!(descriptors.access_for_blob_file(&id).is_some());
-    assert_eq!(spy.hints(), [FileHint::Random]);
+    assert_eq!(spy.hints(), []);
 }

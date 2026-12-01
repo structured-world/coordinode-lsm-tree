@@ -396,9 +396,11 @@ impl<'a> Accessor<'a> {
 
         let timer = crate::cache::Cache::time_load();
         let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file
-            .file_accessor()
-            .get_or_open_blob_file(&bf_id, &blob_file.0.path)?;
+        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
+            &bf_id,
+            &blob_file.0.path,
+            blob_file.0.meta.read_ahead(),
+        )?;
         let reader = Reader::new(blob_file, file.as_ref());
 
         // Charged before the read is issued, as a block read is: a request the
@@ -503,9 +505,11 @@ impl<'a> Accessor<'a> {
         let timer = crate::cache::Cache::time_load();
         let offset = record_offset(blob_file, vhandle, len)?;
         let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file
-            .file_accessor()
-            .get_or_open_blob_file(&bf_id, &blob_file.0.path)?;
+        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
+            &bf_id,
+            &blob_file.0.path,
+            blob_file.0.meta.read_ahead(),
+        )?;
         self.count_request(len as usize);
         let bytes = crate::file::read_exact(file.as_ref(), offset, len as usize)?;
         let record = checked_record(key, &bytes)?;
@@ -570,9 +574,11 @@ impl<'a> Accessor<'a> {
             return Ok(None);
         }
         let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file
-            .file_accessor()
-            .get_or_open_blob_file(&bf_id, &blob_file.0.path)?;
+        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
+            &bf_id,
+            &blob_file.0.path,
+            blob_file.0.meta.read_ahead(),
+        )?;
         self.count_request(stored_len);
         let bytes = crate::file::read_exact(file.as_ref(), offset, stored_len)?;
         let mut decoded = 0;
@@ -817,9 +823,11 @@ impl<'a> Accessor<'a> {
             return Err(malformed());
         }
         let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file
-            .file_accessor()
-            .get_or_open_blob_file(&bf_id, &blob_file.0.path)?;
+        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
+            &bf_id,
+            &blob_file.0.path,
+            blob_file.0.meta.read_ahead(),
+        )?;
         let compression = blob_file.0.meta.compression;
 
         // Each chunk where the frame index places it, of the length its row
@@ -1081,10 +1089,11 @@ impl<'a> Accessor<'a> {
                 continue;
             };
             let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-            let Ok((file, _)) = blob_file
-                .file_accessor()
-                .get_or_open_blob_file(&bf_id, &blob_file.0.path)
-            else {
+            let Ok((file, _)) = blob_file.file_accessor().get_or_open_blob_file(
+                &bf_id,
+                &blob_file.0.path,
+                blob_file.0.meta.read_ahead(),
+            ) else {
                 continue;
             };
             let Ok(len) = usize::try_from(span.end - span.start) else {

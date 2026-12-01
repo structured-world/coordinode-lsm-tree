@@ -9937,7 +9937,7 @@ impl Table {
                 fs: fs.clone(),
             }
         } else {
-            FileAccessor::pinned(file_handle.clone())
+            FileAccessor::File(file_handle.clone())
         };
 
         let block_index = if regions.index.is_some() {

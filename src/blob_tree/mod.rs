@@ -556,7 +556,7 @@ impl BlobSource {
         let id = crate::GlobalTableId::from((self.tree_id, blob_file.id()));
         Ok(blob_file
             .file_accessor()
-            .get_or_open_blob_file(&id, &blob_file.0.path)?
+            .get_or_open_blob_file(&id, &blob_file.0.path, blob_file.0.meta.read_ahead())?
             .0)
     }
 

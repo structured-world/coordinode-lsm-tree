@@ -1829,9 +1829,11 @@ impl RelocatingCompaction {
             ));
         };
         let file_id = crate::GlobalTableId::from((self.tree_id, blob_file_id));
-        let (file, _) = blob_file
-            .file_accessor()
-            .get_or_open_blob_file(&file_id, &blob_file.0.path)?;
+        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
+            &file_id,
+            &blob_file.0.path,
+            blob_file.0.meta.read_ahead(),
+        )?;
         let (source, read) = crate::vlog::blob_file::reader::Reader::new(blob_file, file.as_ref())
             .copy_source(key, &indirection.vhandle)?;
         self.frames_read += read;
