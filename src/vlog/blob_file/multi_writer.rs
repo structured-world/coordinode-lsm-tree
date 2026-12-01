@@ -1083,7 +1083,6 @@ impl MultiWriter {
                 FileAccessor::DescriptorTable {
                     table: dt,
                     fs: fs.clone(),
-                    read_ahead,
                 }
             } else {
                 FileAccessor::pinned_blob_file(file.clone(), read_ahead)

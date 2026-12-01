@@ -6,15 +6,23 @@ use crate::fs::FsMetadata;
 use crate::io;
 use std::sync::Mutex;
 
-/// A file that records the hints it is given and serves nothing else.
+/// A file that records the hints it is given and serves nothing else; its
+/// copies record into the same list.
 #[derive(Default)]
 struct HintSpy {
-    hints: Mutex<Vec<FileHint>>,
+    hints: Arc<Mutex<Vec<FileHint>>>,
 }
 
 impl HintSpy {
     fn hints(&self) -> Vec<FileHint> {
         self.lock().clone()
+    }
+
+    /// A spy recording into this one's list.
+    fn copy(&self) -> Self {
+        Self {
+            hints: Arc::clone(&self.hints),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<FileHint>> {
@@ -130,7 +138,6 @@ fn cached_blob_descriptor_is_advised_by_its_values() {
     let accessor = FileAccessor::DescriptorTable {
         table: Arc::clone(&descriptors),
         fs: Arc::new(crate::fs::StdFs),
-        read_ahead: ReadAhead::Kernel,
     };
     let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
     let (large_id, small_id) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
@@ -172,7 +179,6 @@ fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     let accessor = FileAccessor::DescriptorTable {
         table: Arc::clone(&descriptors),
         fs: Arc::new(crate::fs::StdFs),
-        read_ahead: ReadAhead::Off,
     };
     accessor.insert_for_blob_file(id, scan.clone(), ReadAhead::Kernel);
 
@@ -182,32 +188,75 @@ fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     assert_eq!(descriptors.len(), 0, "both descriptors are closed");
 }
 
-/// A table descriptor put into the cache as it is keeps the kernel's
-/// readahead: a lookup's block brings in the blocks beside it.
-#[test]
-fn table_descriptor_is_not_advised() {
-    let spy = Arc::new(HintSpy::default());
-    let descriptors = DescriptorTable::new(4);
-    let id = GlobalTableId::from((0, 7));
-
-    descriptors.insert_for_table(id, spy.clone());
-
-    assert!(descriptors.access_for_table(&id).is_some());
-    assert_eq!(spy.hints(), []);
+/// A backend whose every opened file is a spy recording into `spy`'s list.
+struct SpyFs {
+    spy: HintSpy,
 }
 
-/// A table pinned for its lookups is advised as its data blocks say: one of
-/// large blocks (large values kept in the table) random access, as a blob
-/// file of large values is, one of small blocks not. Guards against a lookup
-/// of a large block waiting for the kernel to read as much again past it.
+impl crate::fs::Fs for SpyFs {
+    fn open(&self, _path: &Path, _opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
+        Ok(Box::new(self.spy.copy()))
+    }
+    fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    fn read_dir(&self, _path: &Path) -> io::Result<Vec<crate::fs::FsDirEntry>> {
+        unsupported()
+    }
+    fn remove_file(&self, _path: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    fn remove_dir_all(&self, _path: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    fn metadata(&self, _path: &Path) -> io::Result<FsMetadata> {
+        unsupported()
+    }
+    fn sync_directory(&self, _path: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    fn exists(&self, _path: &Path) -> io::Result<bool> {
+        unsupported()
+    }
+}
+
+/// Every table descriptor is advised random access, as `RocksDB` advises
+/// every file: pinned, opened through the descriptor cache on a miss, or
+/// opened for one caller alone; a hit hands out the advised one without
+/// advising it again. Guards against a lookup of a table's block waiting for
+/// the kernel to read past it (a block as large again for large values),
+/// which a scan has no need of, since it reads ahead itself.
 #[test]
-fn pinned_table_is_advised_by_its_blocks() {
-    let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
-    let block = ReadAhead::LARGE_VALUE_BYTES;
+fn every_table_descriptor_is_advised_random() -> crate::Result<()> {
+    let pinned = HintSpy::default();
+    let _ = FileAccessor::pinned_table(Arc::new(pinned.copy()));
+    assert_eq!(pinned.hints(), [FileHint::Random], "pinned");
 
-    let _ = FileAccessor::pinned_table(large.clone(), ReadAhead::for_values(16, 16 * block));
-    let _ = FileAccessor::pinned_table(small.clone(), ReadAhead::for_values(4_096, 4_096 * 4_096));
-
-    assert_eq!(large.hints(), [FileHint::Random]);
-    assert_eq!(small.hints(), []);
+    let spy = HintSpy::default();
+    let accessor = FileAccessor::DescriptorTable {
+        table: Arc::new(DescriptorTable::new(4)),
+        fs: Arc::new(SpyFs { spy: spy.copy() }),
+    };
+    let path = Path::new("/t/7");
+    let (id, other) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
+    let (_, opened) = accessor.get_or_open_table(&id, path)?;
+    assert_eq!(opened, Some(false));
+    assert_eq!(spy.hints(), [FileHint::Random], "opened on a miss");
+    let (_, hit) = accessor.get_or_open_table(&id, path)?;
+    assert_eq!(hit, Some(true));
+    assert_eq!(
+        spy.hints(),
+        [FileHint::Random],
+        "a hit is not advised again"
+    );
+    let _ = accessor.peek_or_open_table(&other, path)?;
+    assert_eq!(
+        spy.hints(),
+        [FileHint::Random, FileHint::Random],
+        "opened for one caller"
+    );
+    Ok(())
 }
