@@ -275,9 +275,16 @@ fn a_finished_file_whose_dictionary_is_missing_leaves_nothing_behind() -> crate:
         "the finished file is removed, not left as an orphan no version names",
     );
     assert!(
-        descriptor_table
-            .access_for_blob_file(&(7, blob_file_id).into())
-            .is_none(),
+        [
+            crate::file_accessor::ReadAhead::Kernel,
+            crate::file_accessor::ReadAhead::Off
+        ]
+        .into_iter()
+        .all(|read| {
+            descriptor_table
+                .access_for_blob_file(&(7, blob_file_id).into(), read)
+                .is_none()
+        }),
         "its descriptor is not left in the shared table",
     );
     Ok(())
@@ -334,9 +341,16 @@ fn a_failed_finish_leaves_no_file_behind() -> crate::Result<()> {
         "and so is the one that finished before it"
     );
     assert!(
-        descriptor_table
-            .access_for_blob_file(&(7, plain_id).into())
-            .is_none(),
+        [
+            crate::file_accessor::ReadAhead::Kernel,
+            crate::file_accessor::ReadAhead::Off
+        ]
+        .into_iter()
+        .all(|read| {
+            descriptor_table
+                .access_for_blob_file(&(7, plain_id).into(), read)
+                .is_none()
+        }),
         "its descriptor is not left in the shared table",
     );
     Ok(())

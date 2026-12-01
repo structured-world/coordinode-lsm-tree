@@ -98,6 +98,73 @@ fn blob_reads_never_cached_leave_the_cache_as_it_was() -> crate::Result<()> {
     Ok(())
 }
 
+/// A lookup reads a file of large values through the descriptor advised
+/// random access; a forward scan, once it is reading its values, reads the
+/// same file through a descriptor of its own, which the kernel reads ahead of.
+#[test]
+fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Result<()> {
+    use crate::{AbstractTree, Guard as _, file_accessor::ReadAhead};
+
+    const KEYS: u32 = 4;
+    const LEN: usize = 512 * 1_024;
+
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+    .blob_compression(crate::CompressionType::None)
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for i in 0..KEYS {
+        tree.insert(format!("k{i:04}"), vec![b'v'; LEN], u64::from(i));
+    }
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    assert_eq!(blob_file.0.meta.read_ahead(), ReadAhead::Off);
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+
+    assert_eq!(
+        tree.get("k0000", crate::SeqNo::MAX)?.map(|v| v.len()),
+        Some(LEN)
+    );
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Off)
+            .is_some(),
+        "a lookup reads through the advised descriptor"
+    );
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_none(),
+        "and opens no other"
+    );
+
+    for item in tree.iter(crate::SeqNo::MAX, None) {
+        assert_eq!(item.into_inner()?.1.len(), LEN);
+    }
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_some(),
+        "the scan read its values through a descriptor of its own"
+    );
+    Ok(())
+}
+
 /// The policy changes on a live tree: values read after it is set never to
 /// cache stay out, and values read after it is set back go in.
 #[test]
@@ -497,6 +564,7 @@ fn a_dangling_indirection_resolves_to_an_error() -> crate::Result<()> {
         tree.id(),
         &tree.index.config.cache,
         crate::config::BlobCacheFill::Always,
+        false,
         &[],
         &version,
         #[cfg(feature = "metrics")]

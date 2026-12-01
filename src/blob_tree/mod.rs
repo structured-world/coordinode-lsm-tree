@@ -53,6 +53,10 @@ pub struct Guard {
     /// Present when this guard came from a scan that can read ahead; resolving
     /// a value through it is what arms that read-ahead.
     prefetch: Option<Arc<ScanPrefetch>>,
+    /// Whether a forward scan already reading its values handed this guard
+    /// out: its value is then read as the scan's next one in its file, with
+    /// the kernel's readahead, not as a lookup reads it.
+    scan: bool,
 }
 
 /// The values a scan read ahead for one item.
@@ -90,7 +94,8 @@ impl IterGuard for Guard {
         // selective scan into a full read of the value log. A caller that
         // wants every value uses `into_inner`, and that is what arms it.
         if pred(&kv.key.user_key) {
-            resolve(self.source, self.fill, self.prefetched, kv).map(|(k, v)| (k, Some(v)))
+            resolve(self.source, self.fill, self.prefetched, self.scan, kv)
+                .map(|(k, v)| (k, Some(v)))
         } else {
             Ok((kv.key.user_key, None))
         }
@@ -118,7 +123,7 @@ impl IterGuard for Guard {
         if let Some(p) = &self.prefetch {
             p.note_resolved();
         }
-        resolve(self.source, self.fill, self.prefetched, self.kv?)
+        resolve(self.source, self.fill, self.prefetched, self.scan, self.kv?)
     }
 }
 
@@ -130,6 +135,7 @@ fn resolve(
     source: Option<(crate::BlobTree, Version)>,
     fill: crate::config::BlobCacheFill,
     prefetched: AheadValues,
+    scan: bool,
     kv: InternalValue,
 ) -> RangeItem {
     match (prefetched, source) {
@@ -139,6 +145,7 @@ fn resolve(
             tree.id(),
             &tree.index.config.cache,
             fill,
+            scan,
             prefetched.as_slice(),
             &version,
             #[cfg(feature = "metrics")]
@@ -264,10 +271,18 @@ type FinishedBlobs = (
     )>,
 );
 
+/// The key and value `item` stands for in `version`: a value in a blob file
+/// read through `cache` under `fill`, as a scan's next value when `scan` is
+/// set and as a lookup otherwise, unless `prefetched` holds it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "where a value is read from, how, and what is already read of it"
+)]
 pub(crate) fn resolve_value_handle(
     tree_id: TreeId,
     cache: &crate::Cache,
     fill: crate::config::BlobCacheFill,
+    scan: bool,
     prefetched: &[(crate::vlog::ValueHandle, UserValue)],
     version: &Version,
     #[cfg(feature = "metrics")] metrics: &crate::metrics::Metrics,
@@ -279,7 +294,8 @@ pub(crate) fn resolve_value_handle(
             fill,
             #[cfg(feature = "metrics")]
             Some(metrics),
-        );
+        )
+        .scanning(scan);
         let value = field_row::resolve_row(&item.value, |vptr| {
             if let Some(value) = prefetched_value(prefetched, &vptr.vhandle) {
                 return Ok(value);
@@ -315,7 +331,8 @@ pub(crate) fn resolve_value_handle(
             fill,
             #[cfg(feature = "metrics")]
             Some(metrics),
-        );
+        )
+        .scanning(scan);
 
         // An indirection naming a blob file the version does not hold is
         // damage, reported as such, the way a cell row's dangling reference is.
@@ -395,6 +412,7 @@ impl BlobSource {
             self.tree_id,
             &self.cache,
             self.fill,
+            false,
             &[],
             version,
             #[cfg(feature = "metrics")]
@@ -1035,6 +1053,7 @@ impl BlobTree {
                     self.id(),
                     &self.index.config.cache,
                     fill,
+                    false,
                     &[],
                     version,
                     #[cfg(feature = "metrics")]
@@ -1130,6 +1149,7 @@ impl BlobTree {
                     self.id(),
                     &self.index.config.cache,
                     fill,
+                    false,
                     &[],
                     version,
                     #[cfg(feature = "metrics")]
@@ -1605,6 +1625,7 @@ fn blob_guard(
         prefetched: AheadValues::None,
         kv: item,
         prefetch: None,
+        scan: false,
     })
 }
 
@@ -1730,7 +1751,8 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
             self.state.fill,
             #[cfg(feature = "metrics")]
             Some(self.tree.metrics()),
-        );
+        )
+        .scanning(true);
 
         // Into the cache when the scan caches what it reads, else into its own
         // store, where the guards of the window's items take their values.
@@ -1755,7 +1777,9 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
         );
     }
 
-    fn guard(&self, item: crate::Result<InternalValue>) -> IterGuardImpl {
+    /// The guard of `item`, handed out from the scan's front when `forward`
+    /// is set.
+    fn guard(&self, item: crate::Result<InternalValue>, forward: bool) -> IterGuardImpl {
         let prefetched = match &item {
             Ok(kv) if !self.local.is_empty() => take_prefetched(&self.local, kv),
             _ => AheadValues::None,
@@ -1776,6 +1800,10 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
             } else {
                 Some(self.state.clone())
             },
+            // Armed, the scan is reading its values, front to back as they
+            // lie in their files: the order the kernel reads ahead of. Its
+            // first value, and a walk from the back, are read as lookups.
+            scan: forward && self.armed,
         })
     }
 }
@@ -1797,7 +1825,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> Iterator for PrefetchScan
             Some(item) => item,
             None => self.inner.next()?,
         };
-        Some(self.guard(item))
+        Some(self.guard(item, true))
     }
 }
 
@@ -1820,13 +1848,13 @@ impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>> DoubleEndedIte
         // `inner` directly and reads its values one at a time, as before.
         if !self.inner_back_done {
             if let Some(item) = self.inner.next_back() {
-                return Some(self.guard(item));
+                return Some(self.guard(item, false));
             }
             self.inner_back_done = true;
         }
 
         let item = self.buf.pop_back()?;
-        Some(self.guard(item))
+        Some(self.guard(item, false))
     }
 }
 

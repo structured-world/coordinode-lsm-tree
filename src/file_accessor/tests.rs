@@ -137,10 +137,47 @@ fn cached_blob_descriptor_is_advised_by_its_values() {
     accessor.insert_for_blob_file(large_id, large.clone(), ReadAhead::Off);
     accessor.insert_for_blob_file(small_id, small.clone(), ReadAhead::Kernel);
 
-    assert!(descriptors.access_for_blob_file(&large_id).is_some());
-    assert!(descriptors.access_for_blob_file(&small_id).is_some());
+    assert!(
+        descriptors
+            .access_for_blob_file(&large_id, ReadAhead::Off)
+            .is_some()
+    );
+    assert!(
+        descriptors
+            .access_for_blob_file(&small_id, ReadAhead::Kernel)
+            .is_some()
+    );
     assert_eq!(large.hints(), [FileHint::Random]);
     assert_eq!(small.hints(), []);
+}
+
+/// A file of large values keeps a descriptor for each way it is read: the
+/// one its lookups are advised through is not the one a scan reads through,
+/// which the kernel reads ahead of, and closing the file's descriptors closes
+/// both.
+#[test]
+fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
+    let descriptors = Arc::new(DescriptorTable::new(8));
+    let (lookup, scan) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
+    let id = GlobalTableId::from((0, 7));
+
+    descriptors.insert_for_blob_file(id, lookup, ReadAhead::Off);
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_none(),
+        "the lookups' descriptor is not handed to a scan"
+    );
+    let accessor = FileAccessor::DescriptorTable {
+        table: Arc::clone(&descriptors),
+        fs: Arc::new(crate::fs::StdFs),
+    };
+    accessor.insert_for_blob_file(id, scan.clone(), ReadAhead::Kernel);
+
+    assert_eq!(scan.hints(), [], "the scan's descriptor is not advised");
+    assert_eq!(descriptors.len(), 2);
+    accessor.remove_for_blob_file(&id);
+    assert_eq!(descriptors.len(), 0, "both descriptors are closed");
 }
 
 /// A table descriptor keeps the kernel's readahead, in the cache or out of

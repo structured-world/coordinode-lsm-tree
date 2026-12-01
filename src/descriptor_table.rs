@@ -5,10 +5,13 @@
 use crate::sharded_cache::{ShardedCache, UnitWeighter};
 use alloc::sync::Arc;
 
-use crate::{GlobalTableId, fs::FsFile};
+use crate::{GlobalTableId, file_accessor::ReadAhead, fs::FsFile};
 
 const TAG_BLOCK: u8 = 0;
+/// A blob file's descriptor the kernel reads ahead of.
 const TAG_BLOB: u8 = 1;
+/// A blob file's descriptor advised random access.
+const TAG_BLOB_RANDOM: u8 = 2;
 
 type Item = Arc<dyn FsFile>;
 
@@ -99,15 +102,33 @@ impl DescriptorTable {
         self.inner.insert(key, item);
     }
 
-    #[must_use]
-    pub fn access_for_blob_file(&self, id: &GlobalTableId) -> Option<Arc<dyn FsFile>> {
-        let key = CacheKey(TAG_BLOB, id.tree_id(), id.table_id());
-        self.inner.get(&key)
+    /// The key of a blob file's descriptor read as `read_ahead` says: a file
+    /// read both ways keeps a descriptor for each, since the advice a
+    /// descriptor carries is for every read through it.
+    fn blob_key(id: &GlobalTableId, read_ahead: ReadAhead) -> CacheKey {
+        let tag = match read_ahead {
+            ReadAhead::Kernel => TAG_BLOB,
+            ReadAhead::Off => TAG_BLOB_RANDOM,
+        };
+        CacheKey(tag, id.tree_id(), id.table_id())
     }
 
-    pub fn insert_for_blob_file(&self, id: GlobalTableId, item: Item) {
-        let key = CacheKey(TAG_BLOB, id.tree_id(), id.table_id());
-        self.inner.insert(key, item);
+    #[must_use]
+    pub(crate) fn access_for_blob_file(
+        &self,
+        id: &GlobalTableId,
+        read_ahead: ReadAhead,
+    ) -> Option<Arc<dyn FsFile>> {
+        self.inner.get(&Self::blob_key(id, read_ahead))
+    }
+
+    pub(crate) fn insert_for_blob_file(
+        &self,
+        id: GlobalTableId,
+        item: Item,
+        read_ahead: ReadAhead,
+    ) {
+        self.inner.insert(Self::blob_key(&id, read_ahead), item);
     }
 
     /// Closes the table's cached descriptor and advances the table descriptor
@@ -118,8 +139,10 @@ impl DescriptorTable {
         self.advance_table_epoch();
     }
 
+    /// Closes the blob file's cached descriptors, however they are read.
     pub fn remove_for_blob_file(&self, id: &GlobalTableId) {
-        let key = CacheKey(TAG_BLOB, id.tree_id(), id.table_id());
-        self.inner.remove(&key);
+        for read_ahead in [ReadAhead::Kernel, ReadAhead::Off] {
+            self.inner.remove(&Self::blob_key(id, read_ahead));
+        }
     }
 }

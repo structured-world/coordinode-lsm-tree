@@ -164,6 +164,10 @@ pub(crate) struct Accessor<'a> {
     blob_files: &'a BlobFileList,
     /// Whether the frames this accessor reads from disk go into the cache.
     fill: BlobCacheFill,
+    /// Whether a scan reads through it, its values in the order they lie in
+    /// their files: read with the kernel's readahead, whatever a lookup of
+    /// the same file is advised.
+    scan: bool,
     /// Where this accessor's reads are counted. A blob read is a read of the
     /// filesystem like any other, so it lands in the same `bytes_read` /
     /// `bytes_decoded` pair the block path reports through. `None` for a
@@ -235,9 +239,43 @@ impl<'a> Accessor<'a> {
         Self {
             blob_files,
             fill,
+            scan: false,
             #[cfg(feature = "metrics")]
             metrics,
         }
+    }
+
+    /// This accessor reading for a scan when `scan` is set (see
+    /// [`Self::scan`]).
+    #[must_use]
+    pub(crate) const fn scanning(mut self, scan: bool) -> Self {
+        self.scan = scan;
+        self
+    }
+
+    /// `blob_file` open for this accessor's reads, from the descriptor cache
+    /// or opened now: advised as a lookup of it is, or left to the kernel's
+    /// readahead for a scan.
+    ///
+    /// The blob file is reopened from the path it was RECOVERED under, so no
+    /// caller supplies a base directory: a file can legitimately sit under a
+    /// noncanonical spelling of its own id (`blobs/00` for id 0), and a path
+    /// rebuilt from the id would miss it on every cache miss.
+    fn file(
+        &self,
+        tree_id: TreeId,
+        blob_file: &BlobFile,
+    ) -> crate::io::Result<Arc<dyn crate::fs::FsFile>> {
+        let read_ahead = if self.scan {
+            crate::file_accessor::ReadAhead::Kernel
+        } else {
+            blob_file.0.meta.read_ahead()
+        };
+        let id = GlobalTableId::from((tree_id, blob_file.id()));
+        blob_file
+            .file_accessor()
+            .get_or_open_blob_file(&id, &blob_file.0.path, read_ahead)
+            .map(|(file, _)| file)
     }
 
     /// Records one read request issued to the filesystem for blob frames,
@@ -426,12 +464,7 @@ impl<'a> Accessor<'a> {
         frame: u32,
         decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
     ) -> crate::Result<DecodedFrame> {
-        let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
-            &bf_id,
-            &blob_file.0.path,
-            blob_file.0.meta.read_ahead(),
-        )?;
+        let file = self.file(tree_id, blob_file)?;
         let reader = Reader::new(blob_file, file.as_ref());
 
         // Charged before the read is issued, as a block read is: a request the
@@ -533,12 +566,7 @@ impl<'a> Accessor<'a> {
         };
         let timer = crate::cache::Cache::time_load();
         let offset = record_offset(blob_file, vhandle, len)?;
-        let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
-            &bf_id,
-            &blob_file.0.path,
-            blob_file.0.meta.read_ahead(),
-        )?;
+        let file = self.file(tree_id, blob_file)?;
         self.count_request(len as usize);
         let bytes = crate::file::read_exact(file.as_ref(), offset, len as usize)?;
         let record = checked_record(key, &bytes)?;
@@ -598,12 +626,7 @@ impl<'a> Accessor<'a> {
         if stored_len <= head_len || !blob_file.is_frame_boundary(offset + u64::from(stored)) {
             return Ok(None);
         }
-        let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
-            &bf_id,
-            &blob_file.0.path,
-            blob_file.0.meta.read_ahead(),
-        )?;
+        let file = self.file(tree_id, blob_file)?;
         self.count_request(stored_len);
         let bytes = crate::file::read_exact(file.as_ref(), offset, stored_len)?;
         let mut decoded = 0;
@@ -842,12 +865,7 @@ impl<'a> Accessor<'a> {
         if (chunks.end - chunks.start) as usize != specs.len() {
             return Err(malformed());
         }
-        let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-        let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
-            &bf_id,
-            &blob_file.0.path,
-            blob_file.0.meta.read_ahead(),
-        )?;
+        let file = self.file(tree_id, blob_file)?;
         let compression = blob_file.0.meta.compression;
 
         // Each chunk where the frame index places it, of the length its row
@@ -1111,12 +1129,7 @@ impl<'a> Accessor<'a> {
             let Some(blob_file) = self.blob_files.get(first.blob_file_id) else {
                 continue;
             };
-            let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
-            let Ok((file, _)) = blob_file.file_accessor().get_or_open_blob_file(
-                &bf_id,
-                &blob_file.0.path,
-                blob_file.0.meta.read_ahead(),
-            ) else {
+            let Ok(file) = self.file(tree_id, blob_file) else {
                 continue;
             };
             let Ok(len) = usize::try_from(span.end - span.start) else {

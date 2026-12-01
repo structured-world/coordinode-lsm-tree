@@ -329,7 +329,11 @@ fn cached_descriptors_are_evicted_before_the_unlink() -> crate::Result<()> {
         Ok(Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?))
     };
     descriptors.insert_for_table((tree_id, 5).into(), open(&table)?);
-    descriptors.insert_for_blob_file((tree_id, 5).into(), open(&blob)?);
+    descriptors.insert_for_blob_file(
+        (tree_id, 5).into(),
+        open(&blob)?,
+        crate::file_accessor::ReadAhead::Kernel,
+    );
     assert!(
         fs.remove_file(&table).is_err(),
         "the fixture must refuse to unlink a file a descriptor holds open",

@@ -9,7 +9,14 @@ use alloc::sync::Arc;
 use crate::fs::{FileHint, Fs, FsFile, FsOpenOptions};
 use crate::path::Path;
 
-/// Who reads ahead of a lookup's read of a blob file.
+/// Who reads ahead of a read of a blob file, which is what its descriptor is
+/// advised: a lookup reads a file of large values with the kernel's readahead
+/// off, a scan reads every file with it on.
+///
+/// A scan reads a file's values in the order they lie, so the kernel's window
+/// brings in what it reads next, in folios that grow as the window does; a
+/// warm read then copies out of them a third faster than out of the single
+/// pages a read with no readahead leaves.
 ///
 /// The kernel reads ahead of a read that lands away from the one before it by
 /// a window sized from the request, up to the device's readahead limit: twice
@@ -156,8 +163,9 @@ impl FileAccessor {
         }
     }
 
-    /// Returns a blob file FD, opening via [`Fs`] on descriptor-table cache
-    /// miss; a descriptor opened here is advised as `read_ahead` says.
+    /// Returns a blob file FD read as `read_ahead` says, opening via [`Fs`]
+    /// on descriptor-table cache miss and advising what it opens. A pinned
+    /// descriptor is the only one the file has, advised when it was pinned.
     ///
     /// See [`get_or_open_table`](Self::get_or_open_table) for
     /// semantics of the `Option<bool>` cache-hit indicator.
@@ -170,13 +178,13 @@ impl FileAccessor {
         match self {
             Self::File(fd) => Ok((fd.clone(), None)),
             Self::DescriptorTable { table, fs } => {
-                if let Some(fd) = table.access_for_blob_file(table_id) {
+                if let Some(fd) = table.access_for_blob_file(table_id, read_ahead) {
                     return Ok((fd, Some(true)));
                 }
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
                 read_ahead.advise(fd.as_ref());
-                table.insert_for_blob_file(*table_id, fd.clone());
+                table.insert_for_blob_file(*table_id, fd.clone(), read_ahead);
                 Ok((fd, Some(false)))
             }
             Self::Closed => Err(crate::io::Error::other("file accessor closed")),
@@ -193,7 +201,7 @@ impl FileAccessor {
     ) {
         if let Self::DescriptorTable { table, .. } = self {
             read_ahead.advise(fd.as_ref());
-            table.insert_for_blob_file(table_id, fd);
+            table.insert_for_blob_file(table_id, fd, read_ahead);
         }
     }
 

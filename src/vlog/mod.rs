@@ -453,7 +453,7 @@ pub(crate) fn recover_blob_file_cached(
     let file_accessor = match descriptors {
         Some(table) => {
             meta.read_ahead().advise(file.as_ref());
-            table.insert_for_blob_file((tree_id, id).into(), file);
+            table.insert_for_blob_file((tree_id, id).into(), file, meta.read_ahead());
             FileAccessor::DescriptorTable {
                 table: Arc::clone(table),
                 fs: fs.clone(),
