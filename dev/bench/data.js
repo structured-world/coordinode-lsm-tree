@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796122209797,
+  "lastUpdate": 1796122215337,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -134166,6 +134166,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.402267935,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "255865126+sw-release-bot[bot]@users.noreply.github.com",
+            "name": "sw-release-bot[bot]",
+            "username": "sw-release-bot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c6ad71ec163cc5c1136d8135490bcb8f2a776df",
+          "message": "chore: release v8.0.0 (#1041)\n\n## 🤖 New release\n\n* `coordinode-lsm-tree`: 7.6.0 -> 8.0.0\n\n<details><summary><i><b>Changelog</b></i></summary><p>\n\n<blockquote>\n\n##\n[8.0.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v7.6.0...v8.0.0)\n- 2026-11-30\n\n### Added\n\n- *(ingest)* replace a tree's content with an ingestion\n([#1109](https://github.com/structured-world/coordinode-lsm-tree/pull/1109))\n- *(cache)* resize a live block cache\n([#1104](https://github.com/structured-world/coordinode-lsm-tree/pull/1104))\n- *(bench)* race the blob tree against RocksDB blob files\n([#1049](https://github.com/structured-world/coordinode-lsm-tree/pull/1049))\n- opt-in mimalloc global allocator\n([#1047](https://github.com/structured-world/coordinode-lsm-tree/pull/1047))\n\n### Fixed\n\n- *(version)* leave the visible seqno to the writer\n([#1115](https://github.com/structured-world/coordinode-lsm-tree/pull/1115))\n- *(repair)* prove a replace's install by one mark\n([#1112](https://github.com/structured-world/coordinode-lsm-tree/pull/1112))\n- *(table)* build the longest-prefix kernels for soft-float targets\n([#1111](https://github.com/structured-world/coordinode-lsm-tree/pull/1111))\n- *(close)* hold the directory lock until the tree is closed\n([#1103](https://github.com/structured-world/coordinode-lsm-tree/pull/1103))\n- *(persist)* never acknowledge a deferred file whose sync failed\n([#1086](https://github.com/structured-world/coordinode-lsm-tree/pull/1086))\n- *(repair)* report a lost manifest as an unscopable loss\n([#1084](https://github.com/structured-world/coordinode-lsm-tree/pull/1084))\n- *(flush)* remove a failed flush's files before it returns\n([#1076](https://github.com/structured-world/coordinode-lsm-tree/pull/1076))\n- *(fs)* [**breaking**] read into ReadBuf memory without a byte slice\n([#1051](https://github.com/structured-world/coordinode-lsm-tree/pull/1051))\n\n### Performance\n\n- *(table)* read a scan's data blocks ahead\n([#1120](https://github.com/structured-world/coordinode-lsm-tree/pull/1120))\n- *(merge,cache)* tournament merge, lock-free block cache, row gate\n([#1119](https://github.com/structured-world/coordinode-lsm-tree/pull/1119))\n- *(columnar)* hand a point read its value as a page view\n([#1116](https://github.com/structured-world/coordinode-lsm-tree/pull/1116))\n- *(checksum)* own xxh3 with a run-time kernel, check blob frames in two\nparts\n([#1107](https://github.com/structured-world/coordinode-lsm-tree/pull/1107))\n- *(memtable)* skip shared key prefixes in skiplist searches\n([#1096](https://github.com/structured-world/coordinode-lsm-tree/pull/1096))\n- *(memtable)* [**breaking**] keep written values in the memtable arena\nand trim the flush\n([#1094](https://github.com/structured-world/coordinode-lsm-tree/pull/1094))\n- *(write)* speed up the overwrite path\n([#1092](https://github.com/structured-world/coordinode-lsm-tree/pull/1092))\n- *(blob)* compress chunks in parallel, a dictionary per class, copy\nblocks whole\n([#1071](https://github.com/structured-world/coordinode-lsm-tree/pull/1071))\n- *(blob)* [**breaking**] store values in frames by size class\n([#1063](https://github.com/structured-world/coordinode-lsm-tree/pull/1063))\n- *(memtable)* leave a value segment's memory as it comes\n([#1059](https://github.com/structured-world/coordinode-lsm-tree/pull/1059))\n- *(fs)* [**breaking**] fill batched reads in place and keep values\ncached\n([#1044](https://github.com/structured-world/coordinode-lsm-tree/pull/1044))\n- *(table)* split blocks no cache shard can keep\n([#1040](https://github.com/structured-world/coordinode-lsm-tree/pull/1040))\n\n### Bench\n\n- measure against read-tuned rocksdb\n([#1101](https://github.com/structured-world/coordinode-lsm-tree/pull/1101))\n- *(compare)* measure the overwrite path in parts\n([#1093](https://github.com/structured-world/coordinode-lsm-tree/pull/1093))\n- *(compare)* take blob trees against RocksDB blob files\n([#1055](https://github.com/structured-world/coordinode-lsm-tree/pull/1055))\n</blockquote>\n\n\n</p></details>\n\n---\nThis PR was generated with\n[release-plz](https://github.com/release-plz/release-plz/).\n\nCo-authored-by: sw-release-bot[bot] <255865126+sw-release-bot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-01T11:02:13+02:00",
+          "tree_id": "5be32435a0bac8dfa846695a07925b9b8add34ff",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2c6ad71ec163cc5c1136d8135490bcb8f2a776df"
+        },
+        "date": 1796122214094,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 668.816,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 161.144507ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 218.221,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 200.304726ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1486.508,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 270.97019ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6941.023,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21755.196,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 27.295,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 53.444607,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.411637654,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 24.351,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.278463,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.412344168,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
