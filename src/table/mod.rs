@@ -9931,13 +9931,22 @@ impl Table {
 
         let file_handle: Arc<dyn FsFile> = Arc::from(file);
 
+        // A table of large data blocks (large values kept in the table) is
+        // read by its lookups as a blob file of large values is: with the
+        // kernel's readahead off, which would read a block as large again
+        // past each one.
+        let read_ahead = crate::file_accessor::ReadAhead::for_values(
+            metadata.data_block_count,
+            metadata.file_size,
+        );
         let file_accessor = if let Some(dt) = descriptor_table {
             FileAccessor::DescriptorTable {
                 table: dt,
                 fs: fs.clone(),
+                read_ahead,
             }
         } else {
-            FileAccessor::File(file_handle.clone())
+            FileAccessor::pinned_table(file_handle.clone(), read_ahead)
         };
 
         let block_index = if regions.index.is_some() {

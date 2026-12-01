@@ -130,6 +130,7 @@ fn cached_blob_descriptor_is_advised_by_its_values() {
     let accessor = FileAccessor::DescriptorTable {
         table: Arc::clone(&descriptors),
         fs: Arc::new(crate::fs::StdFs),
+        read_ahead: ReadAhead::Kernel,
     };
     let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
     let (large_id, small_id) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
@@ -171,6 +172,7 @@ fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     let accessor = FileAccessor::DescriptorTable {
         table: Arc::clone(&descriptors),
         fs: Arc::new(crate::fs::StdFs),
+        read_ahead: ReadAhead::Off,
     };
     accessor.insert_for_blob_file(id, scan.clone(), ReadAhead::Kernel);
 
@@ -180,8 +182,8 @@ fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     assert_eq!(descriptors.len(), 0, "both descriptors are closed");
 }
 
-/// A table descriptor keeps the kernel's readahead, in the cache or out of
-/// it: a lookup's block brings in the blocks beside it.
+/// A table descriptor put into the cache as it is keeps the kernel's
+/// readahead: a lookup's block brings in the blocks beside it.
 #[test]
 fn table_descriptor_is_not_advised() {
     let spy = Arc::new(HintSpy::default());
@@ -192,4 +194,20 @@ fn table_descriptor_is_not_advised() {
 
     assert!(descriptors.access_for_table(&id).is_some());
     assert_eq!(spy.hints(), []);
+}
+
+/// A table pinned for its lookups is advised as its data blocks say: one of
+/// large blocks (large values kept in the table) random access, as a blob
+/// file of large values is, one of small blocks not. Guards against a lookup
+/// of a large block waiting for the kernel to read as much again past it.
+#[test]
+fn pinned_table_is_advised_by_its_blocks() {
+    let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
+    let block = ReadAhead::LARGE_VALUE_BYTES;
+
+    let _ = FileAccessor::pinned_table(large.clone(), ReadAhead::for_values(16, 16 * block));
+    let _ = FileAccessor::pinned_table(small.clone(), ReadAhead::for_values(4_096, 4_096 * 4_096));
+
+    assert_eq!(large.hints(), [FileHint::Random]);
+    assert_eq!(small.hints(), []);
 }
