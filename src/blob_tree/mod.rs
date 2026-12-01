@@ -433,6 +433,7 @@ impl BlobSource {
             self.tree_id,
             &item.key.user_key,
             &vptr.vhandle,
+            vptr.stored,
             range,
             &self.cache,
         )?
@@ -467,7 +468,17 @@ impl BlobSource {
             return ValuePlan::Alone;
         };
         let vhandle = indirection.vhandle;
-        let cached = self.cache.get_blob_frame(self.tree_id, vhandle.frame_at());
+        // A value with frames of its own that this read does not cache is
+        // kept by the page cache alone: the cache is not asked for it.
+        let own = matches!(
+            indirection.stored,
+            crate::blob_tree::handle::Stored::Frames(_)
+        );
+        let cached = if own && !self.fill.fills() {
+            None
+        } else {
+            self.cache.get_blob_frame(self.tree_id, vhandle.frame_at())
+        };
         if let Some(frame) = &cached
             && frame.header.kind != FrameKind::Head
         {
@@ -747,7 +758,7 @@ impl BlobSource {
     pub(crate) fn prefetch(
         &self,
         version: &Version,
-        items: &mut Vec<(&[u8], crate::vlog::ValueHandle, usize)>,
+        items: &mut Vec<(&[u8], crate::vlog::ValueHandle, handle::Stored)>,
         local: &mut crate::vlog::Prefetched,
     ) {
         let into = if self.fill.fills() {
@@ -1684,7 +1695,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
         // The indirection is decoded from a BORROWED view of the value. Cloning
         // it would bump a refcount per item on the scan's hottest loop, for a
         // cursor that is dropped three lines later.
-        let mut handles: Vec<(&[u8], crate::vlog::ValueHandle, usize)> =
+        let mut handles: Vec<(&[u8], crate::vlog::ValueHandle, handle::Stored)> =
             Vec::with_capacity(self.buf.len());
         for item in &self.buf {
             let Ok(kv) = item else { continue };
@@ -1693,7 +1704,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
                 // an indirection is; warming them is the same read-ahead.
                 if let Ok(refs) = field_row::row_refs(&kv.value) {
                     for (vptr, _) in refs {
-                        handles.push((&kv.key.user_key, vptr.vhandle, 0));
+                        handles.push((&kv.key.user_key, vptr.vhandle, vptr.stored));
                     }
                 }
                 continue;
@@ -1704,7 +1715,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
             let Ok(vptr) = BlobIndirection::decode_slice(&kv.value) else {
                 continue;
             };
-            handles.push((&kv.key.user_key, vptr.vhandle, 0));
+            handles.push((&kv.key.user_key, vptr.vhandle, vptr.stored));
         }
 
         // Of what the window before read ahead, only a block this one shares

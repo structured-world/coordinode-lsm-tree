@@ -900,8 +900,9 @@ pub struct RuntimeConfig {
     pub blob_compression: crate::CompressionType,
 
     /// Whether the values a KV-separated tree reads from blob files go into
-    /// the shared cache. Lookups are unchanged either way, so values already
-    /// cached keep serving hits. Takes effect on the next read. Unused by a
+    /// the shared cache. A read that does not cache asks the cache for no
+    /// value with frames of its own, so one cached earlier is read from its
+    /// file until the cache drops it. Takes effect on the next read. Unused by a
     /// standard tree. Default: [`crate::config::BlobCacheFill::Never`].
     pub blob_cache_fill: crate::config::BlobCacheFill,
 

@@ -166,12 +166,13 @@ fn a_large_value_read_through_the_cache_is_served_from_it_again() -> lsm_tree::R
     Ok(())
 }
 
-/// A large value cached while the fill was `Always` is still served from the
-/// cache after the fill is set to `Never` on the live tree: the setting stops
-/// new fills, not lookups of what the cache holds.
+/// A large value cached while the fill was `Always` is read from its file
+/// once the fill is set to `Never` on the live tree, head and chunks in one
+/// request: a read that does not cache a value with frames of its own leaves
+/// it to the page cache and does not ask the cache for it.
 #[cfg(feature = "metrics")]
 #[test]
-fn a_cached_large_value_is_served_from_the_cache_after_fills_stop() -> lsm_tree::Result<()> {
+fn a_large_value_is_read_from_its_file_once_fills_stop() -> lsm_tree::Result<()> {
     for compression in std::iter::once(CompressionType::None).chain(codecs()) {
         let folder = get_tmp_folder();
         let tree = open(folder.path(), compression, BlobCacheFill::Always)?;
@@ -186,8 +187,8 @@ fn a_cached_large_value_is_served_from_the_cache_after_fills_stop() -> lsm_tree:
         assert_eq!(tree.get("large", SeqNo::MAX)?.as_deref(), Some(&*value));
         assert_eq!(
             m.blob_read_count(),
-            requests,
-            "{compression:?}: the cached value was read from the filesystem again"
+            requests + 1,
+            "{compression:?}: the value is one request to the filesystem"
         );
     }
     Ok(())

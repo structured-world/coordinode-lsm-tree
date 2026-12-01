@@ -178,12 +178,15 @@ fn a_scan_not_caching_reads_ahead_into_its_own_store() -> crate::Result<()> {
     Ok(())
 }
 
-/// A scan set not to cache what it reads still serves the frames the cache
-/// holds from it: its read-ahead plans no read of a frame the cache has, so
-/// values cached while the tree cached them are read again from nowhere.
+/// A read set not to cache what it reads asks the cache for no value with
+/// frames of its own: such a value is the page cache's to keep, so one cached
+/// while the tree cached them is read from its file all the same, by a point
+/// read, each its own request, and by a scan, which reads them ahead.
 #[cfg(feature = "metrics")]
 #[test]
-fn a_scan_not_caching_reads_nothing_the_cache_holds() -> crate::Result<()> {
+fn a_read_not_caching_asks_the_cache_for_no_value_of_its_own_frames() -> crate::Result<()> {
+    use crate::AbstractTree;
+
     const KEYS: u32 = 64;
 
     let folder = crate::get_tmp_folder();
@@ -192,19 +195,26 @@ fn a_scan_not_caching_reads_nothing_the_cache_holds() -> crate::Result<()> {
     tree.update_runtime_config(|c| c.blob_cache_fill = crate::config::BlobCacheFill::Never)?;
 
     let reads = tree.metrics().blob_read_count();
+    for i in 0..KEYS {
+        assert_eq!(
+            tree.get(format!("k{i:04}"), crate::SeqNo::MAX)?
+                .map(|v| v.len()),
+            Some(4 * 1_024)
+        );
+    }
+    assert_eq!(
+        tree.metrics().blob_read_count() - reads,
+        KEYS as usize,
+        "every point read read its value from the file"
+    );
+
     let prefetched = tree.metrics().blob_bytes_prefetched();
     for item in tree.iter(crate::SeqNo::MAX, None) {
         assert_eq!(item.into_inner()?.1.len(), 4 * 1_024);
     }
-    assert_eq!(
-        tree.metrics().blob_read_count(),
-        reads,
-        "no frame read again"
-    );
-    assert_eq!(
-        tree.metrics().blob_bytes_prefetched(),
-        prefetched,
-        "nothing read ahead"
+    assert!(
+        tree.metrics().blob_bytes_prefetched() > prefetched,
+        "the scan read its values ahead from the file"
     );
     Ok(())
 }

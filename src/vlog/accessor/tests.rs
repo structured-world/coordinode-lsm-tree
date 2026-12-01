@@ -1,5 +1,5 @@
 use super::span_extent;
-use crate::vlog::ValueHandle;
+use crate::{blob_tree::handle::Stored, vlog::ValueHandle};
 use test_log::test;
 
 /// A frame index: frame `n` lies over `spans[n]`.
@@ -15,11 +15,11 @@ impl Index {
         self.0.get(vhandle.frame as usize).copied()
     }
 
-    /// One `(key, handle, _)` per frame, in blob file 1, in frame order, as
-    /// `prefetch` sorts them before walking.
-    fn items(&self) -> Vec<(&'static [u8], ValueHandle, usize)> {
+    /// One `(key, handle, stored)` per frame, in blob file 1, in frame order,
+    /// as `prefetch` sorts them before walking.
+    fn items(&self) -> Vec<(&'static [u8], ValueHandle, Stored)> {
         (0..self.0.len())
-            .map(|frame| (b"k".as_ref(), handle(1, frame), 0))
+            .map(|frame| (b"k".as_ref(), handle(1, frame), Stored::InBlock(0)))
             .collect()
     }
 }
@@ -145,7 +145,7 @@ fn a_zero_extent_bound_yields_no_span() {
 #[test]
 fn a_frame_the_index_lacks_yields_no_span() {
     let index = Index::at(&[0], 100);
-    let items = vec![(b"k".as_ref(), handle(1, 5), 0)];
+    let items = vec![(b"k".as_ref(), handle(1, 5), Stored::InBlock(0))];
     assert!(span_extent(&items, 0, 4096, 1_000_000, u64::MAX, |h| index.span(h)).is_none());
 }
 
@@ -226,18 +226,18 @@ fn a_local_read_ahead_keeps_no_part_of_the_coalesced_read() -> crate::Result<()>
     }
     tree.flush_active_memtable(0)?;
 
-    let rows: Vec<(Vec<u8>, ValueHandle)> = tree
+    let rows: Vec<(Vec<u8>, ValueHandle, Stored)> = tree
         .index
         .iter(SeqNo::MAX, None)
         .map(|guard| {
             let (key, value) = guard.into_inner()?;
-            Ok((key.to_vec(), BlobIndirection::decode_slice(&value)?.vhandle))
+            let vptr = BlobIndirection::decode_slice(&value)?;
+            Ok((key.to_vec(), vptr.vhandle, vptr.stored))
         })
         .collect::<crate::Result<_>>()?;
-    let mut items: Vec<(&[u8], ValueHandle, usize)> = rows
+    let mut items: Vec<(&[u8], ValueHandle, Stored)> = rows
         .iter()
-        .enumerate()
-        .map(|(at, (key, vhandle))| (key.as_slice(), *vhandle, at))
+        .map(|(key, vhandle, stored)| (key.as_slice(), *vhandle, *stored))
         .collect();
     let version = tree.current_version();
     let accessor = super::Accessor::new(

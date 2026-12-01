@@ -6,6 +6,7 @@
 use crate::metrics::Metrics;
 use crate::{
     BlobFile, Cache, GlobalTableId, TreeId, UserValue,
+    blob_tree::handle::Stored,
     cache::BlobFrameAt,
     config::BlobCacheFill,
     version::BlobFileList,
@@ -116,7 +117,7 @@ impl Prefetched {
     /// Keeps only the frames the values `items` name lie in: a read that
     /// holds its store across batches keeps a block the next batch shares and
     /// lets the rest go, so the store stays one read's worth.
-    pub(crate) fn retain_for(&mut self, items: &[(&[u8], ValueHandle, usize)]) {
+    pub(crate) fn retain_for(&mut self, items: &[(&[u8], ValueHandle, Stored)]) {
         if self.frames.is_empty() {
             return;
         }
@@ -315,7 +316,7 @@ impl<'a> Accessor<'a> {
         tree_id: TreeId,
         blob_file: &BlobFile,
         frame: u32,
-        cache: &Cache,
+        cache: Option<&Cache>,
     ) -> crate::Result<HeldFrame> {
         self.load(tree_id, blob_file, frame, cache, |bytes, decoded| {
             Reader::decode(blob_file, bytes, decoded)
@@ -336,7 +337,7 @@ impl<'a> Accessor<'a> {
         head: &DecodedFrame,
         head_frame: u32,
         at: u32,
-        cache: &Cache,
+        cache: Option<&Cache>,
     ) -> crate::Result<HeldFrame> {
         let frame = head_frame
             .checked_add(1)
@@ -348,15 +349,22 @@ impl<'a> Accessor<'a> {
     }
 
     /// Frame `frame` of `blob_file`, from the cache or read and decoded now
-    /// by `decode`.
+    /// by `decode`. With no `cache` the frame is read and nothing else: a
+    /// value with frames of its own that its read does not cache is kept by
+    /// the page cache alone, so neither a lookup nor a claim is made for it.
     fn load(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
         frame: u32,
-        cache: &Cache,
+        cache: Option<&Cache>,
         decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
     ) -> crate::Result<HeldFrame> {
+        let Some(cache) = cache else {
+            return self
+                .read_frame(tree_id, blob_file, frame, decode)
+                .map(HeldFrame::Own);
+        };
         let at = BlobFrameAt {
             blob_file_id: blob_file.id(),
             frame,
@@ -395,6 +403,29 @@ impl<'a> Accessor<'a> {
         };
 
         let timer = crate::cache::Cache::time_load();
+        let frame = self.read_frame(tree_id, blob_file, frame, decode)?;
+        cache.record_blob_load(tree_id, at, timer);
+        let fills = caches(self.fill, cache, tree_id, at, &frame);
+        Ok(match lead {
+            Some(lead) => lead.publish_owned(cache, tree_id, at, frame, fills),
+            None if fills => {
+                let frame = Arc::new(frame);
+                cache.insert_blob_frame(tree_id, at, Arc::clone(&frame));
+                HeldFrame::Shared(frame)
+            }
+            None => HeldFrame::Own(frame),
+        })
+    }
+
+    /// Frame `frame` of `blob_file`, read from the file and decoded by
+    /// `decode`, counted as the read it is.
+    fn read_frame(
+        &self,
+        tree_id: TreeId,
+        blob_file: &BlobFile,
+        frame: u32,
+        decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
+    ) -> crate::Result<DecodedFrame> {
         let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
         let (file, _) = blob_file.file_accessor().get_or_open_blob_file(
             &bf_id,
@@ -414,18 +445,7 @@ impl<'a> Accessor<'a> {
         let mut decoded = 0;
         let parsed = decode(&bytes, &mut decoded);
         self.count_decoded(decoded);
-        let frame = parsed?;
-        cache.record_blob_load(tree_id, at, timer);
-        let fills = caches(self.fill, cache, tree_id, at, &frame);
-        Ok(match lead {
-            Some(lead) => lead.publish_owned(cache, tree_id, at, frame, fills),
-            None if fills => {
-                let frame = Arc::new(frame);
-                cache.insert_blob_frame(tree_id, at, Arc::clone(&frame));
-                HeldFrame::Shared(frame)
-            }
-            None => HeldFrame::Own(frame),
-        })
+        parsed
     }
 
     /// Reads one separated value whole.
@@ -441,7 +461,16 @@ impl<'a> Accessor<'a> {
         vhandle: &ValueHandle,
         cache: &Cache,
     ) -> crate::Result<Option<UserValue>> {
-        self.read(tree_id, key, vhandle, None, cache)
+        self.read(tree_id, key, vhandle, None, Some(cache))
+    }
+
+    /// The cache a read of a value stored as `stored` goes through: none for
+    /// a value with frames of its own that the read does not cache. Such a
+    /// value lies in its file as it is handed out, so the page cache keeps
+    /// it, and a lookup or a claim here would be work for nothing to find.
+    fn cache_of<'c>(&self, stored: Stored, cache: &'c Cache) -> Option<&'c Cache> {
+        let own = matches!(stored, Stored::Frames(_));
+        (self.fill.fills() || !own).then_some(cache)
     }
 
     /// Reads one separated value whole, `stored` what its table records of
@@ -457,18 +486,18 @@ impl<'a> Accessor<'a> {
         tree_id: TreeId,
         key: &[u8],
         vhandle: &ValueHandle,
-        stored: crate::blob_tree::handle::Stored,
+        stored: Stored,
         cache: &Cache,
     ) -> crate::Result<Option<UserValue>> {
         let len = match stored {
-            crate::blob_tree::handle::Stored::Packed(len) => len,
-            crate::blob_tree::handle::Stored::Frames(len) => {
-                if let Some(value) = self.chunked_at_once(tree_id, key, vhandle, len, cache)? {
+            Stored::Packed(len) => len,
+            Stored::Frames(len) => {
+                if let Some(value) = self.chunked_at_once(tree_id, key, vhandle, len)? {
                     return Ok(Some(value));
                 }
-                return self.get(tree_id, key, vhandle, cache);
+                return self.read(tree_id, key, vhandle, None, self.cache_of(stored, cache));
             }
-            crate::blob_tree::handle::Stored::InBlock(_) => {
+            Stored::InBlock(_) => {
                 return self.get(tree_id, key, vhandle, cache);
             }
         };
@@ -545,7 +574,7 @@ impl<'a> Accessor<'a> {
     /// next windows, growing one after the other, each waiting for the device:
     /// a cold 4 MiB value took three times what one read of it takes. A read
     /// that caches what it reads keeps its chunks apart, as the cache holds
-    /// them, and a head already cached leaves the chunks one read anyway.
+    /// them.
     ///
     /// # Errors
     ///
@@ -557,7 +586,6 @@ impl<'a> Accessor<'a> {
         key: &[u8],
         vhandle: &ValueHandle,
         stored: u32,
-        cache: &Cache,
     ) -> crate::Result<Option<UserValue>> {
         if self.fill.fills() {
             return Ok(None);
@@ -567,10 +595,7 @@ impl<'a> Accessor<'a> {
         };
         let (offset, head_len) = Reader::frame_span(blob_file, vhandle.frame)?;
         let stored_len = stored as usize;
-        if stored_len <= head_len
-            || !blob_file.is_frame_boundary(offset + u64::from(stored))
-            || cache.contains_blob_frame(tree_id, vhandle.frame_at())
-        {
+        if stored_len <= head_len || !blob_file.is_frame_boundary(offset + u64::from(stored)) {
             return Ok(None);
         }
         let bf_id = GlobalTableId::from((tree_id, blob_file.id()));
@@ -718,10 +743,17 @@ impl<'a> Accessor<'a> {
         tree_id: TreeId,
         key: &[u8],
         vhandle: &ValueHandle,
+        stored: Stored,
         range: Range<u64>,
         cache: &Cache,
     ) -> crate::Result<Option<UserValue>> {
-        self.read(tree_id, key, vhandle, Some(range), cache)
+        self.read(
+            tree_id,
+            key,
+            vhandle,
+            Some(range),
+            self.cache_of(stored, cache),
+        )
     }
 
     fn read(
@@ -730,7 +762,7 @@ impl<'a> Accessor<'a> {
         key: &[u8],
         vhandle: &ValueHandle,
         range: Option<Range<u64>>,
-        cache: &Cache,
+        cache: Option<&Cache>,
     ) -> crate::Result<Option<UserValue>> {
         let Some(blob_file) = self.blob_files.get(vhandle.blob_file_id) else {
             return Ok(None);
@@ -746,20 +778,8 @@ impl<'a> Accessor<'a> {
         check_key(&first, vhandle.index, key)?;
         let total = first.list.first().map_or(0, |e| u64::from(e.value_len));
         // A whole value its read does not cache is built in place, its chunks
-        // read into it, and none decoded on its own. Chunks the cache holds
-        // (filled before the fill policy changed) are taken from it instead.
-        if range.is_none()
-            && !self.fill.fills()
-            && vhandle.frame.checked_add(1).is_none_or(|chunk| {
-                !cache.contains_blob_frame(
-                    tree_id,
-                    crate::cache::BlobFrameAt {
-                        blob_file_id: vhandle.blob_file_id,
-                        frame: chunk,
-                    },
-                )
-            })
-        {
+        // read into it, and none decoded on its own.
+        if range.is_none() && !self.fill.fills() {
             return self
                 .read_chunks_whole(tree_id, blob_file, &first, vhandle.frame)
                 .map(Some);
@@ -919,7 +939,7 @@ impl<'a> Accessor<'a> {
     /// walk handles that value authoritatively, including reporting its
     /// corruption.
     ///
-    /// `items` is `(key, handle, _)` in scan order, and is CONSUMED as the
+    /// `items` is `(key, handle, how the value is stored)` in scan order, and is CONSUMED as the
     /// working buffer: it is filtered and sorted in place.
     ///
     /// `max_gap` is how many wasted bytes between two frames are worth
@@ -928,7 +948,7 @@ impl<'a> Accessor<'a> {
     pub(crate) fn prefetch(
         &self,
         tree_id: TreeId,
-        items: &mut Vec<(&[u8], ValueHandle, usize)>,
+        items: &mut Vec<(&[u8], ValueHandle, Stored)>,
         cache: &Cache,
         max_gap: u64,
         max_read: usize,
@@ -955,7 +975,7 @@ impl<'a> Accessor<'a> {
             !held && self.blob_files.get(vhandle.blob_file_id).is_some()
         });
         let key =
-            |(_, vhandle, _): &(&[u8], ValueHandle, usize)| (vhandle.blob_file_id, vhandle.frame);
+            |(_, vhandle, _): &(&[u8], ValueHandle, Stored)| (vhandle.blob_file_id, vhandle.frame);
         if !items.is_sorted_by_key(key) {
             items.sort_unstable_by_key(key);
         }
@@ -973,15 +993,18 @@ impl<'a> Accessor<'a> {
             prev = Some(at);
         }
         items.dedup_by_key(|item| key(item));
-        // A read that does not fill the cache is still served from it: a
+        // A read that does not fill the cache is still served a block from it: a
         // frame the cache holds needs no read either. Asked once per frame,
         // after the values sharing one are folded into it.
         if matches!(into, PrefetchInto::Local(_)) {
             // `shared` is one flag per item: it keeps the flags of the items
             // kept, in their order.
             let (mut at, mut kept) = (0, 0);
-            items.retain(|(_, vhandle, _)| {
-                let keep = !cache.contains_blob_frame(tree_id, vhandle.frame_at());
+            items.retain(|(_, vhandle, stored)| {
+                // A value with frames of its own is the page cache's to
+                // keep, and the cache is not asked for it.
+                let keep = matches!(stored, Stored::Frames(_))
+                    || !cache.contains_blob_frame(tree_id, vhandle.frame_at());
                 if keep {
                     shared.swap(kept, at);
                     kept += 1;
@@ -1044,7 +1067,7 @@ impl<'a> Accessor<'a> {
     /// [`span_extent`] over the frames this accessor's blob files place.
     fn span_from(
         &self,
-        items: &[(&[u8], ValueHandle, usize)],
+        items: &[(&[u8], ValueHandle, Stored)],
         start: usize,
         max_gap: u64,
         max_read: u64,
@@ -1065,7 +1088,7 @@ impl<'a> Accessor<'a> {
     fn warm_spans(
         &self,
         tree_id: TreeId,
-        items: &[(&[u8], ValueHandle, usize)],
+        items: &[(&[u8], ValueHandle, Stored)],
         spans: &[Span],
         cache: &Cache,
         into: &mut PrefetchInto<'_>,
@@ -1216,7 +1239,7 @@ impl<'a> Accessor<'a> {
     fn admit_span(
         &self,
         tree_id: TreeId,
-        items: &[(&[u8], ValueHandle, usize)],
+        items: &[(&[u8], ValueHandle, Stored)],
         span: &Span,
         bytes: &crate::Slice,
         blob_file: &BlobFile,
@@ -1301,7 +1324,7 @@ impl<'a> Accessor<'a> {
 /// span the caller charges to its budget never exceeds what is left of it,
 /// however many values share the frame.
 fn span_extent(
-    items: &[(&[u8], ValueHandle, usize)],
+    items: &[(&[u8], ValueHandle, Stored)],
     start: usize,
     max_gap: u64,
     max_read: u64,

@@ -402,8 +402,9 @@ pub enum BlobCacheFill {
     /// Every value read from a blob file is cached, and a scan reads its
     /// values ahead into the cache.
     Always,
-    /// No value of a frame of its own read from a blob file is cached: values
-    /// large enough to be separated are mostly read once, and cached they
+    /// No value of a frame of its own read from a blob file is cached, nor is
+    /// the cache asked for one: it lies in its file as it is handed out, so
+    /// the operating system's page cache keeps it, and cached here as well it
     /// would evict the index, filter and data blocks of every tree sharing the
     /// cache. A packed small value read as its record alone is cached all the
     /// same once the cache has filled, where it takes the place of what it

@@ -1040,10 +1040,75 @@ fn simultaneous_cold_reads_of_one_packed_value_read_its_record_once() -> crate::
     Ok(())
 }
 
-/// Reads that miss the same cold separated value of a frame of its own at
-/// once read the frame once and every one gets the value.
+/// Reads that do not cache what they read, missing the same cold separated
+/// value of a frame of its own at once, each read it from its file: the value
+/// is the page cache's to keep, so none of them registers a load or waits on
+/// another's, and every one gets the value.
 #[test]
-fn simultaneous_cold_reads_of_one_blob_read_it_once() -> crate::Result<()> {
+fn simultaneous_cold_reads_of_one_blob_not_cached_register_no_load() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    write_keys(
+        config(folder.path()).with_kv_separation(Some(
+            crate::KvSeparationOptions::default()
+                .separation_threshold(1)
+                .block_size(16),
+        )),
+        1,
+    )?;
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let cache = sharing_cache(64 << 20);
+    let tree = reopen_cold(folder.path(), fs, &cache, true)?;
+    assert!(tree.contains_key([0], SeqNo::MAX)?);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let waited = Arc::new(AtomicUsize::new(0));
+    {
+        let (reads, waited, cache) = (Arc::clone(&reads), Arc::clone(&waited), Arc::clone(&cache));
+        injector.hook_read_at(
+            "blobs",
+            0,
+            Arc::new(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                waited.fetch_add(
+                    cache.load_waiters() + cache.loads_in_flight(),
+                    Ordering::SeqCst,
+                );
+            }),
+        );
+    }
+
+    let barrier = Arc::new(Barrier::new(usize::from(READERS)));
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let (tree, barrier) = (tree.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                tree.get([0], SeqNo::MAX)
+            })
+        })
+        .collect();
+    for reader in readers {
+        assert_eq!(
+            reader.join().expect("reader")?.as_deref(),
+            Some(&value(0)[..])
+        );
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        usize::from(READERS),
+        "every reader read the value itself"
+    );
+    assert_eq!(waited.load(Ordering::SeqCst), 0, "no load was registered");
+    #[cfg(feature = "metrics")]
+    assert_eq!(tree.metrics().blob_load_shared_count(), 0);
+    Ok(())
+}
+
+/// Reads that cache what they read, missing the same cold separated value of
+/// a frame of its own at once, read the frame once and every one gets the
+/// value.
+#[test]
+fn simultaneous_cold_caching_reads_of_one_blob_read_it_once() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
     // One key, its value past the block target: a frame of its own, the blob
     // file's first, at offset 0.
@@ -1059,6 +1124,11 @@ fn simultaneous_cold_reads_of_one_blob_read_it_once() -> crate::Result<()> {
     let injector = fs.injector();
     let cache = sharing_cache(64 << 20);
     let tree = reopen_cold(folder.path(), fs, &cache, true)?;
+    let crate::AnyTree::Blob(blob) = &tree else {
+        unreachable!("a separated tree opens as a blob tree");
+    };
+    blob.index
+        .update_runtime_config(|cfg| cfg.blob_cache_fill = crate::config::BlobCacheFill::Always)?;
     // Warm the index side, which resolves no value, so the readers meet only
     // at the blob read.
     assert!(tree.contains_key([0], SeqNo::MAX)?);
