@@ -64,8 +64,7 @@ fn rotates_under(device: &Path, depth: u8) -> Option<bool> {
         device.to_path_buf()
     };
     let below: Vec<_> = fs::read_dir(disk.join("slaves"))
-        .map(|slaves| slaves.filter_map(Result::ok).collect())
-        .unwrap_or_default();
+        .map_or_default(|slaves| slaves.filter_map(Result::ok).collect());
     if below.is_empty() {
         let line = read_text(&disk.join("queue").join("rotational"))?;
         return match line.trim() {

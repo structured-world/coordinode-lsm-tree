@@ -280,9 +280,12 @@ type FinishedBlobs = (
 /// The key and value `item` stands for in `version`: a value in a blob file
 /// read through `cache` under `fill` as `read` says, unless `prefetched`
 /// holds it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "where a value is read from, how, and what is already read of it"
+#[cfg_attr(
+    feature = "metrics",
+    expect(
+        clippy::too_many_arguments,
+        reason = "where a value is read from, how, what is already read of it, and where it is counted"
+    )
 )]
 pub(crate) fn resolve_value_handle(
     tree_id: TreeId,
