@@ -176,19 +176,24 @@ fn a_location_is_asked_once_for_every_tree_on_it() {
     }
 }
 
-/// A cold read of a large value is issued in parts only on a device known
-/// not to rotate: one that rotates, or says nothing, reads in one request,
-/// whatever its scheduler. Guards against parts queueing behind one
-/// another's seeks on rotating disks.
+/// A cold read of a large value is issued in parts only under a scheduler
+/// that idles between queues on a device known not to rotate: a device that
+/// rotates or says nothing, and any device under a scheduler that does not
+/// idle, read in one request. Guards against parts issued where they
+/// measured slower than one request (rotating disks, `mq-deadline`).
 #[test]
-fn a_cold_read_is_split_only_on_a_device_known_not_to_rotate() {
-    for idles in [false, true] {
-        let strategy = IoStrategy::for_scheduler(idles);
-        assert!(!strategy.splits_cold_reads());
-        assert!(!strategy.on_device(None).splits_cold_reads());
-        assert!(!strategy.on_device(Some(true)).splits_cold_reads());
-        assert!(strategy.on_device(Some(false)).splits_cold_reads());
-        assert_eq!(strategy.on_device(None), strategy);
+fn a_cold_read_is_split_only_under_an_idling_scheduler_off_rotation() {
+    let idling = IoStrategy::for_scheduler(true);
+    assert!(!idling.splits_cold_reads());
+    assert!(!idling.on_device(None).splits_cold_reads());
+    assert!(!idling.on_device(Some(true)).splits_cold_reads());
+    assert!(idling.on_device(Some(false)).splits_cold_reads());
+    assert_eq!(idling.on_device(None), idling);
+
+    let other = IoStrategy::for_scheduler(false);
+    for rotates in [None, Some(true), Some(false)] {
+        assert!(!other.on_device(rotates).splits_cold_reads());
+        assert_eq!(other.on_device(rotates), other);
     }
     assert!(!IoStrategy::NONE.splits_cold_reads());
 }
@@ -220,11 +225,18 @@ fn a_tree_splits_cold_reads_as_its_device_says_now() {
     }
 
     // A backend that names no volume is asked at each attach.
-    let loose = Scheduled::on_volume(0, false);
+    let loose = Scheduled::on_volume(0, true);
     loose.rotation.store(1, Ordering::SeqCst);
     let tree = handle();
     policy.attach(&loose, Path::new("/c"), &tree);
     assert!(tree.load().io.splits_cold_reads());
+
+    // The same device under a scheduler that does not idle reads whole.
+    let plain = Scheduled::on_volume(0xa8, false);
+    plain.rotation.store(1, Ordering::SeqCst);
+    let tree = handle();
+    policy.attach(&plain, Path::new("/d"), &tree);
+    assert!(!tree.load().io.splits_cold_reads());
 }
 
 /// After the scheduler of a device changes, a refresh asks it again and

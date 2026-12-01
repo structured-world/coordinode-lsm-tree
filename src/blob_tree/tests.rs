@@ -166,7 +166,7 @@ fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Resu
     Ok(())
 }
 
-/// A tree on a device that does not rotate reads a cold large value in
+/// A tree whose device and scheduler reward it reads a cold large value in
 /// parts and returns it as written, for a value the parts divide and one
 /// they do not, stored as it is and compressed. Where the file system keeps
 /// no page cache to drop (a memory file system) the value is read whole,
@@ -209,9 +209,9 @@ fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()>
         tree.insert("even", &even, 0);
         tree.insert("odd", &odd, 1);
         tree.flush_active_memtable(0)?;
-        tree.index
-            .runtime_config
-            .set_io_strategy(crate::io_policy::IoStrategy::NONE.on_device(Some(false)));
+        tree.index.runtime_config.set_io_strategy(
+            crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)),
+        );
 
         for blob_file in tree.current_version().blob_files.iter() {
             let file = std::fs::File::open(&blob_file.0.path)?;

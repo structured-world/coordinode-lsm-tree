@@ -2315,10 +2315,10 @@ pub trait Fs: Send + Sync + 'static {
     }
 
     /// Whether the device under `path` rotates, where the backend can tell:
-    /// requests issued side by side overlap on a device that does not seek,
-    /// and queue behind one another's seeks on one that does, so a cold read
-    /// of a large value is issued in parts only on the first (see
-    /// [`crate::IoPolicy`]).
+    /// requests issued side by side queue behind one another's seeks on a
+    /// device that does, so a cold read of a large value is issued in parts
+    /// only on one that does not, and there only under a scheduler that
+    /// overlaps them (see [`crate::IoPolicy`]).
     ///
     /// Asked with [`Self::idles_between_io_queues`], once per location. The
     /// default is `None`: nothing known about the device, which reads a value

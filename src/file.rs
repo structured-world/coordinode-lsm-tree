@@ -425,11 +425,13 @@ pub(crate) fn is_cold(_file: &dyn FsFile, _offset: u64) -> bool {
 }
 
 /// [`read_exact`], issued as [`SPLIT_PARTS`] requests at once, each but the
-/// first on a thread started for it: on a device that does not seek the
-/// requests overlap, and a cold read of a megabyte or more takes about two
-/// thirds of one request's time. Threads kept across reads do not overlap
-/// under a scheduler that serves each thread's queue in turn; ones just
-/// started do.
+/// first on a thread started for it. Under a scheduler that serves each
+/// thread's queue in turn, on a device that does not seek, the requests of
+/// threads just started overlap, and a cold read of a megabyte or more takes
+/// about two thirds of one request's time; threads kept across reads do not
+/// overlap there. Under other schedulers and on rotating disks the parts
+/// measured slower than one request, so the caller issues them only where
+/// the tree's I/O strategy says to.
 ///
 /// # Errors
 ///

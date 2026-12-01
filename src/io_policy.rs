@@ -55,13 +55,14 @@ pub(crate) struct IoStrategy {
     /// A cold read of a large value with frames of its own is issued as
     /// several requests at once, each on a thread started for it.
     ///
-    /// On a device that does not rotate the requests overlap: a cold 1 MiB
-    /// value read in 0.86 ms against 1.25 ms in one request, a 4 MiB one in
-    /// 3.1 ms against 4.5 ms, at p99 2.6 against 3.4 and 7.5 against 9.7. On
-    /// rotating disks they queue behind one another's seeks: four parts took
-    /// 0.82 of one request at the median with a longer tail, two parts more
-    /// than one request. A device nothing is known about reads in one
-    /// request.
+    /// Under a scheduler that serves each queue in turn (BFQ), on a device
+    /// that does not rotate, the requests of threads just started overlap: a
+    /// cold 1 MiB value read in 0.86 ms against 1.25 ms in one request, a
+    /// 4 MiB one in 3.1 ms against 4.5 ms, at p99 2.6 against 3.4 and 7.5
+    /// against 9.7. Everywhere else measured the parts lost: under
+    /// `mq-deadline` on the same kind of device a 1 MiB value took 1.6 to
+    /// 1.8 times one request, and under BFQ on rotating disks 1.4 to 1.7
+    /// times. So does a device nothing is known about read in one request.
     cold_read: ColdRead,
 }
 
@@ -108,10 +109,12 @@ impl IoStrategy {
     }
 
     /// This strategy on a device that rotates (`Some(true)`), does not, or
-    /// does not say.
+    /// does not say: a cold read is issued in parts only under a scheduler
+    /// that idles between queues on a device known not to rotate, the one
+    /// pairing it measured faster on.
     #[must_use]
     pub(crate) const fn on_device(mut self, rotates: Option<bool>) -> Self {
-        self.cold_read = if matches!(rotates, Some(false)) {
+        self.cold_read = if self.batch_syncs && matches!(rotates, Some(false)) {
             ColdRead::InParts
         } else {
             ColdRead::Whole
