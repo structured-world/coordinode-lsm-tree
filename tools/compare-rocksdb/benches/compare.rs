@@ -1617,7 +1617,8 @@ fn cold_reads(
     dir: &Path,
     inputs: &WorkloadInputs,
 ) -> Vec<u64> {
-    let mut nanos = Vec::with_capacity(inputs.keys.len());
+    let keys = cold_keys(inputs);
+    let mut nanos = Vec::with_capacity(keys.len());
     let mut time = |read: &mut dyn FnMut()| {
         let at = std::time::Instant::now();
         read();
@@ -1633,7 +1634,7 @@ fn cold_reads(
                 false,
             )
             .expect("ours cold: open");
-            for key in &inputs.keys {
+            for key in keys {
                 time(&mut || {
                     let got = tree.get(key, MAX_SEQNO).expect("ours cold: get");
                     assert!(got.is_some(), "ours cold: key unexpectedly missing");
@@ -1644,7 +1645,7 @@ fn cold_reads(
         Engine::RocksDb | Engine::RocksDbBlob(_) => {
             let db = open_rocksdb(dir, compression, false, engine.blob_files());
             let read_opts = rocksdb_read_options();
-            for key in &inputs.keys {
+            for key in keys {
                 time(&mut || {
                     let got = db
                         .get_pinned_opt(key, &read_opts)
@@ -1657,6 +1658,40 @@ fn cold_reads(
         Engine::SurrealKv => unreachable!("surrealkv is not seeded"),
     }
     nanos
+}
+
+/// The keys a cold pass reads, in the order it reads them: every key in
+/// insertion order, or with `COMPARE_COLD_DRAW=<d>` one key in `d`, drawn and
+/// ordered by a fixed shuffle.
+///
+/// Insertion order steps through the key space by the golden ratio, so a read
+/// never lands next to an earlier one until every other key has been read:
+/// whatever the kernel reads past a request is the request of a later read,
+/// and reading ahead of a point read looks free. A drawn pass reads a part of
+/// the store in an order with no such spacing, as lookups do, so bytes read
+/// past a request are mostly bytes nothing asks for.
+fn cold_keys(inputs: &WorkloadInputs) -> Vec<&[u8; 16]> {
+    let mut keys: Vec<&[u8; 16]> = inputs.keys.iter().collect();
+    let Ok(draw) = std::env::var("COMPARE_COLD_DRAW") else {
+        return keys;
+    };
+    let draw: usize = draw
+        .parse()
+        .ok()
+        .filter(|d| *d > 0)
+        .unwrap_or_else(|| panic!("COMPARE_COLD_DRAW: not a count: {draw}"));
+    // A Fisher-Yates shuffle on a fixed xorshift stream: the same keys in the
+    // same order for every engine and every pass.
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    for i in (1..keys.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = usize::try_from(state % (i as u64 + 1)).expect("an index");
+        keys.swap(i, j);
+    }
+    keys.truncate((keys.len() / draw).max(1));
+    keys
 }
 
 /// Drops the pages of every file under `dir` from the OS page cache, so the
