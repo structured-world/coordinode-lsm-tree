@@ -102,6 +102,7 @@ fn blob_reads_never_cached_leave_the_cache_as_it_was() -> crate::Result<()> {
 /// random access; a forward scan, once it is reading its values, reads the
 /// same file through a descriptor of its own, which the kernel reads ahead of.
 #[test]
+#[expect(clippy::expect_used, reason = "test code")]
 fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Result<()> {
     use crate::{AbstractTree, Guard as _, file_accessor::ReadAhead};
 
@@ -162,6 +163,72 @@ fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Resu
             .is_some(),
         "the scan read its values through a descriptor of its own"
     );
+    Ok(())
+}
+
+/// A tree on a device that does not rotate reads a cold large value in
+/// parts and returns it as written, for a value the parts divide and one
+/// they do not, stored as it is and compressed. Where the file system keeps
+/// no page cache to drop (a memory file system) the value is read whole,
+/// which returns the same bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()> {
+    use crate::{AbstractTree, fs::FsFile as _};
+
+    for compression in [
+        crate::CompressionType::None,
+        #[cfg(feature = "lz4")]
+        crate::CompressionType::Lz4,
+    ] {
+        let folder = crate::get_tmp_folder();
+        let crate::AnyTree::Blob(tree) = crate::Config::new(
+            folder.path(),
+            crate::SequenceNumberCounter::default(),
+            crate::SequenceNumberCounter::default(),
+        )
+        .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+        .blob_compression(compression)
+        .open()?
+        else {
+            panic!("a tree with kv separation opens as a blob tree");
+        };
+        // Bytes no codec shrinks, so both values stay large on disk.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut value = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state.to_le_bytes()[0]
+                })
+                .collect()
+        };
+        let (even, odd) = (value(4 << 20), value((3 << 20) + 4_099));
+        tree.insert("even", &even, 0);
+        tree.insert("odd", &odd, 1);
+        tree.flush_active_memtable(0)?;
+        tree.index
+            .runtime_config
+            .set_io_strategy(crate::io_policy::IoStrategy::NONE.on_device(Some(false)));
+
+        for blob_file in tree.current_version().blob_files.iter() {
+            let file = std::fs::File::open(&blob_file.0.path)?;
+            file.sync_all()?;
+            file.hint(crate::fs::FileHint::WriteOnce)?;
+        }
+        assert_eq!(
+            tree.get("even", crate::SeqNo::MAX)?.as_deref(),
+            Some(&even[..]),
+            "{compression:?}"
+        );
+        assert_eq!(
+            tree.get("odd", crate::SeqNo::MAX)?.as_deref(),
+            Some(&odd[..]),
+            "{compression:?}"
+        );
+    }
     Ok(())
 }
 
@@ -564,7 +631,7 @@ fn a_dangling_indirection_resolves_to_an_error() -> crate::Result<()> {
         tree.id(),
         &tree.index.config.cache,
         crate::config::BlobCacheFill::Always,
-        false,
+        crate::vlog::ValueRead::Lookup { split: false },
         &[],
         &version,
         #[cfg(feature = "metrics")]

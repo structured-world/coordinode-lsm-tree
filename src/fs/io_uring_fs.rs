@@ -541,6 +541,10 @@ impl Fs for IoUringFs {
         super::StdFs.idles_between_io_queues(path)
     }
 
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        super::StdFs.device_rotates(path)
+    }
+
     // The batch goes to the calling thread's sync ring, as on `StdFs`, not to
     // a thread per target.
     fn sync_many(&self, targets: &[super::SyncTarget<'_>]) -> Result<(), super::SyncFailure> {

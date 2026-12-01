@@ -401,6 +401,98 @@ pub fn read_exact(file: &dyn FsFile, offset: u64, size: usize) -> crate::io::Res
     read_exact_paced(file, offset, size, None)
 }
 
+/// The fewest bytes a cold read is issued in parts for: below it the threads
+/// cost what the parts save.
+pub(crate) const SPLIT_MIN: usize = 1 << 20;
+
+/// The parts a split read is issued as.
+#[cfg(feature = "std")]
+const SPLIT_PARTS: usize = 4;
+
+/// Whether the page cache holds nothing of `file` at `offset`, where the
+/// backend can tell: a read of it waits for the device.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) fn is_cold(file: &dyn FsFile, offset: u64) -> bool {
+    file.backing_fd()
+        .and_then(|fd| crate::fs::is_cached(fd, offset))
+        == Some(false)
+}
+
+/// Elsewhere nothing tells, and no read is taken for a cold one.
+#[cfg(not(all(feature = "std", target_os = "linux")))]
+pub(crate) fn is_cold(_file: &dyn FsFile, _offset: u64) -> bool {
+    false
+}
+
+/// [`read_exact`], issued as [`SPLIT_PARTS`] requests at once, each but the
+/// first on a thread started for it: on a device that does not seek the
+/// requests overlap, and a cold read of a megabyte or more takes about two
+/// thirds of one request's time. Threads kept across reads do not overlap
+/// under a scheduler that serves each thread's queue in turn; ones just
+/// started do.
+///
+/// # Errors
+///
+/// A part's I/O error; a short part is
+/// [`crate::io::ErrorKind::UnexpectedEof`].
+#[cfg(feature = "std")]
+pub(crate) fn read_exact_split(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+) -> crate::io::Result<Slice> {
+    fn read_part(
+        file: &dyn FsFile,
+        memory: &mut [core::mem::MaybeUninit<u8>],
+        at: Option<u64>,
+    ) -> crate::io::Result<()> {
+        let at = at.ok_or_else(|| {
+            crate::io::Error::new(
+                crate::io::ErrorKind::InvalidInput,
+                "read_exact_split: offset past the largest file position",
+            )
+        })?;
+        let len = memory.len();
+        let mut target = ReadBuf::uninit(memory);
+        file.read_at_buf(&mut target, at)?;
+        if target.filled() != len {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::UnexpectedEof,
+                "read_exact_split: a part came back short",
+            ));
+        }
+        Ok(())
+    }
+
+    let mut slice = UnfilledSlice::new(size);
+    let part_len = size.div_ceil(SPLIT_PARTS).max(1);
+    let read = std::thread::scope(|scope| {
+        let mut parts = slice.uninit_mut().chunks_mut(part_len).enumerate();
+        let first = parts.next();
+        let started: alloc::vec::Vec<_> = parts
+            .map(|(i, memory)| {
+                let at = offset.checked_add((i * part_len) as u64);
+                scope.spawn(move || read_part(file, memory, at))
+            })
+            .collect();
+        let mut read = first.map_or(Ok(()), |(_, memory)| read_part(file, memory, Some(offset)));
+        for part in started {
+            let part = part
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            if read.is_ok() {
+                read = part;
+            }
+        }
+        read
+    });
+    read?;
+    // SAFETY: every part filled its memory whole, as checked, and the parts
+    // cover the slice.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
+}
+
 /// [`read_exact`], a portion at a time under `pace` (see [`read_at_paced`]).
 pub(crate) fn read_exact_paced(
     file: &dyn FsFile,

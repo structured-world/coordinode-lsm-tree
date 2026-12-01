@@ -155,6 +155,20 @@ pub(crate) enum PrefetchInto<'p> {
     Local(&'p mut Prefetched),
 }
 
+/// How a value is read out of its blob file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueRead {
+    /// On its own, away from the read before it; in parts when it is large
+    /// and cold and `split` is set (see [`Accessor::splitting`]).
+    Lookup {
+        /// Whether the device under the tree rewards a read issued in parts.
+        split: bool,
+    },
+    /// As a forward scan's next value in its file (see
+    /// [`Accessor::scanning`]).
+    Scan,
+}
+
 /// Reads separated values out of the blob files a version names.
 ///
 /// Takes no dictionary: a `ZstdDict` blob file carries its own, pinned on the
@@ -168,6 +182,10 @@ pub(crate) struct Accessor<'a> {
     /// their files: read with the kernel's readahead, whatever a lookup of
     /// the same file is advised.
     scan: bool,
+    /// Whether a cold read of a large value with frames of its own is issued
+    /// in parts, as the device under the tree rewards
+    /// ([`crate::io_policy::IoStrategy::splits_cold_reads`]).
+    split: bool,
     /// Where this accessor's reads are counted. A blob read is a read of the
     /// filesystem like any other, so it lands in the same `bytes_read` /
     /// `bytes_decoded` pair the block path reports through. `None` for a
@@ -240,9 +258,44 @@ impl<'a> Accessor<'a> {
             blob_files,
             fill,
             scan: false,
+            split: false,
             #[cfg(feature = "metrics")]
             metrics,
         }
+    }
+
+    /// This accessor reading as `read` says.
+    #[must_use]
+    pub(crate) const fn reading(self, read: ValueRead) -> Self {
+        match read {
+            ValueRead::Lookup { split } => self.splitting(split),
+            ValueRead::Scan => self.scanning(true),
+        }
+    }
+
+    /// This accessor issuing a cold read of a large value in parts when
+    /// `split` is set (see [`Self::split`]).
+    #[must_use]
+    pub(crate) const fn splitting(mut self, split: bool) -> Self {
+        self.split = split;
+        self
+    }
+
+    /// `size` bytes of `file` at `offset`, a value with frames of its own:
+    /// in parts when this accessor splits cold reads, the value is large
+    /// enough and the page cache holds nothing of its start, else in one
+    /// request.
+    fn read_value(
+        &self,
+        file: &dyn crate::fs::FsFile,
+        offset: u64,
+        size: usize,
+    ) -> crate::io::Result<crate::Slice> {
+        #[cfg(feature = "std")]
+        if self.split && size >= crate::file::SPLIT_MIN && crate::file::is_cold(file, offset) {
+            return crate::file::read_exact_split(file, offset, size);
+        }
+        crate::file::read_exact(file, offset, size)
     }
 
     /// This accessor reading for a scan when `scan` is set (see
@@ -628,7 +681,7 @@ impl<'a> Accessor<'a> {
         }
         let file = self.file(tree_id, blob_file)?;
         self.count_request(stored_len);
-        let bytes = crate::file::read_exact(file.as_ref(), offset, stored_len)?;
+        let bytes = self.read_value(file.as_ref(), offset, stored_len)?;
         let mut decoded = 0;
         let head = Reader::decode(blob_file, &bytes.slice(..head_len), &mut decoded);
         self.count_decoded(decoded);

@@ -47,6 +47,49 @@ fn dict_dir_entry_refuses_every_name_it_does_not_own() {
     }
 }
 
+/// A read issued in parts returns the bytes one request returns, for a
+/// length the parts divide, one they do not, and ones shorter than the
+/// parts' count, from the start of the file and from inside it; and a read
+/// past the file's end is short, as one request's is. Guards the parts'
+/// offsets and the memory each fills.
+#[test]
+fn a_read_issued_in_parts_returns_what_one_request_returns() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("parts.bin");
+    let bytes: Vec<u8> = (0..3_000_017_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    File::create(&path)?.write_all(&bytes)?;
+    let file = File::open(&path)?;
+
+    for (offset, size) in [
+        (0_usize, 0_usize),
+        (0, 1),
+        (5, 3),
+        (0, 4),
+        (7, 1 << 20),
+        (4_097, (1 << 21) + 13),
+        (0, bytes.len()),
+    ] {
+        let split = read_exact_split(&file, offset as u64, size)?;
+        assert_eq!(
+            &*split,
+            &bytes[offset..offset + size],
+            "{size} bytes at {offset}"
+        );
+        assert_eq!(&*split, &*read_exact(&file, offset as u64, size)?);
+    }
+
+    let err = read_exact_split(&file, 10, bytes.len()).unwrap_err();
+    assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof);
+    let err = read_exact_split(&file, u64::MAX - 1, 16).unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        crate::io::ErrorKind::InvalidInput | crate::io::ErrorKind::UnexpectedEof
+    ));
+    Ok(())
+}
+
 #[test]
 fn read_exact_short_read_returns_error() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;

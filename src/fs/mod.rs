@@ -89,6 +89,8 @@ pub use queued_buf::QueuedBuf;
 pub use read_buf::{ReadBuf, ReadResult};
 #[cfg(feature = "std")]
 pub use std_fs::StdFs;
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) use std_fs::is_cached;
 #[cfg(feature = "std")]
 pub(crate) use std_fs::is_cross_device;
 
@@ -2310,6 +2312,20 @@ pub trait Fs: Send + Sync + 'static {
     fn idles_between_io_queues(&self, path: &Path) -> bool {
         let _ = path;
         false
+    }
+
+    /// Whether the device under `path` rotates, where the backend can tell:
+    /// requests issued side by side overlap on a device that does not seek,
+    /// and queue behind one another's seeks on one that does, so a cold read
+    /// of a large value is issued in parts only on the first (see
+    /// [`crate::IoPolicy`]).
+    ///
+    /// Asked with [`Self::idles_between_io_queues`], once per location. The
+    /// default is `None`: nothing known about the device, which reads a value
+    /// in one request.
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        let _ = path;
+        None
     }
 
     /// Requests that per-file copy-on-write be disabled for the file at `path`.

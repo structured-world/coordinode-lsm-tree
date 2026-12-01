@@ -145,7 +145,13 @@ fn resolve(
             tree.id(),
             &tree.index.config.cache,
             fill,
-            scan,
+            // A guard a scan has not armed yet reads its value as a lookup
+            // of the scan's own, in one request: it is the scan's first.
+            if scan {
+                crate::vlog::ValueRead::Scan
+            } else {
+                crate::vlog::ValueRead::Lookup { split: false }
+            },
             prefetched.as_slice(),
             &version,
             #[cfg(feature = "metrics")]
@@ -272,8 +278,8 @@ type FinishedBlobs = (
 );
 
 /// The key and value `item` stands for in `version`: a value in a blob file
-/// read through `cache` under `fill`, as a scan's next value when `scan` is
-/// set and as a lookup otherwise, unless `prefetched` holds it.
+/// read through `cache` under `fill` as `read` says, unless `prefetched`
+/// holds it.
 #[expect(
     clippy::too_many_arguments,
     reason = "where a value is read from, how, and what is already read of it"
@@ -282,7 +288,7 @@ pub(crate) fn resolve_value_handle(
     tree_id: TreeId,
     cache: &crate::Cache,
     fill: crate::config::BlobCacheFill,
-    scan: bool,
+    read: crate::vlog::ValueRead,
     prefetched: &[(crate::vlog::ValueHandle, UserValue)],
     version: &Version,
     #[cfg(feature = "metrics")] metrics: &crate::metrics::Metrics,
@@ -295,7 +301,7 @@ pub(crate) fn resolve_value_handle(
             #[cfg(feature = "metrics")]
             Some(metrics),
         )
-        .scanning(scan);
+        .reading(read);
         let value = field_row::resolve_row(&item.value, |vptr| {
             if let Some(value) = prefetched_value(prefetched, &vptr.vhandle) {
                 return Ok(value);
@@ -332,7 +338,7 @@ pub(crate) fn resolve_value_handle(
             #[cfg(feature = "metrics")]
             Some(metrics),
         )
-        .scanning(scan);
+        .reading(read);
 
         // An indirection naming a blob file the version does not hold is
         // damage, reported as such, the way a cell row's dangling reference is.
@@ -400,11 +406,22 @@ pub(crate) struct BlobSource {
     /// Whether the values read through it go into the cache, as the tree's
     /// runtime config said when the read began.
     pub(crate) fill: crate::config::BlobCacheFill,
+    /// Whether a cold read of a large value is issued in parts, as the
+    /// device under the tree rewards, by the tree's runtime config when the
+    /// read began.
+    pub(crate) split_cold: bool,
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl BlobSource {
+    /// How a lookup through this source reads a value.
+    const fn lookup(&self) -> crate::vlog::ValueRead {
+        crate::vlog::ValueRead::Lookup {
+            split: self.split_cold,
+        }
+    }
+
     /// The value `item` stands for in `version`: read from the value log when
     /// it is an indirection, its own bytes otherwise.
     pub(crate) fn value(&self, version: &Version, item: InternalValue) -> crate::Result<UserValue> {
@@ -412,7 +429,7 @@ impl BlobSource {
             self.tree_id,
             &self.cache,
             self.fill,
-            false,
+            self.lookup(),
             &[],
             version,
             #[cfg(feature = "metrics")]
@@ -738,6 +755,7 @@ impl BlobSource {
             #[cfg(feature = "metrics")]
             Some(&self.metrics),
         )
+        .reading(self.lookup())
         .get_stored(
             self.tree_id,
             key,
@@ -1046,6 +1064,9 @@ impl BlobTree {
         target_seqno: SeqNo,
     ) -> crate::Result<impl Iterator<Item = ScanSinceEvent> + use<>> {
         let fill = self.blob_cache_fill();
+        // Change events come in sequence order, not in the order their
+        // values lie in the blob files: each is a lookup.
+        let read = self.value_lookup();
         self.index
             .scan_since_seqno_with(target_seqno, true, |version, entry| {
                 let seqno = entry.key.seqno;
@@ -1053,7 +1074,7 @@ impl BlobTree {
                     self.id(),
                     &self.index.config.cache,
                     fill,
-                    false,
+                    read,
                     &[],
                     version,
                     #[cfg(feature = "metrics")]
@@ -1109,12 +1130,21 @@ impl BlobTree {
         self.index.runtime_config.load().blob_cache_fill
     }
 
+    /// How a lookup beginning now reads a value from a blob file: in parts
+    /// when it is large and cold and the device under the tree rewards it.
+    fn value_lookup(&self) -> crate::vlog::ValueRead {
+        crate::vlog::ValueRead::Lookup {
+            split: self.index.runtime_config.load().io.splits_cold_reads(),
+        }
+    }
+
     /// Where this tree's values kept in the value log are read from.
     fn blob_source(&self) -> BlobSource {
         BlobSource {
             tree_id: self.id(),
             cache: Arc::clone(&self.index.config.cache),
             fill: self.blob_cache_fill(),
+            split_cold: self.index.runtime_config.load().io.splits_cold_reads(),
             #[cfg(feature = "metrics")]
             metrics: Arc::clone(self.metrics()),
         }
@@ -1140,6 +1170,7 @@ impl BlobTree {
     ) -> crate::Result<impl Iterator<Item = ScanSinceEvent> + use<K, R>> {
         let bounds = crate::tree::range_to_user_bounds(&range);
         let fill = self.blob_cache_fill();
+        let read = self.value_lookup();
         self.index.scan_since_seqno_scoped(
             target_seqno,
             true,
@@ -1149,7 +1180,7 @@ impl BlobTree {
                     self.id(),
                     &self.index.config.cache,
                     fill,
-                    false,
+                    read,
                     &[],
                     version,
                     #[cfg(feature = "metrics")]

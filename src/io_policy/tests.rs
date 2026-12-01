@@ -14,6 +14,9 @@ struct Scheduled {
     inner: MemFs,
     volume: u64,
     idles: AtomicBool,
+    /// Whether its device rotates: 0 for one that does not say, 1 for one
+    /// that does not rotate, 2 for one that does.
+    rotation: core::sync::atomic::AtomicU8,
     asked: AtomicUsize,
     /// How often an attach or a refresh asked which backend it is, the last
     /// call each makes before it takes its location's lock.
@@ -37,6 +40,7 @@ impl Scheduled {
             inner: MemFs::new(),
             volume,
             idles: AtomicBool::new(idles),
+            rotation: core::sync::atomic::AtomicU8::new(0),
             asked: AtomicUsize::new(0),
             located: AtomicUsize::new(0),
             hold: None,
@@ -57,6 +61,12 @@ impl Fs for Scheduled {
             }
         }
         idles
+    }
+    fn device_rotates(&self, _path: &Path) -> Option<bool> {
+        match self.rotation.load(Ordering::SeqCst) {
+            0 => None,
+            rotation => Some(rotation == 2),
+        }
     }
     /// Volume `0` stands for a backend that names no volume.
     fn volume_id(&self, _path: &Path) -> Option<u64> {
@@ -164,6 +174,57 @@ fn a_location_is_asked_once_for_every_tree_on_it() {
     for tree in [&first, &second] {
         assert_eq!(tree.load().io, IoStrategy::for_scheduler(true));
     }
+}
+
+/// A cold read of a large value is issued in parts only on a device known
+/// not to rotate: one that rotates, or says nothing, reads in one request,
+/// whatever its scheduler. Guards against parts queueing behind one
+/// another's seeks on rotating disks.
+#[test]
+fn a_cold_read_is_split_only_on_a_device_known_not_to_rotate() {
+    for idles in [false, true] {
+        let strategy = IoStrategy::for_scheduler(idles);
+        assert!(!strategy.splits_cold_reads());
+        assert!(!strategy.on_device(None).splits_cold_reads());
+        assert!(!strategy.on_device(Some(true)).splits_cold_reads());
+        assert!(strategy.on_device(Some(false)).splits_cold_reads());
+        assert_eq!(strategy.on_device(None), strategy);
+    }
+    assert!(!IoStrategy::NONE.splits_cold_reads());
+}
+
+/// A tree opening on a device that does not rotate splits its cold reads,
+/// and a refresh after the device under the location changed (a volume
+/// moved onto rotating disks) switches every tree on it back to one request.
+#[test]
+fn a_tree_splits_cold_reads_as_its_device_says_now() {
+    let fs = Scheduled::on_volume(0xa7, true);
+    fs.rotation.store(1, Ordering::SeqCst);
+    let policy = IoPolicy::new();
+    let (first, second) = (handle(), handle());
+    policy.attach(&fs, Path::new("/a"), &first);
+    policy.attach(&fs, Path::new("/b"), &second);
+    for tree in [&first, &second] {
+        assert_eq!(
+            tree.load().io,
+            IoStrategy::for_scheduler(true).on_device(Some(false))
+        );
+        assert!(tree.load().io.splits_cold_reads());
+    }
+
+    fs.rotation.store(2, Ordering::SeqCst);
+    assert!(policy.refresh(&fs, Path::new("/a")), "it still idles");
+    for tree in [&first, &second] {
+        assert!(!tree.load().io.splits_cold_reads());
+        assert_eq!(tree.load().io, IoStrategy::for_scheduler(true));
+    }
+
+    // A backend that names no volume is asked at each attach.
+    let loose = Scheduled::on_volume(0, false);
+    loose.rotation.store(1, Ordering::SeqCst);
+    let tree = handle();
+    policy.attach(&loose, Path::new("/c"), &tree);
+    assert!(tree.load().io.splits_cold_reads());
 }
 
 /// After the scheduler of a device changes, a refresh asks it again and

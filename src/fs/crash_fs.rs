@@ -1364,6 +1364,10 @@ impl Fs for CrashFs {
         self.inner.idles_between_io_queues(path)
     }
 
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        self.inner.device_rotates(path)
+    }
+
     fn try_disable_cow(&self, path: &Path) -> io::Result<()> {
         self.inner.try_disable_cow(path)
     }

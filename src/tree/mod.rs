@@ -3968,10 +3968,15 @@ impl Tree {
         self.config
             .kv_separation_opts
             .is_some()
-            .then(|| crate::blob_tree::BlobSource {
+            .then(|| {
+                let runtime = self.runtime_config.load();
+                (runtime.blob_cache_fill, runtime.io.splits_cold_reads())
+            })
+            .map(|(fill, split_cold)| crate::blob_tree::BlobSource {
                 tree_id: self.id,
                 cache: Arc::clone(&self.config.cache),
-                fill: self.runtime_config.load().blob_cache_fill,
+                fill,
+                split_cold,
                 #[cfg(feature = "metrics")]
                 metrics: Arc::clone(&self.0.metrics),
             })

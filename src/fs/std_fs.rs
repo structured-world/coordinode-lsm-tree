@@ -674,6 +674,12 @@ impl Fs for StdFs {
         scheduler::idles_between_queues(path)
     }
 
+    /// Linux: from the queues of the disks under `path`.
+    #[cfg(target_os = "linux")]
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        scheduler::rotates(path)
+    }
+
     /// Windows: no directory can be synced (see `sync_directory`), so the
     /// directory sync is reported as doing nothing, and files are synced one
     /// at a time; every other capability is the conservative default.
@@ -787,6 +793,51 @@ pub(crate) fn is_cross_device(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported
     )
+}
+
+/// Whether the page cache holds the byte of `fd` at `offset`, asked with
+/// `cachestat`, which only counts cached pages: a read that returns only
+/// cached bytes (`RWF_NOWAIT`) starts reading the page it misses, a request
+/// of its own ahead of the read that follows, 0.2 to 0.7 ms on a cold 1 MiB
+/// read. `None` where the kernel has no such call (before 6.5).
+#[cfg(target_os = "linux")]
+pub(crate) fn is_cached(fd: i32, offset: u64) -> Option<bool> {
+    /// `cachestat`'s number, the same on every architecture.
+    const SYS_CACHESTAT: libc::c_long = 451;
+
+    #[repr(C)]
+    struct Range {
+        off: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Stat {
+        cache: u64,
+        dirty: u64,
+        writeback: u64,
+        evicted: u64,
+        recently_evicted: u64,
+    }
+
+    let range = Range {
+        off: offset,
+        len: 1,
+    };
+    let mut stat = Stat::default();
+    // SAFETY: a range and a result of the call's layout, a descriptor the
+    // caller holds open.
+    #[expect(unsafe_code, reason = "see safety")]
+    let rc = unsafe {
+        libc::syscall(
+            SYS_CACHESTAT,
+            fd,
+            &raw const range,
+            &raw mut stat,
+            0 as libc::c_uint,
+        )
+    };
+    (rc == 0).then_some(stat.cache > 0)
 }
 
 // ---------------------------------------------------------------------------
