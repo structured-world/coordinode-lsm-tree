@@ -265,6 +265,7 @@ pub(crate) fn recover_blob_files(
                 FileAccessor::DescriptorTable {
                     table: dt,
                     fs: fs.clone(),
+                    read_ahead: meta.read_ahead(),
                 }
             } else {
                 FileAccessor::pinned_blob_file(Arc::from(file), meta.read_ahead())
@@ -457,6 +458,7 @@ pub(crate) fn recover_blob_file_cached(
             FileAccessor::DescriptorTable {
                 table: Arc::clone(table),
                 fs: fs.clone(),
+                read_ahead: meta.read_ahead(),
             }
         }
         None => FileAccessor::pinned_blob_file(file, meta.read_ahead()),

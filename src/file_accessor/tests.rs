@@ -138,6 +138,7 @@ fn cached_blob_descriptor_is_advised_by_its_values() {
     let accessor = FileAccessor::DescriptorTable {
         table: Arc::clone(&descriptors),
         fs: Arc::new(crate::fs::StdFs),
+        read_ahead: ReadAhead::Kernel,
     };
     let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
     let (large_id, small_id) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
@@ -179,6 +180,7 @@ fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     let accessor = FileAccessor::DescriptorTable {
         table: Arc::clone(&descriptors),
         fs: Arc::new(crate::fs::StdFs),
+        read_ahead: ReadAhead::Kernel,
     };
     accessor.insert_for_blob_file(id, scan.clone(), ReadAhead::Kernel);
 
@@ -223,40 +225,60 @@ impl crate::fs::Fs for SpyFs {
     }
 }
 
-/// Every table descriptor is advised random access, as `RocksDB` advises
-/// every file: pinned, opened through the descriptor cache on a miss, or
-/// opened for one caller alone; a hit hands out the advised one without
-/// advising it again. Guards against a lookup of a table's block waiting for
-/// the kernel to read past it (a block as large again for large values),
-/// which a scan has no need of, since it reads ahead itself.
+/// A table descriptor is advised by its table's blocks: one of large blocks
+/// random access, whether pinned, opened through the descriptor cache on a
+/// miss, or opened for one caller alone, with a hit handing out the advised
+/// one without advising it again; one of small blocks is left on the
+/// kernel's policy. Guards against a lookup of a large block waiting for the
+/// kernel to read as much again past it (1.09-1.28 of `RocksDB`'s time
+/// cold), and against small-block lookups losing the neighbours the kernel
+/// reads for reads that follow one another (0.80 of `RocksDB`'s time cold
+/// left on its policy, 0.98-1.02 advised random).
 #[test]
-fn every_table_descriptor_is_advised_random() -> crate::Result<()> {
-    let pinned = HintSpy::default();
-    let _ = FileAccessor::pinned_table(Arc::new(pinned.copy()));
-    assert_eq!(pinned.hints(), [FileHint::Random], "pinned");
+fn a_table_descriptor_is_advised_by_its_blocks() -> crate::Result<()> {
+    for (read_ahead, advised) in [
+        (ReadAhead::Off, &[FileHint::Random][..]),
+        (ReadAhead::Kernel, &[][..]),
+    ] {
+        let pinned = HintSpy::default();
+        let _ = FileAccessor::pinned_table(Arc::new(pinned.copy()), read_ahead);
+        assert_eq!(pinned.hints(), advised, "pinned, {read_ahead:?}");
 
-    let spy = HintSpy::default();
-    let accessor = FileAccessor::DescriptorTable {
-        table: Arc::new(DescriptorTable::new(4)),
-        fs: Arc::new(SpyFs { spy: spy.copy() }),
-    };
-    let path = Path::new("/t/7");
-    let (id, other) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
-    let (_, opened) = accessor.get_or_open_table(&id, path)?;
-    assert_eq!(opened, Some(false));
-    assert_eq!(spy.hints(), [FileHint::Random], "opened on a miss");
-    let (_, hit) = accessor.get_or_open_table(&id, path)?;
-    assert_eq!(hit, Some(true));
-    assert_eq!(
-        spy.hints(),
-        [FileHint::Random],
-        "a hit is not advised again"
-    );
-    let _ = accessor.peek_or_open_table(&other, path)?;
-    assert_eq!(
-        spy.hints(),
-        [FileHint::Random, FileHint::Random],
-        "opened for one caller"
-    );
+        let spy = HintSpy::default();
+        let accessor = FileAccessor::DescriptorTable {
+            table: Arc::new(DescriptorTable::new(4)),
+            fs: Arc::new(SpyFs { spy: spy.copy() }),
+            read_ahead,
+        };
+        let path = Path::new("/t/7");
+        let (id, other) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
+        let (_, opened) = accessor.get_or_open_table(&id, path)?;
+        assert_eq!(opened, Some(false));
+        assert_eq!(spy.hints(), advised, "opened on a miss, {read_ahead:?}");
+        let (_, hit) = accessor.get_or_open_table(&id, path)?;
+        assert_eq!(hit, Some(true));
+        assert_eq!(spy.hints(), advised, "a hit, {read_ahead:?}");
+        let _ = accessor.peek_or_open_table(&other, path)?;
+        assert_eq!(
+            spy.hints(),
+            [advised, advised].concat(),
+            "opened for one caller, {read_ahead:?}"
+        );
+    }
     Ok(())
+}
+
+/// A table whose data blocks average the large size or more on disk is read
+/// with the kernel's readahead off, one of smaller blocks with it on: the
+/// bound blob files of large values use.
+#[test]
+fn a_table_of_large_blocks_reads_with_readahead_off() {
+    let large = ReadAhead::LARGE_VALUE_BYTES;
+    assert_eq!(ReadAhead::for_values(64, 64 * (1 << 20)), ReadAhead::Off);
+    assert_eq!(ReadAhead::for_values(4, 4 * large), ReadAhead::Off);
+    assert_eq!(ReadAhead::for_values(4, 4 * large - 1), ReadAhead::Kernel);
+    assert_eq!(
+        ReadAhead::for_values(4_096, 4_096 * 4_096),
+        ReadAhead::Kernel
+    );
 }

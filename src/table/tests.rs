@@ -11928,6 +11928,20 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
         let Some(table) = version.iter_tables().next() else {
             panic!("the flush wrote a table");
         };
+        // Its descriptors are advised by its blocks: random access for large
+        // ones, the kernel's policy for small ones.
+        let FileAccessor::DescriptorTable { read_ahead, .. } = &table.file_accessor else {
+            panic!("a tree's tables share its descriptor cache");
+        };
+        assert_eq!(
+            *read_ahead,
+            if large_blocks {
+                crate::file_accessor::ReadAhead::Off
+            } else {
+                crate::file_accessor::ReadAhead::Kernel
+            },
+            "advice"
+        );
         tree.0.runtime_config.set_io_strategy(in_parts);
         assert_eq!(table.splits_cold_reads(), large_blocks, "in parts");
         tree.0.runtime_config.set_io_strategy(whole);

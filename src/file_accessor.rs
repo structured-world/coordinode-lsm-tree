@@ -9,11 +9,14 @@ use alloc::sync::Arc;
 use crate::fs::{FileHint, Fs, FsFile, FsOpenOptions};
 use crate::path::Path;
 
-/// Who reads ahead of a read of a blob file: what its descriptor is advised.
+/// Who reads ahead of a read of a table or blob file: what its descriptor
+/// is advised.
 ///
-/// A lookup reads a file of large values with the kernel's readahead off, as
-/// `RocksDB` reads every file; a scan reads every blob file with it on. A
-/// table is always read with it off ([`FileAccessor::get_or_open_table`]).
+/// A lookup reads a file of large values (or of large data blocks) with the
+/// kernel's readahead off, as `RocksDB` reads every file; a scan of a blob
+/// file reads it with readahead on. A file of small values or blocks keeps
+/// the kernel's policy, which reads a lone small read at a random offset as
+/// it is and reads ahead only of one that follows the reads before it.
 ///
 /// A scan reads a file's values in the order they lie, so the kernel's window
 /// brings in what it reads next, in folios that grow as the window does; a
@@ -29,7 +32,7 @@ use crate::path::Path;
 /// it: with an 8 MiB limit a cold 4 MiB value took 14 ms at p99 against 9 ms
 /// read alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadAhead {
+pub enum ReadAhead {
     /// The kernel, by its own policy.
     Kernel,
     /// Nobody: a read takes its own bytes.
@@ -41,7 +44,8 @@ impl ReadAhead {
     /// them with the kernel's readahead off.
     pub(crate) const LARGE_VALUE_BYTES: u64 = 256 * 1024;
 
-    /// For a blob file of `items` values taking `on_disk_bytes` in all.
+    /// For a blob file of `items` values taking `on_disk_bytes` in all, or a
+    /// table of `items` data blocks taking `on_disk_bytes`.
     #[must_use]
     pub(crate) const fn for_values(items: u64, on_disk_bytes: u64) -> Self {
         if items > 0 && on_disk_bytes / items >= Self::LARGE_VALUE_BYTES {
@@ -77,6 +81,9 @@ pub enum FileAccessor {
         table: Arc<DescriptorTable>,
         /// Filesystem backend for opening files on cache miss.
         fs: Arc<dyn Fs>,
+        /// What a table descriptor opened on a miss is advised. A blob file's
+        /// reads name theirs on each call, since its scans read it otherwise.
+        read_ahead: ReadAhead,
     },
 
     /// Sentinel used during [`Drop`] to move ownership of the file handle
@@ -95,11 +102,10 @@ impl FileAccessor {
     }
 
     /// A pinned descriptor of a table: `file` held open for every read of
-    /// it, advised random access as every table descriptor is (see
-    /// [`Self::get_or_open_table`]).
+    /// it, advised as `read_ahead` says.
     #[must_use]
-    pub(crate) fn pinned_table(file: Arc<dyn FsFile>) -> Self {
-        ReadAhead::Off.advise(file.as_ref());
+    pub(crate) fn pinned_table(file: Arc<dyn FsFile>, read_ahead: ReadAhead) -> Self {
+        read_ahead.advise(file.as_ref());
         Self::File(file)
     }
 
@@ -132,11 +138,10 @@ impl FileAccessor {
 
     /// Returns a table FD, opening via [`Fs`] on descriptor-table cache miss.
     ///
-    /// A table descriptor is advised random access, as `RocksDB` advises
-    /// every file: a lookup reads its block and nothing past it, and a scan
-    /// reads ahead itself, a window it grows as it goes on. Left to the
-    /// kernel, a lookup of a block of a large value waited for as much again
-    /// read past it.
+    /// A descriptor opened here is advised as the accessor's `read_ahead`
+    /// says: random access for a table of large blocks, whose lookups the
+    /// kernel would otherwise read as much again past, the kernel's policy
+    /// for one of small blocks.
     ///
     /// Returns `(fd, None)` for pinned FDs (no cache involved),
     /// `(fd, Some(true))` for descriptor-table cache hit,
@@ -148,13 +153,17 @@ impl FileAccessor {
     ) -> crate::io::Result<(Arc<dyn FsFile>, Option<bool>)> {
         match self {
             Self::File(fd) => Ok((fd.clone(), None)),
-            Self::DescriptorTable { table, fs } => {
+            Self::DescriptorTable {
+                table,
+                fs,
+                read_ahead,
+            } => {
                 if let Some(fd) = table.access_for_table(table_id) {
                     return Ok((fd, Some(true)));
                 }
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
-                ReadAhead::Off.advise(fd.as_ref());
+                read_ahead.advise(fd.as_ref());
                 table.insert_for_table(*table_id, fd.clone());
                 Ok((fd, Some(false)))
             }
@@ -173,13 +182,17 @@ impl FileAccessor {
     ) -> crate::io::Result<Arc<dyn FsFile>> {
         match self {
             Self::File(fd) => Ok(fd.clone()),
-            Self::DescriptorTable { table, fs } => {
+            Self::DescriptorTable {
+                table,
+                fs,
+                read_ahead,
+            } => {
                 if let Some(fd) = table.peek_for_table(table_id) {
                     return Ok(fd);
                 }
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
-                ReadAhead::Off.advise(fd.as_ref());
+                read_ahead.advise(fd.as_ref());
                 Ok(fd)
             }
             Self::Closed => Err(crate::io::Error::other("file accessor closed")),
@@ -200,7 +213,7 @@ impl FileAccessor {
     ) -> crate::io::Result<(Arc<dyn FsFile>, Option<bool>)> {
         match self {
             Self::File(fd) => Ok((fd.clone(), None)),
-            Self::DescriptorTable { table, fs } => {
+            Self::DescriptorTable { table, fs, .. } => {
                 if let Some(fd) = table.access_for_blob_file(table_id, read_ahead) {
                     return Ok((fd, Some(true)));
                 }
