@@ -3114,7 +3114,10 @@ impl Config {
     /// final sync still does. Only Linux starts one
     /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`); elsewhere this is unused.
     /// A blob file checks after each value it writes, so a value larger than
-    /// this is written back once it is whole.
+    /// this is written back once it is whole. On a device the tree's
+    /// [`IoPolicy`](crate::IoPolicy) finds rotating no writeback is started
+    /// before the final sync, whatever this says: there each request is
+    /// waited on, and a flush of 1 MiB values took a third longer with it.
     ///
     /// # Examples
     ///
