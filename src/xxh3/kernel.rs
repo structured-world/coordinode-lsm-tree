@@ -138,10 +138,10 @@ macro_rules! register_digest {
         pub(in super::super) unsafe fn digest64(input: *const u8, len: usize, seed: u64) -> u64 {
             let derived;
             let secret = if seed == 0 {
-                &crate::xxh3::DEFAULT_SECRET
+                &crate::xxh3::ALIGNED_SECRET.0
             } else {
                 derived = crate::xxh3::secret_for(seed);
-                &derived
+                &derived.0
             };
             let mut acc = crate::xxh3::INITIAL_ACC;
             // SAFETY: as the caller keeps; the secret holds its 192 bytes.
@@ -160,10 +160,10 @@ macro_rules! register_digest {
         pub(in super::super) unsafe fn digest128(input: *const u8, len: usize, seed: u64) -> u128 {
             let derived;
             let secret = if seed == 0 {
-                &crate::xxh3::DEFAULT_SECRET
+                &crate::xxh3::ALIGNED_SECRET.0
             } else {
                 derived = crate::xxh3::secret_for(seed);
-                &derived
+                &derived.0
             };
             let mut acc = crate::xxh3::INITIAL_ACC;
             // SAFETY: as the caller keeps; the secret holds its 192 bytes.
@@ -256,10 +256,10 @@ macro_rules! register_long {
         pub(in super::super) unsafe fn digest64(input: *const u8, len: usize, seed: u64) -> u64 {
             let derived;
             let secret_bytes = if seed == 0 {
-                &crate::xxh3::DEFAULT_SECRET
+                &crate::xxh3::ALIGNED_SECRET.0
             } else {
                 derived = crate::xxh3::secret_for(seed);
-                &derived
+                &derived.0
             };
             let secret = secret_bytes.as_ptr();
             let mut acc = crate::xxh3::INITIAL_ACC;
@@ -280,10 +280,10 @@ macro_rules! register_long {
         pub(in super::super) unsafe fn digest128(input: *const u8, len: usize, seed: u64) -> u128 {
             let derived;
             let secret_bytes = if seed == 0 {
-                &crate::xxh3::DEFAULT_SECRET
+                &crate::xxh3::ALIGNED_SECRET.0
             } else {
                 derived = crate::xxh3::secret_for(seed);
-                &derived
+                &derived.0
             };
             let secret = secret_bytes.as_ptr();
             let mut acc = crate::xxh3::INITIAL_ACC;
