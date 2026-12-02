@@ -7621,7 +7621,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::default();
+        let fd = LookupFd::splitting(self.splits_cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -7747,7 +7747,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::default();
+        let fd = LookupFd::splitting(self.splits_cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -7892,7 +7892,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::default();
+        let fd = LookupFd::splitting(self.splits_cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -11414,6 +11414,26 @@ impl Table {
     /// bound it with, or the default for a table no tree owns.
     pub(crate) fn read_budget(&self) -> crate::config::ReadBudget {
         self.0.read_budget.get().copied().unwrap_or_default()
+    }
+
+    /// Whether a lookup reads a cold data block of a megabyte or more in
+    /// parts: in a table whose blocks average that much (large values kept
+    /// in the table), under its tree's I/O strategy. A table of smaller
+    /// blocks answers from its metadata alone.
+    fn splits_cold_reads(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            let metadata = &self.metadata;
+            metadata.data_block_count > 0
+                && metadata.file_size / crate::file::SPLIT_MIN as u64 >= metadata.data_block_count
+                && self
+                    .0
+                    .runtime_config
+                    .get()
+                    .is_some_and(|runtime| runtime.load().io.splits_cold_reads())
+        }
+        #[cfg(not(feature = "std"))]
+        false
     }
 
     /// The most a scan of this table opened now reads ahead in one request:

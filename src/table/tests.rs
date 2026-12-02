@@ -11861,3 +11861,111 @@ fn a_damaged_filter_block_fails_the_filter_check_only() -> crate::Result<()> {
     );
     Ok(())
 }
+
+/// Values no codec shrinks, `len` bytes each.
+fn incompressible(state: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// A standard tree in `folder` holding `values` under keys `0..`, flushed.
+fn flushed_tree(folder: &std::path::Path, values: &[Vec<u8>]) -> crate::Result<crate::Tree> {
+    use crate::AbstractTree;
+
+    let crate::AnyTree::Standard(tree) = crate::Config::new(
+        folder,
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .open()?
+    else {
+        panic!("a tree without kv separation opens as a standard one");
+    };
+    for (key, value) in (0u64..).zip(values) {
+        tree.insert(key.to_be_bytes(), value, key);
+    }
+    tree.flush_active_memtable(0)?;
+    Ok(tree)
+}
+
+/// A lookup reads a cold block in parts only in a table whose data blocks
+/// average a megabyte or more, and only while its tree's I/O strategy says
+/// parts pay; a table of small blocks never asks the strategy. Guards against
+/// parts issued on rotating storage (1 MiB at 1.83 of `RocksDB`'s time) and
+/// against a plain tree of large values left reading whole where parts pay
+/// (1 MiB at 0.99 whole, 0.72 in parts).
+#[test]
+fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::Result<()> {
+    use crate::AbstractTree;
+
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let large_folder = tempdir()?;
+    let large = flushed_tree(
+        large_folder.path(),
+        &[
+            incompressible(&mut state, 1 << 20),
+            incompressible(&mut state, 2 << 20),
+        ],
+    )?;
+    let small_folder = tempdir()?;
+    let small = flushed_tree(
+        small_folder.path(),
+        &(0..64)
+            .map(|_| incompressible(&mut state, 1_024))
+            .collect::<Vec<_>>(),
+    )?;
+    let in_parts = crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false));
+    let whole = crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(true));
+
+    for (tree, large_blocks) in [(&large, true), (&small, false)] {
+        let version = tree.current_version();
+        let Some(table) = version.iter_tables().next() else {
+            panic!("the flush wrote a table");
+        };
+        tree.0.runtime_config.set_io_strategy(in_parts);
+        assert_eq!(table.splits_cold_reads(), large_blocks, "in parts");
+        tree.0.runtime_config.set_io_strategy(whole);
+        assert!(!table.splits_cold_reads(), "whole");
+    }
+    Ok(())
+}
+
+/// A tree of large values kept in its tables, on a device and scheduler that
+/// reward parts, reads a cold data block in parts and returns its value as
+/// written, for a block the parts divide and one they do not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()> {
+    use crate::{AbstractTree, fs::FsFile as _};
+
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let values = [
+        incompressible(&mut state, 4 << 20),
+        incompressible(&mut state, (3 << 20) + 4_099),
+    ];
+    let folder = tempdir()?;
+    let tree = flushed_tree(folder.path(), &values)?;
+    tree.0
+        .runtime_config
+        .set_io_strategy(crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)));
+    for table in tree.current_version().iter_tables() {
+        assert!(table.splits_cold_reads(), "the lookups read in parts");
+        let file = std::fs::File::open(&*table.path)?;
+        file.sync_all()?;
+        file.hint(crate::fs::FileHint::WriteOnce)?;
+    }
+    tree.config.cache.clear();
+    for (key, value) in (0u64..).zip(&values) {
+        assert_eq!(
+            tree.get(key.to_be_bytes(), crate::SeqNo::MAX)?.as_deref(),
+            Some(&value[..])
+        );
+    }
+    Ok(())
+}

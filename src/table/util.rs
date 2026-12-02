@@ -219,6 +219,10 @@ pub(crate) struct LookupFd {
     held: Option<HeldFd>,
     /// The data block this read last took, for the row gate's simulation.
     data_block: core::cell::Cell<Option<crate::row_gate::BlockSeen>>,
+    /// Whether a block of [`crate::file::SPLIT_MIN`] or more this read takes
+    /// from the file is read in parts when cold.
+    #[cfg(feature = "std")]
+    splits: bool,
 }
 
 /// The data blocks a forward scan reads from its table's file, read ahead.
@@ -535,6 +539,22 @@ struct HeldFd {
 }
 
 impl LookupFd {
+    /// A read that takes a block of [`crate::file::SPLIT_MIN`] or more from
+    /// the file in parts when it is cold, as `splits` says.
+    #[cfg(feature = "std")]
+    pub(crate) fn splitting(splits: bool) -> Self {
+        Self {
+            splits,
+            ..Self::default()
+        }
+    }
+
+    /// Without `std` no read is issued in parts.
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn splitting(_splits: bool) -> Self {
+        Self::default()
+    }
+
     /// Notes the data block this read took: its offset and what it weighs.
     #[inline]
     pub(crate) fn note_data_block(&self, offset: u64, weight: u64) {
@@ -659,6 +679,9 @@ impl ScanFd {
             fd: core::cell::OnceCell::new(),
             held: self.0.take(),
             data_block: core::cell::Cell::new(None),
+            // Measured the same in parts: a scan reads its blocks in order.
+            #[cfg(feature = "std")]
+            splits: false,
         }
     }
 
@@ -1050,6 +1073,15 @@ fn missed_block(
     // Timed from here, where it no longer waits on anything but the read and
     // decode, for the estimate that decides whether misses share loads.
     let timer = crate::cache::Cache::time_load();
+    #[cfg(feature = "std")]
+    let frame_read =
+        if pace.is_none() && fd.splits && handle.size() as usize >= crate::file::SPLIT_MIN {
+            crate::table::block::FrameRead::PartsIfCold
+        } else {
+            crate::table::block::FrameRead::paced(pace)
+        };
+    #[cfg(not(feature = "std"))]
+    let frame_read = crate::table::block::FrameRead::paced(pace);
     let fd = fd.resolve(
         file_accessor,
         &table_id,
@@ -1137,7 +1169,7 @@ fn missed_block(
             identity,
             &transform,
             on_issue,
-            pace,
+            frame_read,
             &mut produced,
         ),
     };

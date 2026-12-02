@@ -267,7 +267,7 @@ impl Table {
             },
             &BlockTransform::PLAIN,
             || {},
-            pace,
+            crate::table::block::FrameRead::paced(pace),
             &mut 0,
         )?;
         let block = DataBlock::new(block);

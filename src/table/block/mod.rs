@@ -149,6 +149,35 @@ pub(crate) fn transform_scratch_bound(
     framed_len_bound(payload, block_type, compression, encryption, ecc) + sealed_from
 }
 
+/// How a block's frame is read from its file.
+#[derive(Clone, Copy)]
+pub(crate) enum FrameRead<'a> {
+    /// In one request.
+    Whole,
+    /// A portion at a time, each told to the pacer just before it is read.
+    Paced(&'a dyn crate::table::util::ReadPacer),
+    /// In parts issued at once when the page cache holds none of it, and
+    /// in one request otherwise ([`crate::file::read_exact_split`]). An
+    /// encrypted frame is read in one request.
+    #[cfg(feature = "std")]
+    PartsIfCold,
+}
+
+impl<'a> FrameRead<'a> {
+    /// Paced under `pace` when given, else in one request.
+    pub(crate) fn paced(pace: Option<&'a dyn crate::table::util::ReadPacer>) -> Self {
+        pace.map_or(Self::Whole, Self::Paced)
+    }
+
+    /// The pacer the read is told of its portions through, if any.
+    fn pacer(self) -> Option<&'a dyn crate::table::util::ReadPacer> {
+        match self {
+            Self::Paced(pace) => Some(pace),
+            _ => None,
+        }
+    }
+}
+
 /// Refuses an on-disk block size no block written under `encryption` and
 /// `ecc` can have (the largest payload plus its encryption overhead, its
 /// parity and the largest header), so a corrupt size is rejected before a
@@ -1580,23 +1609,29 @@ impl Block {
         on_issue: impl FnOnce(),
         produced: &mut usize,
     ) -> crate::Result<(Self, EccStatus, Option<EccRecoveryKind>)> {
-        Self::from_file_issuing_paced(file, handle, identity, transform, on_issue, None, produced)
+        Self::from_file_issuing_paced(
+            file,
+            handle,
+            identity,
+            transform,
+            on_issue,
+            FrameRead::Whole,
+            produced,
+        )
     }
 
-    /// [`Self::from_file_issuing`] with the frame read a portion at a time
-    /// under `pace`, which is told each portion's offset and length just
-    /// before it is read; without `pace`, the frame is one read.
+    /// [`Self::from_file_issuing`] with the frame read as `read` says.
     pub(crate) fn from_file_issuing_paced(
         file: &dyn FsFile,
         handle: BlockHandle,
         identity: BlockIdentity,
         transform: &BlockTransform<'_>,
         on_issue: impl FnOnce(),
-        pace: Option<&dyn crate::table::util::ReadPacer>,
+        read: FrameRead<'_>,
         produced: &mut usize,
     ) -> crate::Result<(Self, EccStatus, Option<EccRecoveryKind>)> {
         let (header, payload, ecc_status, recovery) =
-            Self::read_verified_payload_paced(file, handle, identity, transform, on_issue, pace)?;
+            Self::read_verified_payload_paced(file, handle, identity, transform, on_issue, read)?;
         let data = Self::decompress_payload(&header, payload, transform, produced)?;
         Ok((Self { header, data }, ecc_status, recovery))
     }
@@ -1633,19 +1668,26 @@ impl Block {
         transform: &BlockTransform<'_>,
         on_issue: impl FnOnce(),
     ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
-        Self::read_verified_payload_paced(file, handle, identity, transform, on_issue, None)
+        Self::read_verified_payload_paced(
+            file,
+            handle,
+            identity,
+            transform,
+            on_issue,
+            FrameRead::Whole,
+        )
     }
 
-    /// [`Self::read_verified_payload`], with the frame read a portion at a
-    /// time under `pace` (see [`crate::file::read_at_paced`]).
+    /// [`Self::read_verified_payload`], with the frame read as `read` says.
     fn read_verified_payload_paced(
         file: &dyn FsFile,
         handle: BlockHandle,
         identity: BlockIdentity,
         transform: &BlockTransform<'_>,
         on_issue: impl FnOnce(),
-        pace: Option<&dyn crate::table::util::ReadPacer>,
+        read: FrameRead<'_>,
     ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
+        let pace = read.pacer();
         let encryption = transform.encryption();
         // `identity` (tree/table + compression context) feeds AAD
         // reconstruction on the encrypted read path below.
@@ -1709,14 +1751,18 @@ impl Block {
             Self::verify_encrypted_frame(buf, handle, identity, transform, enc, enc_overhead)?
         } else {
             // Single I/O read — header + payload in one Slice — or a portion
-            // at a time when paced.
+            // at a time when paced, or in parts at once when cold and asked.
             on_issue();
-            let buf = crate::file::read_exact_paced(
-                file,
-                *handle.offset(),
-                handle.size() as usize,
-                pace,
-            )?;
+            let (offset, size) = (*handle.offset(), handle.size() as usize);
+            #[cfg(feature = "std")]
+            let buf =
+                if matches!(read, FrameRead::PartsIfCold) && crate::file::is_cold(file, offset) {
+                    crate::file::read_exact_split(file, offset, size)?
+                } else {
+                    crate::file::read_exact_paced(file, offset, size, pace)?
+                };
+            #[cfg(not(feature = "std"))]
+            let buf = crate::file::read_exact_paced(file, offset, size, pace)?;
             Self::verify_plain_frame(&buf, handle, identity, transform)?
         };
 
