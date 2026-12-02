@@ -1326,7 +1326,7 @@ impl AbstractTree for Tree {
                 .use_keep_open(
                     self.config.flush_durability == crate::config::FlushDurability::Synced,
                 )
-                .use_writeback_bytes(rc.io.writeback_bytes(self.config.writeback_bytes));
+                .use_writeback_bytes(self.config.writeback_bytes);
 
             table_writer = table_writer.use_seqno_in_index(rc.seqno_in_index);
             table_writer = table_writer.use_zone_map(rc.zone_map);
@@ -1539,9 +1539,8 @@ impl AbstractTree for Tree {
             ),
             crate::config::FlushDurability::Synced => {
                 // A file this size or more had writeback started while it was
-                // written (the writers start it every `writeback_bytes` the
-                // device's strategy leaves them).
-                let wb = runtime.io.writeback_bytes(self.config.writeback_bytes);
+                // written (the writers start it every `writeback_bytes`).
+                let wb = self.config.writeback_bytes;
                 let started_writeback = wb != 0
                     && (tables.iter().any(|table| table.file_size() >= wb)
                         || blob_files

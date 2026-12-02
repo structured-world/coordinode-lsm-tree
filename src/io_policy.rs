@@ -64,25 +64,6 @@ pub(crate) struct IoStrategy {
     /// 1.8 times one request, and under BFQ on rotating disks 1.4 to 1.7
     /// times. So does a device nothing is known about read in one request.
     cold_read: ColdRead,
-    /// When a file being written asks the device to write back what it wrote.
-    ///
-    /// On a device that does not seek, a request every megabyte written lets
-    /// the writes overlap the device: a flush of 64 values of 1 MiB took 0.83
-    /// of `RocksDB`'s time with it and 0.91 without, one of 16 values of 4 MiB
-    /// 0.83 and 0.97. On rotating storage each request is waited on: the 1 MiB
-    /// values took 4.2-4.3 ms each with it and 3.2 without (1.20 and 0.91 of
-    /// `RocksDB`'s time).
-    writeback: Writeback,
-}
-
-/// When a file being written asks for writeback of what it wrote.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Writeback {
-    /// Every so many bytes written, as the configuration says.
-    #[default]
-    WhileWritten,
-    /// Not before the file is synced.
-    AtSync,
 }
 
 /// How a cold read of a large value with frames of its own is issued.
@@ -114,7 +95,6 @@ impl IoStrategy {
         refill_after_install: false,
         batch_syncs: false,
         cold_read: ColdRead::Whole,
-        writeback: Writeback::WhileWritten,
     };
 
     /// The strategy for a device whose I/O scheduler idles between queues
@@ -125,15 +105,13 @@ impl IoStrategy {
             refill_after_install: idles,
             batch_syncs: idles,
             cold_read: ColdRead::Whole,
-            writeback: Writeback::WhileWritten,
         }
     }
 
     /// This strategy on a device that rotates (`Some(true)`), does not, or
     /// does not say: a cold read is issued in parts only under a scheduler
     /// that idles between queues on a device known not to rotate, the one
-    /// pairing it measured faster on; a file asks for no writeback before
-    /// its sync on a device known to rotate.
+    /// pairing it measured faster on.
     #[must_use]
     pub(crate) const fn on_device(mut self, rotates: Option<bool>) -> Self {
         self.cold_read = if self.batch_syncs && matches!(rotates, Some(false)) {
@@ -141,21 +119,7 @@ impl IoStrategy {
         } else {
             ColdRead::Whole
         };
-        self.writeback = if matches!(rotates, Some(true)) {
-            Writeback::AtSync
-        } else {
-            Writeback::WhileWritten
-        };
         self
-    }
-
-    /// The bytes a file writes between its requests for writeback, given the
-    /// `configured` ones: none (`0`) where the requests wait on the device.
-    pub(crate) const fn writeback_bytes(self, configured: u64) -> u64 {
-        match self.writeback {
-            Writeback::WhileWritten => configured,
-            Writeback::AtSync => 0,
-        }
     }
 
     /// The strategy for the device under `path` on `fs`, asked now.

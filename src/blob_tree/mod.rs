@@ -2570,7 +2570,7 @@ impl AbstractTree for BlobTree {
                 .use_sync_mode(self.index.config.sync_mode)
                 .use_durability(crate::config::FlushDurability::Deferred)
                 .use_keep_open(keep_open)
-                .use_writeback_bytes(rc.io.writeback_bytes(self.index.config.writeback_bytes));
+                .use_writeback_bytes(self.index.config.writeback_bytes);
             table_writer = table_writer.use_seqno_in_index(rc.seqno_in_index);
             table_writer = table_writer.use_zone_map(rc.zone_map);
             table_writer = table_writer
@@ -2651,7 +2651,7 @@ impl AbstractTree for BlobTree {
                 .use_sync_mode(self.index.config.sync_mode)
                 .use_durability(crate::config::FlushDurability::Deferred)
                 .use_keep_open(keep_open)
-                .use_writeback_bytes(rc.io.writeback_bytes(self.index.config.writeback_bytes))
+                .use_writeback_bytes(self.index.config.writeback_bytes)
                 .use_lifetime_groups(kv_opts.lifetime_groups)
                 .use_frame_sizes(kv_opts.frame_sizes())
                 .use_dictionary_classes(kv_opts.dictionary_classes)

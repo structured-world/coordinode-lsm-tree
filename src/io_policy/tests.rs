@@ -111,8 +111,9 @@ fn handle() -> Arc<RuntimeConfigHandle> {
 
 /// The writebacks a flush of 8 values of 64 KiB started while it wrote its
 /// table, on a device that rotates as `rotation` says (see
-/// [`Scheduled::rotation`]), with writeback asked every 64 KiB.
-fn flush_writebacks(rotation: u8) -> crate::Result<u64> {
+/// [`Scheduled::rotation`]), with writeback asked every `writeback` bytes
+/// when given and the default otherwise.
+fn flush_writebacks(rotation: u8, writeback: Option<u64>) -> crate::Result<u64> {
     use crate::fs::{CountingFs, WriteOrigin};
     use crate::{AbstractTree, Config, SequenceNumberCounter};
 
@@ -120,15 +121,17 @@ fn flush_writebacks(rotation: u8) -> crate::Result<u64> {
     scheduled.rotation.store(rotation, Ordering::SeqCst);
     let counting = Arc::new(CountingFs::new(Arc::new(scheduled)));
     let fs: Arc<dyn Fs> = counting.clone();
-    let tree = Config::new(
+    let mut config = Config::new(
         "/flush",
         SequenceNumberCounter::default(),
         SequenceNumberCounter::default(),
     )
     .with_shared_fs(fs)
-    .use_io_policy(Arc::new(IoPolicy::new()))
-    .writeback_bytes(64 * 1_024)
-    .open()?;
+    .use_io_policy(Arc::new(IoPolicy::new()));
+    if let Some(bytes) = writeback {
+        config = config.writeback_bytes(bytes);
+    }
+    let tree = config.open()?;
     let value = alloc::vec![7u8; 64 * 1_024];
     for key in 0..8u64 {
         tree.insert(key.to_be_bytes(), value.as_slice(), key);
@@ -141,14 +144,21 @@ fn flush_writebacks(rotation: u8) -> crate::Result<u64> {
         .writebacks)
 }
 
-/// A flush on a device found rotating starts no writeback while it writes
-/// its table, and one on a device that does not rotate, or says nothing,
-/// starts it as configured. Guards the strategy reaching the writers.
+/// A flush starts no writeback by default, as `RocksDB`'s `bytes_per_sync`
+/// defaults to none, and starts it every configured number of bytes on any
+/// device, rotating or not: the device does not override the setting. Guards
+/// the default against the per-value wait the requests cost on rotating
+/// storage, and the setting against being dropped where it was asked for.
 #[test]
-fn a_flush_on_rotating_storage_starts_no_writeback() -> crate::Result<()> {
-    assert_eq!(flush_writebacks(2)?, 0, "rotating");
-    assert!(flush_writebacks(1)? > 0, "not rotating");
-    assert!(flush_writebacks(0)? > 0, "nothing known");
+fn a_flush_starts_writeback_only_as_configured() -> crate::Result<()> {
+    for rotation in [0, 1, 2] {
+        assert_eq!(flush_writebacks(rotation, None)?, 0, "default, {rotation}");
+        assert!(
+            flush_writebacks(rotation, Some(64 * 1_024))? > 0,
+            "configured, {rotation}"
+        );
+        assert_eq!(flush_writebacks(rotation, Some(0))?, 0, "off, {rotation}");
+    }
     Ok(())
 }
 
@@ -236,39 +246,9 @@ fn a_cold_read_is_split_only_under_an_idling_scheduler_off_rotation() {
     let other = IoStrategy::for_scheduler(false);
     for rotates in [None, Some(true), Some(false)] {
         assert!(!other.on_device(rotates).splits_cold_reads());
-    }
-    for rotates in [None, Some(false)] {
         assert_eq!(other.on_device(rotates), other);
     }
     assert!(!IoStrategy::NONE.splits_cold_reads());
-}
-
-/// A file being written asks for writeback every configured number of bytes
-/// on any device but one known to rotate, where it asks for none before its
-/// sync, under either kind of scheduler. Guards against the per-value wait a
-/// request costs on rotating storage (1 MiB values written at 1.20 of
-/// `RocksDB`'s time with it, 0.91 without), and against dropping the
-/// requests where they pay (a device that does not seek, or one that says
-/// nothing).
-#[test]
-fn a_file_asks_for_no_writeback_on_rotating_storage() {
-    const CONFIGURED: u64 = 1 << 20;
-    for idles in [true, false] {
-        let strategy = IoStrategy::for_scheduler(idles);
-        assert_eq!(strategy.writeback_bytes(CONFIGURED), CONFIGURED);
-        assert_eq!(
-            strategy.on_device(Some(true)).writeback_bytes(CONFIGURED),
-            0
-        );
-        for rotates in [None, Some(false)] {
-            assert_eq!(
-                strategy.on_device(rotates).writeback_bytes(CONFIGURED),
-                CONFIGURED
-            );
-        }
-        assert_eq!(strategy.on_device(Some(true)).writeback_bytes(0), 0);
-    }
-    assert_eq!(IoStrategy::NONE.writeback_bytes(CONFIGURED), CONFIGURED);
 }
 
 /// A tree opening on a device that does not rotate splits its cold reads,
@@ -294,10 +274,7 @@ fn a_tree_splits_cold_reads_as_its_device_says_now() {
     assert!(policy.refresh(&fs, Path::new("/a")), "it still idles");
     for tree in [&first, &second] {
         assert!(!tree.load().io.splits_cold_reads());
-        assert_eq!(
-            tree.load().io,
-            IoStrategy::for_scheduler(true).on_device(Some(true))
-        );
+        assert_eq!(tree.load().io, IoStrategy::for_scheduler(true));
     }
 
     // A backend that names no volume is asked at each attach.
