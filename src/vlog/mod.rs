@@ -229,15 +229,9 @@ pub(crate) fn recover_blob_files(
                 blob_file_path.display(),
             );
 
-            let mut file = fs.open(blob_file_path, &crate::fs::FsOpenOptions::new().read(true))?;
+            let file = fs.open(blob_file_path, &crate::fs::FsOpenOptions::new().read(true))?;
 
-            let parsed = read_meta_and_frames(&mut file, blob_file_id);
-            #[cfg(zstd_any)]
-            let parsed = parsed.and_then(|(meta, frames)| {
-                read_file_dictionary(&mut file, &meta).map(|dict| (meta, frames, dict))
-            });
-            #[cfg(not(zstd_any))]
-            let parsed = parsed.map(|(meta, frames)| (meta, frames, ()));
+            let parsed = read_blob_tail(&*file, blob_file_id);
             // Damaged bytes are not the copy the manifest digested, but another
             // directory entry of the same id may be: deduplication below decides,
             // and only an id left with no copy at all fails on this error.
@@ -443,12 +437,14 @@ pub(crate) fn recover_blob_file_cached(
     #[cfg(zstd_any)] zstd_dictionaries: &crate::compression::ZstdDictionaries,
     descriptors: Option<&Arc<DescriptorTable>>,
 ) -> crate::Result<BlobFile> {
-    let mut file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
 
     // Same read as `recover_blob_files`' per-id branch above.
-    let (meta, frames) = read_meta_and_frames(&mut file, id)?;
-    #[cfg(zstd_any)]
-    let own_dictionary = read_file_dictionary(&mut file, &meta)?;
+    #[cfg_attr(
+        not(zstd_any),
+        expect(unused_variables, reason = "no dictionary without zstd")
+    )]
+    let (meta, frames, own_dictionary) = read_blob_tail(&*file, id)?;
 
     let file: Arc<dyn crate::fs::FsFile> = Arc::from(file);
     let file_accessor = match descriptors {
@@ -512,25 +508,62 @@ pub(crate) fn recover_blob_file_cached(
 /// [`crate::Error::UnsupportedFormat`] for a file of another layout,
 /// [`crate::Error::Unrecoverable`] for a missing section, and any error
 /// reading or decoding them.
+#[cfg(test)]
 pub(crate) fn read_meta_and_frames(
-    file: &mut alloc::boxed::Box<dyn crate::fs::FsFile>,
+    file: &dyn crate::fs::FsFile,
     id: BlobFileId,
 ) -> crate::Result<(Metadata, blob_file::writer::FrameIndex)> {
-    let (meta, frames_at, data) = read_meta_and_index_at(file, id)?;
+    let mut tail = crate::file_tail::FileTail::read(file)?;
+    read_meta_and_frames_in(&mut tail, file, id)
+}
+
+/// A blob file's metadata, frame index and the dictionary it stores of its
+/// own, read at open from one read of its end ([`crate::file_tail`]), where
+/// they lie together with the archive's table of contents.
+///
+/// # Errors
+///
+/// As [`read_meta_and_frames`] and [`read_file_dictionary`].
+pub(crate) fn read_blob_tail(
+    file: &dyn crate::fs::FsFile,
+    id: BlobFileId,
+) -> crate::Result<(Metadata, blob_file::writer::FrameIndex, OwnDictionary)> {
+    let mut tail = crate::file_tail::FileTail::read(file)?;
+    let (meta, frames) = read_meta_and_frames_in(&mut tail, file, id)?;
+    #[cfg(zstd_any)]
+    let dict = read_file_dictionary_in(&mut tail, file, &meta)?;
+    #[cfg(not(zstd_any))]
+    let dict = ();
+    Ok((meta, frames, dict))
+}
+
+/// The dictionary a blob file stores of its own, when it does.
+#[cfg(zstd_any)]
+pub(crate) type OwnDictionary = Option<Arc<crate::compression::ZstdDictionary>>;
+
+/// Without zstd no blob file stores a dictionary.
+#[cfg(not(zstd_any))]
+pub(crate) type OwnDictionary = ();
+
+/// [`read_meta_and_frames`] out of `tail`, the end of `file`.
+fn read_meta_and_frames_in(
+    tail: &mut crate::file_tail::FileTail,
+    file: &dyn crate::fs::FsFile,
+    id: BlobFileId,
+) -> crate::Result<(Metadata, blob_file::writer::FrameIndex)> {
+    let (meta, frames_at, data) = read_meta_and_index_at(tail, file, id)?;
     let (Some((pos, len)), Some(data)) = (frames_at, data) else {
         log::error!("frames or data section in blob file #{id} is missing (file may be corrupted)");
         return Err(crate::Error::Unrecoverable);
     };
     // The index lies within the file: a length past it is damage, refused
     // before a buffer is sized from it.
-    let file_len = file.metadata()?.len;
-    if pos.checked_add(len).is_none_or(|end| end > file_len) {
+    if pos.checked_add(len).is_none_or(|end| end > tail.file_len()) {
         log::error!("frames section in blob file #{id} runs past the file (file may be corrupted)");
         return Err(crate::Error::Unrecoverable);
     }
     let len = usize::try_from(len).map_err(|_| crate::Error::Unrecoverable)?;
-    let frames =
-        blob_file::writer::decode_frame_index(&crate::file::read_exact(&**file, pos, len)?)?;
+    let frames = blob_file::writer::decode_frame_index(&tail.read_at(file, pos, len)?)?;
     // Every frame a read is sized from lies in the data section: the index
     // rises from within it to its end, as the writer lays it down.
     let fits = frames.first().is_some_and(|&first| first >= data.start)
@@ -616,23 +649,31 @@ pub(crate) fn verify_frames(
 /// one the metadata names, and any error reading it.
 #[cfg(zstd_any)]
 pub(crate) fn read_file_dictionary(
-    file: &mut alloc::boxed::Box<dyn crate::fs::FsFile>,
+    file: &dyn crate::fs::FsFile,
     meta: &Metadata,
 ) -> crate::Result<Option<Arc<crate::compression::ZstdDictionary>>> {
-    let at = {
-        let reader = crate::sfa::Reader::from_reader(file)?;
-        reader
-            .toc()
-            .section(b"dict")
-            .map(|entry| (entry.pos(), entry.len()))
-    };
+    let mut tail = crate::file_tail::FileTail::read(file)?;
+    read_file_dictionary_in(&mut tail, file, meta)
+}
+
+/// [`read_file_dictionary`] out of `tail`, the end of `file`.
+#[cfg(zstd_any)]
+fn read_file_dictionary_in(
+    tail: &mut crate::file_tail::FileTail,
+    file: &dyn crate::fs::FsFile,
+    meta: &Metadata,
+) -> crate::Result<Option<Arc<crate::compression::ZstdDictionary>>> {
+    let at = tail
+        .archive(file)?
+        .toc()
+        .section(b"dict")
+        .map(|entry| (entry.pos(), entry.len()));
     let Some((pos, len)) = at else {
         return Ok(None);
     };
     // The dictionary lies within the file: a length past it is damage, refused
     // before a buffer is sized from it.
-    let file_len = file.metadata()?.len;
-    if pos.checked_add(len).is_none_or(|end| end > file_len) {
+    if pos.checked_add(len).is_none_or(|end| end > tail.file_len()) {
         log::error!(
             "dict section in blob file #{} runs past the file (file may be corrupted)",
             meta.id
@@ -640,8 +681,7 @@ pub(crate) fn read_file_dictionary(
         return Err(crate::Error::Unrecoverable);
     }
     let len = usize::try_from(len).map_err(|_| crate::Error::Unrecoverable)?;
-    let dict =
-        crate::compression::ZstdDictionary::new(&crate::file::read_exact(&**file, pos, len)?);
+    let dict = crate::compression::ZstdDictionary::new(&tail.read_at(file, pos, len)?);
     match meta.compression {
         crate::CompressionType::ZstdDict { dict_id, .. } if dict_id == dict.id() => {
             Ok(Some(Arc::new(dict)))
@@ -664,8 +704,9 @@ pub(crate) fn read_file_dictionary(
 /// As [`read_meta_and_frames`], short of the frame index.
 #[cfg(feature = "std")]
 pub(crate) fn read_blob_meta(path: &Path, fs: &dyn Fs, id: BlobFileId) -> crate::Result<Metadata> {
-    let mut file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
-    read_meta_and_index_at(&mut file, id).map(|(meta, ..)| meta)
+    let file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let mut tail = crate::file_tail::FileTail::read(&*file)?;
+    read_meta_and_index_at(&mut tail, &*file, id).map(|(meta, ..)| meta)
 }
 
 /// [`read_file_dictionary`] of the blob file at `path`, whose metadata is
@@ -680,8 +721,8 @@ pub(crate) fn read_blob_file_dictionary(
     fs: &dyn Fs,
     meta: &Metadata,
 ) -> crate::Result<Option<Arc<crate::compression::ZstdDictionary>>> {
-    let mut file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
-    read_file_dictionary(&mut file, meta)
+    let file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
+    read_file_dictionary(&*file, meta)
 }
 
 /// Where a section lies: its position and length.
@@ -692,11 +733,12 @@ type SectionAt = (u64, u64);
 /// caller that needs it, after the metadata has said whether the file is of
 /// this layout at all.
 fn read_meta_and_index_at(
-    file: &mut alloc::boxed::Box<dyn crate::fs::FsFile>,
+    tail: &mut crate::file_tail::FileTail,
+    file: &dyn crate::fs::FsFile,
     id: BlobFileId,
 ) -> crate::Result<(Metadata, Option<SectionAt>, Option<core::ops::Range<u64>>)> {
     let (meta_at, frames_at, data) = {
-        let reader = crate::sfa::Reader::from_reader(file)?;
+        let reader = tail.archive(file)?;
         let toc = reader.toc();
         let section = |name: &[u8]| toc.section(name).map(|entry| (entry.pos(), entry.len()));
         let Some(meta_at) = section(b"meta") else {
@@ -708,7 +750,7 @@ fn read_meta_and_index_at(
     };
     let (pos, len) = meta_at;
     let len = usize::try_from(len).map_err(|_| crate::Error::Unrecoverable)?;
-    let meta = Metadata::from_slice(&crate::file::read_exact(&**file, pos, len)?)?;
+    let meta = Metadata::from_slice(&tail.read_at(file, pos, len)?)?;
     Ok((meta, frames_at, data))
 }
 

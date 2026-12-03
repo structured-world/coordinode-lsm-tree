@@ -159,10 +159,10 @@ fn a_file_dictionary_running_past_the_file_is_unrecoverable() -> crate::Result<(
     let file_len = std::fs::metadata(&path)?.len();
     crate::test_forge::forge_section_len(&path, b"dict", file_len + 4096)?;
 
-    let mut file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
-    let (meta, _) = read_meta_and_frames(&mut file, 7)?;
+    let file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let (meta, _) = read_meta_and_frames(&*file, 7)?;
     assert!(matches!(
-        read_file_dictionary(&mut file, &meta),
+        read_file_dictionary(&*file, &meta),
         Err(crate::Error::Unrecoverable)
     ));
     Ok(())
@@ -194,11 +194,11 @@ fn a_file_dictionary_is_taken_only_as_its_codec_names_it() -> crate::Result<()> 
         crate::CompressionType::ZstdDict { dict_id, .. } if dict_id == dict.id()
     ));
 
-    let mut handle = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
-    let (mut meta, _) = read_meta_and_frames(&mut handle, 7)?;
+    let handle = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let (mut meta, _) = read_meta_and_frames(&*handle, 7)?;
     meta.compression = crate::CompressionType::Zstd(3);
     assert!(matches!(
-        read_file_dictionary(&mut handle, &meta),
+        read_file_dictionary(&*handle, &meta),
         Err(crate::Error::Unrecoverable)
     ));
     Ok(())
@@ -215,9 +215,9 @@ fn a_frame_index_running_past_the_file_is_unrecoverable() -> crate::Result<()> {
     writer.finish()?;
     crate::test_forge::forge_section_len(&path, b"frames", u64::MAX / 2)?;
 
-    let mut file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
     assert!(matches!(
-        read_meta_and_frames(&mut file, 7),
+        read_meta_and_frames(&*file, 7),
         Err(crate::Error::Unrecoverable)
     ));
     Ok(())
@@ -256,9 +256,9 @@ fn a_frame_index_off_the_data_section_is_unrecoverable() -> crate::Result<()> {
         file.write_all(&index)?;
     }
 
-    let mut file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
     assert!(matches!(
-        read_meta_and_frames(&mut file, 7),
+        read_meta_and_frames(&*file, 7),
         Err(crate::Error::Unrecoverable)
     ));
     Ok(())
@@ -277,8 +277,8 @@ fn a_chunk_mark_no_head_lists_fails_the_frame_check() -> crate::Result<()> {
     writer.write(b"b", 2, &[b'y'; 64])?;
     writer.finish()?;
 
-    let mut file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
-    let (_, frames) = read_meta_and_frames(&mut file, 7)?;
+    let file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let (_, frames) = read_meta_and_frames(&*file, 7)?;
     verify_frames(&*file, &frames)?;
     drop(file);
 
@@ -306,8 +306,8 @@ fn an_index_short_of_its_frames_fails_the_frame_check() -> crate::Result<()> {
     writer.write(b"a", 1, &alloc::vec![b'x'; 600 * 1024])?;
     writer.finish()?;
 
-    let mut file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
-    let (_, frames) = read_meta_and_frames(&mut file, 7)?;
+    let file = crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let (_, frames) = read_meta_and_frames(&*file, 7)?;
     verify_frames(&*file, &frames)?;
     let [head, first_chunk, ..] = frames[..] else {
         panic!("self-check: a head and its chunks");
@@ -350,6 +350,109 @@ fn an_index_short_of_its_frames_fails_the_frame_check() -> crate::Result<()> {
         ),
         "an index ending before the head's chunks"
     );
+    Ok(())
+}
+
+/// A file that counts the reads made of it and the ranges they asked for.
+struct ReadCounted {
+    inner: alloc::boxed::Box<dyn crate::fs::FsFile>,
+    ranges: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl ReadCounted {
+    fn ranges(&self) -> Vec<(u64, usize)> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl std::io::Read for ReadCounted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Write for ReadCounted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for ReadCounted {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl crate::fs::FsFile for ReadCounted {
+    fn sync_all(&self) -> crate::io::Result<()> {
+        self.inner.sync_all()
+    }
+
+    fn sync_data(&self) -> crate::io::Result<()> {
+        self.inner.sync_data()
+    }
+
+    fn metadata(&self) -> crate::io::Result<crate::fs::FsMetadata> {
+        self.inner.metadata()
+    }
+
+    fn set_len(&self, size: u64) -> crate::io::Result<()> {
+        self.inner.set_len(size)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::io::Result<usize> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((offset, buf.len()));
+        self.inner.read_at(buf, offset)
+    }
+
+    fn lock_exclusive(&self) -> crate::io::Result<()> {
+        self.inner.lock_exclusive()
+    }
+}
+
+/// An open reads a blob file's end, its table of contents, metadata, frame
+/// index and the dictionary it stores of its own, in one request, and reads
+/// no range twice. Guards an open against the request per section, and the
+/// trailer and table of contents read again for each, that made it a dozen
+/// seeks on rotating storage.
+#[test]
+fn an_open_reads_a_blob_files_end_in_one_request() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("7");
+    let writer = blob_file::writer::Writer::new(&path, 7, 0, &crate::fs::StdFs)?;
+    #[cfg(zstd_any)]
+    let writer = writer
+        .use_compression(crate::CompressionType::Zstd(3))
+        .use_file_dictionary(4 * 1024);
+    let mut writer = writer;
+    for i in 0..2_000u32 {
+        let value = format!("record {i:08} status=ok region=eu-west ").repeat(4);
+        writer.write(format!("k{i:06}").as_bytes(), 0, value.as_bytes())?;
+    }
+    writer.finish()?;
+
+    let file = ReadCounted {
+        inner: crate::fs::StdFs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?,
+        ranges: std::sync::Mutex::new(Vec::new()),
+    };
+    let (meta, frames, dict) = read_blob_tail(&file, 7)?;
+    assert_eq!(meta.id, 7);
+    assert!(frames.len() > 1, "the frames of 2 000 values");
+    #[cfg(zstd_any)]
+    assert!(dict.is_some(), "the dictionary the file stores");
+    #[cfg(not(zstd_any))]
+    let () = dict;
+    assert_eq!(file.ranges().len(), 1, "one request: {:?}", file.ranges());
     Ok(())
 }
 
