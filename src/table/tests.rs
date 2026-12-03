@@ -11943,6 +11943,71 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
     Ok(())
 }
 
+/// A lookup reads a table through its descriptor advised random access; a
+/// scan reads the same table through a descriptor of its own, which the
+/// kernel reads ahead of. Guards warm scans: a scan through the random-access
+/// descriptor left its blocks in the page cache as single pages, and a warm
+/// scan of 1 MiB values ran at 0.63 of `RocksDB`'s time against 0.50.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_scan_reads_a_table_through_a_descriptor_of_its_own() -> crate::Result<()> {
+    use crate::{AbstractTree, Guard as _};
+
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let folder = tempdir()?;
+    let tree = flushed_tree(
+        folder.path(),
+        &(0..64)
+            .map(|_| incompressible(&mut state, 1_024))
+            .collect::<Vec<_>>(),
+    )?;
+    let version = tree.current_version();
+    let table = version
+        .iter_tables()
+        .next()
+        .expect("the flush wrote a table");
+    let id = table.global_id();
+    let descriptors = tree
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+    descriptors.remove_for_table(&id);
+
+    assert!(tree.get(7u64.to_be_bytes(), SeqNo::MAX)?.is_some());
+    assert!(
+        descriptors.access_for_table(&id).is_some(),
+        "a lookup's descriptor"
+    );
+    assert!(
+        descriptors.access_for_table_scan(&id).is_none(),
+        "a lookup opens no scan descriptor"
+    );
+
+    for item in tree.iter(SeqNo::MAX, None) {
+        item.into_inner()?;
+    }
+    assert!(
+        descriptors.access_for_table_scan(&id).is_some(),
+        "the scan read through a descriptor of its own"
+    );
+    assert!(
+        !alloc::sync::Arc::ptr_eq(
+            &descriptors.access_for_table(&id).expect("still cached"),
+            &descriptors.access_for_table_scan(&id).expect("cached"),
+        ),
+        "two descriptors, one advice each"
+    );
+
+    descriptors.remove_for_table(&id);
+    assert!(descriptors.access_for_table(&id).is_none());
+    assert!(
+        descriptors.access_for_table_scan(&id).is_none(),
+        "removed with the table's"
+    );
+    Ok(())
+}
+
 /// A tree of large values kept in its tables, on a device and scheduler that
 /// reward parts, reads a cold data block in parts and returns its value as
 /// written, for a block the parts divide and one they do not.

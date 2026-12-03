@@ -246,8 +246,8 @@ fn a_scan_does_not_keep_the_descriptor_open() -> crate::Result<()> {
         let cached = table
             .file_accessor
             .as_descriptor_table()
-            .and_then(|d| d.access_for_table(&table.global_id()))
-            .expect("the scan's read cached the descriptor");
+            .and_then(|d| d.access_for_table_scan(&table.global_id()))
+            .expect("the scan's read cached its descriptor");
         assert_eq!(
             Arc::strong_count(&cached),
             2,

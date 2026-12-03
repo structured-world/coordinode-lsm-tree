@@ -171,6 +171,61 @@ impl FileAccessor {
         }
     }
 
+    /// [`Self::get_or_open_table`] for a scan when `scan` is set: a table
+    /// whose lookups read with the kernel's readahead off is scanned through
+    /// a descriptor of its own, which the kernel reads ahead of, as a blob
+    /// file is. The kernel's readahead brings a scan's next blocks into the
+    /// page cache in large folios; a descriptor advised random access leaves
+    /// single pages, out of which a warm scan of 1 MiB blocks ran at 0.63 of
+    /// `RocksDB`'s time against 0.50. A pinned descriptor is the only one the
+    /// table has.
+    pub(crate) fn get_or_open_table_for(
+        &self,
+        table_id: &GlobalTableId,
+        path: &Path,
+        scan: bool,
+    ) -> crate::io::Result<(Arc<dyn FsFile>, Option<bool>)> {
+        match self {
+            Self::DescriptorTable {
+                table,
+                fs,
+                read_ahead: ReadAhead::Off,
+            } if scan => {
+                if let Some(fd) = table.access_for_table_scan(table_id) {
+                    return Ok((fd, Some(true)));
+                }
+                let fd: Arc<dyn FsFile> =
+                    Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
+                table.insert_for_table_scan(*table_id, fd.clone());
+                Ok((fd, Some(false)))
+            }
+            _ => self.get_or_open_table(table_id, path),
+        }
+    }
+
+    /// [`Self::peek_or_open_table`] for a scan when `scan` is set, as
+    /// [`Self::get_or_open_table_for`] picks the descriptor.
+    pub(crate) fn peek_or_open_table_for(
+        &self,
+        table_id: &GlobalTableId,
+        path: &Path,
+        scan: bool,
+    ) -> crate::io::Result<Arc<dyn FsFile>> {
+        match self {
+            Self::DescriptorTable {
+                table,
+                fs,
+                read_ahead: ReadAhead::Off,
+            } if scan => {
+                if let Some(fd) = table.peek_for_table_scan(table_id) {
+                    return Ok(fd);
+                }
+                Ok(Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?))
+            }
+            _ => self.peek_or_open_table(table_id, path),
+        }
+    }
+
     /// Returns a table FD without touching the descriptor cache: a cached one
     /// is used without being promoted, and a miss opens the file for this
     /// caller alone rather than caching it, so the read leaves no trace a

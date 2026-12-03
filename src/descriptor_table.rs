@@ -12,6 +12,9 @@ const TAG_BLOCK: u8 = 0;
 const TAG_BLOB: u8 = 1;
 /// A blob file's descriptor advised random access.
 const TAG_BLOB_RANDOM: u8 = 2;
+/// A table's descriptor for its scans, which the kernel reads ahead of, kept
+/// beside the lookups' descriptor advised random access.
+const TAG_TABLE_SCAN: u8 = 3;
 
 type Item = Arc<dyn FsFile>;
 
@@ -102,6 +105,27 @@ impl DescriptorTable {
         self.inner.insert(key, item);
     }
 
+    /// The descriptor a scan of the table reads through, the kernel reading
+    /// ahead of it, when the table's lookups read through one advised random
+    /// access.
+    #[must_use]
+    pub(crate) fn access_for_table_scan(&self, id: &GlobalTableId) -> Option<Arc<dyn FsFile>> {
+        self.inner
+            .get(&CacheKey(TAG_TABLE_SCAN, id.tree_id(), id.table_id()))
+    }
+
+    /// Like [`Self::access_for_table_scan`], without promoting the entry.
+    #[must_use]
+    pub(crate) fn peek_for_table_scan(&self, id: &GlobalTableId) -> Option<Arc<dyn FsFile>> {
+        self.inner
+            .peek(&CacheKey(TAG_TABLE_SCAN, id.tree_id(), id.table_id()))
+    }
+
+    pub(crate) fn insert_for_table_scan(&self, id: GlobalTableId, item: Item) {
+        self.inner
+            .insert(CacheKey(TAG_TABLE_SCAN, id.tree_id(), id.table_id()), item);
+    }
+
     /// The key of a blob file's descriptor read as `read_ahead` says: a file
     /// read both ways keeps a descriptor for each, since the advice a
     /// descriptor carries is for every read through it.
@@ -131,11 +155,14 @@ impl DescriptorTable {
         self.inner.insert(Self::blob_key(&id, read_ahead), item);
     }
 
-    /// Closes the table's cached descriptor and advances the table descriptor
-    /// epoch, so no scan reads through that descriptor again.
+    /// Closes the table's cached descriptors, its lookups' and its scans',
+    /// and advances the table descriptor epoch, so no scan reads through
+    /// either again.
     pub fn remove_for_table(&self, id: &GlobalTableId) {
-        let key = CacheKey(TAG_BLOCK, id.tree_id(), id.table_id());
-        self.inner.remove(&key);
+        for tag in [TAG_BLOCK, TAG_TABLE_SCAN] {
+            self.inner
+                .remove(&CacheKey(tag, id.tree_id(), id.table_id()));
+        }
         self.advance_table_epoch();
     }
 

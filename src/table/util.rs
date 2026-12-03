@@ -223,6 +223,9 @@ pub(crate) struct LookupFd {
     /// from the file is read in parts when cold.
     #[cfg(feature = "std")]
     splits: bool,
+    /// Whether the read is a scan's, which takes the table's scan descriptor
+    /// ([`FileAccessor::get_or_open_table_for`]).
+    scan: bool,
 }
 
 /// The data blocks a forward scan reads from its table's file, read ahead.
@@ -600,6 +603,7 @@ impl LookupFd {
             table_id,
             path,
             charge,
+            self.scan,
             #[cfg(feature = "metrics")]
             metrics,
         )?;
@@ -616,6 +620,7 @@ impl LookupFd {
         charge: ReadCharge,
         #[cfg(feature = "metrics")] metrics: &Metrics,
     ) -> crate::io::Result<alloc::sync::Arc<dyn crate::fs::FsFile>> {
+        let scan = self.scan;
         match self.fd.into_inner() {
             Some((fd, _)) => Ok(fd),
             None => Self::open(
@@ -623,6 +628,7 @@ impl LookupFd {
                 table_id,
                 path,
                 charge,
+                scan,
                 #[cfg(feature = "metrics")]
                 metrics,
             ),
@@ -630,18 +636,22 @@ impl LookupFd {
     }
 
     /// Takes the table's file from the descriptor cache, or opens it, counting
-    /// the access.
+    /// the access: the scan descriptor for a scan's read.
     fn open(
         file_accessor: &FileAccessor,
         table_id: &GlobalTableId,
         path: &Path,
         charge: ReadCharge,
+        scan: bool,
         #[cfg(feature = "metrics")] metrics: &Metrics,
     ) -> crate::io::Result<alloc::sync::Arc<dyn crate::fs::FsFile>> {
         let (fd, cache_event) = if charge.touches_cache() {
-            file_accessor.get_or_open_table(table_id, path)?
+            file_accessor.get_or_open_table_for(table_id, path, scan)?
         } else {
-            (file_accessor.peek_or_open_table(table_id, path)?, None)
+            (
+                file_accessor.peek_or_open_table_for(table_id, path, scan)?,
+                None,
+            )
         };
 
         // Only descriptor-table accesses are cache events; a pinned FD (None)
@@ -682,6 +692,7 @@ impl ScanFd {
             // Measured the same in parts: a scan reads its blocks in order.
             #[cfg(feature = "std")]
             splits: false,
+            scan: true,
         }
     }
 
