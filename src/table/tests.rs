@@ -11989,7 +11989,9 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
 fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
     use crate::{AbstractTree, fs::FsFile as _};
 
-    let folder = tempdir()?;
+    // On the disk under the build's own folder: a memory file system (a
+    // tmpfs `/tmp`) keeps the pages a drop asks to free, and no read is cold.
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
     let fault = crate::fs::FaultFs::new(StdFs);
     let injector = fault.injector();
     let crate::AnyTree::Standard(tree) = crate::Config::new(
@@ -12022,6 +12024,10 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
     let file = std::fs::File::open(&*table.path)?;
     file.sync_all()?;
     file.hint(crate::fs::FileHint::WriteOnce)?;
+    assert!(
+        crate::file::is_cold(&file, 0),
+        "the case under test: the table's first block is out of the page cache"
+    );
     injector.clear();
 
     assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
