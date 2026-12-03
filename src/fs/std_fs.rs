@@ -231,6 +231,20 @@ impl FsFile for File {
         sys::fadvise(self, hint).map_err(io::Error::from)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            prefetch_raw(self.as_raw_fd(), offset, len)
+        }
+        // Elsewhere the read that follows reads the bytes itself.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -297,6 +311,30 @@ impl FsFile for File {
             let _ = lifetime;
             Ok(())
         }
+    }
+}
+
+/// `posix_fadvise(fd, offset, len, POSIX_FADV_WILLNEED)`: the kernel starts
+/// reading the range into the page cache and returns without waiting.
+#[cfg(target_os = "linux")]
+pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prefetched range past the largest file offset",
+        ));
+    };
+    // SAFETY: `fd` is a descriptor the caller holds open; the advice reads
+    // nothing into memory the program sees.
+    let rc = unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) };
+    // `posix_fadvise` returns the error number rather than setting errno.
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(rc).into())
     }
 }
 

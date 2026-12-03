@@ -318,6 +318,9 @@ pub struct FaultInjector {
     /// Observed `(path, offset, len)` of every `start_writeback`, in call
     /// order: a writeback changes no byte, so only this shows it was asked.
     writeback_log: spin::Mutex<Vec<(PathBuf, u64, u64)>>,
+    /// Observed `(path, offset, len)` of every `prefetch`, in call order: a
+    /// prefetch returns nothing, so only this shows what it asked for.
+    prefetches: spin::Mutex<Vec<(PathBuf, u64, u64)>>,
     /// Observed `(path, len)` of every sequential `write` that reached the
     /// inner backend, in call order: how many calls a file's bytes take to
     /// write is a cost the bytes alone do not show.
@@ -782,6 +785,7 @@ impl FaultInjector {
         self.directory_sync_log.lock().clear();
         self.syncs.lock().clear();
         self.writeback_log.lock().clear();
+        self.prefetches.lock().clear();
         self.write_log.lock().clear();
         self.punch_log.lock().clear();
         #[cfg(test)]
@@ -840,6 +844,18 @@ impl FaultInjector {
     #[must_use]
     pub fn writebacks_for(&self, substr: &str) -> Vec<(u64, u64)> {
         self.writeback_log
+            .lock()
+            .iter()
+            .filter(|(p, ..)| p.to_string_lossy().contains(substr))
+            .map(|&(_, offset, len)| (offset, len))
+            .collect()
+    }
+
+    /// The `(offset, len)` ranges `prefetch` was asked for on files whose
+    /// path contains `substr`, in call order.
+    #[must_use]
+    pub fn prefetches_for(&self, substr: &str) -> Vec<(u64, u64)> {
+        self.prefetches
             .lock()
             .iter()
             .filter(|(p, ..)| p.to_string_lossy().contains(substr))
@@ -1672,6 +1688,14 @@ impl FsFile for FaultFile {
 
     fn set_write_lifetime(&self, lifetime: super::WriteLifetime) -> io::Result<()> {
         self.inner.set_write_lifetime(lifetime)
+    }
+
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.injector
+            .prefetches
+            .lock()
+            .push((self.path.clone(), offset, len));
+        self.inner.prefetch(offset, len)
     }
 
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {

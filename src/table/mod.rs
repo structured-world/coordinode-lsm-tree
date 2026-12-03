@@ -9944,16 +9944,13 @@ impl Table {
                 None
             };
 
-        // A table of large data blocks (large values kept in the table) is
-        // read by its lookups as a blob file of large values is: with the
-        // kernel's readahead off, which would read a block as large again
-        // past each one. One of small blocks keeps the kernel's policy, which
-        // reads a lone lookup's block as it is and reads ahead only of one
-        // that follows the reads before it.
-        let read_ahead = crate::file_accessor::ReadAhead::for_values(
-            metadata.data_block_count,
-            metadata.file_size,
-        );
+        // A table's lookups read with the kernel's readahead off. Around a
+        // large block the kernel would read as much again that nothing asked
+        // for; around a small one it waits for a window of neighbours, which
+        // cost cold lookups 1.07-1.30 of RocksDB's time at p99. A lookup's
+        // cold small block asks for its neighbours in the background instead,
+        // once it is read (`prefetch_neighbours`).
+        let read_ahead = crate::file_accessor::ReadAhead::Off;
         let file_accessor = if let Some(dt) = descriptor_table {
             FileAccessor::DescriptorTable {
                 table: dt,

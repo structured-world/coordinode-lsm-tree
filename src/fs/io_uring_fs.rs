@@ -678,6 +678,10 @@ impl FsFile for IoUringFile {
         FsFile::start_writeback(&self.file, offset, len)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        FsFile::prefetch(&self.file, offset, len)
+    }
+
     fn reserve(&self, offset: u64, len: u64) -> crate::io::Result<()> {
         FsFile::reserve(&self.file, offset, len)
     }

@@ -1032,6 +1032,10 @@ impl FsFile for CountingFile {
         self.inner.hint(hint)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.prefetch(offset, len)
+    }
+
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {
         let result = self.inner.start_writeback(offset, len);
         if result.is_ok()

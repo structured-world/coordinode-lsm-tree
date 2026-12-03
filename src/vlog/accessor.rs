@@ -319,10 +319,14 @@ impl<'a> Accessor<'a> {
         tree_id: TreeId,
         blob_file: &BlobFile,
     ) -> crate::io::Result<Arc<dyn crate::fs::FsFile>> {
+        // A lookup reads with the kernel's readahead off: around a small
+        // value it would wait for a window of neighbours (cold p99 up to 1.15
+        // of RocksDB's time), around a large one read as much again that
+        // nothing asked for.
         let read_ahead = if self.scan {
             crate::file_accessor::ReadAhead::Kernel
         } else {
-            blob_file.0.meta.read_ahead()
+            crate::file_accessor::ReadAhead::Off
         };
         let id = GlobalTableId::from((tree_id, blob_file.id()));
         blob_file

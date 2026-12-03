@@ -1500,6 +1500,10 @@ impl FsFile for CrashFile {
         self.inner.start_writeback(offset, len)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.prefetch(offset, len)
+    }
+
     // A reservation changes neither the file's size nor its bytes.
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         self.inner.reserve(offset, len)

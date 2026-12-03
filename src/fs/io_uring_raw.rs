@@ -1943,6 +1943,10 @@ impl FsFile for IoUringRawFile {
         start_writeback_raw(self.fd, offset, len)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        crate::fs::std_fs::prefetch_raw(self.fd, offset, len)
+    }
+
     // 32-bit targets keep the no-op defaults, as for `start_writeback`.
     #[cfg(target_pointer_width = "64")]
     fn reserve(&self, offset: u64, len: u64) -> crate::io::Result<()> {

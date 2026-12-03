@@ -981,6 +981,25 @@ pub(crate) fn load_block_missed(
     )
 }
 
+/// Bytes a lookup's cold small data block asks for after it, in the background.
+#[cfg(feature = "std")]
+const NEIGHBOURS_PREFETCH: u64 = 128 * 1024;
+
+/// Asks for the bytes after the data block at `handle` in the background,
+/// once a lookup has read the block from the device: the table's descriptor
+/// is advised random access, so the read took only the block, and the
+/// lookups after it that land nearby find their blocks on their way.
+#[cfg(feature = "std")]
+#[cold]
+fn prefetch_neighbours(file: &dyn crate::fs::FsFile, handle: &BlockHandle) {
+    let Some(end) = handle.offset().0.checked_add(u64::from(handle.size())) else {
+        return;
+    };
+    if let Err(refused) = file.prefetch(end, NEIGHBOURS_PREFETCH) {
+        log::debug!("prefetch after the block ending at {end} refused: {refused}");
+    }
+}
+
 /// [`load_block_missed`], inlined into each of its two callers.
 #[expect(
     clippy::too_many_arguments,
@@ -1152,18 +1171,25 @@ fn missed_block(
         }
         _ => None,
     };
-    let read = match decoded {
-        Some(read) => {
-            // A block that failed out of the window is read from the file
-            // when it is read again: the window is not kept to fail it twice.
-            if read.is_err()
-                && let Some(ahead) = ahead
-            {
-                ahead.scan.forget();
-            }
-            read
+    let read = if let Some(read) = decoded {
+        // A block that failed out of the window is read from the file
+        // when it is read again: the window is not kept to fail it twice.
+        if read.is_err()
+            && let Some(ahead) = ahead
+        {
+            ahead.scan.forget();
         }
-        None => Block::from_file_issuing_paced(
+        read
+    } else {
+        // A lookup's cold small block, read alone under the random-access
+        // advice, asks for the blocks after it once it is read.
+        #[cfg(feature = "std")]
+        let prefetch = ahead.is_none()
+            && pace.is_none()
+            && block_type == BlockType::Data
+            && u64::from(handle.size()) < crate::file_accessor::ReadAhead::LARGE_VALUE_BYTES
+            && crate::file::is_cold(fd, *handle.offset());
+        let read = Block::from_file_issuing_paced(
             fd,
             *handle,
             identity,
@@ -1171,7 +1197,12 @@ fn missed_block(
             on_issue,
             frame_read,
             &mut produced,
-        ),
+        );
+        #[cfg(feature = "std")]
+        if prefetch && read.is_ok() {
+            prefetch_neighbours(fd, handle);
+        }
+        read
     };
     // What the transform produced, counted once per block that actually ran
     // one. Paired with the per-role `*_io_requested` above: those record what

@@ -11878,11 +11878,13 @@ fn incompressible(state: &mut u64, len: usize) -> Vec<u8> {
 fn flushed_tree(folder: &std::path::Path, values: &[Vec<u8>]) -> crate::Result<crate::Tree> {
     use crate::AbstractTree;
 
+    // No block cache: every lookup reads its block from the file.
     let crate::AnyTree::Standard(tree) = crate::Config::new(
         folder,
         crate::SequenceNumberCounter::default(),
         crate::SequenceNumberCounter::default(),
     )
+    .use_cache(Arc::new(crate::Cache::with_capacity_bytes(0)))
     .open()?
     else {
         panic!("a tree without kv separation opens as a standard one");
@@ -11928,20 +11930,11 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
         let Some(table) = version.iter_tables().next() else {
             panic!("the flush wrote a table");
         };
-        // Its descriptors are advised by its blocks: random access for large
-        // ones, the kernel's policy for small ones.
+        // Every table's lookup descriptors are advised random access.
         let FileAccessor::DescriptorTable { read_ahead, .. } = &table.file_accessor else {
             panic!("a tree's tables share its descriptor cache");
         };
-        assert_eq!(
-            *read_ahead,
-            if large_blocks {
-                crate::file_accessor::ReadAhead::Off
-            } else {
-                crate::file_accessor::ReadAhead::Kernel
-            },
-            "advice"
-        );
+        assert_eq!(*read_ahead, crate::file_accessor::ReadAhead::Off, "advice");
         tree.0.runtime_config.set_io_strategy(in_parts);
         assert_eq!(table.splits_cold_reads(), large_blocks, "in parts");
         tree.0.runtime_config.set_io_strategy(whole);
@@ -11974,13 +11967,88 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
         file.sync_all()?;
         file.hint(crate::fs::FileHint::WriteOnce)?;
     }
-    tree.config.cache.clear();
     for (key, value) in (0u64..).zip(&values) {
         assert_eq!(
             tree.get(key.to_be_bytes(), crate::SeqNo::MAX)?.as_deref(),
             Some(&value[..])
         );
     }
+    Ok(())
+}
+
+/// A lookup that reads a small data block from the device asks for the
+/// 128 KiB after it in the background, from the block's end: the table is
+/// advised random access, so the read took the block alone, and the lookups
+/// nearby find their blocks on their way. A block the page cache holds asks
+/// for nothing, and neither does a scan, which reads ahead by itself. Guards
+/// cold small lookups, which waited for the kernel's readahead window at
+/// 1.07-1.30 of `RocksDB`'s time at p99 and read every block from the device
+/// without the request.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
+    use crate::{AbstractTree, fs::FsFile as _};
+
+    let folder = tempdir()?;
+    let fault = crate::fs::FaultFs::new(StdFs);
+    let injector = fault.injector();
+    let crate::AnyTree::Standard(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_fs(fault)
+    // No block cache: every lookup reads its block from the file.
+    .use_cache(Arc::new(crate::Cache::with_capacity_bytes(0)))
+    .open()?
+    else {
+        panic!("a tree without kv separation opens as a standard one");
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for key in 0..256u64 {
+        tree.insert(key.to_be_bytes(), incompressible(&mut state, 1_024), key);
+    }
+    tree.flush_active_memtable(0)?;
+    let version = tree.current_version();
+    let Some(table) = version.iter_tables().next() else {
+        panic!("the flush wrote a table");
+    };
+    let name = table
+        .path
+        .file_name()
+        .expect("a table file")
+        .to_string_lossy()
+        .into_owned();
+    let file = std::fs::File::open(&*table.path)?;
+    file.sync_all()?;
+    file.hint(crate::fs::FileHint::WriteOnce)?;
+    injector.clear();
+
+    assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
+    let asked = injector.prefetches_for(&name);
+    assert_eq!(
+        asked.len(),
+        1,
+        "one request after the cold block: {asked:?}"
+    );
+    let (offset, len) = asked[0];
+    assert!(offset > 0, "from the block's end");
+    assert_eq!(len, 128 * 1024);
+
+    assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
+    assert_eq!(
+        injector.prefetches_for(&name).len(),
+        1,
+        "a block in the page cache asks for nothing"
+    );
+
+    file.hint(crate::fs::FileHint::WriteOnce)?;
+    injector.clear();
+    assert_eq!(tree.iter(SeqNo::MAX, None).count(), 256);
+    assert!(
+        injector.prefetches_for(&name).is_empty(),
+        "a scan asks for nothing"
+    );
     Ok(())
 }
 

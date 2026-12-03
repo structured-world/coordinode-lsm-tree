@@ -1100,6 +1100,21 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
         Ok(())
     }
 
+    /// Asks for the `len` bytes at `offset` to be read into the page cache
+    /// in the background, so a read of them that follows does not wait on
+    /// the device. Nothing is waited for and nothing is returned to read.
+    ///
+    /// Advisory like [`Self::hint`]: the default is a no-op; the std backend
+    /// issues `posix_fadvise(POSIX_FADV_WILLNEED)` on Linux.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call.
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
     /// Starts writing back the `len` bytes written at `offset` without
     /// waiting for them: a later sync then has little left to write, and a
     /// large file does not hold the device for one long flush at its end.

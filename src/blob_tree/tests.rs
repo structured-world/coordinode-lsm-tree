@@ -232,6 +232,53 @@ fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()>
     Ok(())
 }
 
+/// A lookup reads a file of small values through the descriptor advised
+/// random access too, as one of large values: left on the kernel's policy, a
+/// cold lookup of a small value waited for the readahead window around it, at
+/// up to 1.15 of `RocksDB`'s time at p99.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_lookup_of_small_values_reads_with_readahead_off() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead};
+
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in 0..64u32 {
+        tree.insert(key.to_be_bytes(), vec![b'v'; 1_024], u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    assert_eq!(blob_file.0.meta.read_ahead(), ReadAhead::Kernel);
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+    assert!(tree.get(7u32.to_be_bytes(), crate::SeqNo::MAX)?.is_some());
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Off)
+            .is_some(),
+        "a lookup reads through the descriptor advised random access"
+    );
+    Ok(())
+}
+
 /// The policy changes on a live tree: values read after it is set never to
 /// cache stay out, and values read after it is set back go in.
 #[test]
