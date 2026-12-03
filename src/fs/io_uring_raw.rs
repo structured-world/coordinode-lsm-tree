@@ -1270,6 +1270,8 @@ const POSIX_FADV_NORMAL: usize = 0;
 const POSIX_FADV_RANDOM: usize = 1;
 #[cfg(target_pointer_width = "64")]
 const POSIX_FADV_SEQUENTIAL: usize = 2;
+#[cfg(target_pointer_width = "64")]
+const POSIX_FADV_WILLNEED: usize = 3;
 #[cfg(all(target_pointer_width = "64", not(target_arch = "s390x")))]
 const POSIX_FADV_DONTNEED: usize = 4;
 #[cfg(all(target_pointer_width = "64", target_arch = "s390x"))]
@@ -1698,6 +1700,33 @@ fn fadvise_raw(fd: i32, hint: super::FileHint) -> Result<(), Error> {
     }
 }
 
+/// `fadvise64(fd, offset, len, POSIX_FADV_WILLNEED)`: the kernel starts
+/// reading the range into the page cache and returns without waiting. 64-bit
+/// targets only, where each argument is one register; an empty range is no
+/// call.
+///
+/// # Errors
+/// Returns an [`Error`] if `fadvise64` refuses the descriptor or the range.
+#[cfg(target_pointer_width = "64")]
+fn prefetch_raw(fd: i32, offset: u64, len: u64) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a descriptor the caller owns; the range and the advice
+    // are plain values the kernel bounds-checks.
+    unsafe {
+        syscall4(
+            Sysno::fadvise64,
+            fd as usize,
+            offset as usize,
+            len as usize,
+            POSIX_FADV_WILLNEED,
+        )
+    }
+    .map_err(|e| err("fadvise64(WILLNEED)", e))?;
+    Ok(())
+}
+
 // SAFETY: `IoUringRaw`'s raw pointers address `mmap` regions it owns for its
 // whole lifetime, and its ring fd is process-global; moving it to another
 // thread is sound because every access is serialized through the `Mutex` that
@@ -1943,8 +1972,11 @@ impl FsFile for IoUringRawFile {
         start_writeback_raw(self.fd, offset, len)
     }
 
+    // 32-bit targets keep the no-op default, as for `start_writeback`.
+    #[cfg(target_pointer_width = "64")]
     fn prefetch(&self, offset: u64, len: u64) -> crate::io::Result<()> {
-        crate::fs::std_fs::prefetch_raw(self.fd, offset, len)
+        prefetch_raw(self.fd, offset, len)?;
+        Ok(())
     }
 
     // 32-bit targets keep the no-op defaults, as for `start_writeback`.
