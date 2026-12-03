@@ -12029,8 +12029,10 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
         "the case under test: the table's first block is out of the page cache"
     );
     injector.clear();
+    // The lookups see the table's descriptor, so they can ask the page cache.
+    let get = || injector.lending_descriptors(|| tree.get(0u64.to_be_bytes(), SeqNo::MAX));
 
-    assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
+    assert!(get()?.is_some());
     let asked = injector.prefetches_for(&name);
     assert_eq!(
         asked.len(),
@@ -12041,7 +12043,7 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
     assert!(offset > 0, "from the block's end");
     assert_eq!(len, 128 * 1024);
 
-    assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
+    assert!(get()?.is_some());
     assert_eq!(
         injector.prefetches_for(&name).len(),
         1,
@@ -12050,7 +12052,10 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
 
     file.hint(crate::fs::FileHint::WriteOnce)?;
     injector.clear();
-    assert_eq!(tree.iter(SeqNo::MAX, None).count(), 256);
+    assert_eq!(
+        injector.lending_descriptors(|| tree.iter(SeqNo::MAX, None).count()),
+        256
+    );
     assert!(
         injector.prefetches_for(&name).is_empty(),
         "a scan asks for nothing"

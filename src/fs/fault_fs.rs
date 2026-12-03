@@ -919,6 +919,15 @@ impl FaultInjector {
         None
     }
 
+    /// Runs `f` with the descriptors of the handles opened through this
+    /// injector's wrapper shown on this thread, as a batched read shows them:
+    /// for a test of a path that asks the page cache by descriptor, which a
+    /// wrapper hiding them would always find warm.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn lending_descriptors<R>(&self, f: impl FnOnce() -> R) -> R {
+        lend_descriptors(self, f)
+    }
+
     /// Counts a read and consults the rules for it as [`Self::check_read_at`]
     /// does, also saying which rule matched, what it spent and in which state
     /// (see [`Self::clear`]), so the occurrence can be given back.
