@@ -9729,14 +9729,29 @@ impl Table {
         log::debug!("Recovering table from file {}", file_path.display());
         let mut file = fs.open(&file_path, &FsOpenOptions::new().read(true))?;
         let file_path = Arc::new(file_path);
-        let file_len = file.metadata()?.len;
 
         #[cfg(feature = "metrics")]
         metrics
             .table_file_opened_uncached
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
-        let trailer = crate::sfa::Reader::from_reader(&mut file)?;
+        // The archive's trailer and table of contents and the sections an
+        // open reads (metadata, index, filter and the rest) lie at the
+        // table's end: a live open reads it once and serves every read below
+        // out of it, falling back to a read per section when that read fails
+        // on damage ([`crate::file_tail::FileTail::open`]). A salvage reads
+        // each section by itself, so a damaged one fails or degrades alone.
+        let (trailer, tail, file_len) = if salvage {
+            let file_len = file.metadata()?.len;
+            (crate::sfa::Reader::from_reader(&mut file)?, None, file_len)
+        } else {
+            let mut tail = crate::file_tail::FileTail::open(&*file)?;
+            let trailer = tail.archive(&*file)?;
+            let file_len = tail.file_len();
+            (trailer, Some(tail), file_len)
+        };
+        let file_handle: Arc<dyn FsFile> = Arc::from(file);
+        let reading = crate::file_tail::TailFile::new(file_handle.as_ref(), tail);
         let regions = ParsedRegions::parse_from_toc(trailer.toc())?;
 
         log::trace!("Reading meta block, with meta_ptr={:?}", regions.metadata);
@@ -9782,7 +9797,7 @@ impl Table {
                 (regions.metadata, "TAIL", regions.metadata_mid, "MID")
             };
         let metadata = match ParsedMeta::load_with_handle(
-            &*file,
+            &reading,
             &first_handle,
             expected_id,
             encryption.as_deref(),
@@ -9809,7 +9824,7 @@ impl Table {
                     // `std::fs::metadata` (which would also bypass the
                     // pluggable `Fs` backend).
                     match ParsedMeta::load_with_handle(
-                        &*file,
+                        &reading,
                         &second_handle,
                         expected_id,
                         encryption.as_deref(),
@@ -9929,8 +9944,6 @@ impl Table {
                 None
             };
 
-        let file_handle: Arc<dyn FsFile> = Arc::from(file);
-
         // A table of large data blocks (large values kept in the table) is
         // read by its lookups as a blob file of large values is: with the
         // kernel's readahead off, which would read a block as large again
@@ -9959,7 +9972,7 @@ impl Table {
 
             let block = Self::read_tli(
                 &regions,
-                file_handle.as_ref(),
+                &reading,
                 metadata.id,
                 metadata.index_block_compression,
                 encryption.as_deref(),
@@ -9988,7 +10001,7 @@ impl Table {
 
             let block = Self::read_tli(
                 &regions,
-                file_handle.as_ref(),
+                &reading,
                 metadata.id,
                 metadata.index_block_compression,
                 encryption.as_deref(),
@@ -10031,7 +10044,7 @@ impl Table {
         let pinned_filter_index = if let Some(filter_tli_handle) = regions.filter_tli {
             let load = || -> crate::Result<IndexBlock> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     filter_tli_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10115,7 +10128,7 @@ impl Table {
                     );
 
                     let block = Block::from_file(
-                        file_handle.as_ref(),
+                        &reading,
                         filter_handle,
                         crate::table::block::BlockIdentity {
                             table_id: metadata.id,
@@ -10218,7 +10231,7 @@ impl Table {
         let range_tombstones = if let Some(rt_handle) = regions.range_tombstones {
             log::trace!("Loading range tombstone block, with rt_ptr={rt_handle:?}");
             let block = Block::from_file(
-                file_handle.as_ref(),
+                &reading,
                 rt_handle,
                 crate::table::block::BlockIdentity {
                     table_id: metadata.id,
@@ -10277,7 +10290,7 @@ impl Table {
         // transform the writer used for this uncompressed meta section.
         let block_layout = if let Some(bl_handle) = regions.block_layout {
             let block = Block::from_file(
-                file_handle.as_ref(),
+                &reading,
                 bl_handle,
                 crate::table::block::BlockIdentity {
                     table_id: metadata.id,
@@ -10325,7 +10338,7 @@ impl Table {
         let seqno_bounds = if let Some(sb_handle) = regions.seqno_bounds {
             let load = || -> crate::Result<crate::table::seqno_bounds::SeqnoBoundsMap> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     sb_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10388,7 +10401,7 @@ impl Table {
         let zone_map = if let Some(zm_handle) = regions.zone_map {
             let load = || -> crate::Result<crate::table::zone_map::ZoneMap> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     zm_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10446,7 +10459,7 @@ impl Table {
         let mut delete_bitmap = if let Some(db_handle) = regions.delete_bitmap {
             let load = || -> crate::Result<crate::table::delete_bitmap::DeleteBitmap> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     db_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10562,7 +10575,7 @@ impl Table {
         let locator_block = match regions.locator {
             None => None,
             Some(loc_handle) => match Block::from_file(
-                file_handle.as_ref(),
+                &reading,
                 loc_handle,
                 crate::table::block::BlockIdentity {
                     table_id: metadata.id,

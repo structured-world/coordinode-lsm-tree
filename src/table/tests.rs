@@ -11983,3 +11983,47 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
     }
     Ok(())
 }
+
+/// A table opens with one read of its end: the archive's trailer, table of
+/// contents, metadata, pinned index and filter and the other sections an open
+/// reads are served out of it. Guards the open against a request per
+/// section, a seek each on rotating storage.
+#[test]
+fn a_table_opens_with_one_read() -> crate::Result<()> {
+    use crate::fs::{FaultFs, FaultInjector};
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?;
+    for i in 0..2_000u32 {
+        writer.write(InternalValue::from_components(
+            format!("k{i:06}").into_bytes(),
+            format!("value {i}").into_bytes(),
+            u64::from(i),
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer.finish()?.expect("the table holds entries");
+
+    let fault = FaultFs::new(StdFs);
+    let injector: Arc<FaultInjector> = fault.injector();
+    let mut params = test_recover_params(file, checksum);
+    params.fs = Arc::new(fault);
+    // An index and a filter pinned: sections an open reads besides its
+    // metadata.
+    params.pin_index = true;
+    params.pin_filter = true;
+    let before = injector.read_count();
+    let table = Table::recover(params)?;
+    assert_eq!(
+        injector.read_count() - before,
+        1,
+        "one read opens the table"
+    );
+    assert!(
+        table
+            .get(b"k000042", SeqNo::MAX, hash64(b"k000042"))?
+            .is_some()
+    );
+    Ok(())
+}

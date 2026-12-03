@@ -513,7 +513,7 @@ pub(crate) fn read_meta_and_frames(
     file: &dyn crate::fs::FsFile,
     id: BlobFileId,
 ) -> crate::Result<(Metadata, blob_file::writer::FrameIndex)> {
-    let mut tail = crate::file_tail::FileTail::read(file)?;
+    let mut tail = crate::file_tail::FileTail::open(file)?;
     read_meta_and_frames_in(&mut tail, file, id)
 }
 
@@ -528,7 +528,7 @@ pub(crate) fn read_blob_tail(
     file: &dyn crate::fs::FsFile,
     id: BlobFileId,
 ) -> crate::Result<(Metadata, blob_file::writer::FrameIndex, OwnDictionary)> {
-    let mut tail = crate::file_tail::FileTail::read(file)?;
+    let mut tail = crate::file_tail::FileTail::open(file)?;
     let (meta, frames) = read_meta_and_frames_in(&mut tail, file, id)?;
     #[cfg(zstd_any)]
     let dict = read_file_dictionary_in(&mut tail, file, &meta)?;
@@ -652,7 +652,7 @@ pub(crate) fn read_file_dictionary(
     file: &dyn crate::fs::FsFile,
     meta: &Metadata,
 ) -> crate::Result<Option<Arc<crate::compression::ZstdDictionary>>> {
-    let mut tail = crate::file_tail::FileTail::read(file)?;
+    let mut tail = crate::file_tail::FileTail::open(file)?;
     read_file_dictionary_in(&mut tail, file, meta)
 }
 
@@ -705,7 +705,7 @@ fn read_file_dictionary_in(
 #[cfg(feature = "std")]
 pub(crate) fn read_blob_meta(path: &Path, fs: &dyn Fs, id: BlobFileId) -> crate::Result<Metadata> {
     let file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
-    let mut tail = crate::file_tail::FileTail::read(&*file)?;
+    let mut tail = crate::file_tail::FileTail::open(&*file)?;
     read_meta_and_index_at(&mut tail, &*file, id).map(|(meta, ..)| meta)
 }
 

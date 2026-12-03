@@ -23,6 +23,9 @@ pub(crate) struct FileTail {
     /// Where the bytes held start in the file.
     start: u64,
     bytes: alloc::vec::Vec<u8>,
+    /// Whether a read just before the bytes held extends them; off for a
+    /// tail whose read failed, so each section is read alone.
+    extends: bool,
 }
 
 impl FileTail {
@@ -37,7 +40,33 @@ impl FileTail {
         // All of a file shorter than the prefetch: its start, not a wrap.
         let start = len.saturating_sub(TAIL_PREFETCH);
         let bytes = read_range(file, start, len)?;
-        Ok(Self { start, bytes })
+        Ok(Self {
+            start,
+            bytes,
+            extends: true,
+        })
+    }
+
+    /// [`Self::read`], or, when that read fails on the bytes themselves, a
+    /// tail holding nothing, through which the archive's trailer and table of
+    /// contents and each section are read by requests of their own: damage
+    /// in the tail then fails only the read that reaches it, as it did before
+    /// the tail was read whole, and need not lie in a section an open reads.
+    ///
+    /// # Errors
+    ///
+    /// The file's length failing, or a transient read error (one a retry
+    /// could read through), which is the caller's to see.
+    pub(crate) fn open(file: &dyn FsFile) -> crate::io::Result<Self> {
+        match Self::read(file) {
+            Ok(tail) => Ok(tail),
+            Err(error) if error.kind().is_environmental() => Err(error),
+            Err(_) => Ok(Self {
+                start: file.metadata()?.len,
+                bytes: alloc::vec::Vec::new(),
+                extends: false,
+            }),
+        }
     }
 
     /// The file's length.
@@ -53,17 +82,20 @@ impl FileTail {
     ///
     /// As [`crate::sfa::Reader::from_reader`].
     pub(crate) fn archive(&mut self, file: &dyn FsFile) -> crate::sfa::Result<crate::sfa::Reader> {
-        let mut cursor = TailCursor::new(self);
-        match crate::sfa::Reader::from_reader(&mut cursor) {
-            Ok(reader) => Ok(reader),
-            Err(error) => {
-                let Some(below) = cursor.below else {
-                    return Err(error);
-                };
-                self.cover(file, below)?;
-                crate::sfa::Reader::from_reader(&mut TailCursor::new(self))
+        // At most the trailer and then the table of contents are missing.
+        for _ in 0..2 {
+            let mut cursor = TailCursor::new(self);
+            match crate::sfa::Reader::from_reader(&mut cursor) {
+                Ok(reader) => return Ok(reader),
+                Err(error) => {
+                    let Some(below) = cursor.below else {
+                        return Err(error);
+                    };
+                    self.cover(file, below)?;
+                }
             }
         }
+        crate::sfa::Reader::from_reader(&mut TailCursor::new(self))
     }
 
     /// The `len` bytes of `file` at `pos`, copied out of the bytes held when
@@ -83,7 +115,8 @@ impl FileTail {
         let Some(end) = pos.checked_add(len as u64) else {
             return crate::file::read_exact(file, pos, len);
         };
-        if end > self.file_len() || self.start.saturating_sub(pos) > TAIL_PREFETCH {
+        let before = pos < self.start && !self.extends;
+        if before || end > self.file_len() || self.start.saturating_sub(pos) > TAIL_PREFETCH {
             return crate::file::read_exact(file, pos, len);
         }
         if pos < self.start {
@@ -99,6 +132,26 @@ impl FileTail {
         Ok(Slice::from(held))
     }
 
+    /// Fills `buf` from `pos` as [`FsFile::read_at`] does, out of the bytes
+    /// held under the same rule as [`Self::read_at`], and from `file` by a
+    /// request of its own otherwise.
+    fn copy_at(&mut self, file: &dyn FsFile, pos: u64, buf: &mut [u8]) -> crate::io::Result<usize> {
+        let file_len = self.file_len();
+        if pos >= file_len {
+            return Ok(0);
+        }
+        // Fill-or-EOF: a read reaching past the end returns what lies before it.
+        let len = usize::try_from(file_len - pos).map_or(buf.len(), |rest| rest.min(buf.len()));
+        if (pos < self.start && !self.extends) || self.start.saturating_sub(pos) > TAIL_PREFETCH {
+            return file.read_at(buf, pos);
+        }
+        let bytes = self.read_at(file, pos, len)?;
+        if let Some(to) = buf.get_mut(..len) {
+            to.copy_from_slice(&bytes);
+        }
+        Ok(len)
+    }
+
     /// Extends the bytes held down to `from` with one request.
     fn cover(&mut self, file: &dyn FsFile, from: u64) -> crate::io::Result<()> {
         if from >= self.start {
@@ -109,6 +162,123 @@ impl FileTail {
         self.bytes = bytes;
         self.start = from;
         Ok(())
+    }
+}
+
+/// A file being opened, its reads served out of its [`FileTail`] where they
+/// lie in it, or each by a request of its own without one: what an open
+/// passes to the code that reads the sections of a table, which reads
+/// through a file.
+pub(crate) struct TailFile<'a> {
+    file: &'a dyn FsFile,
+    tail: spin::Mutex<Option<FileTail>>,
+}
+
+impl<'a> TailFile<'a> {
+    pub(crate) fn new(file: &'a dyn FsFile, tail: Option<FileTail>) -> Self {
+        Self {
+            file,
+            tail: spin::Mutex::new(tail),
+        }
+    }
+}
+
+/// An open reads through a [`TailFile`] by position only.
+#[cfg(feature = "std")]
+fn positioned_only<T>() -> std::io::Result<T> {
+    Err(std::io::Error::other(
+        "a file being opened is read by position",
+    ))
+}
+
+#[cfg(not(feature = "std"))]
+impl crate::io::Read for TailFile<'_> {
+    fn read(&mut self, _buf: &mut [u8]) -> crate::io::Result<usize> {
+        Err(crate::io::Error::other(
+            "a file being opened is read by position",
+        ))
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl crate::io::Write for TailFile<'_> {
+    fn write(&mut self, _buf: &[u8]) -> crate::io::Result<usize> {
+        Err(crate::io::Error::other(
+            "a file being opened is read by position",
+        ))
+    }
+
+    fn flush(&mut self) -> crate::io::Result<()> {
+        Err(crate::io::Error::other(
+            "a file being opened is read by position",
+        ))
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl crate::io::Seek for TailFile<'_> {
+    fn seek(&mut self, _pos: crate::io::SeekFrom) -> crate::io::Result<u64> {
+        Err(crate::io::Error::other(
+            "a file being opened is read by position",
+        ))
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Read for TailFile<'_> {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        positioned_only()
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for TailFile<'_> {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        positioned_only()
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        positioned_only()
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for TailFile<'_> {
+    fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        positioned_only()
+    }
+}
+
+impl FsFile for TailFile<'_> {
+    fn sync_all(&self) -> crate::io::Result<()> {
+        self.file.sync_all()
+    }
+
+    fn sync_data(&self) -> crate::io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn metadata(&self) -> crate::io::Result<crate::fs::FsMetadata> {
+        self.file.metadata()
+    }
+
+    fn set_len(&self, size: u64) -> crate::io::Result<()> {
+        self.file.set_len(size)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::io::Result<usize> {
+        match self.tail.lock().as_mut() {
+            Some(tail) => tail.copy_at(self.file, offset, buf),
+            None => self.file.read_at(buf, offset),
+        }
+    }
+
+    fn lock_exclusive(&self) -> crate::io::Result<()> {
+        self.file.lock_exclusive()
+    }
+
+    fn backing_fd(&self) -> Option<i32> {
+        self.file.backing_fd()
     }
 }
 
