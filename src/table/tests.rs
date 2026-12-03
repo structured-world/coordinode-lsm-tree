@@ -11896,12 +11896,14 @@ fn flushed_tree(folder: &std::path::Path, values: &[Vec<u8>]) -> crate::Result<c
     Ok(tree)
 }
 
-/// A lookup reads a cold block in parts only in a table whose data blocks
-/// average a megabyte or more, and only while its tree's I/O strategy says
-/// parts pay; a table of small blocks never asks the strategy. Guards against
-/// parts issued on rotating storage (1 MiB at 1.83 of `RocksDB`'s time) and
-/// against a plain tree of large values left reading whole where parts pay
-/// (1 MiB at 0.99 whole, 0.72 in parts).
+/// A lookup reads a cold block in parts or in order only in a table whose
+/// data blocks average a megabyte or more, and only while its tree's I/O
+/// strategy says so; a table of small blocks never asks the strategy. Parts
+/// pay under a scheduler that idles between queues on a device that does not
+/// rotate, order on any device that does not rotate. Guards against parts
+/// issued on rotating storage (1 MiB at 1.83 of `RocksDB`'s time), order
+/// there (a 4 MiB read's p99 at 1.02-1.05 against 0.98-1.01), and a plain
+/// tree of large values left reading whole where they pay.
 #[test]
 fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::Result<()> {
     use crate::AbstractTree;
@@ -11923,7 +11925,9 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
             .collect::<Vec<_>>(),
     )?;
     let in_parts = crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false));
+    let in_order = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
     let whole = crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(true));
+    let unknown = crate::io_policy::IoStrategy::for_scheduler(true).on_device(None);
 
     for (tree, large_blocks) in [(&large, true), (&small, false)] {
         let version = tree.current_version();
@@ -11936,9 +11940,21 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
         };
         assert_eq!(*read_ahead, crate::file_accessor::ReadAhead::Off, "advice");
         tree.0.runtime_config.set_io_strategy(in_parts);
-        assert_eq!(table.splits_cold_reads(), large_blocks, "in parts");
-        tree.0.runtime_config.set_io_strategy(whole);
-        assert!(!table.splits_cold_reads(), "whole");
+        let cold = table.cold_reads();
+        assert_eq!(cold.splits, large_blocks, "in parts under BFQ");
+        assert_eq!(cold.in_order, large_blocks, "in order under BFQ");
+        tree.0.runtime_config.set_io_strategy(in_order);
+        let cold = table.cold_reads();
+        assert!(
+            !cold.splits,
+            "no parts under a scheduler that does not idle"
+        );
+        assert_eq!(cold.in_order, large_blocks, "in order on any solid device");
+        for strategy in [whole, unknown] {
+            tree.0.runtime_config.set_io_strategy(strategy);
+            let cold = table.cold_reads();
+            assert!(!cold.splits && !cold.in_order, "whole");
+        }
     }
     Ok(())
 }
@@ -12009,8 +12025,9 @@ fn a_scan_reads_a_table_through_a_descriptor_of_its_own() -> crate::Result<()> {
 }
 
 /// A tree of large values kept in its tables, on a device and scheduler that
-/// reward parts, reads a cold data block in parts and returns its value as
-/// written, for a block the parts divide and one they do not.
+/// reward parts, reads a cold data block and returns its value as written: a
+/// block under 4 MiB in parts the block does not divide into evenly, and one
+/// of 4 MiB in order.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()> {
@@ -12027,7 +12044,11 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
         .runtime_config
         .set_io_strategy(crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)));
     for table in tree.current_version().iter_tables() {
-        assert!(table.splits_cold_reads(), "the lookups read in parts");
+        let cold = table.cold_reads();
+        assert!(
+            cold.splits && cold.in_order,
+            "the lookups read in parts and in order"
+        );
         let file = std::fs::File::open(&*table.path)?;
         file.sync_all()?;
         file.hint(crate::fs::FileHint::WriteOnce)?;
@@ -12038,6 +12059,87 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
             Some(&value[..])
         );
     }
+    Ok(())
+}
+
+/// A lookup reads a cold data block of 4 MiB or more in requests one after
+/// another where its tree's I/O strategy says the device does not rotate, and
+/// in one request where it rotates. Guards both ways: one request of the
+/// whole under random advice left a 4 MiB block in single pages (warm reads
+/// after it at 0.78 of `RocksDB`'s time against 0.67) and read cold at 0.82
+/// against 0.54; in order on rotating disks it held the p99 at 1.02-1.05.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Result<()> {
+    use crate::{AbstractTree, fs::FsFile as _};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    // On the disk under the build's own folder: a memory file system keeps
+    // the pages a drop asks to free, and no read is cold.
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let fault = crate::fs::FaultFs::new(StdFs);
+    let injector = fault.injector();
+    let crate::AnyTree::Standard(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_fs(fault)
+    .use_cache(Arc::new(crate::Cache::with_capacity_bytes(0)))
+    .open()?
+    else {
+        panic!("a tree without kv separation opens as a standard one");
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let value = incompressible(&mut state, 4 << 20);
+    tree.insert(0u64.to_be_bytes(), value.clone(), 0);
+    tree.flush_active_memtable(0)?;
+    let version = tree.current_version();
+    let Some(table) = version.iter_tables().next() else {
+        panic!("the flush wrote a table");
+    };
+    let name = table
+        .path
+        .file_name()
+        .expect("a table file")
+        .to_string_lossy()
+        .into_owned();
+    let file = std::fs::File::open(&*table.path)?;
+    file.sync_all()?;
+
+    // The table's one data block starts the file; read in order, its second
+    // request starts 128 KiB in.
+    let second = Arc::new(AtomicUsize::new(0));
+    let read_once = |strategy: crate::io_policy::IoStrategy| -> crate::Result<usize> {
+        tree.0.runtime_config.set_io_strategy(strategy);
+        file.hint(crate::fs::FileHint::WriteOnce)?;
+        assert!(
+            crate::file::is_cold(&file, 0),
+            "the case under test: the block is out of the page cache"
+        );
+        injector.clear();
+        second.store(0, Ordering::SeqCst);
+        let seen = Arc::clone(&second);
+        injector.hook_read_at(
+            name.clone(),
+            128 * 1024,
+            Arc::new(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let got = injector.lending_descriptors(|| tree.get(0u64.to_be_bytes(), SeqNo::MAX))?;
+        assert_eq!(got.as_deref(), Some(&value[..]), "the value read");
+        Ok(second.load(Ordering::SeqCst))
+    };
+
+    let solid = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
+    assert_eq!(
+        read_once(solid)?,
+        1,
+        "in order on a device that does not rotate"
+    );
+    let rotating = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(true));
+    assert_eq!(read_once(rotating)?, 0, "in one request on rotating disks");
     Ok(())
 }
 

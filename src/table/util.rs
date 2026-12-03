@@ -223,6 +223,10 @@ pub(crate) struct LookupFd {
     /// from the file is read in parts when cold.
     #[cfg(feature = "std")]
     splits: bool,
+    /// Whether a cold data block of [`IN_ORDER_MIN`] or more this read takes
+    /// is read in order through the table's scan descriptor.
+    #[cfg(feature = "std")]
+    in_order: bool,
     /// Whether the read is a scan's, which takes the table's scan descriptor
     /// ([`FileAccessor::get_or_open_table_for`]).
     scan: bool,
@@ -542,19 +546,21 @@ struct HeldFd {
 }
 
 impl LookupFd {
-    /// A read that takes a block of [`crate::file::SPLIT_MIN`] or more from
-    /// the file in parts when it is cold, as `splits` says.
+    /// A read that takes a cold block of [`crate::file::SPLIT_MIN`] or more
+    /// in parts as `cold.splits` says, and a cold data block of
+    /// [`IN_ORDER_MIN`] or more in order as `cold.in_order` says.
     #[cfg(feature = "std")]
-    pub(crate) fn splitting(splits: bool) -> Self {
+    pub(crate) fn splitting(cold: ColdReads) -> Self {
         Self {
-            splits,
+            splits: cold.splits,
+            in_order: cold.in_order,
             ..Self::default()
         }
     }
 
-    /// Without `std` no read is issued in parts.
+    /// Without `std` no read is issued in parts or in order.
     #[cfg(not(feature = "std"))]
-    pub(crate) fn splitting(_splits: bool) -> Self {
+    pub(crate) fn splitting(_cold: ColdReads) -> Self {
         Self::default()
     }
 
@@ -692,6 +698,9 @@ impl ScanFd {
             // Measured the same in parts: a scan reads its blocks in order.
             #[cfg(feature = "std")]
             splits: false,
+            // Its descriptor already reads ahead of it.
+            #[cfg(feature = "std")]
+            in_order: false,
             scan: true,
         }
     }
@@ -996,6 +1005,29 @@ pub(crate) fn load_block_missed(
 #[cfg(feature = "std")]
 const NEIGHBOURS_PREFETCH: u64 = 128 * 1024;
 
+/// The smallest cold block read in order on the kernel's readahead: past a
+/// smaller one the window the kernel reads ahead weighs on the read, and a
+/// cold 1 MiB read's p99 went from 0.81 to 1.24 of `RocksDB`'s on `NVMe`.
+#[cfg(feature = "std")]
+const IN_ORDER_MIN: u32 = 4 * 1024 * 1024;
+
+/// How a table's reads take a cold large block, as its device's I/O strategy
+/// says.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(
+    not(feature = "std"),
+    expect(
+        dead_code,
+        reason = "without std no read is issued in parts or in order"
+    )
+)]
+pub(crate) struct ColdReads {
+    /// In parts at once (`crate::file::read_exact_split`).
+    pub(crate) splits: bool,
+    /// In order on the kernel's readahead, a data block of 4 MiB or more.
+    pub(crate) in_order: bool,
+}
+
 /// Asks for the bytes after the data block at `handle` in the background,
 /// once a lookup has read the block from the device: the table's descriptor
 /// is advised random access, so the read took only the block, and the
@@ -1112,6 +1144,8 @@ fn missed_block(
         };
     #[cfg(not(feature = "std"))]
     let frame_read = crate::table::block::FrameRead::paced(pace);
+    #[cfg(feature = "std")]
+    let reads_in_order = fd.in_order && handle.size() >= IN_ORDER_MIN && encryption.is_none();
     let fd = fd.resolve(
         file_accessor,
         &table_id,
@@ -1194,12 +1228,68 @@ fn missed_block(
     } else {
         // A lookup's cold small block, read alone under the random-access
         // advice, asks for the blocks after it once it is read.
+        // A cold block of 4 MiB or more, where the device takes it so, is
+        // read in order through the table's descriptor on the kernel's
+        // readahead, when the table has one beside the lookup's.
         #[cfg(feature = "std")]
-        let prefetch = ahead.is_none()
+        let large = u64::from(handle.size()) >= crate::file_accessor::ReadAhead::LARGE_VALUE_BYTES;
+        #[cfg(feature = "std")]
+        let asked = ahead.is_none()
             && pace.is_none()
             && block_type == BlockType::Data
-            && u64::from(handle.size()) < crate::file_accessor::ReadAhead::LARGE_VALUE_BYTES
-            && crate::file::is_cold(fd, *handle.offset());
+            && (!large || reads_in_order);
+        #[cfg(feature = "std")]
+        let cold = asked && crate::file::is_cold(fd, *handle.offset());
+        #[cfg(feature = "std")]
+        let prefetch = cold && !large;
+        #[cfg(feature = "std")]
+        let in_order = if cold && reads_in_order {
+            LookupFd::open(
+                file_accessor,
+                &table_id,
+                path,
+                charge,
+                true,
+                #[cfg(feature = "metrics")]
+                metrics,
+            )
+            // A descriptor that fails to open leaves the read to the lookup's,
+            // which reads the block as it would without one.
+            .ok()
+            .filter(|scan| !core::ptr::addr_eq(alloc::sync::Arc::as_ptr(scan), fd))
+        } else {
+            None
+        };
+        // A block found warm above is read in one request, not asked again.
+        #[cfg(feature = "std")]
+        let frame_read = if reads_in_order && asked && !cold {
+            crate::table::block::FrameRead::Whole
+        } else {
+            frame_read
+        };
+        #[cfg(feature = "std")]
+        let read = if let Some(scan) = &in_order {
+            Block::from_file_issuing_paced(
+                scan.as_ref(),
+                *handle,
+                identity,
+                &transform,
+                on_issue,
+                crate::table::block::FrameRead::InOrder,
+                &mut produced,
+            )
+        } else {
+            Block::from_file_issuing_paced(
+                fd,
+                *handle,
+                identity,
+                &transform,
+                on_issue,
+                frame_read,
+                &mut produced,
+            )
+        };
+        #[cfg(not(feature = "std"))]
         let read = Block::from_file_issuing_paced(
             fd,
             *handle,

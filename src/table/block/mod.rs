@@ -161,6 +161,9 @@ pub(crate) enum FrameRead<'a> {
     /// encrypted frame is read in one request.
     #[cfg(feature = "std")]
     PartsIfCold,
+    /// In requests one after another ([`crate::file::read_exact_in_order`]).
+    #[cfg(feature = "std")]
+    InOrder,
 }
 
 impl<'a> FrameRead<'a> {
@@ -1755,12 +1758,13 @@ impl Block {
             on_issue();
             let (offset, size) = (*handle.offset(), handle.size() as usize);
             #[cfg(feature = "std")]
-            let buf =
-                if matches!(read, FrameRead::PartsIfCold) && crate::file::is_cold(file, offset) {
+            let buf = match read {
+                FrameRead::InOrder => crate::file::read_exact_in_order(file, offset, size)?,
+                FrameRead::PartsIfCold if crate::file::is_cold(file, offset) => {
                     crate::file::read_exact_split(file, offset, size)?
-                } else {
-                    crate::file::read_exact_paced(file, offset, size, pace)?
-                };
+                }
+                _ => crate::file::read_exact_paced(file, offset, size, pace)?,
+            };
             #[cfg(not(feature = "std"))]
             let buf = crate::file::read_exact_paced(file, offset, size, pace)?;
             Self::verify_plain_frame(&buf, handle, identity, transform)?

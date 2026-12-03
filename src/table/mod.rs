@@ -7621,7 +7621,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::splitting(self.splits_cold_reads());
+        let fd = LookupFd::splitting(self.cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -7747,7 +7747,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::splitting(self.splits_cold_reads());
+        let fd = LookupFd::splitting(self.cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -7892,7 +7892,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::splitting(self.splits_cold_reads());
+        let fd = LookupFd::splitting(self.cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -11437,24 +11437,30 @@ impl Table {
         self.0.read_budget.get().copied().unwrap_or_default()
     }
 
-    /// Whether a lookup reads a cold data block of a megabyte or more in
-    /// parts: in a table whose blocks average that much (large values kept
-    /// in the table), under its tree's I/O strategy. A table of smaller
-    /// blocks answers from its metadata alone.
-    fn splits_cold_reads(&self) -> bool {
+    /// How a lookup reads a cold large data block, under its tree's I/O
+    /// strategy: in parts, a block of a megabyte or more, and in order, one
+    /// of 4 MiB or more, in a table whose blocks average a megabyte (large
+    /// values kept in the table). A table of smaller blocks answers from its
+    /// metadata alone.
+    fn cold_reads(&self) -> util::ColdReads {
         #[cfg(feature = "std")]
         {
             let metadata = &self.metadata;
-            metadata.data_block_count > 0
-                && metadata.file_size / crate::file::SPLIT_MIN as u64 >= metadata.data_block_count
-                && self
-                    .0
-                    .runtime_config
-                    .get()
-                    .is_some_and(|runtime| runtime.load().io.splits_cold_reads())
+            let large = metadata.data_block_count > 0
+                && metadata.file_size / crate::file::SPLIT_MIN as u64 >= metadata.data_block_count;
+            match self.0.runtime_config.get() {
+                Some(runtime) if large => {
+                    let io = runtime.load().io;
+                    util::ColdReads {
+                        splits: io.splits_cold_reads(),
+                        in_order: io.reads_cold_in_order(),
+                    }
+                }
+                _ => util::ColdReads::default(),
+            }
         }
         #[cfg(not(feature = "std"))]
-        false
+        util::ColdReads::default()
     }
 
     /// The most a scan of this table opened now reads ahead in one request:

@@ -496,6 +496,51 @@ pub(crate) fn read_exact_split(
     Ok(unsafe { slice.assume_filled() })
 }
 
+/// The bytes a read in order asks for at a time.
+#[cfg(feature = "std")]
+const IN_ORDER_CHUNK: usize = 128 * 1024;
+
+/// [`read_exact`], issued as requests of [`IN_ORDER_CHUNK`] one after
+/// another, through a descriptor on the kernel's readahead: the kernel sees
+/// them follow one another, reads ahead of each into large folios, and a
+/// warm read later copies out of those faster than out of the single pages
+/// one request of the whole leaves.
+///
+/// # Errors
+///
+/// A request's I/O error; a short read is
+/// [`crate::io::ErrorKind::UnexpectedEof`].
+#[cfg(feature = "std")]
+pub(crate) fn read_exact_in_order(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+) -> crate::io::Result<Slice> {
+    let mut slice = UnfilledSlice::new(size);
+    let mut at = offset;
+    for memory in slice.uninit_mut().chunks_mut(IN_ORDER_CHUNK) {
+        let len = memory.len();
+        let mut target = ReadBuf::uninit(memory);
+        file.read_at_buf(&mut target, at)?;
+        if target.filled() != len {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::UnexpectedEof,
+                "read_exact_in_order: a request came back short",
+            ));
+        }
+        at = at.checked_add(len as u64).ok_or_else(|| {
+            crate::io::Error::new(
+                crate::io::ErrorKind::InvalidInput,
+                "read_exact_in_order: offset past the largest file position",
+            )
+        })?;
+    }
+    // SAFETY: every request filled its memory whole, as checked, and the
+    // requests cover the slice.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
+}
+
 /// [`read_exact`], a portion at a time under `pace` (see [`read_at_paced`]).
 pub(crate) fn read_exact_paced(
     file: &dyn FsFile,
