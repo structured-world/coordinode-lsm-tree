@@ -168,6 +168,14 @@ impl IoStrategy {
         matches!(self.large_cold_read, LargeColdRead::InOrder)
     }
 
+    /// How a lookup takes a cold large block or value under this strategy.
+    pub(crate) const fn cold_reads(self) -> crate::table::util::ColdReads {
+        crate::table::util::ColdReads {
+            splits: self.splits_cold_reads(),
+            in_order: self.reads_cold_in_order(),
+        }
+    }
+
     /// Whether the scheduler this strategy was chosen for idles between
     /// queues.
     #[cfg(feature = "std")]

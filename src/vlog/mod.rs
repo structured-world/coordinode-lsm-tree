@@ -523,7 +523,8 @@ pub(crate) fn read_meta_and_frames(
 ///
 /// # Errors
 ///
-/// As [`read_meta_and_frames`] and [`read_file_dictionary`].
+/// The tail's read failing, and metadata, a frame index or a dictionary that
+/// do not decode.
 pub(crate) fn read_blob_tail(
     file: &dyn crate::fs::FsFile,
     id: BlobFileId,
@@ -545,7 +546,7 @@ pub(crate) type OwnDictionary = Option<Arc<crate::compression::ZstdDictionary>>;
 #[cfg(not(zstd_any))]
 pub(crate) type OwnDictionary = ();
 
-/// [`read_meta_and_frames`] out of `tail`, the end of `file`.
+/// A blob file's metadata and frame index, out of `tail`, the end of `file`.
 fn read_meta_and_frames_in(
     tail: &mut crate::file_tail::FileTail,
     file: &dyn crate::fs::FsFile,
@@ -701,7 +702,8 @@ fn read_file_dictionary_in(
 ///
 /// # Errors
 ///
-/// As [`read_meta_and_frames`], short of the frame index.
+/// The file failing to open, its tail's read failing, or metadata that does
+/// not decode.
 #[cfg(feature = "std")]
 pub(crate) fn read_blob_meta(path: &Path, fs: &dyn Fs, id: BlobFileId) -> crate::Result<Metadata> {
     let file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;

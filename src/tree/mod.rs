@@ -3970,13 +3970,13 @@ impl Tree {
             .is_some()
             .then(|| {
                 let runtime = self.runtime_config.load();
-                (runtime.blob_cache_fill, runtime.io.splits_cold_reads())
+                (runtime.blob_cache_fill, runtime.io.cold_reads())
             })
-            .map(|(fill, split_cold)| crate::blob_tree::BlobSource {
+            .map(|(fill, cold)| crate::blob_tree::BlobSource {
                 tree_id: self.id,
                 cache: Arc::clone(&self.config.cache),
                 fill,
-                split_cold,
+                cold,
                 #[cfg(feature = "metrics")]
                 metrics: Arc::clone(&self.0.metrics),
             })

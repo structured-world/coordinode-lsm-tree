@@ -223,7 +223,7 @@ pub(crate) struct LookupFd {
     /// from the file is read in parts when cold.
     #[cfg(feature = "std")]
     splits: bool,
-    /// Whether a cold data block of [`IN_ORDER_MIN`] or more this read takes
+    /// Whether a cold data block of [`crate::file::IN_ORDER_MIN`] or more this read takes
     /// is read in order through the table's scan descriptor.
     #[cfg(feature = "std")]
     in_order: bool,
@@ -548,7 +548,7 @@ struct HeldFd {
 impl LookupFd {
     /// A read that takes a cold block of [`crate::file::SPLIT_MIN`] or more
     /// in parts as `cold.splits` says, and a cold data block of
-    /// [`IN_ORDER_MIN`] or more in order as `cold.in_order` says.
+    /// [`crate::file::IN_ORDER_MIN`] or more in order as `cold.in_order` says.
     #[cfg(feature = "std")]
     pub(crate) fn splitting(cold: ColdReads) -> Self {
         Self {
@@ -1005,26 +1005,13 @@ pub(crate) fn load_block_missed(
 #[cfg(feature = "std")]
 const NEIGHBOURS_PREFETCH: u64 = 128 * 1024;
 
-/// The smallest cold block read in order on the kernel's readahead: past a
-/// smaller one the window the kernel reads ahead weighs on the read, and a
-/// cold 1 MiB read's p99 went from 0.81 to 1.24 of `RocksDB`'s on `NVMe`.
-#[cfg(feature = "std")]
-const IN_ORDER_MIN: u32 = 4 * 1024 * 1024;
-
-/// How a table's reads take a cold large block, as its device's I/O strategy
-/// says.
-#[derive(Clone, Copy, Default)]
-#[cfg_attr(
-    not(feature = "std"),
-    expect(
-        dead_code,
-        reason = "without std no read is issued in parts or in order"
-    )
-)]
+/// How a read takes a cold large block or value, as the I/O strategy of the
+/// device under its tree says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ColdReads {
     /// In parts at once (`crate::file::read_exact_split`).
     pub(crate) splits: bool,
-    /// In order on the kernel's readahead, a data block of 4 MiB or more.
+    /// In order on the kernel's readahead, a block or value of 4 MiB or more.
     pub(crate) in_order: bool,
 }
 
@@ -1145,7 +1132,8 @@ fn missed_block(
     #[cfg(not(feature = "std"))]
     let frame_read = crate::table::block::FrameRead::paced(pace);
     #[cfg(feature = "std")]
-    let reads_in_order = fd.in_order && handle.size() >= IN_ORDER_MIN && encryption.is_none();
+    let reads_in_order =
+        fd.in_order && handle.size() as usize >= crate::file::IN_ORDER_MIN && encryption.is_none();
     let fd = fd.resolve(
         file_accessor,
         &table_id,

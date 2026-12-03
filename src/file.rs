@@ -500,6 +500,12 @@ pub(crate) fn read_exact_split(
 #[cfg(feature = "std")]
 const IN_ORDER_CHUNK: usize = 128 * 1024;
 
+/// The fewest bytes a cold read is issued in order for: past a smaller read
+/// the window the kernel reads ahead weighs on it, and a cold 1 MiB read's
+/// p99 went from 0.81 to 1.24 of `RocksDB`'s on `NVMe`.
+#[cfg(feature = "std")]
+pub(crate) const IN_ORDER_MIN: usize = 4 * 1024 * 1024;
+
 /// [`read_exact`], issued as requests of [`IN_ORDER_CHUNK`] one after
 /// another, through a descriptor on the kernel's readahead: the kernel sees
 /// them follow one another, reads ahead of each into large folios, and a

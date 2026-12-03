@@ -150,7 +150,9 @@ fn resolve(
             if scan {
                 crate::vlog::ValueRead::Scan
             } else {
-                crate::vlog::ValueRead::Lookup { split: false }
+                crate::vlog::ValueRead::Lookup {
+                    cold: crate::table::util::ColdReads::default(),
+                }
             },
             prefetched.as_slice(),
             &version,
@@ -409,10 +411,10 @@ pub(crate) struct BlobSource {
     /// Whether the values read through it go into the cache, as the tree's
     /// runtime config said when the read began.
     pub(crate) fill: crate::config::BlobCacheFill,
-    /// Whether a cold read of a large value is issued in parts, as the
-    /// device under the tree rewards, by the tree's runtime config when the
-    /// read began.
-    pub(crate) split_cold: bool,
+    /// How a cold read of a large value is issued (in parts, in order), as
+    /// the device under the tree rewards, by the tree's runtime config when
+    /// the read began.
+    pub(crate) cold: crate::table::util::ColdReads,
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
@@ -420,9 +422,7 @@ pub(crate) struct BlobSource {
 impl BlobSource {
     /// How a lookup through this source reads a value.
     const fn lookup(&self) -> crate::vlog::ValueRead {
-        crate::vlog::ValueRead::Lookup {
-            split: self.split_cold,
-        }
+        crate::vlog::ValueRead::Lookup { cold: self.cold }
     }
 
     /// The value `item` stands for in `version`: read from the value log when
@@ -1133,11 +1133,12 @@ impl BlobTree {
         self.index.runtime_config.load().blob_cache_fill
     }
 
-    /// How a lookup beginning now reads a value from a blob file: in parts
-    /// when it is large and cold and the device under the tree rewards it.
+    /// How a lookup beginning now reads a value from a blob file: in parts or
+    /// in order when it is large and cold and the device under the tree
+    /// rewards it.
     fn value_lookup(&self) -> crate::vlog::ValueRead {
         crate::vlog::ValueRead::Lookup {
-            split: self.index.runtime_config.load().io.splits_cold_reads(),
+            cold: self.index.runtime_config.load().io.cold_reads(),
         }
     }
 
@@ -1147,7 +1148,7 @@ impl BlobTree {
             tree_id: self.id(),
             cache: Arc::clone(&self.index.config.cache),
             fill: self.blob_cache_fill(),
-            split_cold: self.index.runtime_config.load().io.splits_cold_reads(),
+            cold: self.index.runtime_config.load().io.cold_reads(),
             #[cfg(feature = "metrics")]
             metrics: Arc::clone(self.metrics()),
         }

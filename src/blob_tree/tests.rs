@@ -166,9 +166,9 @@ fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Resu
     Ok(())
 }
 
-/// A tree whose device and scheduler reward it reads a cold large value in
-/// parts and returns it as written, for a value the parts divide and one
-/// they do not, stored as it is and compressed. Where the file system keeps
+/// A tree whose device and scheduler reward it reads a cold large value and
+/// returns it as written, stored as it is and compressed: one under 4 MiB in
+/// parts it does not divide into evenly, and one of 4 MiB in order. Where the file system keeps
 /// no page cache to drop (a memory file system) the value is read whole,
 /// which returns the same bytes.
 #[cfg(target_os = "linux")]
@@ -229,6 +229,88 @@ fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()>
             "{compression:?}"
         );
     }
+    Ok(())
+}
+
+/// A lookup reads a cold value of 4 MiB or more in order, through the blob
+/// file's descriptor on the kernel's readahead, where its tree's I/O strategy
+/// says the device does not rotate, and through the lookup's descriptor alone
+/// where it rotates. Guards both ways: read in one request under random advice
+/// a 4 MiB value read warm after it at 0.71-0.72 of `RocksDB`'s time against
+/// 0.66-0.67 on main, and in order on rotating disks a 4 MiB block's p99 rose
+/// to 1.02-1.05.
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead, fs::FsFile as _};
+
+    // On the disk under the build's own folder: a memory file system keeps
+    // the pages a drop asks to free, and no read is cold.
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+    .blob_compression(crate::CompressionType::None)
+    .blob_cache_fill(crate::config::BlobCacheFill::Never)
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let value: Vec<u8> = (0..4 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    tree.insert("large", &value, 0);
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+    let file = std::fs::File::open(&blob_file.0.path)?;
+    file.sync_all()?;
+
+    // Whether a cold lookup under `strategy` opened the file's descriptor on
+    // the kernel's readahead.
+    let read_cold = |strategy: crate::io_policy::IoStrategy| -> crate::Result<bool> {
+        tree.index.runtime_config.set_io_strategy(strategy);
+        descriptors.remove_for_blob_file(&id);
+        file.hint(crate::fs::FileHint::WriteOnce)?;
+        assert!(
+            crate::file::is_cold(&file, 0),
+            "the case under test: the value is out of the page cache"
+        );
+        assert_eq!(
+            tree.get("large", crate::SeqNo::MAX)?.as_deref(),
+            Some(&value[..]),
+            "the value read"
+        );
+        Ok(descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_some())
+    };
+
+    let rotating = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(true));
+    assert!(!read_cold(rotating)?, "in one request on rotating disks");
+    let solid = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
+    assert!(
+        read_cold(solid)?,
+        "in order on a device that does not rotate"
+    );
     Ok(())
 }
 
@@ -678,7 +760,9 @@ fn a_dangling_indirection_resolves_to_an_error() -> crate::Result<()> {
         tree.id(),
         &tree.index.config.cache,
         crate::config::BlobCacheFill::Always,
-        crate::vlog::ValueRead::Lookup { split: false },
+        crate::vlog::ValueRead::Lookup {
+            cold: crate::table::util::ColdReads::default(),
+        },
         &[],
         &version,
         #[cfg(feature = "metrics")]
