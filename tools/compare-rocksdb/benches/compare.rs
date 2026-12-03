@@ -1609,6 +1609,83 @@ fn point_read_cold_variant(
     }
 }
 
+/// Workload: open an engine cold and answer its first read.
+///
+/// Every iteration copies the seed state into a fresh directory, drops the
+/// copy's pages from the OS page cache and times the engine's open on it with
+/// an empty block cache together with one get, so an engine that defers part
+/// of its open to the first read pays it inside the timing as well.
+fn open_cold_variant(
+    run: &mut Run,
+    group_name: &str,
+    compression: Compression,
+    spec: Spec,
+    seeds: &mut SeedStates,
+) {
+    if !run.wants(group_name) {
+        return;
+    }
+    let engines: Vec<Engine> = run
+        .engines_of(spec.engines)
+        .into_iter()
+        .filter(|engine| !matches!(engine, Engine::SurrealKv))
+        .collect();
+    for n in run.sizes_of(spec.sizes) {
+        let inputs = WorkloadInputs::of(n, spec.values);
+        let arms = engines
+            .iter()
+            .map(|&engine| {
+                let seed = seeds
+                    .seed(engine, compression, IndexStrategy::Binary, &inputs)
+                    .to_path_buf();
+                let key = inputs.keys.first().expect("a seeded key");
+                paired::Arm::new(engine.label(), move |iters| {
+                    let mut total = Duration::ZERO;
+                    for _ in 0..iters {
+                        let dir = copy_of(&seed);
+                        drop_page_cache(dir.path());
+                        total += open_and_read(engine, compression, dir.path(), key);
+                    }
+                    total
+                })
+            })
+            .collect();
+        run.measure(group_name, n, arms);
+    }
+}
+
+/// The time `engine` takes to open on `dir` and answer a get of `key`.
+fn open_and_read(engine: Engine, compression: Compression, dir: &Path, key: &[u8; 16]) -> Duration {
+    match engine {
+        Engine::Ours | Engine::BlobTree(_) => {
+            let at = std::time::Instant::now();
+            let tree = open_ours(
+                dir,
+                compression,
+                engine.kv_separated(),
+                IndexStrategy::Binary,
+                false,
+            )
+            .expect("ours open: open");
+            let got = tree.get(key, MAX_SEQNO).expect("ours open: get");
+            let took = at.elapsed();
+            assert!(got.is_some(), "ours open: key unexpectedly missing");
+            took
+        }
+        Engine::RocksDb | Engine::RocksDbBlob(_) => {
+            let at = std::time::Instant::now();
+            let db = open_rocksdb(dir, compression, false, engine.blob_files());
+            let got = db
+                .get_pinned_opt(key, &rocksdb_read_options())
+                .expect("rocksdb open: get");
+            let took = at.elapsed();
+            assert!(got.is_some(), "rocksdb open: key unexpectedly missing");
+            took
+        }
+        Engine::SurrealKv => unreachable!("surrealkv is not seeded"),
+    }
+}
+
 /// The latencies of one cold pass: `engine` opened on `dir` and every key of
 /// `inputs` read once, each read timed on its own, in nanoseconds.
 fn cold_reads(
@@ -2176,6 +2253,10 @@ fn bench_seeded(run: &mut Run) {
             *spec,
             &mut seeds,
         );
+    }
+    open_cold_variant(run, "open_cold", none, cold, &mut seeds);
+    for (suffix, spec) in BLOB_SPECS {
+        open_cold_variant(run, &format!("open_cold{suffix}"), none, *spec, &mut seeds);
     }
     multi_get_variant(
         run,
@@ -4552,6 +4633,10 @@ const GROUP_NOTES: &[(&str, &str)] = &[
     (
         "point_read_cold",
         "One get per stored key on an engine opened on a fresh copy of the state, its files dropped from the OS page cache and its block cache empty. Only the reads are timed, each on its own; beside the mean, their p50 and p99.",
+    ),
+    (
+        "open_cold",
+        "An engine opened on a fresh copy of the state, its files dropped from the OS page cache and its block cache empty, and one get: the open and the get timed together, so work an engine defers to its first read is counted too.",
     ),
     (
         "multi_get",
