@@ -727,6 +727,16 @@ impl WorkloadInputs {
             kind: values,
         }
     }
+
+    /// The keys and values of [`drawn_order`]`(len, draw)`, in its order.
+    fn drawn(&self, draw: usize) -> Self {
+        let order = drawn_order(self.keys.len(), draw);
+        Self {
+            keys: order.iter().map(|&i| self.keys[i]).collect(),
+            values: order.iter().map(|&i| self.values[i].clone()).collect(),
+            kind: self.kind,
+        }
+    }
 }
 
 /// RocksDB `Options` as a read-tuned deployment sets them, the one RocksDB
@@ -1342,8 +1352,15 @@ fn point_read_variant(
     }
     series.retain(|&(label, ..)| run.wants_engine(label));
 
+    // With `COMPARE_WARM_DRAW=<d>` an arm drops its files from the page cache
+    // once open, then warms and reads only the keys of a `d` draw: the page
+    // cache holds what reading those values left there, not what a pass over
+    // every value of a file read past them.
+    let warm_draw = draw_of("COMPARE_WARM_DRAW");
     for n in run.sizes_of(spec.sizes) {
         let inputs = WorkloadInputs::of(n, spec.values);
+        let drawn = warm_draw.map(|draw| inputs.drawn(draw));
+        let reads = drawn.as_ref().unwrap_or(&inputs);
         // Every arm opened and checked before the rounds: they only ever pay
         // for reads, never for open / write / flush.
         let warm: Vec<(&'static str, WarmEngine)> = series
@@ -1358,7 +1375,10 @@ fn point_read_variant(
                     &inputs,
                     seeds,
                 );
-                verify_point_reads(&warm, &inputs);
+                if warm_draw.is_some() {
+                    drop_page_cache(warm.dir());
+                }
+                verify_point_reads(&warm, reads);
                 (label, warm)
             })
             .collect();
@@ -1366,7 +1386,7 @@ fn point_read_variant(
             .iter()
             .map(|(label, warm)| paired::Arm {
                 label,
-                routine: point_read_routine(warm, &inputs),
+                routine: point_read_routine(warm, reads),
                 metrics: None,
             })
             .collect();
@@ -1748,27 +1768,41 @@ fn cold_reads(
 /// the store in an order with no such spacing, as lookups do, so bytes read
 /// past a request are mostly bytes nothing asks for.
 fn cold_keys(inputs: &WorkloadInputs) -> Vec<&[u8; 16]> {
-    let mut keys: Vec<&[u8; 16]> = inputs.keys.iter().collect();
-    let Ok(draw) = std::env::var("COMPARE_COLD_DRAW") else {
-        return keys;
-    };
-    let draw: usize = draw
-        .parse()
-        .ok()
-        .filter(|d| *d > 0)
-        .unwrap_or_else(|| panic!("COMPARE_COLD_DRAW: not a count: {draw}"));
-    // A Fisher-Yates shuffle on a fixed xorshift stream: the same keys in the
-    // same order for every engine and every pass.
+    match draw_of("COMPARE_COLD_DRAW") {
+        None => inputs.keys.iter().collect(),
+        Some(draw) => drawn_order(inputs.keys.len(), draw)
+            .into_iter()
+            .map(|i| &inputs.keys[i])
+            .collect(),
+    }
+}
+
+/// The count `d` of a `<var>=<d>` draw, or `None` when `var` is unset.
+fn draw_of(var: &str) -> Option<usize> {
+    let draw = std::env::var(var).ok()?;
+    Some(
+        draw.parse()
+            .ok()
+            .filter(|d| *d > 0)
+            .unwrap_or_else(|| panic!("{var}: not a count: {draw}")),
+    )
+}
+
+/// One index in `draw` of `0..len`, drawn and ordered by a Fisher-Yates
+/// shuffle on a fixed xorshift stream: the same indices in the same order for
+/// every engine and every pass.
+fn drawn_order(len: usize, draw: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
-    for i in (1..keys.len()).rev() {
+    for i in (1..len).rev() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         let j = usize::try_from(state % (i as u64 + 1)).expect("an index");
-        keys.swap(i, j);
+        order.swap(i, j);
     }
-    keys.truncate((keys.len() / draw).max(1));
-    keys
+    order.truncate((len / draw).max(1));
+    order
 }
 
 /// Drops the pages of every file under `dir` from the OS page cache, so the
@@ -2353,6 +2387,15 @@ enum WarmEngine {
 }
 
 impl WarmEngine {
+    /// The directory holding the engine's files.
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Ours { _dir, .. } | Self::RocksDb { _dir, .. } | Self::SurrealKv { _dir, .. } => {
+                _dir.path()
+            }
+        }
+    }
+
     /// Builds the warm state for `engine` with the matched per-engine
     /// configuration (`compression` on both; `strategy` selects the data-block
     /// hash index on both ours and RocksDB, ribbon / `rows` are ours-only),
