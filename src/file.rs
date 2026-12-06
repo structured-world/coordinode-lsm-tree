@@ -472,14 +472,29 @@ pub(crate) fn read_exact_split(
     let read = std::thread::scope(|scope| {
         let mut parts = slice.uninit_mut().chunks_mut(part_len).enumerate();
         let first = parts.next();
-        let started: alloc::vec::Vec<_> = parts
-            .map(|(i, memory)| {
-                let at = offset.checked_add((i * part_len) as u64);
-                scope.spawn(move || read_part(file, memory, at))
-            })
-            .collect();
-        let mut read = first.map_or(Ok(()), |(_, memory)| read_part(file, memory, Some(offset)));
-        for part in started {
+        // At most `SPLIT_PARTS - 1` parts on threads of their own, so their
+        // handles fit on the stack.
+        let mut started: [Option<std::thread::ScopedJoinHandle<'_, crate::io::Result<()>>>;
+            SPLIT_PARTS - 1] = [const { None }; SPLIT_PARTS - 1];
+        let mut read = Ok(());
+        for ((i, memory), slot) in parts.zip(started.iter_mut()) {
+            let at = offset.checked_add((i * part_len) as u64);
+            match std::thread::Builder::new()
+                .spawn_scoped(scope, move || read_part(file, memory, at))
+            {
+                Ok(handle) => *slot = Some(handle),
+                // No thread to be had: the part's memory went with the
+                // refused closure, so the read fails rather than panics.
+                Err(error) => {
+                    read = Err(crate::io::Error::from(error));
+                    break;
+                }
+            }
+        }
+        if read.is_ok() {
+            read = first.map_or(Ok(()), |(_, memory)| read_part(file, memory, Some(offset)));
+        }
+        for part in started.into_iter().flatten() {
             let part = part
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
