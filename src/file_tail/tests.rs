@@ -163,6 +163,42 @@ fn a_short_file_is_read_once_and_served_from_memory() -> crate::Result<()> {
     Ok(())
 }
 
+/// A read into uninitialized memory through a file being opened fills it with
+/// the file's bytes: out of the tail without a request, far below it through
+/// the file, and up to the end only where it reaches past the end.
+#[test]
+fn a_read_into_uninitialized_memory_through_the_tail_fills_it() -> crate::Result<()> {
+    let len = 1 << 20;
+    let bytes = pattern(len);
+    let file = Counted::new(&bytes);
+    let tail = TailFile::new(&file, Some(FileTail::read(&file)?));
+    assert_eq!(file.reads(), 1);
+
+    let read = |pos: u64, capacity: usize| -> crate::Result<alloc::vec::Vec<u8>> {
+        let mut memory = alloc::vec![core::mem::MaybeUninit::<u8>::uninit(); capacity];
+        let mut buf = crate::fs::ReadBuf::uninit(&mut memory);
+        tail.read_at_buf(&mut buf, pos)?;
+        let filled = buf.filled();
+        Ok(buf.init_mut()[..filled].to_vec())
+    };
+
+    let held = len as u64 - 10_000;
+    assert_eq!(
+        read(held, 4_000)?,
+        &bytes[held as usize..held as usize + 4_000]
+    );
+    assert_eq!(file.reads(), 1, "served out of the tail");
+    assert_eq!(
+        read(len as u64 - 100, 4_000)?,
+        &bytes[len - 100..],
+        "fill-or-EOF"
+    );
+    assert!(read(len as u64, 16)?.is_empty(), "nothing past the end");
+    assert_eq!(read(64, 4_000)?, &bytes[64..4_064]);
+    assert_eq!(file.reads(), 2, "a far read goes to the file");
+    Ok(())
+}
+
 /// An archive's trailer, table of contents and its trailing sections are
 /// served by the one request that read the tail, with the bytes the file
 /// holds; guards an open against a request per section.

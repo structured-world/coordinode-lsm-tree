@@ -22,7 +22,8 @@ pub(crate) const TAIL_PREFETCH: u64 = 256 * 1024;
 pub(crate) struct FileTail {
     /// Where the bytes held start in the file.
     start: u64,
-    bytes: alloc::vec::Vec<u8>,
+    /// The bytes held, read into this allocation itself.
+    bytes: Slice,
     /// Whether a read just before the bytes held extends them; off for a
     /// tail whose read failed, so each section is read alone.
     extends: bool,
@@ -39,7 +40,11 @@ impl FileTail {
         let len = file.metadata()?.len;
         // All of a file shorter than the prefetch: its start, not a wrap.
         let start = len.saturating_sub(TAIL_PREFETCH);
-        let bytes = read_range(file, start, len)?;
+        let bytes = crate::file::read_exact(
+            file,
+            start,
+            usize::try_from(len - start).map_err(|_| beyond_memory())?,
+        )?;
         Ok(Self {
             start,
             bytes,
@@ -63,7 +68,7 @@ impl FileTail {
             Err(error) if error.kind().is_environmental() => Err(error),
             Err(_) => Ok(Self {
                 start: file.metadata()?.len,
-                bytes: alloc::vec::Vec::new(),
+                bytes: Slice::from(&[][..]),
                 extends: false,
             }),
         }
@@ -142,6 +147,40 @@ impl FileTail {
         }
     }
 
+    /// Fills `buf` from `pos` as [`FsFile::read_at_buf`] does, uninitialized
+    /// memory and all: out of the bytes held under the rule of
+    /// [`Self::read_at`], and through `file`'s own `read_at_buf` otherwise.
+    fn fill_at(
+        &mut self,
+        file: &dyn FsFile,
+        pos: u64,
+        buf: &mut crate::fs::ReadBuf<'_>,
+    ) -> crate::io::Result<()> {
+        let file_len = self.file_len();
+        if pos >= file_len {
+            return buf.set_filled(0);
+        }
+        // Fill-or-EOF, as `copy_at`.
+        let capacity = buf.capacity();
+        let len = usize::try_from(file_len - pos).map_or(capacity, |rest| rest.min(capacity));
+        match self.held(file, pos, len)? {
+            // SAFETY: the closure writes the held bytes, initialized, at the
+            // start of the memory, and returns how many; none when they do
+            // not fit, which `len` at most the capacity rules out.
+            #[expect(unsafe_code, reason = "see safety")]
+            Some(held) => unsafe {
+                buf.fill_with(|memory| {
+                    let Some(to) = memory.get_mut(..held.len()) else {
+                        return Ok(0);
+                    };
+                    to.write_copy_of_slice(held);
+                    Ok(held.len())
+                })
+            },
+            None => file.read_at_buf(buf, pos),
+        }
+    }
+
     /// The `len` bytes at `pos` out of the bytes held, extended down to `pos`
     /// first when it lies at most [`TAIL_PREFETCH`] before them; `None` when
     /// they are to be read by a request of their own.
@@ -181,13 +220,38 @@ impl FileTail {
             .ok_or_else(beyond_memory)
     }
 
-    /// Extends the bytes held down to `from` with one request.
+    /// Extends the bytes held down to `from` with one request, read into the
+    /// allocation the extended bytes are held in.
     fn cover(&mut self, file: &dyn FsFile, from: u64) -> crate::io::Result<()> {
         if from >= self.start {
             return Ok(());
         }
-        let mut bytes = read_range(file, from, self.start)?;
-        bytes.extend_from_slice(&self.bytes);
+        let below = usize::try_from(self.start - from).map_err(|_| beyond_memory())?;
+        let total = below
+            .checked_add(self.bytes.len())
+            .ok_or_else(beyond_memory)?;
+        let mut extended = crate::slice::UnfilledSlice::new(total);
+        let mut target = extended.target();
+        let read = {
+            let mut lower = target.portion(0, below);
+            file.read_at_buf(&mut lower, from)?;
+            lower.filled()
+        };
+        if read != below {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::UnexpectedEof,
+                "the file ended before the bytes held",
+            ));
+        }
+        target.extend_from_portion(read);
+        target.append(&self.bytes);
+        if target.filled() != total {
+            return Err(beyond_memory());
+        }
+        // SAFETY: `target` counted every one of the `total` bytes filled: the
+        // read filled the first `below`, and the bytes held were copied after.
+        #[expect(unsafe_code, reason = "see safety")]
+        let bytes = unsafe { extended.assume_filled() };
         self.bytes = bytes;
         self.start = from;
         Ok(())
@@ -302,6 +366,13 @@ impl FsFile for TailFile<'_> {
         }
     }
 
+    fn read_at_buf(&self, buf: &mut crate::fs::ReadBuf<'_>, offset: u64) -> crate::io::Result<()> {
+        match self.tail.lock().as_mut() {
+            Some(tail) => tail.fill_at(self.file, offset, buf),
+            None => self.file.read_at_buf(buf, offset),
+        }
+    }
+
     fn lock_exclusive(&self) -> crate::io::Result<()> {
         self.file.lock_exclusive()
     }
@@ -309,12 +380,6 @@ impl FsFile for TailFile<'_> {
     fn backing_fd(&self) -> Option<i32> {
         self.file.backing_fd()
     }
-}
-
-/// The bytes of `file` in `[from, to)`, in one request.
-fn read_range(file: &dyn FsFile, from: u64, to: u64) -> crate::io::Result<alloc::vec::Vec<u8>> {
-    let len = usize::try_from(to - from).map_err(|_| beyond_memory())?;
-    Ok(crate::file::read_exact(file, from, len)?.to_vec())
 }
 
 /// A span of the file larger than memory can address.
