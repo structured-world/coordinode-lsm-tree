@@ -752,13 +752,25 @@ impl BlobSource {
         key: &[u8],
         indirection: &BlobIndirection,
     ) -> crate::Result<UserValue> {
+        self.object_read(version, key, indirection, self.lookup())
+    }
+
+    /// [`Self::object`], read as `read` says: a lookup's descriptor, or a
+    /// scan's, which the kernel reads ahead of.
+    fn object_read(
+        &self,
+        version: &Version,
+        key: &[u8],
+        indirection: &BlobIndirection,
+        read: crate::vlog::ValueRead,
+    ) -> crate::Result<UserValue> {
         Accessor::new(
             &version.blob_files,
             self.fill,
             #[cfg(feature = "metrics")]
             Some(&self.metrics),
         )
-        .reading(self.lookup())
+        .reading(read)
         .get_stored(
             self.tree_id,
             key,
@@ -771,8 +783,8 @@ impl BlobSource {
         ))
     }
 
-    /// [`Self::object`], taken from `local` when [`Self::prefetch`] read it
-    /// ahead there.
+    /// [`Self::object`] for a scan, taken from `local` when [`Self::prefetch`]
+    /// read it ahead there, and read through a scan's descriptor otherwise.
     #[cfg(feature = "columnar")]
     pub(crate) fn object_prefetched(
         &self,
@@ -783,7 +795,7 @@ impl BlobSource {
     ) -> crate::Result<UserValue> {
         match local.get(key, &indirection.vhandle) {
             Some(object) => Ok(object),
-            None => self.object(version, key, indirection),
+            None => self.object_read(version, key, indirection, crate::vlog::ValueRead::Scan),
         }
     }
 
@@ -791,8 +803,9 @@ impl BlobSource {
     /// read fills) in as few requests as their places in the blob files
     /// allow, for [`Self::object_prefetched`] to find them: into the cache
     /// when the read caches what it reads, else into `local`. A run of objects
-    /// close together in one file is one read. Best effort: an object it does
-    /// not read is read on its own when asked for.
+    /// close together in one file is one read, through a scan's descriptor.
+    /// Best effort: an object it does not read is read on its own when asked
+    /// for.
     #[cfg(feature = "columnar")]
     pub(crate) fn prefetch(
         &self,
@@ -811,6 +824,7 @@ impl BlobSource {
             #[cfg(feature = "metrics")]
             Some(&self.metrics),
         )
+        .reading(crate::vlog::ValueRead::Scan)
         .prefetch(
             self.tree_id,
             items,
