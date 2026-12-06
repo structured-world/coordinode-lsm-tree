@@ -10532,6 +10532,39 @@ impl Table {
             }
         }
 
+        // The index the open walks below, for the delete mask and the locator.
+        // A volatile index would load its block from the file again for each
+        // walk; the open holds it in the tail it read, so it is built from
+        // there, once. Its load failing fails the open where the delete walk
+        // needs it, as walking the volatile index would, and otherwise only
+        // disables the locator.
+        let walks = !delete_bitmap.is_empty() || regions.locator.is_some();
+        let held;
+        let walk_index = if walks && matches!(block_index, BlockIndexImpl::VolatileFull(_)) {
+            match Self::read_tli(
+                &regions,
+                &reading,
+                metadata.id,
+                metadata.index_block_compression,
+                encryption.as_deref(),
+                metadata.ecc_params,
+            )
+            .and_then(|block| FullBlockIndex::new(block, comparator.clone()))
+            {
+                Ok(index) => {
+                    held = BlockIndexImpl::Full(index);
+                    Some(&held)
+                }
+                Err(e) if !delete_bitmap.is_empty() => return Err(e),
+                Err(e) => {
+                    log::warn!("retrieval-ribbon locator disabled: index load failed: {e:?}");
+                    None
+                }
+            }
+        } else {
+            Some(&block_index)
+        };
+
         // Cache each data block's first global row position (file offset -> start
         // row) once on open, so positional delete masking is O(1) per block on
         // every read instead of recomputing cumulative row counts. Empty when the
@@ -10542,8 +10575,12 @@ impl Table {
             let mut map = crate::HashMap::default();
             let mut start: u32 = 0;
             // Part of opening the table, not a read a caller made, so it stays
-            // out of the read counters like the locator walk below.
-            let walk = block_index.iter().with_charge(ReadCharge::Maintenance);
+            // out of the read counters like the locator walk below. A failed
+            // load of the walk's index returned above.
+            let walk = walk_index
+                .unwrap_or(&block_index)
+                .iter()
+                .with_charge(ReadCharge::Maintenance);
             for keyed in walk {
                 let keyed = keyed?;
                 map.insert(keyed.offset().0, start);
@@ -10620,29 +10657,7 @@ impl Table {
                 rebuildable_section_degraded = true;
                 return None;
             }
-            // A volatile index would load its block from the file again; the
-            // open holds it in the tail it read, so the walk reads it there.
-            let held;
-            let index = if matches!(block_index, BlockIndexImpl::VolatileFull(_)) {
-                let tli = Self::read_tli(
-                    &regions,
-                    &reading,
-                    metadata.id,
-                    metadata.index_block_compression,
-                    encryption.as_deref(),
-                    metadata.ecc_params,
-                )
-                .and_then(|block| FullBlockIndex::new(block, comparator.clone()))
-                .inspect_err(|e| {
-                    log::warn!("retrieval-ribbon locator disabled: index load failed: {e:?}");
-                })
-                .ok()?;
-                held = BlockIndexImpl::Full(tli);
-                &held
-            } else {
-                &block_index
-            };
-            let walk = index.iter().with_charge(ReadCharge::Maintenance);
+            let walk = walk_index?.iter().with_charge(ReadCharge::Maintenance);
             let blocks: Vec<BlockHandle> = walk
                 .map(|r| r.map(|kbh| *kbh.as_ref()))
                 .collect::<crate::Result<Vec<_>>>()

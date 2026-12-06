@@ -12298,6 +12298,50 @@ fn a_table_opens_with_one_read() -> crate::Result<()> {
     Ok(())
 }
 
+/// A table with deleted rows whose index is not pinned opens with one read:
+/// the delete mask's walk of the data blocks reads the index out of the tail
+/// the open read, as the locator's does. Guards against that walk reading
+/// the index block from the file a second time.
+#[test]
+fn a_table_with_deletes_and_a_volatile_index_opens_with_one_read() -> crate::Result<()> {
+    use crate::fs::{FaultFs, FaultInjector};
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?.use_zone_map(true);
+    for i in 0..2_000u32 {
+        writer.write(InternalValue::from_components(
+            format!("k{i:06}").into_bytes(),
+            format!("value {i}").into_bytes(),
+            u64::from(i),
+            crate::ValueType::Value,
+        ))?;
+    }
+    writer.delete_bitmap_mut().insert(7);
+    let (_, checksum) = writer.finish()?.expect("the table holds entries");
+
+    let fault = FaultFs::new(StdFs);
+    let injector: Arc<FaultInjector> = fault.injector();
+    let mut params = test_recover_params(file, checksum);
+    params.fs = Arc::new(fault);
+    params.pin_index = false;
+    let before = injector.read_count();
+    let table = Table::recover(params)?;
+    assert!(table.regions.delete_bitmap.is_some(), "the case under test");
+    assert!(table.regions.locator.is_none(), "the delete walk alone");
+    assert_eq!(
+        injector.read_count() - before,
+        1,
+        "one read opens the table"
+    );
+    assert!(
+        table
+            .get(b"k000042", SeqNo::MAX, hash64(b"k000042"))?
+            .is_some()
+    );
+    Ok(())
+}
+
 /// A table whose index is not pinned still opens with one read: pairing its
 /// locator with the data blocks walks the index out of the tail the open
 /// read, not out of the file again. Guards against the walk reading the
