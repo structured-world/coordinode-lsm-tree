@@ -26,7 +26,7 @@ struct Counted {
 
 impl Counted {
     #[expect(clippy::expect_used, reason = "test fixture setup")]
-    fn new(bytes: alloc::vec::Vec<u8>) -> Self {
+    fn new(bytes: &[u8]) -> Self {
         use std::io::Write as _;
 
         let fs = MemFs::new();
@@ -34,7 +34,7 @@ impl Counted {
         let mut file = fs
             .open(path, &FsOpenOptions::new().write(true).create(true))
             .expect("create the fixture");
-        file.write_all(&bytes).expect("write the fixture");
+        file.write_all(bytes).expect("write the fixture");
         let inner = fs
             .open(path, &FsOpenOptions::new().read(true))
             .expect("open the fixture");
@@ -149,7 +149,7 @@ fn archive(data_len: usize) -> crate::Result<alloc::vec::Vec<u8>> {
 #[test]
 fn a_short_file_is_read_once_and_served_from_memory() -> crate::Result<()> {
     let bytes = pattern(10_000);
-    let file = Counted::new(bytes.clone());
+    let file = Counted::new(&bytes);
     let mut tail = FileTail::read(&file)?;
     assert_eq!(file.reads(), 1);
     assert_eq!(tail.file_len(), 10_000);
@@ -169,7 +169,7 @@ fn a_short_file_is_read_once_and_served_from_memory() -> crate::Result<()> {
 #[test]
 fn an_archive_and_its_trailing_sections_take_one_request() -> crate::Result<()> {
     let bytes = archive(4 << 20)?;
-    let file = Counted::new(bytes.clone());
+    let file = Counted::new(&bytes);
     let mut tail = FileTail::read(&file)?;
     let toc = tail.archive(&file)?;
     for name in [&b"meta"[..], b"index"] {
@@ -194,7 +194,7 @@ fn an_archive_and_its_trailing_sections_take_one_request() -> crate::Result<()> 
 fn a_read_before_the_tail_extends_it_only_when_near() -> crate::Result<()> {
     let len = 4 << 20;
     let bytes = pattern(len);
-    let file = Counted::new(bytes.clone());
+    let file = Counted::new(&bytes);
     let mut tail = FileTail::read(&file)?;
     let start = len as u64 - TAIL_PREFETCH;
 
@@ -228,7 +228,7 @@ fn a_damaged_toc_position_far_below_the_tail_reads_no_more_than_chunks() -> crat
     let len = bytes.len();
     // The trailer ends with the table of contents' position and length.
     bytes[len - 16..len - 8].copy_from_slice(&0_u64.to_le_bytes());
-    let file = Counted::new(bytes);
+    let file = Counted::new(&bytes);
     let mut tail = FileTail::read(&file)?;
     assert!(tail.archive(&file).is_err(), "the damaged trailer fails");
     assert!(
@@ -247,7 +247,7 @@ fn a_damaged_toc_position_far_below_the_tail_reads_no_more_than_chunks() -> crat
 fn a_section_running_into_the_tail_reads_only_what_it_lacks() -> crate::Result<()> {
     let len = 4 << 20;
     let bytes = pattern(len);
-    let file = Counted::new(bytes.clone());
+    let file = Counted::new(&bytes);
     let mut tail = FileTail::read(&file)?;
     let start = len as u64 - TAIL_PREFETCH;
     let before = file.total();
@@ -275,7 +275,7 @@ fn damage_between_a_section_and_the_tail_fails_only_the_extension() -> crate::Re
     let len = 4 << 20;
     let bytes = pattern(len);
     let start = len as u64 - TAIL_PREFETCH;
-    let mut file = Counted::new(bytes.clone());
+    let mut file = Counted::new(&bytes);
     let mut tail = FileTail::read(&file)?;
     file.damaged = Some((start - 100, start - 50));
 
@@ -296,7 +296,7 @@ fn damage_between_a_section_and_the_tail_fails_only_the_extension() -> crate::Re
 /// A read past the file's end fails as it does read from the file.
 #[test]
 fn a_read_past_the_end_fails() -> crate::Result<()> {
-    let file = Counted::new(pattern(1_000));
+    let file = Counted::new(&pattern(1_000));
     let mut tail = FileTail::read(&file)?;
     assert!(tail.read_at(&file, 990, 20).is_err());
     Ok(())
