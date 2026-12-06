@@ -277,6 +277,9 @@ impl FsFile for File {
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            if !leaves_room(free_bytes(self)?, len) {
+                return Ok(());
+            }
             fallocate_keep_size(self, 0, offset, len)
         }
         // Elsewhere the file's blocks are placed as its data is written.
@@ -336,6 +339,46 @@ pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
     } else {
         Err(std::io::Error::from_raw_os_error(rc).into())
     }
+}
+
+/// Whether reserving `len` bytes leaves at least as much free as it takes,
+/// of `free` bytes free: a reservation's unfilled blocks must not take the
+/// space the files written beside it need.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn leaves_room(free: u64, len: u64) -> bool {
+    match len.checked_mul(2) {
+        Some(need) => free >= need,
+        None => false,
+    }
+}
+
+/// The bytes free to an unprivileged writer on the file system `file` lies
+/// on (`fstatvfs`).
+#[cfg(target_os = "linux")]
+fn free_bytes(file: &File) -> io::Result<u64> {
+    use std::os::unix::io::AsRawFd;
+    let mut stat = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a descriptor valid for the lifetime of `file`, and memory of
+    // the call's result type.
+    #[expect(unsafe_code, reason = "see safety")]
+    let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the call succeeded and filled it.
+    #[expect(unsafe_code, reason = "see safety")]
+    let stat = unsafe { stat.assume_init() };
+    // Saturated: past what a u64 counts is more free space than any
+    // reservation takes, which is all the answer is used for.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::useless_conversion,
+            reason = "the fields are u64 on 64-bit targets, narrower on others"
+        )
+    )]
+    let (blocks, size) = (u64::from(stat.f_bavail), u64::from(stat.f_frsize));
+    Ok(blocks.saturating_mul(size))
 }
 
 /// `fallocate(fd, FALLOC_FL_KEEP_SIZE | mode, offset, len)`: the file's size

@@ -1138,7 +1138,10 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
     /// ranges seeks on rotating storage.
     ///
     /// The default is a no-op; the std backend issues
-    /// `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux.
+    /// `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, and skips a reservation
+    /// that would leave less free space than it takes: on a nearly full
+    /// device the blocks a file has not filled yet would be taken from the
+    /// files written beside it, which then run out of space.
     ///
     /// # Errors
     ///

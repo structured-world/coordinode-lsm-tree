@@ -1189,3 +1189,19 @@ fn read_link_reports_only_symlinks() -> io::Result<()> {
     assert_eq!(StdFs.read_link(&dir.path().join("missing"))?, None);
     Ok(())
 }
+
+/// A reservation is made only while it leaves at least as much free as it
+/// takes: on a device with 70 MiB free a table's 64 MiB step is skipped, so
+/// the blob file written beside it in the same flush still finds space.
+/// Guards against an advisory reservation running a flush out of space.
+#[test]
+fn a_reservation_is_skipped_unless_it_leaves_as_much_free() {
+    const MIB: u64 = 1 << 20;
+    assert!(!leaves_room(70 * MIB, 64 * MIB), "a nearly full device");
+    assert!(leaves_room(128 * MIB, 64 * MIB), "exactly as much left");
+    assert!(leaves_room(u64::MAX, 64 * MIB));
+    assert!(
+        !leaves_room(u64::MAX, u64::MAX / 2 + 1),
+        "a step past a u64 twice"
+    );
+}

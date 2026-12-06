@@ -930,6 +930,15 @@ fn a_finished_file_gives_back_what_it_reserved_past_its_end() -> crate::Result<(
     if held < STEP {
         return Ok(());
     }
+    // One that reserves but punches no holes cannot give a reservation back,
+    // and the release only logs the refusal.
+    let probe = StdFs.open(
+        &dir.path().join("punch"),
+        &FsOpenOptions::new().write(true).create_new(true),
+    )?;
+    if probe.reserve(0, 1 << 16).is_err() || probe.release_reserved(0, 1 << 16).is_err() {
+        return Ok(());
+    }
     writer.with_inner(|file| writeback.release(&**file, LEN as u64))?;
     let Some(after) = StdFs.allocated_size(&path)? else {
         panic!("the file system reported its allocation a moment ago");
