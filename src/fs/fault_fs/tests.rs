@@ -1784,3 +1784,30 @@ fn identity_probes_forward_to_inner_backend() {
         "capabilities must reflect the wrapped backend, not a wrapper default"
     );
 }
+
+/// A read into a buffer already filled by an earlier one reads the whole
+/// buffer again from its offset, so a rule on an offset it covers fails it.
+/// Guards against screening only the unfilled part, which misses the rule.
+#[test]
+fn a_read_into_a_filled_buffer_is_screened_over_all_it_reads() -> io::Result<()> {
+    let fs = FaultFs::new(MemFs::new());
+    let mut file = write_file(&fs, "f")?;
+    file.write_all(&[7; 16 * 1024])?;
+    drop(file);
+    let file = fs.open(Path::new("/d/f"), &FsOpenOptions::new().read(true))?;
+    fs.injector().arm(
+        FaultRule::new(FaultOp::ReadAt, Fault::Error(ErrorKind::Other))
+            .on_path("f")
+            .at_offset(6_000),
+    );
+
+    let mut memory = [core::mem::MaybeUninit::<u8>::uninit(); 4_096];
+    let mut buf = crate::fs::ReadBuf::uninit(&mut memory);
+    file.read_at_buf(&mut buf, 0)?;
+    assert_eq!(buf.filled(), 4_096);
+    assert!(
+        file.read_at_buf(&mut buf, 4_096).is_err(),
+        "the read covers offset 6000"
+    );
+    Ok(())
+}

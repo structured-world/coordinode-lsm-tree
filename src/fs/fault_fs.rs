@@ -1658,7 +1658,8 @@ impl FsFile for FaultFile {
     }
 
     fn read_at_buf(&self, buf: &mut super::ReadBuf<'_>, offset: u64) -> io::Result<()> {
-        let len = buf.capacity() - buf.filled();
+        // The backends read the whole buffer from `offset`, filled or not.
+        let len = buf.capacity();
         if let Some(error) = self.injector.screen_read(Some(&self.path), offset, len) {
             return Err(error);
         }
