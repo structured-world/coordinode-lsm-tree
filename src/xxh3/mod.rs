@@ -161,13 +161,9 @@ fn wide64(input: &[u8], seed: u64) -> u64 {
         &ALIGNED_SECRET.0
     } else {
         derived = secret_for(seed);
-        &derived.0
+        &derived
     };
-    merge64(
-        &wide_acc(input, secret),
-        merge_secret(seed, secret),
-        input.len() as u64,
-    )
+    merge64(&wide_acc(input, secret), secret, input.len() as u64)
 }
 
 /// [`hash128_with_seed`] of an input of at least `WIDE_MIN` bytes.
@@ -179,32 +175,24 @@ fn wide128(input: &[u8], seed: u64) -> u128 {
         &ALIGNED_SECRET.0
     } else {
         derived = secret_for(seed);
-        &derived.0
+        &derived
     };
-    merge128(
-        &wide_acc(input, secret),
-        merge_secret(seed, secret),
-        input.len() as u64,
-    )
-}
-
-/// The secret a long input's merge reads: for seed zero the constant, whose
-/// words fold into the merge's code as the short paths' do (read from the
-/// aligned copy, a 300-byte xxh3-128 took 4 more instructions and 7 to 14%
-/// more cycles); `secret`, the one derived from `seed`, otherwise.
-#[inline]
-pub(crate) fn merge_secret(seed: u64, secret: &[u8; SECRET_LEN]) -> &[u8; SECRET_LEN] {
-    if seed == 0 { &DEFAULT_SECRET } else { secret }
+    merge128(&wide_acc(input, secret), secret, input.len() as u64)
 }
 
 /// The secret `seed` derives from the default one: the default itself for
 /// seed zero.
-fn secret_for(seed: u64) -> Secret {
+///
+/// A plain array, not a [`Secret`]: a cache-line aligned value on the stack
+/// has every long path realign its frame, 4 instructions a call and 7 to 14%
+/// of a 300-byte xxh3-128's cycles, whatever the seed, and no caller derives
+/// a secret outside the tests.
+fn secret_for(seed: u64) -> [u8; SECRET_LEN] {
     if seed == 0 {
-        return ALIGNED_SECRET;
+        return DEFAULT_SECRET;
     }
-    let mut secret = ALIGNED_SECRET;
-    for [low, high] in secret.0.as_chunks_mut::<8>().0.as_chunks_mut::<2>().0 {
+    let mut secret = DEFAULT_SECRET;
+    for [low, high] in secret.as_chunks_mut::<8>().0.as_chunks_mut::<2>().0 {
         *low = u64::from_le_bytes(*low).wrapping_add(seed).to_le_bytes();
         *high = u64::from_le_bytes(*high).wrapping_sub(seed).to_le_bytes();
     }
@@ -312,8 +300,10 @@ pub(crate) struct Hasher {
     done: usize,
     total: u64,
     seed: u64,
-    /// A seeded hasher's secret; an unseeded one uses [`DEFAULT_SECRET`].
-    seeded: Option<Secret>,
+    /// A seeded hasher's secret; an unseeded one uses [`ALIGNED_SECRET`]. A
+    /// plain array, so the hasher on its caller's stack needs no realigned
+    /// frame (see [`secret_for`]).
+    seeded: Option<[u8; SECRET_LEN]>,
 }
 
 impl Default for Hasher {
@@ -344,7 +334,7 @@ impl Hasher {
     }
 
     fn secret(&self) -> &[u8; SECRET_LEN] {
-        &self.seeded.as_ref().unwrap_or(&ALIGNED_SECRET).0
+        self.seeded.as_ref().unwrap_or(&ALIGNED_SECRET.0)
     }
 
     /// The buffered input not yet accumulated.
@@ -395,7 +385,7 @@ impl Hasher {
             *buffered += input.len();
             return;
         }
-        let secret = &seeded.as_ref().unwrap_or(&ALIGNED_SECRET).0;
+        let secret = seeded.as_ref().unwrap_or(&ALIGNED_SECRET.0);
         if *buffered > 0 {
             // Fill the buffer and accumulate it: more input follows, so its
             // last stripe is not the input's last.
@@ -491,11 +481,7 @@ impl Hasher {
         if self.total <= MID_SIZE_MAX as u64 {
             return short::hash64(self.buffered(), self.seed);
         }
-        merge64(
-            &self.long_acc(),
-            merge_secret(self.seed, self.secret()),
-            self.total,
-        )
+        merge64(&self.long_acc(), self.secret(), self.total)
     }
 
     /// The xxh3-128 of everything hashed.
@@ -504,10 +490,6 @@ impl Hasher {
         if self.total <= MID_SIZE_MAX as u64 {
             return short::hash128(self.buffered(), self.seed);
         }
-        merge128(
-            &self.long_acc(),
-            merge_secret(self.seed, self.secret()),
-            self.total,
-        )
+        merge128(&self.long_acc(), self.secret(), self.total)
     }
 }

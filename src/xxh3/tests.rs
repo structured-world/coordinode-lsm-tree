@@ -55,7 +55,7 @@ fn every_kernel_digests_as_xxh3_defines() {
         for len in lengths().filter(|&len| len > MID_SIZE_MAX) {
             let input = &data[..len];
             for seed in SEEDS {
-                let secret = super::secret_for(seed).0;
+                let secret = super::secret_for(seed);
                 let mut acc = super::INITIAL_ACC;
                 // SAFETY: `input` holds `len > STRIPE_LEN` bytes, the secret
                 // its 192; `available` lists only kernels this CPU runs.
@@ -134,24 +134,21 @@ fn one_shot_digests_match_xxh3_at_every_length() {
 /// only that it differs from the default and is deterministic.
 #[test]
 fn a_seed_derives_its_own_secret_and_zero_keeps_the_default() {
-    assert_eq!(super::secret_for(0).0, DEFAULT_SECRET);
-    assert_ne!(super::secret_for(1).0, DEFAULT_SECRET);
+    assert_eq!(super::secret_for(0), DEFAULT_SECRET);
+    assert_ne!(super::secret_for(1), DEFAULT_SECRET);
     assert_eq!(super::secret_for(7), super::secret_for(7));
 }
 
-/// Every secret a long input's stripes read starts a cache line, the default
-/// one and a derived one alike, wherever the build places them. Guards the
-/// rate of the long paths, whose 32-byte reads of the secret start every 8
-/// bytes: at an address the build chose, a change elsewhere moved it and a
-/// warm read of a 1 MiB value slowed from 0.76 to 1.00 of `RocksDB`'s time.
+/// The secret the long paths read for the default seed, the one every caller
+/// hashes under, starts a cache line wherever the build places it, through
+/// the one-shot paths and an unseeded hasher alike. Guards the rate of the
+/// long paths, whose 32-byte reads of the secret start every 8 bytes: at an
+/// address the build chose, a change elsewhere moved it and a warm read of a
+/// 1 MiB value slowed from 0.76 to 1.00 of `RocksDB`'s time.
 #[test]
-fn every_long_path_secret_starts_a_cache_line() {
+fn the_default_long_path_secret_starts_a_cache_line() {
     let line = |secret: &[u8; super::SECRET_LEN]| secret.as_ptr().addr() % 64;
     assert_eq!(line(&super::ALIGNED_SECRET.0), 0, "the default");
-    let derived = super::secret_for(0x9e37_79b9);
-    assert_eq!(line(&derived.0), 0, "derived from a seed");
-    let hasher = Hasher::with_seed(3);
-    assert_eq!(line(hasher.secret()), 0, "a seeded hasher's");
     assert_eq!(line(Hasher::new().secret()), 0, "an unseeded hasher's");
 }
 
