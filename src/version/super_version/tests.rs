@@ -261,9 +261,20 @@ fn a_file_that_could_not_be_opened_is_synced_by_the_next_barrier() -> crate::Res
 
     let fs = Arc::new(FaultFs::new(MemFs::new()));
     let tree = deferred_tree_with_a_pending_flush(&fs)?;
+    // The pending table's own path: the table file pool opens the next
+    // table's file in the background, and a fault on any path under
+    // `tables` could be taken by that open instead.
+    let Some(pending) = tree
+        .current_version()
+        .iter_tables()
+        .next()
+        .map(|table| table.path.to_string_lossy().into_owned())
+    else {
+        panic!("the flushed table");
+    };
     fs.injector().arm(
         FaultRule::new(FaultOp::Open, Fault::Error(crate::io::ErrorKind::Other))
-            .on_path("tables")
+            .on_path(pending)
             .once(),
     );
     assert!(tree.persist_flushes().is_err(), "the open fails");
