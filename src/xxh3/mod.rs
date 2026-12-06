@@ -91,9 +91,12 @@ const DEFAULT_SECRET: [u8; SECRET_LEN] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Secret([u8; SECRET_LEN]);
 
-/// [`DEFAULT_SECRET`] on its own cache lines, for the long paths. The short
-/// paths read the constant, whose words fold into their code.
-static ALIGNED_SECRET: Secret = Secret(DEFAULT_SECRET);
+/// [`DEFAULT_SECRET`] on its own cache lines, for the long paths. A constant
+/// reference, not a `static`: its bytes stay visible where a long path inlines
+/// with seed zero, so the last stripe's and the scramble's secret words fold
+/// into the code as they do from the plain constant (a `static` is reached
+/// through the GOT and costs 4 loads a call, 18% of a 300-byte xxh3-128).
+const ALIGNED_SECRET: &Secret = &Secret(DEFAULT_SECRET);
 
 // The short paths inline into their callers. A long input makes one call:
 // into the baseline kernel's digest, which holds the loop and the merge
