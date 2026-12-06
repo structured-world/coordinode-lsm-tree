@@ -59,7 +59,7 @@ pub(crate) mod zone_map;
     clippy::needless_borrows_for_generic_args,
     reason = "test code"
 )]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "std"))]
 #[expect(clippy::expect_used, reason = "test code")]
@@ -10620,7 +10620,29 @@ impl Table {
                 rebuildable_section_degraded = true;
                 return None;
             }
-            let walk = block_index.iter().with_charge(ReadCharge::Maintenance);
+            // A volatile index would load its block from the file again; the
+            // open holds it in the tail it read, so the walk reads it there.
+            let held;
+            let index = if matches!(block_index, BlockIndexImpl::VolatileFull(_)) {
+                let tli = Self::read_tli(
+                    &regions,
+                    &reading,
+                    metadata.id,
+                    metadata.index_block_compression,
+                    encryption.as_deref(),
+                    metadata.ecc_params,
+                )
+                .and_then(|block| FullBlockIndex::new(block, comparator.clone()))
+                .inspect_err(|e| {
+                    log::warn!("retrieval-ribbon locator disabled: index load failed: {e:?}");
+                })
+                .ok()?;
+                held = BlockIndexImpl::Full(tli);
+                &held
+            } else {
+                &block_index
+            };
+            let walk = index.iter().with_charge(ReadCharge::Maintenance);
             let blocks: Vec<BlockHandle> = walk
                 .map(|r| r.map(|kbh| *kbh.as_ref()))
                 .collect::<crate::Result<Vec<_>>>()

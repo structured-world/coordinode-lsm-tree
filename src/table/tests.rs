@@ -12062,6 +12062,29 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
     Ok(())
 }
 
+/// A temporary folder under the build's own `target`, created if Cargo builds
+/// elsewhere: the disk the checkout lies on, not a memory `/tmp`.
+#[cfg(target_os = "linux")]
+pub(crate) fn build_disk_folder() -> crate::Result<tempfile::TempDir> {
+    let target = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+    std::fs::create_dir_all(target)?;
+    Ok(tempfile::tempdir_in(target)?)
+}
+
+/// Drops `file`'s pages and says whether its start is then out of the page
+/// cache: a memory file system keeps them, and a test of a cold read has no
+/// case to run there, which it says.
+#[cfg(target_os = "linux")]
+pub(crate) fn evicts(file: &std::fs::File) -> crate::Result<bool> {
+    use crate::fs::FsFile as _;
+    file.hint(crate::fs::FileHint::WriteOnce)?;
+    let cold = crate::file::is_cold(file, 0);
+    if !cold {
+        eprintln!("the file system under the build keeps dropped pages: no cold read to test");
+    }
+    Ok(cold)
+}
+
 /// A lookup reads a cold data block of 4 MiB or more in requests one after
 /// another where its tree's I/O strategy says the device does not rotate, and
 /// in one request where it rotates. Guards both ways: one request of the
@@ -12076,7 +12099,7 @@ fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Re
 
     // On the disk under the build's own folder: a memory file system keeps
     // the pages a drop asks to free, and no read is cold.
-    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let folder = build_disk_folder()?;
     let fault = crate::fs::FaultFs::new(StdFs);
     let injector = fault.injector();
     let crate::AnyTree::Standard(tree) = crate::Config::new(
@@ -12106,6 +12129,9 @@ fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Re
         .into_owned();
     let file = std::fs::File::open(&*table.path)?;
     file.sync_all()?;
+    if !evicts(&file)? {
+        return Ok(());
+    }
 
     // The table's one data block starts the file; read in order, its second
     // request starts 128 KiB in.
@@ -12158,7 +12184,7 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
 
     // On the disk under the build's own folder: a memory file system (a
     // tmpfs `/tmp`) keeps the pages a drop asks to free, and no read is cold.
-    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let folder = build_disk_folder()?;
     let fault = crate::fs::FaultFs::new(StdFs);
     let injector = fault.injector();
     let crate::AnyTree::Standard(tree) = crate::Config::new(
@@ -12190,11 +12216,9 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
         .into_owned();
     let file = std::fs::File::open(&*table.path)?;
     file.sync_all()?;
-    file.hint(crate::fs::FileHint::WriteOnce)?;
-    assert!(
-        crate::file::is_cold(&file, 0),
-        "the case under test: the table's first block is out of the page cache"
-    );
+    if !evicts(&file)? {
+        return Ok(());
+    }
     injector.clear();
     // The lookups see the table's descriptor, so they can ask the page cache.
     let get = || injector.lending_descriptors(|| tree.get(0u64.to_be_bytes(), SeqNo::MAX));
@@ -12261,6 +12285,55 @@ fn a_table_opens_with_one_read() -> crate::Result<()> {
     params.pin_filter = true;
     let before = injector.read_count();
     let table = Table::recover(params)?;
+    assert_eq!(
+        injector.read_count() - before,
+        1,
+        "one read opens the table"
+    );
+    assert!(
+        table
+            .get(b"k000042", SeqNo::MAX, hash64(b"k000042"))?
+            .is_some()
+    );
+    Ok(())
+}
+
+/// A table whose index is not pinned still opens with one read: pairing its
+/// locator with the data blocks walks the index out of the tail the open
+/// read, not out of the file again. Guards against the walk reading the
+/// index block a second time.
+#[test]
+fn a_table_with_a_volatile_index_opens_with_one_read() -> crate::Result<()> {
+    use crate::config::{LocatorPolicyEntry, LocatorPrecision};
+    use crate::fs::{FaultFs, FaultInjector};
+
+    let dir = tempdir()?;
+    let file = dir.path().join("table");
+    let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?.use_locator(
+        LocatorPolicyEntry::Enabled {
+            precision: LocatorPrecision::Entry,
+            block_id_bits: None,
+            slot_bits: None,
+        },
+    );
+    for i in 0..2_000u32 {
+        writer.write(InternalValue::from_components(
+            format!("k{i:06}").into_bytes(),
+            format!("value {i}").into_bytes(),
+            u64::from(i),
+            crate::ValueType::Value,
+        ))?;
+    }
+    let (_, checksum) = writer.finish()?.expect("the table holds entries");
+
+    let fault = FaultFs::new(StdFs);
+    let injector: Arc<FaultInjector> = fault.injector();
+    let mut params = test_recover_params(file, checksum);
+    params.fs = Arc::new(fault);
+    params.pin_index = false;
+    let before = injector.read_count();
+    let table = Table::recover(params)?;
+    assert!(table.regions.locator.is_some(), "the case under test");
     assert_eq!(
         injector.read_count() - before,
         1,

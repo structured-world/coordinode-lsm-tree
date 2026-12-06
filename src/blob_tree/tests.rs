@@ -247,7 +247,7 @@ fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> 
 
     // On the disk under the build's own folder: a memory file system keeps
     // the pages a drop asks to free, and no read is cold.
-    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let folder = crate::table::tests::build_disk_folder()?;
     let crate::AnyTree::Blob(tree) = crate::Config::new(
         folder.path(),
         crate::SequenceNumberCounter::default(),
@@ -283,6 +283,9 @@ fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> 
         .expect("the default config has a descriptor table");
     let file = std::fs::File::open(&blob_file.0.path)?;
     file.sync_all()?;
+    if !crate::table::tests::evicts(&file)? {
+        return Ok(());
+    }
 
     // Whether a cold lookup under `strategy` opened the file's descriptor on
     // the kernel's readahead.
