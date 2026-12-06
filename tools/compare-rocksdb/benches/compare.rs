@@ -1390,7 +1390,8 @@ fn point_read_variant(
                 metrics: None,
             })
             .collect();
-        run.measure(group_name, n, arms);
+        // Timed per read: a draw reads fewer keys than are stored.
+        run.measure_ops(group_name, n, reads.keys.len() as u64, arms);
     }
 }
 
@@ -1625,7 +1626,8 @@ fn point_read_cold_variant(
                 .with_metrics(move || last.get().metrics())
             })
             .collect();
-        run.measure(group_name, n, arms);
+        // Timed per read: a drawn pass reads fewer keys than are stored.
+        run.measure_ops(group_name, n, cold_keys(&inputs).len() as u64, arms);
     }
 }
 
@@ -1670,7 +1672,8 @@ fn open_cold_variant(
                 })
             })
             .collect();
-        run.measure(group_name, n, arms);
+        // Timed per open: an iteration opens once, however many keys it holds.
+        run.measure_ops(group_name, n, 1, arms);
     }
 }
 
@@ -4933,12 +4936,19 @@ impl Run {
             .collect()
     }
 
-    fn measure(&mut self, group: &str, n: u64, mut arms: Vec<paired::Arm<'_>>) {
+    fn measure(&mut self, group: &str, n: u64, arms: Vec<paired::Arm<'_>>) {
+        self.measure_ops(group, n, n, arms);
+    }
+
+    /// [`Self::measure`] for a routine whose iteration makes `ops`
+    /// operations rather than one per stored key: a drawn part of the keys,
+    /// or one open.
+    fn measure_ops(&mut self, group: &str, n: u64, ops: u64, mut arms: Vec<paired::Arm<'_>>) {
         arms.retain(|arm| self.wants_engine(arm.label));
         if arms.is_empty() {
             return;
         }
-        let results = paired::run(group, n, &baseline_of, arms, &self.settings);
+        let results = paired::run(group, n, ops, &baseline_of, arms, &self.settings);
         self.results.extend(results);
     }
 }

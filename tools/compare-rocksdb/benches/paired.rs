@@ -77,7 +77,7 @@ pub struct ArmResult {
     pub label: &'static str,
     pub n: u64,
     pub rounds: usize,
-    /// Nanoseconds per operation (per key of the routine's key set).
+    /// Nanoseconds per operation of the routine (a key it reads, an open).
     pub ns_per_op: Estimate,
     /// The arm [`Self::vs_baseline`] is taken against.
     pub baseline: Option<&'static str>,
@@ -89,20 +89,22 @@ pub struct ArmResult {
 }
 
 /// Runs the arms of `group` at key count `n` in paired rounds and returns one
-/// result per arm, in the order given. `baseline_of` names, for an arm's
-/// label, the arm its ratio is taken against.
+/// result per arm, in the order given, timed per operation, `ops` of them an
+/// iteration of a routine. `baseline_of` names, for an arm's label, the arm
+/// its ratio is taken against.
 ///
 /// # Panics
 ///
-/// If `n` is zero or `arms` is empty.
+/// If `ops` is zero or `arms` is empty.
 pub fn run(
     group: &str,
     n: u64,
+    ops: u64,
     baseline_of: &dyn Fn(&str) -> &'static str,
     mut arms: Vec<Arm<'_>>,
     settings: &Settings,
 ) -> Vec<ArmResult> {
-    assert!(n > 0, "{group}: a routine covers at least one operation");
+    assert!(ops > 0, "{group}: a routine covers at least one operation");
     assert!(!arms.is_empty(), "{group}: a group has at least one arm");
 
     // Untimed warm-up, which also measures what one iteration of each arm
@@ -163,9 +165,9 @@ pub fn run(
         up
     };
 
-    // samples[arm][round], nanoseconds per operation. A group's key count is a
-    // few hundred thousand at most, exact in f64 through u32.
-    let ops = f64::from(u32::try_from(n).expect("a group's key count fits u32"));
+    // samples[arm][round], nanoseconds per operation: `ops` of them an
+    // iteration, a few hundred thousand at most, exact in f64 through u32.
+    let ops = f64::from(u32::try_from(ops).expect("an iteration's operations fit u32"));
     let mut samples = vec![Vec::with_capacity(rounds); arms.len()];
     // metric_samples[arm]: each metric's values over the rounds, in the order
     // the arm first named them.
