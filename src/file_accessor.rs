@@ -35,9 +35,11 @@ use crate::path::Path;
 /// Reading a large value alone has a price warm: the kernel builds large
 /// folios only in windows that grow past the request, so the single pages a
 /// read of only its own bytes leaves copy out 1 to 5% slower, on pages that
-/// cold lookups brought in. Readahead would buy that back with the bytes it
-/// reads past every value, which is what holds a cold lookup's p99 at 1.15
-/// to 1.5 of `RocksDB`'s against 0.82 to 0.93 alone.
+/// cold lookups brought in; and a pass over every value in turn finds no
+/// neighbour already read, so its median 4 MiB read took 3 ms against 1 ms
+/// with readahead. Readahead buys both with the bytes it reads past every
+/// value, which is what holds a cold lookup's p99 at 1.15 to 1.5 of
+/// `RocksDB`'s against 0.82 to 0.93 alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadAhead {
     /// The kernel, by its own policy.
