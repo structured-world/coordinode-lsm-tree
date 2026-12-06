@@ -51,14 +51,15 @@ fn estimate_thirty_values_uses_ranks_ten_and_twenty_one() {
 }
 
 /// An arm twice as slow as the baseline reports a ratio of exactly two, the
-/// baseline reports none, and the time per operation divides by the key count.
+/// baseline reports none, and the time per operation divides by the operations
+/// an iteration performs.
 #[test]
 fn run_reports_ratio_to_baseline_and_time_per_operation() {
     let arms = vec![
         Arm::new("ours", fixed(Duration::from_micros(200))),
         Arm::new("rocksdb", fixed(Duration::from_micros(100))),
     ];
-    let results = run("g", 100, &|_| "rocksdb", arms, &settings(10, 10));
+    let results = run("g", 100, 100, &|_| "rocksdb", arms, &settings(10, 10));
     assert_eq!(results.len(), 2);
     let ours = &results[0];
     assert_eq!(ours.label, "ours");
@@ -70,6 +71,19 @@ fn run_reports_ratio_to_baseline_and_time_per_operation() {
     assert_eq!(results[1].ns_per_op.median, 1_000.0);
     assert!(results[1].vs_baseline.is_none());
     assert!(results[1].baseline.is_none());
+}
+
+/// The time per operation divides by the operations an iteration performs, not
+/// by the key count labelling the group: a cold open of a 100-key table is one
+/// open, and a drawn pass reads fewer keys than the table holds.
+#[test]
+fn run_divides_by_the_operations_an_iteration_performs_not_the_key_count() {
+    let arms = vec![Arm::new("ours", fixed(Duration::from_micros(200)))];
+    let results = run("g", 100, 1, &|_| "ours", arms, &settings(10, 10));
+    assert_eq!(results[0].ns_per_op.median, 200_000.0);
+    let arms = vec![Arm::new("ours", fixed(Duration::from_micros(200)))];
+    let results = run("g", 100, 25, &|_| "ours", arms, &settings(10, 10));
+    assert_eq!(results[0].ns_per_op.median, 8_000.0);
 }
 
 /// Arms of one group taken against different baselines: each ratio divides by
@@ -89,7 +103,7 @@ fn run_takes_each_arm_against_its_own_baseline() {
         "orphan" => "absent",
         _ => "rocksdb",
     };
-    let results = run("g", 1, &baseline_of, arms, &settings(10, 10));
+    let results = run("g", 1, 1, &baseline_of, arms, &settings(10, 10));
 
     let ratio = |i: usize| results[i].vs_baseline.map(|e| e.median);
     assert_eq!(ratio(0), Some(3.0));
@@ -112,13 +126,13 @@ fn run_sizes_rounds_by_budget_within_bounds() {
         Arm::new("b", fixed(Duration::from_micros(10))),
     ];
     assert_eq!(
-        run("g", 1, &|_| "b", cheap, &settings(10, 40))[0].rounds,
+        run("g", 1, 1, &|_| "b", cheap, &settings(10, 40))[0].rounds,
         40
     );
 
     let costly = vec![Arm::new("a", fixed(Duration::from_millis(200)))];
     assert_eq!(
-        run("g", 1, &|_| "a", costly, &settings(10, 40))[0].rounds,
+        run("g", 1, 1, &|_| "a", costly, &settings(10, 40))[0].rounds,
         10
     );
 }
@@ -149,7 +163,7 @@ fn run_sizes_samples_and_rounds_by_what_a_call_costs() {
         min_rounds: 3,
         max_rounds: 40,
     };
-    let results = run("g", 1, &|_| "a", vec![arm], &s);
+    let results = run("g", 1, 1, &|_| "a", vec![arm], &s);
     // A sleep may take longer than asked, which only makes a call cost more:
     // fewer rounds, never fewer than the floor.
     let rounds = results[0].rounds;
@@ -184,7 +198,7 @@ fn run_rounds_are_a_multiple_of_the_arm_count() {
             })
         })
         .collect();
-    let results = run("g", 1, &|_| "a", arms, &settings(10, 40));
+    let results = run("g", 1, 1, &|_| "a", arms, &settings(10, 40));
     assert_eq!(results[0].rounds, 16);
     // After one warm-up call per arm, every eighth call opens a round.
     let calls = first.into_inner();
@@ -203,7 +217,7 @@ fn run_rounds_are_a_multiple_of_the_arm_count() {
         .collect();
     let mut s = settings(10, 40);
     s.budget = Duration::from_secs(1);
-    assert_eq!(run("g", 1, &|_| "x", cheap, &s)[0].rounds, 39);
+    assert_eq!(run("g", 1, 1, &|_| "x", cheap, &s)[0].rounds, 39);
 }
 
 /// An arm's metrics are read after each of its timed samples and reported as a
@@ -227,7 +241,7 @@ fn run_reports_each_metric_over_the_timed_samples_only() {
     let plain = Arm::new("b", fixed(Duration::from_micros(10)));
     let mut s = settings(10, 10);
     s.sample_target = Duration::from_nanos(1);
-    let results = run("g", 1, &|_| "b", vec![measured, plain], &s);
+    let results = run("g", 1, 1, &|_| "b", vec![measured, plain], &s);
 
     let metrics = &results[0].metrics;
     let names: Vec<&str> = metrics.iter().map(|(name, _)| *name).collect();
@@ -254,7 +268,7 @@ fn run_rotates_which_arm_goes_first() {
     let arms = vec![arm("a"), arm("b"), arm("c")];
     let mut s = settings(3, 3);
     s.sample_target = Duration::from_nanos(1);
-    run("g", 1, &|_| "a", arms, &s);
+    run("g", 1, 1, &|_| "a", arms, &s);
     // One warm-up call per arm, then three rounds of one sample each.
     let order = order.into_inner();
     let rounds: Vec<&[&str]> = order[3..].chunks(3).collect();
