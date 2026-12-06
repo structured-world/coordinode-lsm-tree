@@ -146,7 +146,7 @@ macro_rules! register_digest {
             let mut acc = crate::xxh3::INITIAL_ACC;
             // SAFETY: as the caller keeps; the secret holds its 192 bytes.
             unsafe { $long(&mut acc, input, len, secret.as_ptr()) };
-            crate::xxh3::merge64(&acc, secret, len as u64)
+            crate::xxh3::merge64(&acc, crate::xxh3::merge_secret(seed, secret), len as u64)
         }
 
         /// The xxh3-128 of the `len > MID_SIZE_MAX` bytes at `input` under
@@ -168,7 +168,7 @@ macro_rules! register_digest {
             let mut acc = crate::xxh3::INITIAL_ACC;
             // SAFETY: as the caller keeps; the secret holds its 192 bytes.
             unsafe { $long(&mut acc, input, len, secret.as_ptr()) };
-            crate::xxh3::merge128(&acc, secret, len as u64)
+            crate::xxh3::merge128(&acc, crate::xxh3::merge_secret(seed, secret), len as u64)
         }
     };
 }
@@ -266,7 +266,7 @@ macro_rules! register_long {
             let mut lanes = load_acc!(&acc);
             long_loop!(lanes, input, len, secret);
             store_acc!(&mut acc, lanes);
-            crate::xxh3::merge64(&acc, secret_bytes, len as u64)
+            crate::xxh3::merge64(&acc, crate::xxh3::merge_secret(seed, secret_bytes), len as u64)
         }
 
         /// The xxh3-128 of the `len > MID_SIZE_MAX` bytes at `input` under
@@ -290,7 +290,7 @@ macro_rules! register_long {
             let mut lanes = load_acc!(&acc);
             long_loop!(lanes, input, len, secret);
             store_acc!(&mut acc, lanes);
-            crate::xxh3::merge128(&acc, secret_bytes, len as u64)
+            crate::xxh3::merge128(&acc, crate::xxh3::merge_secret(seed, secret_bytes), len as u64)
         }
     };
 }

@@ -163,7 +163,11 @@ fn wide64(input: &[u8], seed: u64) -> u64 {
         derived = secret_for(seed);
         &derived.0
     };
-    merge64(&wide_acc(input, secret), secret, input.len() as u64)
+    merge64(
+        &wide_acc(input, secret),
+        merge_secret(seed, secret),
+        input.len() as u64,
+    )
 }
 
 /// [`hash128_with_seed`] of an input of at least `WIDE_MIN` bytes.
@@ -177,7 +181,20 @@ fn wide128(input: &[u8], seed: u64) -> u128 {
         derived = secret_for(seed);
         &derived.0
     };
-    merge128(&wide_acc(input, secret), secret, input.len() as u64)
+    merge128(
+        &wide_acc(input, secret),
+        merge_secret(seed, secret),
+        input.len() as u64,
+    )
+}
+
+/// The secret a long input's merge reads: for seed zero the constant, whose
+/// words fold into the merge's code as the short paths' do (read from the
+/// aligned copy, a 300-byte xxh3-128 took 4 more instructions and 7 to 14%
+/// more cycles); `secret`, the one derived from `seed`, otherwise.
+#[inline]
+pub(crate) fn merge_secret(seed: u64, secret: &[u8; SECRET_LEN]) -> &[u8; SECRET_LEN] {
+    if seed == 0 { &DEFAULT_SECRET } else { secret }
 }
 
 /// The secret `seed` derives from the default one: the default itself for
@@ -474,7 +491,11 @@ impl Hasher {
         if self.total <= MID_SIZE_MAX as u64 {
             return short::hash64(self.buffered(), self.seed);
         }
-        merge64(&self.long_acc(), self.secret(), self.total)
+        merge64(
+            &self.long_acc(),
+            merge_secret(self.seed, self.secret()),
+            self.total,
+        )
     }
 
     /// The xxh3-128 of everything hashed.
@@ -483,6 +504,10 @@ impl Hasher {
         if self.total <= MID_SIZE_MAX as u64 {
             return short::hash128(self.buffered(), self.seed);
         }
-        merge128(&self.long_acc(), self.secret(), self.total)
+        merge128(
+            &self.long_acc(),
+            merge_secret(self.seed, self.secret()),
+            self.total,
+        )
     }
 }
