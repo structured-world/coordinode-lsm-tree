@@ -31,6 +31,13 @@ use crate::path::Path;
 /// much again that nothing asked for, and the next lookup's read waits behind
 /// it: with an 8 MiB limit a cold 4 MiB value took 14 ms at p99 against 9 ms
 /// read alone.
+///
+/// Reading a large value alone has a price warm: the kernel builds large
+/// folios only in windows that grow past the request, so the single pages a
+/// read of only its own bytes leaves copy out 1 to 5% slower, on pages that
+/// cold lookups brought in. Readahead would buy that back with the bytes it
+/// reads past every value, which is what holds a cold lookup's p99 at 1.15
+/// to 1.5 of `RocksDB`'s against 0.82 to 0.93 alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadAhead {
     /// The kernel, by its own policy.
