@@ -76,7 +76,10 @@ impl FileTail {
 
     /// The archive `file` holds, its trailer and table of contents parsed
     /// from the bytes held, extended once down to the table of contents when
-    /// it starts before them.
+    /// it starts at most [`TAIL_PREFETCH`] before them. One further away,
+    /// where only a damaged trailer points on a file the prefetch covers, is
+    /// read from `file` in the parser's own chunks, so the pointer costs no
+    /// read of the file up to the tail before its magic is checked.
     ///
     /// # Errors
     ///
@@ -84,7 +87,7 @@ impl FileTail {
     pub(crate) fn archive(&mut self, file: &dyn FsFile) -> crate::sfa::Result<crate::sfa::Reader> {
         // At most the trailer and then the table of contents are missing.
         for _ in 0..2 {
-            let mut cursor = TailCursor::new(self);
+            let mut cursor = TailCursor::new(self, file);
             match crate::sfa::Reader::from_reader(&mut cursor) {
                 Ok(reader) => return Ok(reader),
                 Err(error) => {
@@ -95,13 +98,13 @@ impl FileTail {
                 }
             }
         }
-        crate::sfa::Reader::from_reader(&mut TailCursor::new(self))
+        crate::sfa::Reader::from_reader(&mut TailCursor::new(self, file))
     }
 
     /// The `len` bytes of `file` at `pos`, copied out of the bytes held when
-    /// they lie there, the bytes held first extended down to `pos` when it
-    /// lies at most [`TAIL_PREFETCH`] before them, and read by a request of
-    /// their own otherwise.
+    /// they lie there, the bytes held first extended down to `pos` when the
+    /// range runs into them or starts at most [`TAIL_PREFETCH`] before them,
+    /// and read by a request of their own otherwise.
     ///
     /// # Errors
     ///
@@ -112,24 +115,10 @@ impl FileTail {
         pos: u64,
         len: usize,
     ) -> crate::io::Result<Slice> {
-        let Some(end) = pos.checked_add(len as u64) else {
-            return crate::file::read_exact(file, pos, len);
-        };
-        let before = pos < self.start && !self.extends;
-        if before || end > self.file_len() || self.start.saturating_sub(pos) > TAIL_PREFETCH {
-            return crate::file::read_exact(file, pos, len);
+        match self.held(file, pos, len)? {
+            Some(held) => Ok(Slice::from(held)),
+            None => crate::file::read_exact(file, pos, len),
         }
-        if pos < self.start {
-            self.cover(file, pos)?;
-        }
-        let from = usize::try_from(pos - self.start).map_err(|_| beyond_memory())?;
-        // Within the bytes held: `end` is at most the file's length, which
-        // they reach, and `pos` at least their start.
-        let held = from
-            .checked_add(len)
-            .and_then(|to| self.bytes.get(from..to))
-            .ok_or_else(beyond_memory)?;
-        Ok(Slice::from(held))
     }
 
     /// Fills `buf` from `pos` as [`FsFile::read_at`] does, out of the bytes
@@ -142,14 +131,54 @@ impl FileTail {
         }
         // Fill-or-EOF: a read reaching past the end returns what lies before it.
         let len = usize::try_from(file_len - pos).map_or(buf.len(), |rest| rest.min(buf.len()));
-        if (pos < self.start && !self.extends) || self.start.saturating_sub(pos) > TAIL_PREFETCH {
-            return file.read_at(buf, pos);
+        match self.held(file, pos, len)? {
+            Some(held) => {
+                if let Some(to) = buf.get_mut(..len) {
+                    to.copy_from_slice(held);
+                }
+                Ok(len)
+            }
+            None => file.read_at(buf, pos),
         }
-        let bytes = self.read_at(file, pos, len)?;
-        if let Some(to) = buf.get_mut(..len) {
-            to.copy_from_slice(&bytes);
+    }
+
+    /// The `len` bytes at `pos` out of the bytes held, extended down to `pos`
+    /// first when it lies at most [`TAIL_PREFETCH`] before them; `None` when
+    /// they are to be read by a request of their own.
+    fn held(
+        &mut self,
+        file: &dyn FsFile,
+        pos: u64,
+        len: usize,
+    ) -> crate::io::Result<Option<&[u8]>> {
+        let Some(end) = pos.checked_add(len as u64) else {
+            return Ok(None);
+        };
+        let before = pos < self.start && !self.extends;
+        // A section running into the bytes held lacks only what lies before
+        // them, however far it starts; one ending before them is extended to
+        // only from within the prefetch.
+        let far = end <= self.start && self.start.saturating_sub(pos) > TAIL_PREFETCH;
+        if before || end > self.file_len() || far {
+            return Ok(None);
         }
-        Ok(len)
+        if pos < self.start
+            && let Err(error) = self.cover(file, pos)
+        {
+            // The extension reads what lies between the section and the bytes
+            // held; damage there is not the section's, which is read alone.
+            if error.kind().is_environmental() {
+                return Err(error);
+            }
+            return Ok(None);
+        }
+        let from = usize::try_from(pos - self.start).map_err(|_| beyond_memory())?;
+        // Within the bytes held: `end` is at most the file's length, which
+        // they reach, and `pos` at least their start.
+        from.checked_add(len)
+            .and_then(|to| self.bytes.get(from..to))
+            .map(Some)
+            .ok_or_else(beyond_memory)
     }
 
     /// Extends the bytes held down to `from` with one request.
@@ -294,18 +323,21 @@ fn beyond_memory() -> crate::io::Error {
 }
 
 /// A reader over a [`FileTail`] at the file's own offsets. A read before the
-/// bytes held fails and records where it was asked, so the caller can cover
-/// it and parse again.
+/// bytes held, within [`TAIL_PREFETCH`] of them, fails and records where it
+/// was asked, so the caller can cover it and parse again; one further away is
+/// read from the file as asked.
 struct TailCursor<'a> {
     tail: &'a FileTail,
+    file: &'a dyn FsFile,
     pos: u64,
     below: Option<u64>,
 }
 
 impl<'a> TailCursor<'a> {
-    fn new(tail: &'a FileTail) -> Self {
+    fn new(tail: &'a FileTail, file: &'a dyn FsFile) -> Self {
         Self {
             tail,
+            file,
             pos: 0,
             below: None,
         }
@@ -313,6 +345,17 @@ impl<'a> TailCursor<'a> {
 
     fn read_into(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
         if self.pos < self.tail.start {
+            if self.tail.start - self.pos > TAIL_PREFETCH {
+                // Fill-or-EOF up to the bytes held, which this read must not
+                // run into: they are served from memory on the next read.
+                let room = usize::try_from(self.tail.start - self.pos).unwrap_or(usize::MAX);
+                let to = buf.len().min(room);
+                let n = self
+                    .file
+                    .read_at(buf.get_mut(..to).unwrap_or_default(), self.pos)?;
+                self.pos += n as u64;
+                return Ok(n);
+            }
             self.below = Some(self.below.map_or(self.pos, |below| below.min(self.pos)));
             return Err(crate::io::Error::other("read before the file tail held"));
         }

@@ -1,32 +1,62 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-#![allow(
+#![expect(
     clippy::indexing_slicing,
     clippy::cast_possible_truncation,
     reason = "test code over in-memory fixtures"
 )]
 
 use super::*;
-use crate::fs::FsMetadata;
+use crate::fs::{Fs, FsMetadata, FsOpenOptions, MemFs};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// A file held in memory that counts the reads made of it.
+/// A file on [`MemFs`] read through a wrapper that counts the reads made of
+/// it and fails those that reach a damaged range.
 struct Counted {
-    bytes: alloc::vec::Vec<u8>,
+    inner: alloc::boxed::Box<dyn FsFile>,
     reads: AtomicUsize,
+    /// The most bytes one read asked for.
+    largest: AtomicUsize,
+    /// Bytes a read fails on as damaged, `[from, to)`.
+    damaged: Option<(u64, u64)>,
+    /// The bytes all reads asked for together.
+    total: AtomicUsize,
 }
 
 impl Counted {
+    #[expect(clippy::expect_used, reason = "test fixture setup")]
     fn new(bytes: alloc::vec::Vec<u8>) -> Self {
+        use std::io::Write as _;
+
+        let fs = MemFs::new();
+        let path = std::path::Path::new("/tail");
+        let mut file = fs
+            .open(path, &FsOpenOptions::new().write(true).create(true))
+            .expect("create the fixture");
+        file.write_all(&bytes).expect("write the fixture");
+        let inner = fs
+            .open(path, &FsOpenOptions::new().read(true))
+            .expect("open the fixture");
         Self {
-            bytes,
+            inner,
             reads: AtomicUsize::new(0),
+            largest: AtomicUsize::new(0),
+            damaged: None,
+            total: AtomicUsize::new(0),
         }
+    }
+
+    fn total(&self) -> usize {
+        self.total.load(Ordering::SeqCst)
     }
 
     fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    fn largest(&self) -> usize {
+        self.largest.load(Ordering::SeqCst)
     }
 }
 
@@ -66,11 +96,7 @@ impl FsFile for Counted {
     }
 
     fn metadata(&self) -> crate::io::Result<FsMetadata> {
-        Ok(FsMetadata {
-            len: self.bytes.len() as u64,
-            is_dir: false,
-            is_file: true,
-        })
+        self.inner.metadata()
     }
 
     fn set_len(&self, _size: u64) -> crate::io::Result<()> {
@@ -79,12 +105,18 @@ impl FsFile for Counted {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::io::Result<usize> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let from = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(self.bytes.len());
-        let n = buf.len().min(self.bytes.len() - from);
-        buf[..n].copy_from_slice(&self.bytes[from..from + n]);
-        Ok(n)
+        self.largest.fetch_max(buf.len(), Ordering::SeqCst);
+        self.total.fetch_add(buf.len(), Ordering::SeqCst);
+        if let Some((bad_from, bad_to)) = self.damaged
+            && offset < bad_to
+            && offset + buf.len() as u64 > bad_from
+        {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::InvalidData,
+                "damaged bytes",
+            ));
+        }
+        self.inner.read_at(buf, offset)
     }
 
     fn lock_exclusive(&self) -> crate::io::Result<()> {
@@ -182,6 +214,82 @@ fn a_read_before_the_tail_extends_it_only_when_near() -> crate::Result<()> {
     assert_eq!(file.reads(), 3, "a far read is a request of its own");
     assert_eq!(&*tail.read_at(&file, 0, 64)?, &bytes[..64]);
     assert_eq!(file.reads(), 4, "and is not held");
+    Ok(())
+}
+
+/// A trailer whose table of contents position was damaged to the file's
+/// start fails the open without reading the file up to its tail: the table of
+/// contents far below the tail is read in the parser's own chunks. Guards
+/// against a damaged pointer costing a read, and a buffer, the size of the
+/// file before the magic check rejects it.
+#[test]
+fn a_damaged_toc_position_far_below_the_tail_reads_no_more_than_chunks() -> crate::Result<()> {
+    let mut bytes = archive(8 << 20)?;
+    let len = bytes.len();
+    // The trailer ends with the table of contents' position and length.
+    bytes[len - 16..len - 8].copy_from_slice(&0_u64.to_le_bytes());
+    let file = Counted::new(bytes);
+    let mut tail = FileTail::read(&file)?;
+    assert!(tail.archive(&file).is_err(), "the damaged trailer fails");
+    assert!(
+        file.largest() <= TAIL_PREFETCH as usize,
+        "no read past the tail's own: largest {}",
+        file.largest()
+    );
+    assert_eq!(tail.file_len(), len as u64);
+    Ok(())
+}
+
+/// A section that starts further than the prefetch before the bytes held but
+/// runs into them reads only the part it lacks: the held part is not asked
+/// of the file again. Guards an open against reading a range twice.
+#[test]
+fn a_section_running_into_the_tail_reads_only_what_it_lacks() -> crate::Result<()> {
+    let len = 4 << 20;
+    let bytes = pattern(len);
+    let file = Counted::new(bytes.clone());
+    let mut tail = FileTail::read(&file)?;
+    let start = len as u64 - TAIL_PREFETCH;
+    let before = file.total();
+
+    let pos = start - TAIL_PREFETCH - 1_000;
+    let section = (TAIL_PREFETCH + 1_000 + 5_000) as usize;
+    assert_eq!(
+        &*tail.read_at(&file, pos, section)?,
+        &bytes[pos as usize..pos as usize + section]
+    );
+    assert_eq!(
+        file.total() - before,
+        (start - pos) as usize,
+        "only the bytes before the tail are read"
+    );
+    Ok(())
+}
+
+/// Damage between a section and the bytes held fails neither the section's
+/// read nor the next one: the extension that would reach it falls back to a
+/// read of the section alone, and the bytes held stay as they were. Guards
+/// against an intact section failing on damage it does not hold.
+#[test]
+fn damage_between_a_section_and_the_tail_fails_only_the_extension() -> crate::Result<()> {
+    let len = 4 << 20;
+    let bytes = pattern(len);
+    let start = len as u64 - TAIL_PREFETCH;
+    let mut file = Counted::new(bytes.clone());
+    let mut tail = FileTail::read(&file)?;
+    file.damaged = Some((start - 100, start - 50));
+
+    let pos = start - 10_000;
+    assert_eq!(
+        &*tail.read_at(&file, pos, 1_000)?,
+        &bytes[pos as usize..pos as usize + 1_000]
+    );
+    assert_eq!(tail.file_len(), len as u64);
+    assert_eq!(
+        &*tail.read_at(&file, start, 64)?,
+        &bytes[start as usize..start as usize + 64],
+        "the bytes held still serve"
+    );
     Ok(())
 }
 
