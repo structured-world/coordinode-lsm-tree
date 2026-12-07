@@ -160,6 +160,21 @@ fn a_row_of_more_than_u16_max_fields_is_refused() {
     assert!(matches!(encode_row(&fields), Err(Error::InvalidHeader(_))));
 }
 
+/// A row whose cells each fit a `u32` but whose encoding does not is refused
+/// before any of it is written: stored, it is a value past what an entry can
+/// hold, and a batch applying it would panic after it was accepted. The two
+/// fields share one zeroed buffer whose pages the refusal never touches.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_row_whose_encoding_exceeds_u32_is_refused() {
+    let half = alloc::vec![0_u8; 1 << 31];
+    let fields = [
+        RowField::bytes(C, RowCell::Value(&half)),
+        RowField::bytes(C + 1, RowCell::Value(&half)),
+    ];
+    assert!(matches!(encode_row(&fields), Err(Error::InvalidHeader(_))));
+}
+
 /// A reference cell holds exactly one indirection: bytes after it are damage,
 /// refused rather than read past.
 #[test]

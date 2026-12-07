@@ -289,22 +289,34 @@ impl WriteBatch {
         Ok(())
     }
 
-    /// Calls `accept` with each entry's type and the key and value bytes the
-    /// tree's write accounting charges for it: a row of cells its fields'
-    /// bytes, as `insert_cells` charges them, not its encoding.
+    /// What the tree's write accounting charges for the batch: `(values,
+    /// point deletions, payload bytes)`, a deletion charged its key, anything
+    /// else its key and value, and a row of cells its fields' bytes, as
+    /// `insert_cells` charges them, not its encoding. Taken before the
+    /// entries are built and charged after, so a batch whose entries cannot
+    /// be built charges nothing.
     #[cfg(feature = "metrics")]
-    pub(crate) fn for_each_accepted(&self, mut accept: impl FnMut(ValueType, usize, usize)) {
+    pub(crate) fn accepted(&self) -> (u64, u64, u64) {
+        let (mut values, mut deletions, mut payload) = (0_u64, 0_u64, 0_u64);
         for entry in &self.entries {
-            let (key, value_type) = entry.key_and_type();
-            let value = match entry {
+            let key = entry.key_and_type().0.len();
+            let charged = match entry {
                 WriteBatchEntry::Insert { value, .. } | WriteBatchEntry::Merge { value, .. } => {
-                    value.len()
+                    values += 1;
+                    key + value.len()
                 }
-                WriteBatchEntry::Remove { .. } | WriteBatchEntry::RemoveWeak { .. } => 0,
-                WriteBatchEntry::CellRow { payload, .. } => *payload,
+                WriteBatchEntry::CellRow { payload, .. } => {
+                    values += 1;
+                    key + payload
+                }
+                WriteBatchEntry::Remove { .. } | WriteBatchEntry::RemoveWeak { .. } => {
+                    deletions += 1;
+                    key
+                }
             };
-            accept(value_type, key.len(), value);
+            payload += charged as u64;
         }
+        (values, deletions, payload)
     }
 
     /// The entries as [`InternalValue`]s at `seqno`, in the order added. The

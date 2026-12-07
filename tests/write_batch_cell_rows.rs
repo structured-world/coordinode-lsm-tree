@@ -253,6 +253,26 @@ fn a_cell_row_in_a_batch_is_charged_as_insert_cells_charges_it() -> lsm_tree::Re
     Ok(())
 }
 
+/// A batch whose entries cannot be built (an empty key, which an entry's
+/// constructor refuses with a panic) charges nothing to the write accounting:
+/// a caller that catches the panic sees counters for writes that happened.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_batch_that_panics_while_building_charges_nothing() -> lsm_tree::Result<()> {
+    let folder = get_tmp_folder();
+    let tree = open(folder.path())?;
+    let mut batch = WriteBatch::new();
+    batch.insert_cells("doc", &[Field::bytes(STATUS, b"draft")])?;
+    batch.insert("", "no key");
+    let applied =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tree.apply_batch(batch, 0)));
+    assert!(applied.is_err(), "an empty key panics");
+    let accepted = tree.metrics().accepted_writes();
+    assert_eq!((accepted.values, accepted.payload_bytes), (0, 0));
+    assert!(tree.get("doc", SeqNo::MAX)?.is_none());
+    Ok(())
+}
+
 /// A batch holding a row of cells is refused by a standard tree, which writes
 /// nothing of it: only a blob tree stores rows of cells.
 #[test]

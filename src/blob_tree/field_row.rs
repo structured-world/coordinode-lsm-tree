@@ -381,13 +381,37 @@ pub(crate) fn order_fields(fields: &mut [RowField<'_>]) -> crate::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if the row has more than `u16::MAX` fields or a cell is
-/// longer than `u32::MAX` bytes.
+/// Returns an error if the row has more than `u16::MAX` fields, a cell is
+/// longer than `u32::MAX` bytes, or the whole encoding is: a stored row is
+/// one entry's value, which holds at most `u32::MAX` bytes. Refused before
+/// any cell is copied.
 pub(crate) fn encode_row(fields: &[RowField<'_>]) -> crate::Result<Vec<u8>> {
     let count = u16::try_from(fields.len())
         .map_err(|_| Error::InvalidHeader("field row: more than u16::MAX cells"))?;
     let bitmap_len = fields.len().div_ceil(8);
-    let mut out = Vec::with_capacity(2 + 2 * bitmap_len + fields.len() * (DESCRIPTOR_LEN + 8));
+    // Header, bitmaps and descriptors: bounded by the u16 count.
+    let mut total = 2 + 2 * bitmap_len + fields.len() * DESCRIPTOR_LEN;
+    let mut encoded = Vec::new();
+    for field in fields {
+        let len = match &field.cell {
+            RowCell::Value(bytes) => bytes.len(),
+            RowCell::Ref { indirection, .. } => {
+                encoded.clear();
+                indirection.encode_into(&mut encoded)?;
+                encoded.len()
+            }
+        };
+        if u32::try_from(len).is_err() {
+            return Err(Error::InvalidHeader("field row: cell exceeds u32"));
+        }
+        total = total
+            .checked_add(4 + len)
+            .ok_or(Error::InvalidHeader("field row: encoded row exceeds u32"))?;
+    }
+    if u32::try_from(total).is_err() {
+        return Err(Error::InvalidHeader("field row: encoded row exceeds u32"));
+    }
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&count.to_le_bytes());
     let refs_at = out.len();
     let owners_at = refs_at + bitmap_len;
@@ -398,7 +422,6 @@ pub(crate) fn encode_row(fields: &[RowField<'_>]) -> crate::Result<Vec<u8>> {
         out.push(tag);
         out.push(width);
     }
-    let mut encoded = Vec::new();
     for (i, field) in fields.iter().enumerate() {
         let bytes: &[u8] = match &field.cell {
             RowCell::Value(bytes) => bytes,

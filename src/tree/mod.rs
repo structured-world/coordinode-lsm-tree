@@ -6078,10 +6078,13 @@ impl Tree {
         }
         batch.check_operations(cell_rows)?;
         #[cfg(feature = "metrics")]
-        batch.for_each_accepted(|value_type, key, value| {
-            self.accept_parts(value_type, key, value);
-        });
-        Ok(self.append_batch(batch.into_values(seqno)))
+        let (values, deletions, payload) = batch.accepted();
+        // Built before anything is charged: an entry's constructor panics on
+        // a key it refuses, and a caller catching that sees no writes counted.
+        let items = batch.into_values(seqno);
+        #[cfg(feature = "metrics")]
+        self.0.metrics.accepted_batch(values, deletions, payload);
+        Ok(self.append_batch(items))
     }
 
     /// Adds multiple items to the active memtable in bulk.
