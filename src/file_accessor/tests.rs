@@ -2,94 +2,124 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 use super::*;
-use crate::fs::FsMetadata;
+use crate::fs::{FsMetadata, MemFs};
 use crate::io;
 use std::sync::Mutex;
 
-/// A file that records the hints it is given and serves nothing else; its
-/// copies record into the same list.
-#[derive(Default)]
+/// The hints the spies sharing it were given, in order.
+type Hints = Arc<Mutex<Vec<FileHint>>>;
+
+/// The path of the file every spy here opens on its [`MemFs`].
+const FIXTURE: &str = "/t/7";
+
+/// A [`MemFs`] holding the one file the spies open.
+#[expect(clippy::expect_used, reason = "test fixture setup")]
+fn fixture_fs() -> MemFs {
+    use std::io::Write as _;
+
+    let fs = MemFs::new();
+    fs.create_dir_all(Path::new("/t"))
+        .expect("create the fixture's folder");
+    let mut file = fs
+        .open(
+            Path::new(FIXTURE),
+            &FsOpenOptions::new().write(true).create(true),
+        )
+        .expect("create the fixture");
+    file.write_all(&[7; 4_096]).expect("write the fixture");
+    fs
+}
+
+/// A file on [`MemFs`] read through a wrapper that records the hints it is
+/// given and passes everything to the file; its copies are handles of their
+/// own on the same file and record into the same list.
 struct HintSpy {
-    hints: Arc<Mutex<Vec<FileHint>>>,
+    fs: MemFs,
+    inner: Box<dyn FsFile>,
+    hints: Hints,
 }
 
 impl HintSpy {
+    fn new() -> Self {
+        Self::on(fixture_fs(), Hints::default())
+    }
+
+    /// A spy over a new handle on `fs`'s fixture, recording into `hints`.
+    #[expect(clippy::expect_used, reason = "test fixture setup")]
+    fn on(fs: MemFs, hints: Hints) -> Self {
+        let inner = fs
+            .open(Path::new(FIXTURE), &FsOpenOptions::new().read(true))
+            .expect("open the fixture");
+        Self { fs, inner, hints }
+    }
+
     fn hints(&self) -> Vec<FileHint> {
-        self.lock().clone()
+        lock(&self.hints).clone()
     }
 
-    /// A spy recording into this one's list.
+    /// A spy over another handle on the same file, recording into this one's
+    /// list.
     fn copy(&self) -> Self {
-        Self {
-            hints: Arc::clone(&self.hints),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<FileHint>> {
-        self.hints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        Self::on(self.fs.clone(), Arc::clone(&self.hints))
     }
 }
 
-fn unsupported<T>() -> io::Result<T> {
-    Err(io::Error::other("the spy serves no I/O"))
-}
-
-fn no_stream<T>() -> std::io::Result<T> {
-    Err(std::io::Error::other("the spy serves no I/O"))
+fn lock(hints: &Hints) -> std::sync::MutexGuard<'_, Vec<FileHint>> {
+    hints
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl std::io::Read for HintSpy {
-    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        no_stream()
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
     }
 }
 
 impl std::io::Write for HintSpy {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        no_stream()
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        no_stream()
+        self.inner.flush()
     }
 }
 
 impl std::io::Seek for HintSpy {
-    fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        no_stream()
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 
 impl FsFile for HintSpy {
     fn sync_all(&self) -> io::Result<()> {
-        unsupported()
+        self.inner.sync_all()
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        unsupported()
+        self.inner.sync_data()
     }
 
     fn metadata(&self) -> io::Result<FsMetadata> {
-        unsupported()
+        self.inner.metadata()
     }
 
-    fn set_len(&self, _size: u64) -> io::Result<()> {
-        unsupported()
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.inner.set_len(size)
     }
 
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
-        unsupported()
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.inner.read_at(buf, offset)
     }
 
     fn lock_exclusive(&self) -> io::Result<()> {
-        unsupported()
+        self.inner.lock_exclusive()
     }
 
     fn hint(&self, hint: FileHint) -> io::Result<()> {
-        self.lock().push(hint);
-        Ok(())
+        lock(&self.hints).push(hint);
+        self.inner.hint(hint)
     }
 }
 
@@ -112,7 +142,7 @@ fn read_ahead_for_values_turns_off_at_the_large_mean() {
 /// its value.
 #[test]
 fn pinned_blob_file_of_large_values_is_advised_random() {
-    let spy = Arc::new(HintSpy::default());
+    let spy = Arc::new(HintSpy::new());
     let accessor = FileAccessor::pinned_blob_file(spy.clone(), ReadAhead::Off);
 
     assert!(matches!(accessor, FileAccessor::File(_)));
@@ -123,7 +153,7 @@ fn pinned_blob_file_of_large_values_is_advised_random() {
 /// policy: its readahead brings in the values the next lookups read.
 #[test]
 fn pinned_blob_file_of_small_values_is_not_advised() {
-    let spy = Arc::new(HintSpy::default());
+    let spy = Arc::new(HintSpy::new());
     let accessor = FileAccessor::pinned_blob_file(spy.clone(), ReadAhead::Kernel);
 
     assert!(matches!(accessor, FileAccessor::File(_)));
@@ -140,7 +170,7 @@ fn cached_blob_descriptor_is_advised_by_its_values() {
         fs: Arc::new(crate::fs::StdFs),
         read_ahead: ReadAhead::Kernel,
     };
-    let (large, small) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
+    let (large, small) = (Arc::new(HintSpy::new()), Arc::new(HintSpy::new()));
     let (large_id, small_id) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
 
     accessor.insert_for_blob_file(large_id, large.clone(), ReadAhead::Off);
@@ -167,7 +197,7 @@ fn cached_blob_descriptor_is_advised_by_its_values() {
 #[test]
 fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     let descriptors = Arc::new(DescriptorTable::new(8));
-    let (lookup, scan) = (Arc::new(HintSpy::default()), Arc::new(HintSpy::default()));
+    let (lookup, scan) = (Arc::new(HintSpy::new()), Arc::new(HintSpy::new()));
     let id = GlobalTableId::from((0, 7));
 
     descriptors.insert_for_blob_file(id, lookup, ReadAhead::Off);
@@ -190,38 +220,43 @@ fn a_scan_reads_a_file_of_large_values_through_a_descriptor_of_its_own() {
     assert_eq!(descriptors.len(), 0, "both descriptors are closed");
 }
 
-/// A backend whose every opened file is a spy recording into `spy`'s list.
+/// [`MemFs`] behind a wrapper whose every opened file is a spy recording
+/// into `spy`'s list.
 struct SpyFs {
     spy: HintSpy,
 }
 
 impl crate::fs::Fs for SpyFs {
-    fn open(&self, _path: &Path, _opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        Ok(Box::new(self.spy.copy()))
+    fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
+        Ok(Box::new(HintSpy {
+            fs: self.spy.fs.clone(),
+            inner: self.spy.fs.open(path, opts)?,
+            hints: Arc::clone(&self.spy.hints),
+        }))
     }
-    fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
-        unsupported()
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.spy.fs.create_dir_all(path)
     }
-    fn read_dir(&self, _path: &Path) -> io::Result<Vec<crate::fs::FsDirEntry>> {
-        unsupported()
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<crate::fs::FsDirEntry>> {
+        self.spy.fs.read_dir(path)
     }
-    fn remove_file(&self, _path: &Path) -> io::Result<()> {
-        unsupported()
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.spy.fs.remove_file(path)
     }
-    fn remove_dir_all(&self, _path: &Path) -> io::Result<()> {
-        unsupported()
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.spy.fs.remove_dir_all(path)
     }
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
-        unsupported()
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.spy.fs.rename(from, to)
     }
-    fn metadata(&self, _path: &Path) -> io::Result<FsMetadata> {
-        unsupported()
+    fn metadata(&self, path: &Path) -> io::Result<FsMetadata> {
+        crate::fs::Fs::metadata(&self.spy.fs, path)
     }
-    fn sync_directory(&self, _path: &Path) -> io::Result<()> {
-        unsupported()
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        self.spy.fs.sync_directory(path)
     }
-    fn exists(&self, _path: &Path) -> io::Result<bool> {
-        unsupported()
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        self.spy.fs.exists(path)
     }
 }
 
@@ -240,17 +275,17 @@ fn a_table_descriptor_is_advised_by_its_blocks() -> crate::Result<()> {
         (ReadAhead::Off, &[FileHint::Random][..]),
         (ReadAhead::Kernel, &[][..]),
     ] {
-        let pinned = HintSpy::default();
+        let pinned = HintSpy::new();
         let _ = FileAccessor::pinned_table(Arc::new(pinned.copy()), read_ahead);
         assert_eq!(pinned.hints(), advised, "pinned, {read_ahead:?}");
 
-        let spy = HintSpy::default();
+        let spy = HintSpy::new();
         let accessor = FileAccessor::DescriptorTable {
             table: Arc::new(DescriptorTable::new(4)),
             fs: Arc::new(SpyFs { spy: spy.copy() }),
             read_ahead,
         };
-        let path = Path::new("/t/7");
+        let path = Path::new(FIXTURE);
         let (id, other) = (GlobalTableId::from((0, 7)), GlobalTableId::from((0, 8)));
         let (_, opened) = accessor.get_or_open_table(&id, path)?;
         assert_eq!(opened, Some(false));
