@@ -1015,6 +1015,22 @@ pub(crate) struct ColdReads {
     pub(crate) in_order: bool,
 }
 
+impl ColdReads {
+    /// The two answers in one byte, for a word a lookup loads alone.
+    pub(crate) const fn to_bits(self) -> u8 {
+        (self.splits as u8) | ((self.in_order as u8) << 1)
+    }
+
+    /// The answers [`Self::to_bits`] packed.
+    #[cfg(feature = "std")]
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self {
+            splits: bits & 1 != 0,
+            in_order: bits & 2 != 0,
+        }
+    }
+}
+
 /// Asks for the bytes after the data block at `handle` in the background,
 /// once a lookup has read the block from the device: the table's descriptor
 /// is advised random access, so the read took only the block, and the

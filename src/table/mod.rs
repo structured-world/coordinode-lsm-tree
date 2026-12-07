@@ -11486,13 +11486,9 @@ impl Table {
             let large = metadata.data_block_count > 0
                 && metadata.file_size / crate::file::SPLIT_MIN as u64 >= metadata.data_block_count;
             match self.0.runtime_config.get() {
-                Some(runtime) if large => {
-                    let io = runtime.load().io;
-                    util::ColdReads {
-                        splits: io.splits_cold_reads(),
-                        in_order: io.reads_cold_in_order(),
-                    }
-                }
+                // One byte, not a snapshot: asked before the filter and the
+                // caches, which answer most lookups without the file.
+                Some(runtime) if large => runtime.cold_reads(),
                 _ => util::ColdReads::default(),
             }
         }
