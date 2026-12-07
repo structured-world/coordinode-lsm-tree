@@ -930,13 +930,23 @@ fn a_finished_file_gives_back_what_it_reserved_past_its_end() -> crate::Result<(
     if held < STEP {
         return Ok(());
     }
-    // One that reserves but punches no holes cannot give a reservation back,
-    // and the release only logs the refusal.
+    // One that reserves but gives nothing back on a punched hole, refusing it
+    // or taking it without freeing the blocks, cannot show the release: the
+    // release only logs a refusal, and a hole taken that way frees nothing
+    // anywhere. Probed through the same reserve and release on a file of its
+    // own, so a wrong range in the release still fails here.
+    const PROBE: u64 = 1 << 20;
+    let probe_path = dir.path().join("punch");
     let probe = StdFs.open(
-        &dir.path().join("punch"),
+        &probe_path,
         &FsOpenOptions::new().write(true).create_new(true),
     )?;
-    if probe.reserve(0, 1 << 16).is_err() || probe.release_reserved(0, 1 << 16).is_err() {
+    probe.reserve(0, PROBE)?;
+    let reserved = StdFs.allocated_size(&probe_path)?.unwrap_or(0);
+    let gives_back = probe.release_reserved(0, PROBE).is_ok()
+        && StdFs.allocated_size(&probe_path)?.unwrap_or(reserved) < reserved;
+    if reserved < PROBE || !gives_back {
+        eprintln!("skipped: the file system frees no blocks for a punched hole");
         return Ok(());
     }
     writer.with_inner(|file| writeback.release(&**file, LEN as u64))?;
