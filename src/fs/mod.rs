@@ -1210,6 +1210,21 @@ pub(crate) struct Writeback {
     refused_on_worker: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
 }
 
+/// Whether reserving `len` bytes leaves at least as much free as it takes,
+/// of `free` bytes free: a reservation's unfilled blocks must not take the
+/// space the files written beside it need. Every backend that reserves asks
+/// this first.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux backends reserve")
+)]
+pub(crate) const fn leaves_room(free: u64, len: u64) -> bool {
+    match len.checked_mul(2) {
+        Some(need) => free >= need,
+        None => false,
+    }
+}
+
 impl Writeback {
     /// Requests every `bytes` written, `0` for none, reserving nothing.
     pub(crate) const fn every(bytes: u64) -> Self {

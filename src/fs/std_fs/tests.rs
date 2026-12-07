@@ -1196,6 +1196,7 @@ fn read_link_reports_only_symlinks() -> io::Result<()> {
 /// Guards against an advisory reservation running a flush out of space.
 #[test]
 fn a_reservation_is_skipped_unless_it_leaves_as_much_free() {
+    use crate::fs::leaves_room;
     const MIB: u64 = 1 << 20;
     assert!(!leaves_room(70 * MIB, 64 * MIB), "a nearly full device");
     assert!(leaves_room(128 * MIB, 64 * MIB), "exactly as much left");

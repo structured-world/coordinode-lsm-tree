@@ -277,7 +277,7 @@ impl FsFile for File {
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            if !leaves_room(free_bytes(self)?, len) {
+            if !super::leaves_room(free_bytes(self)?, len) {
                 return Ok(());
             }
             fallocate_keep_size(self, 0, offset, len)
@@ -338,17 +338,6 @@ pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::from_raw_os_error(rc).into())
-    }
-}
-
-/// Whether reserving `len` bytes leaves at least as much free as it takes,
-/// of `free` bytes free: a reservation's unfilled blocks must not take the
-/// space the files written beside it need.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) const fn leaves_room(free: u64, len: u64) -> bool {
-    match len.checked_mul(2) {
-        Some(need) => free >= need,
-        None => false,
     }
 }
 

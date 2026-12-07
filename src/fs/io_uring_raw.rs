@@ -1225,6 +1225,21 @@ pub(crate) fn statfs_available_raw(path: &core::ffi::CStr) -> Result<u64, Error>
     Ok(buf.f_bavail.saturating_mul(frsize))
 }
 
+/// [`statfs_available_raw`] of the file system `fd` lies on (`fstatfs`).
+///
+/// # Errors
+/// Returns an [`Error`] if the `fstatfs` syscall fails.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn fstatfs_available_raw(fd: i32) -> Result<u64, Error> {
+    let mut buf = Statfs::default();
+    // SAFETY: `fd` is a descriptor the caller holds open; `buf` is a valid,
+    // writable Statfs the kernel fills on success.
+    unsafe { syscall2(Sysno::fstatfs, fd as usize, &raw mut buf as usize) }
+        .map_err(|e| err("fstatfs", e))?;
+    let frsize = buf.f_frsize as u64;
+    Ok(buf.f_bavail.saturating_mul(frsize))
+}
+
 /// The `f_type` magic of the file system backing `path`, from `statfs(path,
 /// &buf)`. x86-64 / aarch64 only (see [`Statfs`]).
 ///
@@ -1980,9 +1995,17 @@ impl FsFile for IoUringRawFile {
     }
 
     // 32-bit targets keep the no-op defaults, as for `start_writeback`.
+    // A reservation is made only while it leaves as much free as it takes
+    // (`leaves_room`), as on the std backend; where the free space cannot be
+    // read (a target whose `statfs` layout this layer does not know), none.
     #[cfg(target_pointer_width = "64")]
     fn reserve(&self, offset: u64, len: u64) -> crate::io::Result<()> {
-        fallocate_fd_raw(self.fd, FALLOC_FL_KEEP_SIZE, offset, len)?;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if crate::fs::leaves_room(fstatfs_available_raw(self.fd)?, len) {
+            fallocate_fd_raw(self.fd, FALLOC_FL_KEEP_SIZE, offset, len)?;
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (offset, len);
         Ok(())
     }
 
