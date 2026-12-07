@@ -2409,10 +2409,7 @@ impl AbstractTree for Tree {
     }
 
     fn apply_batch(&self, batch: crate::WriteBatch, seqno: SeqNo) -> crate::Result<(u64, u64)> {
-        if batch.is_empty() {
-            return Ok((0, self.active_memtable().size()));
-        }
-        Ok(self.append_batch(batch.materialize(seqno)?))
+        self.apply_batch_of(batch, seqno, false)
     }
 
     fn insert<K: Into<UserKey>, V: crate::InsertValue>(
@@ -6060,10 +6057,41 @@ impl Tree {
         })
     }
 
+    /// Applies `batch` at `seqno`, its rows of cells only where `cell_rows`
+    /// says the tree is a blob tree's index, the one tree they are written
+    /// to. The whole batch is checked first: a refused one writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::FeatureUnsupported`] for a row of cells in a batch
+    /// applied to a standard tree, and
+    /// [`crate::Error::MixedOperationBatch`] for a key written as two kinds
+    /// of entry.
+    pub(crate) fn apply_batch_of(
+        &self,
+        batch: crate::WriteBatch,
+        seqno: SeqNo,
+        cell_rows: bool,
+    ) -> crate::Result<(u64, u64)> {
+        if batch.is_empty() {
+            return Ok((0, self.active_memtable().size()));
+        }
+        batch.check_operations(cell_rows)?;
+        #[cfg(feature = "metrics")]
+        let (values, deletions, payload) = batch.accepted();
+        // Built before anything is charged: an entry's constructor panics on
+        // a key it refuses, and a caller catching that sees no writes counted.
+        let items = batch.into_values(seqno);
+        #[cfg(feature = "metrics")]
+        self.0.metrics.accepted_batch(values, deletions, payload);
+        Ok(self.append_batch(items))
+    }
+
     /// Adds multiple items to the active memtable in bulk.
     ///
     /// Acquires the version-history lock once and delegates to
-    /// [`Memtable::insert_batch`] for batch size accounting.
+    /// [`Memtable::insert_batch`] for batch size accounting. The caller has
+    /// charged the items to the write accounting.
     ///
     /// Returns the total bytes added and new size of the memtable.
     #[doc(hidden)]
@@ -6077,10 +6105,6 @@ impl Tree {
                 .kv_digest_at_insert
                 .load(core::sync::atomic::Ordering::Relaxed),
         );
-        #[cfg(feature = "metrics")]
-        for item in &items {
-            self.accept(item);
-        }
 
         // Hold the read guard for the entire insert to prevent rotate_memtable()
         // from sealing this memtable mid-batch (which could cause data loss if

@@ -3034,7 +3034,8 @@ impl AbstractTree for BlobTree {
     }
 
     fn apply_batch(&self, batch: crate::WriteBatch, seqno: SeqNo) -> crate::Result<(u64, u64)> {
-        self.index.apply_batch(batch, seqno)
+        // Rows of cells land in the index tree as `insert_cells` writes them.
+        self.index.apply_batch_of(batch, seqno, true)
     }
 
     fn insert<K: Into<UserKey>, V: crate::InsertValue>(

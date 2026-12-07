@@ -631,6 +631,15 @@ impl Metrics {
         self.accepted.payload_bytes.fetch_add(key as u64, Relaxed);
     }
 
+    /// Records the `values` values and `deletions` point deletions of one
+    /// batch, `payload` bytes in all, taken in: one add per counter for the
+    /// whole batch.
+    pub(crate) fn accepted_batch(&self, values: u64, deletions: u64, payload: u64) {
+        self.accepted.values.fetch_add(values, Relaxed);
+        self.accepted.deletions.fetch_add(deletions, Relaxed);
+        self.accepted.payload_bytes.fetch_add(payload, Relaxed);
+    }
+
     /// Records a range deletion of `bounds` bytes of bounds taken in.
     pub(crate) fn accepted_range_deletion(&self, bounds: usize) {
         self.accepted.range_deletions.fetch_add(1, Relaxed);
