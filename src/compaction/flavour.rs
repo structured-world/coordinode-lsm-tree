@@ -1629,6 +1629,11 @@ fn tally_block(
 pub(crate) struct FreshValues {
     pub(crate) options: crate::KvSeparationOptions,
     pub(crate) compression: crate::CompressionType,
+    /// Whether the cells of rows written as cells are separated too: a row a
+    /// cell merge folded keeps its new cells inline until written here, while
+    /// a flush separates every written row's cells, so only a tree with a
+    /// cell merge operator has any to separate.
+    pub(crate) cells: bool,
 }
 
 impl RelocatingCompaction {
@@ -1760,7 +1765,43 @@ impl RelocatingCompaction {
     /// and an object whose owner went with a whole-table drop passed to its
     /// oldest holder. So the copy has exactly one owner.
     fn write_cell_row(&mut self, item: InternalValue) -> crate::Result<()> {
-        use crate::blob_tree::field_row::{RowCell, decode_row, encode_row};
+        use crate::blob_tree::field_row::{RowCell, decode_row, encode_row, separate_row};
+
+        // A folded row's new cells at or above their threshold go beside the
+        // frames this pass relocates, each owned by the row, as a flush
+        // separates them; they are new, so none points into a rewritten file.
+        let item = match &self.fresh {
+            Some(fresh) if fresh.cells => {
+                let options = &fresh.options;
+                let compression = fresh.compression;
+                let class = options
+                    .lifetime_classifier()
+                    .class_of(&item.key.user_key, false);
+                let (writer, key, seqno) =
+                    (&mut self.blob_writer, &item.key.user_key, item.key.seqno);
+                let separated = separate_row(
+                    &item.value,
+                    |column| {
+                        crate::config::cell_threshold(
+                            &options.cell_separation_thresholds,
+                            options.separation_threshold,
+                            column,
+                        )
+                    },
+                    |bytes| writer.write_fresh(key, seqno, bytes, compression, class),
+                )?;
+                match separated {
+                    Some(row) => InternalValue::from_components(
+                        item.key.user_key,
+                        row,
+                        item.key.seqno,
+                        crate::ValueType::CellRow,
+                    ),
+                    None => item,
+                }
+            }
+            _ => item,
+        };
 
         if self
             .cell_copies_key

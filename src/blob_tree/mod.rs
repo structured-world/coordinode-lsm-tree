@@ -417,6 +417,9 @@ pub(crate) struct BlobSource {
     pub(crate) cold: crate::table::util::ColdReads,
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
+    /// The tree's merge operator for rows written as cells, which a merge
+    /// read through this source applies to such a base.
+    pub(crate) cell_merge: Option<Arc<dyn field_row::CellMergeOperator>>,
 }
 
 impl BlobSource {
@@ -1167,6 +1170,7 @@ impl BlobTree {
             cold: runtime.io.cold_reads(),
             #[cfg(feature = "metrics")]
             metrics: Arc::clone(self.metrics()),
+            cell_merge: self.index.config.cell_merge_operator.clone(),
         }
     }
 
@@ -1344,11 +1348,17 @@ impl BlobTree {
     /// back must come from the key's latest version; a reference read at an
     /// older `seqno` may name an object a newer version already let go of.
     ///
+    /// Merge operands over the row are merged through the tree's
+    /// [`CellMergeOperator`](field_row::CellMergeOperator): the merged row
+    /// holds the references of the columns the merge kept, none of whose
+    /// objects is read.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::Error::SnapshotBelowRetention`] when `seqno` is below
     /// what the tree retains, and [`crate::Error::BlobRef`] when the key's
-    /// version at `seqno` was not written as cells.
+    /// version at `seqno` was not written as cells, nor merged into a row
+    /// written as cells; and what the merge returns.
     ///
     /// # Examples
     ///
@@ -1387,6 +1397,26 @@ impl BlobTree {
         )?
         else {
             return Ok(None);
+        };
+        // Operands over the row merge through the cell operator into a row
+        // that keeps the base's references, from the same read's version.
+        let item = if item.key.value_type.is_merge_operand()
+            && read.source.cell_merge.is_some()
+            && let Some(merge_operator) = &self.index.config.merge_operator
+        {
+            let Some(merged) = crate::range::resolve_point_merge(
+                &read.version,
+                key.as_ref(),
+                seqno,
+                merge_operator,
+                Some(&read.source),
+            )?
+            else {
+                return Ok(None);
+            };
+            merged
+        } else {
+            item
         };
         if !item.key.value_type.is_cell_row() {
             return Err(crate::Error::BlobRef("the key's version is not a cell row"));
@@ -3126,3 +3156,12 @@ impl AbstractTree for BlobTree {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "std"))]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+mod cell_merge_tests;

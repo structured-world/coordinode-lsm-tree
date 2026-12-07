@@ -3976,6 +3976,7 @@ impl Tree {
                 cold,
                 #[cfg(feature = "metrics")]
                 metrics: Arc::clone(&self.0.metrics),
+                cell_merge: self.config.cell_merge_operator.clone(),
             })
     }
 
@@ -3992,14 +3993,33 @@ impl Tree {
         merge_operator: &Arc<dyn crate::merge_operator::MergeOperator>,
         blob_source: Option<&crate::blob_tree::BlobSource>,
     ) -> crate::Result<Option<UserValue>> {
-        Ok(crate::range::resolve_point_merge(
+        let Some(entry) = crate::range::resolve_point_merge(
             super_version,
             key,
             seqno,
             merge_operator,
             blob_source,
         )?
-        .map(|entry| entry.value))
+        else {
+            return Ok(None);
+        };
+        Self::merged_value(super_version, entry, blob_source).map(Some)
+    }
+
+    /// The value a point merge's result reads as: a merge into a row written
+    /// as cells reads as any such row does, its references resolved. Only a
+    /// blob tree's source makes one.
+    pub(crate) fn merged_value(
+        super_version: &SuperVersion,
+        entry: InternalValue,
+        blob_source: Option<&crate::blob_tree::BlobSource>,
+    ) -> crate::Result<UserValue> {
+        match blob_source {
+            Some(source) if entry.key.value_type.is_cell_row() => {
+                source.value(&super_version.version, entry)
+            }
+            _ => Ok(entry.value),
+        }
     }
 
     #[doc(hidden)]

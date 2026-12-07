@@ -991,7 +991,13 @@ pub trait AbstractTree: sealed::Sealed {
         // RT suppression is not needed here: flush writes both entries and RTs
         // to the output tables. Suppression happens at read time, not write time.
         let stream = CompactionStream::new(merger, gc_watermark)
-            .with_merge_operator(self.tree_config().merge_operator.clone());
+            .with_merge_operator(self.tree_config().merge_operator.clone())
+            // A flush reads no blob object, so a chain the cell operator
+            // folds waits for a compaction.
+            .with_cell_merge(
+                self.tree_config().kv_separation_opts.is_some()
+                    && self.tree_config().cell_merge_operator.is_some(),
+            );
         // Versions that go in and do not come out, so the install can tell a
         // flush that collected history from one that collected none and only
         // raise the retention floor for the former. Read once the stream is

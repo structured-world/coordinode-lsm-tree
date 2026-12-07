@@ -930,6 +930,21 @@ pub(crate) enum OutputCuts {
     TargetSize,
 }
 
+/// The [`MergeOperator`] of a tree given only a cell merge operator: a base
+/// stored whole has no operator to merge onto it, so the merge is refused.
+struct WholeValuesUnmerged;
+
+impl MergeOperator for WholeValuesUnmerged {
+    fn merge(
+        &self,
+        _key: &[u8],
+        _base_value: Option<&[u8]>,
+        _operands: &[&[u8]],
+    ) -> crate::Result<crate::UserValue> {
+        Err(crate::Error::MergeOperator)
+    }
+}
+
 /// Tree configuration builder
 // Clone: every shared handle is `Arc`-backed, so a clone is a cheap second
 // reference to the same backends — which is what lets `open_or_repair` retry
@@ -1114,6 +1129,10 @@ pub struct Config {
     /// When set, enables `merge()` operations that store partial updates
     /// which are lazily combined during reads and compaction.
     pub merge_operator: Option<Arc<dyn MergeOperator>>,
+
+    /// Merge operator for rows written as cells (see
+    /// [`Config::with_cell_merge_operator`]).
+    pub cell_merge_operator: Option<Arc<dyn crate::blob_tree::field_row::CellMergeOperator>>,
 
     #[doc(hidden)]
     pub kv_separation_opts: Option<KvSeparationOptions>,
@@ -1470,6 +1489,7 @@ impl Default for Config {
 
             compaction_filter_factory: None,
             merge_operator: None,
+            cell_merge_operator: None,
 
             prefix_extractor: None,
             key_domains: None,
@@ -2905,6 +2925,7 @@ impl Config {
     #[must_use]
     pub fn with_kv_separation(mut self, opts: Option<KvSeparationOptions>) -> Self {
         self.kv_separation_opts = opts;
+        self.settle_merge_operators();
         self
     }
 
@@ -2951,7 +2972,43 @@ impl Config {
     #[must_use]
     pub fn with_merge_operator(mut self, op: Option<Arc<dyn MergeOperator>>) -> Self {
         self.merge_operator = op;
+        self.settle_merge_operators();
         self
+    }
+
+    /// Installs a merge operator for the rows of a blob tree written as cells
+    /// (see [`CellMergeOperator`](crate::blob_tree::field_row::CellMergeOperator)).
+    ///
+    /// A key whose operands sit on a row written as cells, or on no base,
+    /// merges through it into a row written as cells: a read returns the
+    /// merged row with the base's kept references, and a compaction folds it
+    /// into a table without reading the objects it keeps. A key whose base is
+    /// stored whole merges through the [`MergeOperator`]; without one, such a
+    /// merge is refused with [`crate::Error::MergeOperator`].
+    ///
+    /// Only a blob tree has rows written as cells; a standard tree ignores
+    /// it. May be added, replaced or removed on reopen, as the
+    /// [`MergeOperator`] may: the stored rows carry no trace of it.
+    #[must_use]
+    pub fn with_cell_merge_operator(
+        mut self,
+        op: Option<Arc<dyn crate::blob_tree::field_row::CellMergeOperator>>,
+    ) -> Self {
+        self.cell_merge_operator = op;
+        self.settle_merge_operators();
+        self
+    }
+
+    /// Gives a blob tree with only a cell merge operator a [`MergeOperator`]
+    /// that refuses, so every path that merges takes the operands up and a
+    /// base stored whole is refused rather than read as the merged value.
+    fn settle_merge_operators(&mut self) {
+        if self.cell_merge_operator.is_some()
+            && self.kv_separation_opts.is_some()
+            && self.merge_operator.is_none()
+        {
+            self.merge_operator = Some(Arc::new(WholeValuesUnmerged));
+        }
     }
 
     /// Sets a custom user key comparator.

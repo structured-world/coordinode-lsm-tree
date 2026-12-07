@@ -3801,6 +3801,7 @@ fn run_subcompaction(
                 .with_fresh_values(FreshValues {
                     options: blob_opts.clone(),
                     compression: rc.blob_compression,
+                    cells: opts.config.cell_merge_operator.is_some(),
                 }),
             )
         }
@@ -5222,6 +5223,7 @@ fn merge_tables(
                     .with_fresh_values(FreshValues {
                         options: blob_opts.clone(),
                         compression: rc.blob_compression,
+                        cells: opts.config.cell_merge_operator.is_some(),
                     }),
                 )
             }
