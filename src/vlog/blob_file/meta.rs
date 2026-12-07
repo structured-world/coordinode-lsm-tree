@@ -6,7 +6,7 @@ use crate::io::{LittleEndian, ReadBytesExt};
 #[cfg(not(feature = "std"))]
 use crate::io::{Read, Write};
 use crate::{
-    CompressionType, InternalValue, KeyRange, SeqNo, Slice,
+    CompressionType, InternalValue, KeyRange, SeqNo,
     checksum::ChecksumType,
     coding::{Decode, Encode},
     comparator::default_comparator,
@@ -195,7 +195,7 @@ impl Metadata {
         Ok(())
     }
 
-    pub(crate) fn from_slice(slice: &Slice) -> crate::Result<Self> {
+    pub(crate) fn from_slice(slice: &[u8]) -> crate::Result<Self> {
         let reader = &mut &slice[..];
 
         // Check header

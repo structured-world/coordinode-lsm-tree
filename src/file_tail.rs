@@ -106,23 +106,26 @@ impl FileTail {
         crate::sfa::Reader::from_reader(&mut TailCursor::new(self, file))
     }
 
-    /// The `len` bytes of `file` at `pos`, copied out of the bytes held when
-    /// they lie there, the bytes held first extended down to `pos` when the
-    /// range runs into them or starts at most [`TAIL_PREFETCH`] before them,
-    /// and read by a request of their own otherwise.
+    /// `decode` of the `len` bytes of `file` at `pos`: borrowed out of the
+    /// bytes held when they lie there, the bytes held first extended down to
+    /// `pos` when the range runs into them or starts at most
+    /// [`TAIL_PREFETCH`] before them, and read by a request of their own
+    /// otherwise. The sections an open reads are decoded and dropped, so a
+    /// held one is not copied out.
     ///
     /// # Errors
     ///
     /// As [`crate::file::read_exact`].
-    pub(crate) fn read_at(
+    pub(crate) fn with_at<R>(
         &mut self,
         file: &dyn FsFile,
         pos: u64,
         len: usize,
-    ) -> crate::io::Result<Slice> {
+        decode: impl FnOnce(&[u8]) -> R,
+    ) -> crate::io::Result<R> {
         match self.held(file, pos, len)? {
-            Some(held) => Ok(Slice::from(held)),
-            None => crate::file::read_exact(file, pos, len),
+            Some(held) => Ok(decode(held)),
+            None => Ok(decode(&crate::file::read_exact(file, pos, len)?)),
         }
     }
 

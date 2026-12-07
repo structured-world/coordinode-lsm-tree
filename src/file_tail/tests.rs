@@ -124,6 +124,16 @@ impl FsFile for Counted {
     }
 }
 
+/// The `len` bytes at `pos` through `tail`, copied out to compare.
+fn read(
+    tail: &mut FileTail,
+    file: &dyn FsFile,
+    pos: u64,
+    len: usize,
+) -> crate::io::Result<alloc::vec::Vec<u8>> {
+    tail.with_at(file, pos, len, <[u8]>::to_vec)
+}
+
 /// Bytes that differ at every offset, so a misplaced copy shows.
 fn pattern(len: usize) -> alloc::vec::Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
@@ -155,7 +165,7 @@ fn a_short_file_is_read_once_and_served_from_memory() -> crate::Result<()> {
     assert_eq!(tail.file_len(), 10_000);
     for (pos, len) in [(0, 100), (4_096, 35), (9_900, 100), (0, 10_000)] {
         assert_eq!(
-            &*tail.read_at(&file, pos, len)?,
+            &*read(&mut tail, &file, pos, len)?,
             &bytes[pos as usize..pos as usize + len]
         );
     }
@@ -215,7 +225,7 @@ fn an_archive_and_its_trailing_sections_take_one_request() -> crate::Result<()> 
         let len = usize::try_from(entry.len()).unwrap_or(usize::MAX);
         let at = usize::try_from(entry.pos()).unwrap_or(usize::MAX);
         assert_eq!(
-            &*tail.read_at(&file, entry.pos(), len)?,
+            &*read(&mut tail, &file, entry.pos(), len)?,
             &bytes[at..at + len]
         );
     }
@@ -236,19 +246,19 @@ fn a_read_before_the_tail_extends_it_only_when_near() -> crate::Result<()> {
 
     let near = start - 1_000;
     assert_eq!(
-        &*tail.read_at(&file, near, 3_000)?,
+        &*read(&mut tail, &file, near, 3_000)?,
         &bytes[near as usize..near as usize + 3_000]
     );
     assert_eq!(file.reads(), 2, "one request extends the tail");
     assert_eq!(
-        &*tail.read_at(&file, near, 10)?,
+        &*read(&mut tail, &file, near, 10)?,
         &bytes[near as usize..near as usize + 10]
     );
     assert_eq!(file.reads(), 2, "then held");
 
-    assert_eq!(&*tail.read_at(&file, 0, 64)?, &bytes[..64]);
+    assert_eq!(&*read(&mut tail, &file, 0, 64)?, &bytes[..64]);
     assert_eq!(file.reads(), 3, "a far read is a request of its own");
-    assert_eq!(&*tail.read_at(&file, 0, 64)?, &bytes[..64]);
+    assert_eq!(&*read(&mut tail, &file, 0, 64)?, &bytes[..64]);
     assert_eq!(file.reads(), 4, "and is not held");
     Ok(())
 }
@@ -291,7 +301,7 @@ fn a_section_running_into_the_tail_reads_only_what_it_lacks() -> crate::Result<(
     let pos = start - TAIL_PREFETCH - 1_000;
     let section = (TAIL_PREFETCH + 1_000 + 5_000) as usize;
     assert_eq!(
-        &*tail.read_at(&file, pos, section)?,
+        &*read(&mut tail, &file, pos, section)?,
         &bytes[pos as usize..pos as usize + section]
     );
     assert_eq!(
@@ -317,12 +327,12 @@ fn damage_between_a_section_and_the_tail_fails_only_the_extension() -> crate::Re
 
     let pos = start - 10_000;
     assert_eq!(
-        &*tail.read_at(&file, pos, 1_000)?,
+        &*read(&mut tail, &file, pos, 1_000)?,
         &bytes[pos as usize..pos as usize + 1_000]
     );
     assert_eq!(tail.file_len(), len as u64);
     assert_eq!(
-        &*tail.read_at(&file, start, 64)?,
+        &*read(&mut tail, &file, start, 64)?,
         &bytes[start as usize..start as usize + 64],
         "the bytes held still serve"
     );
@@ -334,6 +344,6 @@ fn damage_between_a_section_and_the_tail_fails_only_the_extension() -> crate::Re
 fn a_read_past_the_end_fails() -> crate::Result<()> {
     let file = Counted::new(&pattern(1_000));
     let mut tail = FileTail::read(&file)?;
-    assert!(tail.read_at(&file, 990, 20).is_err());
+    assert!(read(&mut tail, &file, 990, 20).is_err());
     Ok(())
 }

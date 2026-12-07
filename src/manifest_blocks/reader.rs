@@ -375,25 +375,29 @@ impl ManifestArchiveReader {
             ));
         }
 
-        let block_bytes = self
-            .tail
-            .read_at(&*self.file, block_offset, block_size as usize)?;
-
-        validate_block_header_fits(&block_bytes, HeaderContext::SectionExact)?;
         let identity = BlockIdentity {
             table_id: MANIFEST_TABLE_ID_SENTINEL,
             block_type: BlockType::Manifest,
             dict_id: 0,
             window_log: 0,
         };
-        // A manifest block is found through its TOC, which commits its
-        // checksum, so its stored checksum is not bound to an offset.
-        let block = Block::from_reader(
-            &mut Cursor::new(&block_bytes[..]),
-            identity,
-            &build_transform(&self.runtime, self.encryption.as_deref()),
-            ChecksumAt::Unbound,
-        )?;
+        let transform = build_transform(&self.runtime, self.encryption.as_deref());
+        let block = self.tail.with_at(
+            &*self.file,
+            block_offset,
+            block_size as usize,
+            |block_bytes| -> crate::Result<Block> {
+                validate_block_header_fits(block_bytes, HeaderContext::SectionExact)?;
+                // A manifest block is found through its TOC, which commits its
+                // checksum, so its stored checksum is not bound to an offset.
+                Block::from_reader(
+                    &mut Cursor::new(block_bytes),
+                    identity,
+                    &transform,
+                    ChecksumAt::Unbound,
+                )
+            },
+        )??;
         // Defence in depth: `Block::from_reader` today does NOT bind
         // `header.block_type` to the caller-supplied `identity.block_type`
         // (the `identity` arg is plumbed for the AAD-bound encrypt
@@ -597,12 +601,12 @@ fn read_tail_footer(
 ) -> crate::Result<FooterPayload> {
     // Read the trailing size hint (last 4 bytes).
     #[expect(clippy::cast_possible_truncation, reason = "the size hint is 4 bytes")]
-    let hint = tail.read_at(
+    let footer_size = u64::from(tail.with_at(
         file,
         file_len - TAIL_FOOTER_SIZE_HINT_BYTES,
         TAIL_FOOTER_SIZE_HINT_BYTES as usize,
-    )?;
-    let footer_size = u64::from((&hint[..]).read_u32::<LittleEndian>()?);
+        |mut hint| hint.read_u32::<LittleEndian>(),
+    )??);
 
     // Validate the hint: footer Block must fit BETWEEN the head
     // reservation and the trailing size hint.
@@ -641,22 +645,29 @@ fn read_tail_footer(
         clippy::cast_possible_truncation,
         reason = "footer_size <= HEAD_FOOTER_RESERVED_SIZE = 4 KiB, fits any platform's usize"
     )]
-    let footer_buf = tail.read_at(file, footer_offset, footer_size as usize)?;
-    validate_block_header_fits(&footer_buf, HeaderContext::FooterExact)?;
+    let footer_len = footer_size as usize;
     let identity = BlockIdentity {
         table_id: MANIFEST_TABLE_ID_SENTINEL,
         block_type: BlockType::ManifestFooter,
         dict_id: 0,
         window_log: 0,
     };
-    // The footer is written twice, byte for byte, at the head and the tail,
-    // so its checksum cannot be bound to either offset.
-    let block = Block::from_reader(
-        &mut Cursor::new(&footer_buf[..]),
-        identity,
-        transform,
-        ChecksumAt::Unbound,
-    )?;
+    let block = tail.with_at(
+        file,
+        footer_offset,
+        footer_len,
+        |footer_buf| -> crate::Result<Block> {
+            validate_block_header_fits(footer_buf, HeaderContext::FooterExact)?;
+            // The footer is written twice, byte for byte, at the head and the
+            // tail, so its checksum cannot be bound to either offset.
+            Block::from_reader(
+                &mut Cursor::new(footer_buf),
+                identity,
+                transform,
+                ChecksumAt::Unbound,
+            )
+        },
+    )??;
     if block.header.block_type != BlockType::ManifestFooter {
         return Err(crate::Error::ManifestFooterInvalid(
             "tail footer slot decoded as non-ManifestFooter block",
@@ -679,29 +690,29 @@ fn read_head_footer(
         clippy::cast_possible_truncation,
         reason = "HEAD_FOOTER_RESERVED_SIZE = 4 KiB, fits in usize on every supported target"
     )]
-    let head_buf = tail.read_at(file, 0, HEAD_FOOTER_RESERVED_SIZE as usize)?;
-
-    // Empty reservation: writer ran with manifest_footer_mirror=false.
-    if head_buf.iter().all(|&b| b == 0) {
-        return Err(crate::Error::ManifestFooterInvalid(
-            "head mirror unpopulated (manifest_footer_mirror was off at write)",
-        ));
-    }
-
-    validate_block_header_fits(&head_buf, HeaderContext::FooterPadded)?;
+    let head_len = HEAD_FOOTER_RESERVED_SIZE as usize;
     let identity = BlockIdentity {
         table_id: MANIFEST_TABLE_ID_SENTINEL,
         block_type: BlockType::ManifestFooter,
         dict_id: 0,
         window_log: 0,
     };
-    // Byte-identical to the tail footer, so unbound like it.
-    let block = Block::from_reader(
-        &mut Cursor::new(&head_buf[..]),
-        identity,
-        transform,
-        ChecksumAt::Unbound,
-    )?;
+    let block = tail.with_at(file, 0, head_len, |head_buf| -> crate::Result<Block> {
+        // Empty reservation: writer ran with manifest_footer_mirror=false.
+        if head_buf.iter().all(|&b| b == 0) {
+            return Err(crate::Error::ManifestFooterInvalid(
+                "head mirror unpopulated (manifest_footer_mirror was off at write)",
+            ));
+        }
+        validate_block_header_fits(head_buf, HeaderContext::FooterPadded)?;
+        // Byte-identical to the tail footer, so unbound like it.
+        Block::from_reader(
+            &mut Cursor::new(head_buf),
+            identity,
+            transform,
+            ChecksumAt::Unbound,
+        )
+    })??;
     if block.header.block_type != BlockType::ManifestFooter {
         return Err(crate::Error::ManifestFooterInvalid(
             "head mirror slot decoded as non-ManifestFooter block",

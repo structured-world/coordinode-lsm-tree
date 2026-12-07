@@ -564,7 +564,7 @@ fn read_meta_and_frames_in(
         return Err(crate::Error::Unrecoverable);
     }
     let len = usize::try_from(len).map_err(|_| crate::Error::Unrecoverable)?;
-    let frames = blob_file::writer::decode_frame_index(&tail.read_at(file, pos, len)?)?;
+    let frames = tail.with_at(file, pos, len, blob_file::writer::decode_frame_index)??;
     // Every frame a read is sized from lies in the data section: the index
     // rises from within it to its end, as the writer lays it down.
     let fits = frames.first().is_some_and(|&first| first >= data.start)
@@ -682,7 +682,7 @@ fn read_file_dictionary_in(
         return Err(crate::Error::Unrecoverable);
     }
     let len = usize::try_from(len).map_err(|_| crate::Error::Unrecoverable)?;
-    let dict = crate::compression::ZstdDictionary::new(&tail.read_at(file, pos, len)?);
+    let dict = tail.with_at(file, pos, len, crate::compression::ZstdDictionary::new)?;
     match meta.compression {
         crate::CompressionType::ZstdDict { dict_id, .. } if dict_id == dict.id() => {
             Ok(Some(Arc::new(dict)))
@@ -752,7 +752,7 @@ fn read_meta_and_index_at(
     };
     let (pos, len) = meta_at;
     let len = usize::try_from(len).map_err(|_| crate::Error::Unrecoverable)?;
-    let meta = Metadata::from_slice(&tail.read_at(file, pos, len)?)?;
+    let meta = tail.with_at(file, pos, len, Metadata::from_slice)??;
     Ok((meta, frames_at, data))
 }
 
