@@ -175,6 +175,21 @@ fn a_row_whose_encoding_exceeds_u32_is_refused() {
     assert!(matches!(encode_row(&fields), Err(Error::InvalidHeader(_))));
 }
 
+/// Near the limit a reference is counted at its exact length: here the values
+/// and the row's framing come to 2^32 - 6 bytes and only the reference's five
+/// bytes (and its length) take the row past `u32::MAX`, so it is refused.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_reference_that_takes_a_row_past_u32_is_refused() {
+    let half = alloc::vec![0_u8; 1 << 31];
+    let fields = [
+        RowField::bytes(C, RowCell::Value(&half)),
+        RowField::bytes(C + 1, RowCell::Value(&half[..(1 << 31) - 30])),
+        RowField::bytes(C + 2, reference(indirection(1, 0, 5))),
+    ];
+    assert!(matches!(encode_row(&fields), Err(Error::InvalidHeader(_))));
+}
+
 /// A reference cell holds exactly one indirection: bytes after it are damage,
 /// refused rather than read past.
 #[test]

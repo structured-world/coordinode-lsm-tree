@@ -89,7 +89,7 @@
 use alloc::vec::Vec;
 
 use super::handle::BlobIndirection;
-use crate::coding::{Decode, Encode};
+use crate::coding::Decode;
 pub use crate::table::column_type::TypeTag;
 use crate::{Error, UserKey, vlog::BlobFileId};
 
@@ -390,28 +390,41 @@ pub(crate) fn encode_row(fields: &[RowField<'_>]) -> crate::Result<Vec<u8>> {
         .map_err(|_| Error::InvalidHeader("field row: more than u16::MAX cells"))?;
     let bitmap_len = fields.len().div_ceil(8);
     // Header, bitmaps and descriptors: bounded by the u16 count.
+    let too_long = || Error::InvalidHeader("field row: encoded row exceeds u32");
     let mut total = 2 + 2 * bitmap_len + fields.len() * DESCRIPTOR_LEN;
-    let mut encoded = Vec::new();
+    let mut refs = 0;
     for field in fields {
-        let len = match &field.cell {
-            RowCell::Value(bytes) => bytes.len(),
-            RowCell::Ref { indirection, .. } => {
-                encoded.clear();
-                indirection.encode_into(&mut encoded)?;
-                encoded.len()
+        match &field.cell {
+            RowCell::Value(bytes) => {
+                if u32::try_from(bytes.len()).is_err() {
+                    return Err(Error::InvalidHeader("field row: cell exceeds u32"));
+                }
+                total = total.checked_add(4 + bytes.len()).ok_or_else(too_long)?;
             }
-        };
-        if u32::try_from(len).is_err() {
-            return Err(Error::InvalidHeader("field row: cell exceeds u32"));
+            RowCell::Ref { .. } => refs += 1,
         }
-        total = total
-            .checked_add(4 + len)
-            .ok_or(Error::InvalidHeader("field row: encoded row exceeds u32"))?;
     }
-    if u32::try_from(total).is_err() {
-        return Err(Error::InvalidHeader("field row: encoded row exceeds u32"));
+    // A reference is sized at the longest indirection, so each is encoded
+    // once, when it is written; only a row within a few bytes per reference
+    // of the limit counts them exactly before it is refused. `refs` is at
+    // most the u16 count, so the product cannot overflow.
+    let mut scratch = [0_u8; BlobIndirection::ENCODED_CAP];
+    let mut size = total
+        .checked_add(refs * (4 + BlobIndirection::ENCODED_CAP))
+        .ok_or_else(too_long)?;
+    if u32::try_from(size).is_err() {
+        for field in fields {
+            if let RowCell::Ref { indirection, .. } = &field.cell {
+                let len = indirection.encode_in(&mut scratch).len();
+                total = total.checked_add(4 + len).ok_or_else(too_long)?;
+            }
+        }
+        if u32::try_from(total).is_err() {
+            return Err(too_long());
+        }
+        size = total;
     }
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&count.to_le_bytes());
     let refs_at = out.len();
     let owners_at = refs_at + bitmap_len;
@@ -430,9 +443,7 @@ pub(crate) fn encode_row(fields: &[RowField<'_>]) -> crate::Result<Vec<u8>> {
                 if *owner {
                     set_bit(&mut out, owners_at, i);
                 }
-                encoded.clear();
-                indirection.encode_into(&mut encoded)?;
-                &encoded
+                indirection.encode_in(&mut scratch)
             }
         };
         let len = u32::try_from(bytes.len())
