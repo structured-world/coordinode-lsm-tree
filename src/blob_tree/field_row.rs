@@ -412,10 +412,9 @@ pub struct BaseColumn {
     pub column: u16,
     /// The physical type of the field.
     pub tag: TypeTag,
-    /// Whether the cell keeps its bytes in a blob file, which
-    /// [`BaseCells::cell`] then reads.
-    pub separated: bool,
-    /// The length of the field's value in bytes, a separated one's included.
+    /// The length of the field's value in bytes. Where the bytes are kept (in
+    /// the row or in a blob file) is not shown: a flush moves a cell between
+    /// the two without changing the row, so a merge must not depend on it.
     pub len: u32,
 }
 
@@ -444,7 +443,6 @@ impl BaseCells<'_> {
         self.fields.iter().map(|field| BaseColumn {
             column: field.column,
             tag: field.tag,
-            separated: matches!(field.cell, RowCell::Ref { .. }),
             len: match field.cell {
                 // A stored cell is at most `u32::MAX` bytes.
                 RowCell::Value(bytes) => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
@@ -522,9 +520,15 @@ pub(crate) fn merge_cells(
                 cell: RowCell::Value(bytes),
             },
             MergedCell::Kept(column) => {
+                // A decoded row's columns ascend strictly.
                 let kept = base_fields
                     .as_deref()
-                    .and_then(|fields| fields.iter().find(|field| field.column == *column))
+                    .and_then(|fields| {
+                        fields
+                            .binary_search_by_key(column, |field| field.column)
+                            .ok()
+                            .and_then(|at| fields.get(at))
+                    })
                     .ok_or(Error::CellRow("a kept column is not in the base"))?;
                 RowField {
                     column: kept.column,

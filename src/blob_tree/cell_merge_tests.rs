@@ -23,7 +23,9 @@ const THRESHOLD: u32 = 64;
 
 /// An operand names the column it sets by its first byte (`S` the status,
 /// `B` the body) and carries the new value after it; every other column of
-/// the base is kept. Over no base the row starts empty.
+/// the base is kept. Over no base the row starts empty. Two operands read
+/// the base: `A` appends its bytes to the base's status, `L` sets the status
+/// to the base body's length in decimal.
 struct SetColumns;
 
 impl CellMergeOperator for SetColumns {
@@ -33,11 +35,19 @@ impl CellMergeOperator for SetColumns {
         base: Option<&BaseCells<'_>>,
         operands: &[&[u8]],
     ) -> crate::Result<Vec<MergedCell>> {
+        let read = |column| -> crate::Result<Vec<u8>> {
+            Ok(match base {
+                Some(base) => base.cell(column)?.map_or_else(Vec::new, |v| v.to_vec()),
+                None => Vec::new(),
+            })
+        };
         let mut set: Vec<(u16, UserValue)> = Vec::new();
         for operand in operands {
             let (column, value) = match operand.split_first() {
-                Some((b'S', value)) => (STATUS, value),
-                Some((b'B', value)) => (BODY, value),
+                Some((b'S', value)) => (STATUS, value.to_vec()),
+                Some((b'B', value)) => (BODY, value.to_vec()),
+                Some((b'A', value)) => (STATUS, [read(STATUS)?, value.to_vec()].concat()),
+                Some((b'L', _)) => (STATUS, read(BODY)?.len().to_string().into_bytes()),
                 _ => return Err(crate::Error::MergeOperator),
             };
             set.retain(|(c, _)| *c != column);
@@ -394,7 +404,8 @@ fn a_status_operand_never_reads_the_body() -> crate::Result<()> {
 
     // A reopen reads the body, and the folded row needs no operator to read.
     drop(row);
-    drop(tree);
+    // Background work may still hold the directory lock past the last drop.
+    tree.close().wait();
     let tree = open(folder.path(), Merging::ValuesOnly, &reads)?;
     let row = tree.get_cells("doc", SeqNo::MAX)?.expect("written");
     assert_eq!(row.resolve(BODY)?.as_deref(), Some(&body[..]));
@@ -759,6 +770,7 @@ fn a_repair_keeps_the_folded_row_and_its_owned_body() -> crate::Result<()> {
         let tree = open(folder.path(), Merging::Both, &reads)?;
         document_with_status_operand(&tree, &body)?;
         tree.major_compact(64_000_000, SeqNo::MAX)?;
+        tree.close().wait();
     }
     crate::Config::new(
         folder.path(),
@@ -780,6 +792,64 @@ fn a_repair_keeps_the_folded_row_and_its_owned_body() -> crate::Result<()> {
     tree.flush_active_memtable(0)?;
     tree.major_compact(64_000_000, SeqNo::MAX)?;
     assert_eq!(tree.blob_file_count(), 0, "the body was owned and charged");
+    Ok(())
+}
+
+/// A blob tree configured at `path` with no merge operator of either kind.
+fn bare_config(path: &Path) -> crate::Config {
+    crate::Config::new(
+        path,
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(THRESHOLD),
+    ))
+}
+
+/// A cell operator assigned to the config's field rather than through its
+/// builder merges as the builder's does: a row merges, a whole base is
+/// refused rather than read as the operand.
+#[test]
+fn a_cell_operator_set_on_the_field_merges_as_the_builders() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let mut config = bare_config(folder.path());
+    config.cell_merge_operator = Some(Arc::new(SetColumns));
+    let crate::AnyTree::Blob(tree) = config.open()? else {
+        panic!("a blob tree");
+    };
+    tree.insert("plain", "base", 0);
+    tree.merge("plain", "Sx", 1);
+    let plain = tree.get("plain", SeqNo::MAX);
+    assert!(
+        matches!(plain, Err(crate::Error::MergeOperator)),
+        "{plain:?}"
+    );
+    tree.insert_cells("doc", &[Field::bytes(STATUS, b"draft")], 0)?;
+    tree.merge("doc", "Sfinal", 1);
+    assert_eq!(
+        tree.get("doc", SeqNo::MAX)?.as_deref(),
+        Some(&framed(&[b"final"])[..])
+    );
+    Ok(())
+}
+
+/// A cell operator set and then taken off leaves the tree as one never given
+/// it: an operand over a whole base reads as it would without merging, not
+/// refused by a fallback the first setting installed.
+#[test]
+fn a_cell_operator_taken_off_leaves_no_fallback() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = bare_config(folder.path())
+        .with_cell_merge_operator(Some(Arc::new(SetColumns)))
+        .with_cell_merge_operator(None)
+        .open()?
+    else {
+        panic!("a blob tree");
+    };
+    tree.insert("plain", "base", 0);
+    tree.merge("plain", "x", 1);
+    assert_eq!(tree.get("plain", SeqNo::MAX)?.as_deref(), Some(&b"x"[..]));
     Ok(())
 }
 
@@ -864,5 +934,272 @@ fn without_a_cell_operator_a_row_folds_onto_its_logical_value() -> crate::Result
     tree.major_compact(64_000_000, SeqNo::MAX)?;
     assert_ne!(stored_type(&tree, "doc")?, crate::ValueType::CellRow);
     assert_eq!(tree.get("doc", SeqNo::MAX)?.as_deref(), Some(&expected[..]));
+    Ok(())
+}
+
+/// An operator may read the base's cells: an inline one costs no blob read,
+/// a referenced one reads its object, before the fold and in it, and both
+/// agree.
+#[test]
+fn an_operator_reads_the_cells_it_asks_for() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open(folder.path(), Merging::Both, &reads)?;
+    let body = vec![b'b'; 1_000];
+    for key in ["append", "length"] {
+        tree.insert_cells(
+            key,
+            &[Field::bytes(STATUS, b"draft"), Field::bytes(BODY, &body)],
+            0,
+        )?;
+    }
+    tree.flush_active_memtable(0)?;
+    let (body_file, _) = body_object(&tree.get_cells("append", 1)?.expect("written"))?;
+    tree.merge("append", "A!", 1);
+    tree.merge("length", "L", 1);
+
+    reads.reset();
+    let appended = tree.get_cells("append", SeqNo::MAX)?.expect("merged");
+    assert_eq!(appended.resolve(STATUS)?.as_deref(), Some(&b"draft!"[..]));
+    assert_eq!(reads.of_blob_file(body_file), 0, "the status is inline");
+    drop(appended);
+    let length = tree.get_cells("length", SeqNo::MAX)?.expect("merged");
+    assert_eq!(length.resolve(STATUS)?.as_deref(), Some(&b"1000"[..]));
+    assert!(
+        reads.of_blob_file(body_file) >= 1_000,
+        "the body was asked for"
+    );
+    drop(length);
+
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64_000_000, SeqNo::MAX)?;
+    for (key, status) in [("append", &b"draft!"[..]), ("length", &b"1000"[..])] {
+        let row = tree.get_cells(key, SeqNo::MAX)?.expect("folded");
+        assert_eq!(row.resolve(STATUS)?.as_deref(), Some(status), "{key}");
+        assert_eq!(row.resolve(BODY)?.as_deref(), Some(&body[..]), "{key}");
+    }
+    links_hold(&tree)?;
+    Ok(())
+}
+
+/// A range tombstone over the base ends the chain at the last level: the
+/// operands fold onto no base, as a read merges them. One over the operands
+/// takes the key away. Both agree with the read before the fold.
+#[test]
+fn range_tombstones_bound_a_cell_chain() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open(folder.path(), Merging::Both, &reads)?;
+    let body = vec![b'b'; 1_000];
+    for key in ["over-base", "over-chain"] {
+        tree.insert_cells(
+            key,
+            &[Field::bytes(STATUS, b"draft"), Field::bytes(BODY, &body)],
+            0,
+        )?;
+    }
+    // A key past the deleted ranges keeps the base's table from being dropped
+    // whole.
+    tree.insert("zz", "kept", 0);
+    tree.flush_active_memtable(0)?;
+    tree.remove_range("over-base", "over-basf", 1);
+    tree.merge("over-base", "Snew", 2);
+    tree.merge("over-chain", "Snew", 2);
+    tree.remove_range("over-chain", "over-chaio", 3);
+    tree.flush_active_memtable(0)?;
+
+    let check = |tree: &BlobTree| -> crate::Result<()> {
+        assert_eq!(
+            tree.get("over-base", SeqNo::MAX)?.as_deref(),
+            Some(&framed(&[b"new"])[..])
+        );
+        assert_eq!(tree.get("over-chain", SeqNo::MAX)?, None);
+        Ok(())
+    };
+    check(&tree)?;
+    tree.major_compact(64_000_000, SeqNo::MAX)?;
+    check(&tree)?;
+    assert_eq!(stored_type(&tree, "over-base")?, crate::ValueType::CellRow);
+    assert_eq!(tree.blob_file_count(), 0, "both bodies were released");
+    links_hold(&tree)?;
+    Ok(())
+}
+
+/// A fold in a compaction that relocates writes the merged row's new body
+/// beside the frames it moves, owned by the row.
+#[test]
+fn a_relocating_fold_separates_the_new_body() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open_with(
+        folder.path(),
+        Merging::Both,
+        &reads,
+        crate::KvSeparationOptions::default().age_cutoff(1.0),
+    )?;
+    let body = vec![b'b'; 4_096];
+    tree.insert_cells(
+        "doc",
+        &[Field::bytes(STATUS, b"draft"), Field::bytes(BODY, &body)],
+        0,
+    )?;
+    tree.insert("filler", vec![b'f'; 4_096], 0);
+    tree.flush_active_memtable(0)?;
+    tree.insert("filler", "small", 1);
+    tree.flush_active_memtable(0)?;
+    // The filler dies, so the shared file is relocated by the next pass.
+    tree.major_compact(64_000_000, SeqNo::MAX)?;
+    let (old_file, _) = body_object(&tree.get_cells("doc", SeqNo::MAX)?.expect("written"))?;
+
+    let mut operand = b"B".to_vec();
+    operand.extend_from_slice(&[b'n'; 2_000]);
+    tree.merge("doc", operand, 2);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64_000_000, SeqNo::MAX)?;
+
+    let row = tree.get_cells("doc", SeqNo::MAX)?.expect("folded");
+    let (new_file, _) = body_object(&row)?;
+    assert_ne!(new_file, old_file);
+    assert_eq!(row.resolve(BODY)?.as_deref(), Some(&[b'n'; 2_000][..]));
+    drop(row);
+    links_hold(&tree)?;
+    tree.remove("doc", 3);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64_000_000, SeqNo::MAX)?;
+    assert_eq!(
+        tree.blob_file_count(),
+        0,
+        "the new body was owned and charged"
+    );
+    Ok(())
+}
+
+/// A stream that cannot merge cells says so, and refuses a cell merge rather
+/// than read the operands as a value: one without a value log, and one whose
+/// tree has no cell operator.
+#[test]
+fn a_stream_without_a_cell_operator_refuses_a_cell_merge() -> crate::Result<()> {
+    use crate::mvcc_stream::{NoValueLog, SeparatedBase, ValueLog};
+
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open(folder.path(), Merging::ValuesOnly, &reads)?;
+    let source = tree.blob_source();
+    let version = tree.current_version();
+    let without_operator = Some(ValueLog {
+        source: &source,
+        version: &version,
+    });
+    let without_log: Option<ValueLog<'_>> = None;
+    assert!(!NoValueLog.merges_cells());
+    assert!(!without_log.merges_cells());
+    assert!(!without_operator.merges_cells());
+    for refused in [
+        NoValueLog.merge_cells(b"k", None, &[b"S"]),
+        without_log.merge_cells(b"k", None, &[b"S"]),
+        without_operator.merge_cells(b"k", None, &[b"S"]),
+    ] {
+        assert!(
+            matches!(refused, Err(crate::Error::MergeOperator)),
+            "{refused:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Objects of a fixed size, whatever is asked: a reference recording another
+/// size is damage.
+struct WrongSize;
+
+impl field_row::ObjectSource for WrongSize {
+    fn object(&self, _key: &[u8], _indirection: &BlobIndirection) -> crate::Result<UserValue> {
+        Ok(UserValue::from(&b"short"[..]))
+    }
+}
+
+/// Keeps the body and reads it.
+struct ReadsBody;
+
+impl CellMergeOperator for ReadsBody {
+    fn merge(
+        &self,
+        _key: &[u8],
+        base: Option<&BaseCells<'_>>,
+        _operands: &[&[u8]],
+    ) -> crate::Result<Vec<MergedCell>> {
+        let base = base.ok_or(crate::Error::MergeOperator)?;
+        assert!(base.cell(BODY + 7)?.is_none(), "no such column");
+        assert!(format!("{base:?}").contains("BaseCells"));
+        base.cell(BODY)?;
+        Ok(vec![MergedCell::Kept(BODY)])
+    }
+}
+
+/// The merged row: a kept reference never owns its object, a cell read with
+/// the wrong size is refused, and a row naming one column twice is refused.
+#[test]
+fn merge_cells_keeps_references_unowned_and_refuses_bad_rows() -> crate::Result<()> {
+    use field_row::{RowCell, RowField, decode_row, encode_row};
+
+    let reference = BlobIndirection {
+        vhandle: crate::vlog::ValueHandle {
+            blob_file_id: 1,
+            frame: 0,
+            index: 0,
+        },
+        size: 9,
+        stored: super::handle::Stored::Frames(9),
+    };
+    let base = encode_row(&[RowField {
+        column: BODY,
+        tag: crate::table::column_type::TypeTag::Bytes,
+        cell: RowCell::Ref {
+            indirection: reference,
+            owner: true,
+        },
+    }])?;
+
+    struct Keeps;
+    impl CellMergeOperator for Keeps {
+        fn merge(
+            &self,
+            _key: &[u8],
+            _base: Option<&BaseCells<'_>>,
+            _operands: &[&[u8]],
+        ) -> crate::Result<Vec<MergedCell>> {
+            Ok(vec![MergedCell::Kept(BODY)])
+        }
+    }
+    let merged = field_row::merge_cells(&Keeps, b"k", Some(&base), &[b"x"], &NoObjects)?;
+    let fields = decode_row(&merged)?;
+    assert!(matches!(
+        fields[0].cell,
+        RowCell::Ref { owner: false, indirection } if indirection.vhandle == reference.vhandle
+    ));
+
+    let short = field_row::merge_cells(&ReadsBody, b"k", Some(&base), &[b"x"], &WrongSize);
+    assert!(
+        matches!(short, Err(crate::Error::InvalidHeader(_))),
+        "{short:?}"
+    );
+
+    struct Twice;
+    impl CellMergeOperator for Twice {
+        fn merge(
+            &self,
+            _key: &[u8],
+            _base: Option<&BaseCells<'_>>,
+            _operands: &[&[u8]],
+        ) -> crate::Result<Vec<MergedCell>> {
+            let cell = || MergedCell::Value {
+                column: STATUS,
+                tag: crate::table::column_type::TypeTag::Bytes,
+                bytes: UserValue::from(&b"x"[..]),
+            };
+            Ok(vec![cell(), cell()])
+        }
+    }
+    let twice = field_row::merge_cells(&Twice, b"k", None, &[b"x"], &NoObjects);
+    assert!(matches!(twice, Err(crate::Error::CellRow(_))), "{twice:?}");
     Ok(())
 }

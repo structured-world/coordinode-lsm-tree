@@ -1785,10 +1785,14 @@ impl Config {
     /// leaving the new tree folder's name to its caller to sync as `names`
     /// says; with the tree, when this open made it, what takes it back.
     pub(crate) fn open_with(
-        self,
+        mut self,
         #[cfg(feature = "std")] lock: DirectoryLock,
         names: crate::tree::NewFolderNames,
     ) -> crate::Result<(AnyTree, Option<crate::tree::Creation>)> {
+        // From the settings as they stand when the tree opens, however they
+        // were set.
+        self.settle_merge_operators();
+
         // The dictionary registry is loaded and the compression policy validated
         // inside `Tree::open`, under the directory lock — NOT here. Both read the
         // tree's `dicts/` folder, and the load SWEEPS unpublished temps; doing
@@ -2925,7 +2929,6 @@ impl Config {
     #[must_use]
     pub fn with_kv_separation(mut self, opts: Option<KvSeparationOptions>) -> Self {
         self.kv_separation_opts = opts;
-        self.settle_merge_operators();
         self
     }
 
@@ -2972,7 +2975,6 @@ impl Config {
     #[must_use]
     pub fn with_merge_operator(mut self, op: Option<Arc<dyn MergeOperator>>) -> Self {
         self.merge_operator = op;
-        self.settle_merge_operators();
         self
     }
 
@@ -2987,21 +2989,24 @@ impl Config {
     /// merge is refused with [`crate::Error::MergeOperator`].
     ///
     /// Only a blob tree has rows written as cells; a standard tree ignores
-    /// it. May be added, replaced or removed on reopen, as the
-    /// [`MergeOperator`] may: the stored rows carry no trace of it.
+    /// it. A row a compaction folded is stored as cells and reads without the
+    /// operator, but operands not folded yet are merged at every read: until
+    /// they are, the tree must open with an operator that merges them the
+    /// same way, as with the [`MergeOperator`]. Reopened without one, a read
+    /// of such a key no longer returns the merged row.
     #[must_use]
     pub fn with_cell_merge_operator(
         mut self,
         op: Option<Arc<dyn crate::blob_tree::field_row::CellMergeOperator>>,
     ) -> Self {
         self.cell_merge_operator = op;
-        self.settle_merge_operators();
         self
     }
 
     /// Gives a blob tree with only a cell merge operator a [`MergeOperator`]
     /// that refuses, so every path that merges takes the operands up and a
     /// base stored whole is refused rather than read as the merged value.
+    /// Run once as the tree opens, on the settings as they stand then.
     fn settle_merge_operators(&mut self) {
         if self.cell_merge_operator.is_some()
             && self.kv_separation_opts.is_some()

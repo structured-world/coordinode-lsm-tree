@@ -1271,17 +1271,14 @@ impl ColumnarScan {
         let column = |at: usize| batch.columns.get(at).ok_or(MISSING_BATCH_COLUMN);
         let (keys, kinds) = (column(key_at)?, column(type_at)?);
         // Per row: `None` keeps it as read, `Some(None)` drops it, and
-        // `Some(Some(value))` makes it that value.
-        let mut resolved: Vec<Option<Option<crate::Slice>>> = Vec::with_capacity(rows);
-        // Per row, whether its operands merged into a row written as cells,
-        // carried as such a row is: its fields are read as late as a stored
-        // one's, only the projected ones' objects.
-        let mut merged_cells: Vec<bool> = Vec::with_capacity(rows);
+        // `Some(Some((value, cells)))` makes it that value; `cells` says the
+        // operands merged into a row written as cells, carried as such a row
+        // is, its fields read as late as a stored one's.
+        let mut resolved: Vec<Option<Option<(crate::Slice, bool)>>> = Vec::with_capacity(rows);
         for row in 0..row_count {
             let byte = *kinds.data.get(row as usize).ok_or(MISSING_BATCH_COLUMN)?;
             if crate::ValueType::try_from(byte) != Ok(crate::ValueType::MergeOperand) {
                 resolved.push(None);
-                merged_cells.push(false);
                 continue;
             }
             // Each key is returned once, so each is read once, as a point
@@ -1294,17 +1291,12 @@ impl ColumnarScan {
                 &resolver.operator,
                 resolver.blob_source.as_ref(),
             )?;
-            let cell_row = merged
-                .as_ref()
-                .is_some_and(|merged| merged.key.value_type.is_cell_row());
-            merged_cells.push(cell_row);
             resolved.push(Some(match merged {
-                Some(merged) if cell_row => Some(merged.value),
-                Some(merged) => Some(Tree::merged_value(
-                    &resolver.version,
-                    merged,
-                    resolver.blob_source.as_ref(),
-                )?),
+                Some(merged) if merged.key.value_type.is_cell_row() => Some((merged.value, true)),
+                Some(merged) => Some((
+                    Tree::merged_value(&resolver.version, merged, resolver.blob_source.as_ref())?,
+                    false,
+                )),
                 None => None,
             }));
         }
@@ -1324,9 +1316,7 @@ impl ColumnarScan {
         let mut outcome = Resolved::default();
         for (row, fix) in (0..row_count).zip(&resolved) {
             // A merged row written as cells reads its fields as a stored one.
-            if !matches!(fix, Some(Some(_)))
-                || merged_cells.get(row as usize).copied().unwrap_or(false)
-            {
+            if !matches!(fix, Some(Some((_, false)))) {
                 continue;
             }
             let key = crate::Slice::from(bytes_column_row(&keys.data, row_count, row)?);
@@ -1354,7 +1344,7 @@ impl ColumnarScan {
             let mut cells: Vec<Option<&[u8]>> = Vec::with_capacity(out_rows);
             for row in (0..row_count).filter(returned) {
                 cells.push(match resolved.get(row as usize) {
-                    Some(Some(Some(value))) => Some(&**value),
+                    Some(Some(Some((value, _)))) => Some(&**value),
                     _ if old.is_valid(row) => Some(bytes_column_row(&old.data, row_count, row)?),
                     _ => None,
                 });
@@ -1382,9 +1372,7 @@ impl ColumnarScan {
         let mut types: Vec<u8> = Vec::with_capacity(out_rows);
         for row in (0..row_count).filter(returned) {
             types.push(match resolved.get(row as usize) {
-                Some(Some(_)) if merged_cells.get(row as usize).copied().unwrap_or(false) => {
-                    u8::from(crate::ValueType::CellRow)
-                }
+                Some(Some(Some((_, true)))) => u8::from(crate::ValueType::CellRow),
                 Some(Some(_)) => u8::from(crate::ValueType::Value),
                 _ => *kinds.data.get(row as usize).ok_or(MISSING_BATCH_COLUMN)?,
             });

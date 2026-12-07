@@ -1765,43 +1765,7 @@ impl RelocatingCompaction {
     /// and an object whose owner went with a whole-table drop passed to its
     /// oldest holder. So the copy has exactly one owner.
     fn write_cell_row(&mut self, item: InternalValue) -> crate::Result<()> {
-        use crate::blob_tree::field_row::{RowCell, decode_row, encode_row, separate_row};
-
-        // A folded row's new cells at or above their threshold go beside the
-        // frames this pass relocates, each owned by the row, as a flush
-        // separates them; they are new, so none points into a rewritten file.
-        let item = match &self.fresh {
-            Some(fresh) if fresh.cells => {
-                let options = &fresh.options;
-                let compression = fresh.compression;
-                let class = options
-                    .lifetime_classifier()
-                    .class_of(&item.key.user_key, false);
-                let (writer, key, seqno) =
-                    (&mut self.blob_writer, &item.key.user_key, item.key.seqno);
-                let separated = separate_row(
-                    &item.value,
-                    |column| {
-                        crate::config::cell_threshold(
-                            &options.cell_separation_thresholds,
-                            options.separation_threshold,
-                            column,
-                        )
-                    },
-                    |bytes| writer.write_fresh(key, seqno, bytes, compression, class),
-                )?;
-                match separated {
-                    Some(row) => InternalValue::from_components(
-                        item.key.user_key,
-                        row,
-                        item.key.seqno,
-                        crate::ValueType::CellRow,
-                    ),
-                    None => item,
-                }
-            }
-            _ => item,
-        };
+        use crate::blob_tree::field_row::{RowCell, decode_row, encode_row};
 
         if self
             .cell_copies_key
@@ -1814,6 +1778,43 @@ impl RelocatingCompaction {
 
         let mut cells = decode_row(&item.value)?;
         let mut rewritten = false;
+        // A folded row's new cells at or above their threshold go beside the
+        // frames this pass relocates, each owned by the row, as a flush
+        // separates them; they are new, so none points into a rewritten file
+        // and the pass below leaves them be.
+        if let Some(fresh) = self.fresh.as_ref().filter(|fresh| fresh.cells) {
+            let options = &fresh.options;
+            let class = options
+                .lifetime_classifier()
+                .class_of(&item.key.user_key, false);
+            for field in &mut cells {
+                let RowCell::Value(bytes) = field.cell else {
+                    continue;
+                };
+                // A stored cell is at most `u32::MAX` bytes.
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let threshold = crate::config::cell_threshold(
+                    &options.cell_separation_thresholds,
+                    options.separation_threshold,
+                    field.column,
+                );
+                if len < threshold {
+                    continue;
+                }
+                let indirection = self.blob_writer.write_fresh(
+                    &item.key.user_key,
+                    item.key.seqno,
+                    bytes,
+                    fresh.compression,
+                    class,
+                )?;
+                field.cell = RowCell::Ref {
+                    indirection,
+                    owner: true,
+                };
+                rewritten = true;
+            }
+        }
         for field in &mut cells {
             let RowCell::Ref { indirection, .. } = &mut field.cell else {
                 continue;

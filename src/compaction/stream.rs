@@ -1138,11 +1138,16 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
     fn next_inner(&mut self) -> Option<Item> {
         loop {
             // Pending entries (from a declined fold) go through the same pipeline.
-            let next = self
-                .pending
-                .pop_front()
-                .map_or_else(|| self.inner.next(), |e| Some(Ok(e)));
+            // An operand among them is not merged again: the rest of its chain
+            // waits in `pending` too, ahead of what `inner` still holds of the
+            // key, so collecting from `inner` would fold it past a tombstone or
+            // a base queued behind it.
+            let pending = self.pending.pop_front();
+            let declined = pending.is_some();
+            let next = pending.map_or_else(|| self.inner.next(), |e| Some(Ok(e)));
             let mut head = fail_iter!(next?);
+            // The merge arms below see an operand only where it may fold.
+            let merges = head.key.value_type.is_merge_operand() && !declined;
             self.key_ended = false;
 
             // An entry an applicable tombstone deletes is dropped below
@@ -1211,9 +1216,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                     // NOTE: Only item of this key and thus latest version, so return it no matter what
                     // For a lone merge operand with a merge operator and below GC threshold,
                     // collapse via partial merge (result stays MergeOperand if no base found)
-                    if head.key.value_type.is_merge_operand()
-                        && head.key.seqno < self.gc_watermark
-                        && self.merge_operator.is_some()
+                    if merges && head.key.seqno < self.gc_watermark && self.merge_operator.is_some()
                     {
                         head = fail_iter!(self.resolve_with_operator(head));
                     }
@@ -1271,8 +1274,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                 } else if peeked.key.seqno < self.gc_watermark {
                     // Merge operands below GC watermark: collapse via merge operator.
                     // Both head AND peeked must be below threshold for MVCC safety.
-                    if head.key.value_type.is_merge_operand() && head.key.seqno < self.gc_watermark
-                    {
+                    if merges && head.key.seqno < self.gc_watermark {
                         if self.merge_operator.is_some() {
                             let mut merged = fail_iter!(self.resolve_with_operator(head));
                             // Drop the merged result if an applicable tombstone
@@ -1338,7 +1340,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                 self.note_transform();
                 self.note_neutral_drop();
                 continue;
-            } else if head.key.value_type.is_merge_operand() && head.key.seqno < self.gc_watermark {
+            } else if merges && head.key.seqno < self.gc_watermark {
                 // Last stream item is a MergeOperand below GC — partial merge.
                 if self.merge_operator.is_some() {
                     head = fail_iter!(self.resolve_with_operator(head));

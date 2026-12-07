@@ -5287,6 +5287,65 @@ impl crate::MergeOperator for SetMerge {
     }
 }
 
+/// Merges exactly the named tables into level `1`.
+struct MergeIntoLevel(Vec<TableId>, u8);
+
+impl CompactionStrategy for MergeIntoLevel {
+    fn get_name(&self) -> &'static str {
+        "MergeIntoLevelTest"
+    }
+
+    fn choose(&self, _: &Version, _: &Config, _: &CompactionState) -> Choice {
+        Choice::Merge(Input {
+            table_ids: self.0.iter().copied().collect(),
+            dest_level: self.1,
+            canonical_level: self.1,
+            target_size: u64::MAX,
+        })
+    }
+}
+
+/// A compaction off the last level that holds an operand, a range tombstone
+/// and the base it deletes does not fold the operand onto the deleted base:
+/// a read before it merges onto nothing, and so does one after.
+#[test]
+fn a_fold_off_the_last_level_does_not_take_a_range_deleted_base() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let tree = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_merge_operator(Some(Arc::new(SetMerge)))
+    .open()?;
+    tree.insert("k", "a", 0);
+    // The base's table reaches past the deleted range, so it is not dropped
+    // whole: the fold is what meets the base.
+    tree.insert("z", "a", 0);
+    tree.flush_active_memtable(0)?;
+    tree.remove_range("k", "l", 1);
+    tree.merge("k", "b", 2);
+    tree.flush_active_memtable(0)?;
+    assert_eq!(
+        tree.get("k", crate::SeqNo::MAX)?.as_deref(),
+        Some(&b"b"[..])
+    );
+
+    let tables: Vec<TableId> = tree
+        .current_version()
+        .iter_tables()
+        .map(Table::id)
+        .collect();
+    assert_eq!(tables.len(), 2);
+    tree.compact(Arc::new(MergeIntoLevel(tables, 1)), crate::SeqNo::MAX)?;
+    assert_eq!(
+        tree.get("k", crate::SeqNo::MAX)?.as_deref(),
+        Some(&b"b"[..]),
+        "the deleted base came back"
+    );
+    Ok(())
+}
+
 /// Compacts exactly the named table back into the level it already sits in,
 /// which is how a targeted rewrite (ECC self-heal) reaches the merge path.
 struct RewriteOneTable(TableId, u8);

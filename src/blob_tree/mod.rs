@@ -1342,7 +1342,8 @@ impl BlobTree {
     }
 
     /// The fields of `key` as of `seqno`, references included as references:
-    /// the read a metadata-only update starts from. No blob object is read.
+    /// the read a metadata-only update starts from. No blob object is read,
+    /// except one a cell merge operator asks for (below).
     ///
     /// Returns `None` when the key is absent at `seqno`. References to write
     /// back must come from the key's latest version; a reference read at an
@@ -1350,8 +1351,10 @@ impl BlobTree {
     ///
     /// Merge operands over the row are merged through the tree's
     /// [`CellMergeOperator`](field_row::CellMergeOperator): the merged row
-    /// holds the references of the columns the merge kept, none of whose
-    /// objects is read.
+    /// holds the references of the columns the merge kept. Keeping a column
+    /// reads nothing; an operator that reads a cell through
+    /// [`BaseCells::cell`](field_row::BaseCells::cell) reads that object, and
+    /// a failure to read it fails this read.
     ///
     /// # Errors
     ///
