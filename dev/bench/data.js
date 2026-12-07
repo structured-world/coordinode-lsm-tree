@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796656093804,
+  "lastUpdate": 1796656099192,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -136206,6 +136206,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.410129844,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "86771f95e436ff684d9e48adb5600e8cf45d3c4c",
+          "message": "perf(read): bring the cold large-value read p99 under RocksDB's (#1128)\n\n## Summary\n\n- A cold lookup of a large value or block reads only its own bytes, so\nits p99 drops under RocksDB's in every arm (0.55-0.71 of v8.0.0,\n0.82-0.97 of RocksDB).\n- Opening a file reads its tail once instead of rereading trailer, table\nof contents and sections.\n\n## Changes\n\n- Files of large values and tables of large blocks are read by lookups\nthrough a descriptor advised random access; files of small values keep\nthe kernel's policy.\n- A scan reads such a file through a descriptor of its own, on the\nkernel's readahead.\n- A cold large value or block is read in parts at once under a scheduler\nthat idles between queues on a solid device, a cold 4 MiB one in order\non a solid device, a cold small value alone; the I/O strategy asks the\ndevice whether it rotates.\n- Writeback is no longer started by default; a file's blocks are\nreserved ahead of its writebacks when the reservation leaves at least as\nmuch free.\n- A table, a blob file and a manifest snapshot read their tail in one\nrequest at open and serve the trailer, table of contents and trailing\nsections from it.\n- xxh3's long paths read their secret from cache lines of their own.\n- compare-rocksdb: cold open against RocksDB, shuffled and drawn cold\npasses, drawn warm passes.\n- `ReadAhead` documents the price of reading alone: pages a cold lookup\nbrought in copy out 1-5% slower warm, and a full pass over every 4 MiB\nvalue has a 3 ms median against 1 ms with readahead (still under\nRocksDB's 7.6 ms). Both are what readahead buys with the bytes it reads\npast every value.\n\n## Testing\n\nfmt, clippy (default and all features), docs with warnings denied,\nno-std targets, the full test suite with default and all features, doc\ntests and the tools pass on Linux; tests, clippy and docs on macOS.\nHead-to-head A/B against v8.0.0 on an SSD under BFQ, three alternating\nrounds: cold large reads, warm large reads, scans, cold small reads,\ncold open. Opening on rotating storage was not part of that run.\n\nCloses #1100\nCloses #1124\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Large, cold value and table reads now adapt to storage\ncharacteristics, with scan-specific read-ahead and prefetching.\n* Archive metadata and sections near file ends can be read with fewer\nfile requests.\n* Writeback supports configurable space reservation and releases unused\nreserved space.\n  * Hashing performance benefits from cache-aligned data.\n* **Bug Fixes**\n* With blob-cache filling disabled, reads now fetch values from files\ninstead of using cached values.\n  * Recovery and compaction better handle read failures.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-07T15:15:16+02:00",
+          "tree_id": "8ebaa84c53f4be3004718f7d8d683d537475c5ef",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/86771f95e436ff684d9e48adb5600e8cf45d3c4c"
+        },
+        "date": 1796656097950,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 737.681,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 174.839189ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 271.822,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 236.922588ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1363.666,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 276.127161ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6302.298,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 24120.047,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 32.479,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 55.279615,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.42213684,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 32.607,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 58.621951,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.41956909,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
