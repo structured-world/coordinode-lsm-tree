@@ -279,6 +279,77 @@ type FinishedBlobs = (
     )>,
 );
 
+/// The change event `entry` stands for in `version`, as both change scans of
+/// a blob tree emit it: a row written as cells keeps its fields, each kept in
+/// a blob file read; any other value is resolved whole.
+fn change_event(
+    tree_id: TreeId,
+    cache: &crate::Cache,
+    fill: crate::config::BlobCacheFill,
+    read: crate::vlog::ValueRead,
+    version: &Version,
+    #[cfg(feature = "metrics")] metrics: &crate::metrics::Metrics,
+    entry: InternalValue,
+) -> crate::Result<ScanSinceEvent> {
+    let seqno = entry.key.seqno;
+    if entry.key.value_type.is_cell_row() {
+        let accessor = Accessor::new(
+            &version.blob_files,
+            fill,
+            #[cfg(feature = "metrics")]
+            Some(metrics),
+        )
+        .reading(read);
+        let mut cells = Vec::new();
+        for field in field_row::decode_row(&entry.value)? {
+            let value = match field.cell {
+                field_row::RowCell::Value(bytes) => UserValue::from(bytes),
+                field_row::RowCell::Ref { indirection, .. } => {
+                    let object = accessor
+                        .get_stored(
+                            tree_id,
+                            &entry.key.user_key,
+                            &indirection.vhandle,
+                            indirection.stored,
+                            cache,
+                        )?
+                        .ok_or(crate::Error::InvalidHeader(
+                            "field row: a reference names a blob file the version does not hold",
+                        ))?;
+                    if object.len() != indirection.size as usize {
+                        return Err(crate::Error::InvalidHeader(
+                            "field row: referenced object differs from its recorded size",
+                        ));
+                    }
+                    object
+                }
+            };
+            cells.push(crate::ScanSinceCell {
+                column: field.column,
+                tag: field.tag,
+                value,
+            });
+        }
+        return Ok(ScanSinceEvent::InsertCells {
+            key: entry.key.user_key,
+            cells,
+            seqno,
+        });
+    }
+    let (key, value) = resolve_value_handle(
+        tree_id,
+        cache,
+        fill,
+        read,
+        &[],
+        version,
+        #[cfg(feature = "metrics")]
+        metrics,
+        entry,
+    )?;
+    Ok(ScanSinceEvent::Insert { key, value, seqno })
+}
+
 /// The key and value `item` stands for in `version`: a value in a blob file
 /// read through `cache` under `fill` as `read` says, unless `prefetched`
 /// holds it.
@@ -1086,19 +1157,16 @@ impl BlobTree {
         let read = self.value_lookup();
         self.index
             .scan_since_seqno_with(target_seqno, true, |version, entry| {
-                let seqno = entry.key.seqno;
-                let (key, value) = resolve_value_handle(
+                change_event(
                     self.id(),
                     &self.index.config.cache,
                     fill,
                     read,
-                    &[],
                     version,
                     #[cfg(feature = "metrics")]
                     self.metrics(),
                     entry,
-                )?;
-                Ok(ScanSinceEvent::Insert { key, value, seqno })
+                )
             })
     }
 
@@ -1195,19 +1263,16 @@ impl BlobTree {
             target_seqno,
             true,
             |version, entry| {
-                let seqno = entry.key.seqno;
-                let (key, value) = resolve_value_handle(
+                change_event(
                     self.id(),
                     &self.index.config.cache,
                     fill,
                     read,
-                    &[],
                     version,
                     #[cfg(feature = "metrics")]
                     self.metrics(),
                     entry,
-                )?;
-                Ok(ScanSinceEvent::Insert { key, value, seqno })
+                )
             },
             Some(&bounds),
         )
@@ -1338,17 +1403,26 @@ impl BlobTree {
     }
 
     /// The fields of `key` as of `seqno`, references included as references:
-    /// the read a metadata-only update starts from. No blob object is read.
+    /// the read a metadata-only update starts from. No blob object is read,
+    /// except one a cell merge operator asks for (below).
     ///
     /// Returns `None` when the key is absent at `seqno`. References to write
     /// back must come from the key's latest version; a reference read at an
     /// older `seqno` may name an object a newer version already let go of.
     ///
+    /// Merge operands over the row are merged field by field when the tree's
+    /// operator [`merges_cells`](crate::MergeOperator::merges_cells): the
+    /// merged row holds the references of the columns the merge kept. Keeping a column
+    /// reads nothing; an operator that reads a cell through
+    /// [`BaseCells::cell`](field_row::BaseCells::cell) reads that object, and
+    /// a failure to read it fails this read.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::Error::SnapshotBelowRetention`] when `seqno` is below
     /// what the tree retains, and [`crate::Error::BlobRef`] when the key's
-    /// version at `seqno` was not written as cells.
+    /// version at `seqno` was not written as cells, nor merged into a row
+    /// written as cells; and what the merge returns.
     ///
     /// # Examples
     ///
@@ -1387,6 +1461,26 @@ impl BlobTree {
         )?
         else {
             return Ok(None);
+        };
+        // Operands over the row merge through the cell operator into a row
+        // that keeps the base's references, from the same read's version.
+        let item = if item.key.value_type.is_merge_operand()
+            && self.index.config.merges_cells()
+            && let Some(merge_operator) = &self.index.config.merge_operator
+        {
+            let Some(merged) = crate::range::resolve_point_merge(
+                &read.version,
+                key.as_ref(),
+                seqno,
+                merge_operator,
+                Some(&read.source),
+            )?
+            else {
+                return Ok(None);
+            };
+            merged
+        } else {
+            item
         };
         if !item.key.value_type.is_cell_row() {
             return Err(crate::Error::BlobRef("the key's version is not a cell row"));
@@ -3126,3 +3220,12 @@ impl AbstractTree for BlobTree {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "std"))]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+mod cell_merge_tests;

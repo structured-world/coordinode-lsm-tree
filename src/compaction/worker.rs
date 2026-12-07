@@ -1363,11 +1363,13 @@ fn collect_version_tombstones(version: &Version) -> Vec<crate::range_tombstone::
 
 /// Which range tombstones a compaction is given, and what it may do with them.
 ///
-/// The bottommost one deletes what they cover. A composing merge operator needs
-/// them anywhere, as chain boundaries only: a range tombstone between two
-/// operands ends the chain, and a fold across it would produce one operand
-/// newer than the still-propagating tombstone. Gathering them costs a pass over
-/// the version, so nothing is gathered when neither applies.
+/// The bottommost one deletes what they cover. A tree that merges needs them
+/// anywhere, as chain boundaries only: a range tombstone between two operands
+/// ends the chain, and so does one over the base, which a fold must not take
+/// (it would write the deleted base's state under the operand's seqno, newer
+/// than the still-propagating tombstone); nor may a composition cross one.
+/// Gathering them costs a pass over the version, so nothing is gathered when
+/// neither applies.
 fn range_tombstone_plan(
     version: &Version,
     is_last_level: bool,
@@ -1378,7 +1380,7 @@ fn range_tombstone_plan(
 )> {
     let use_ = if is_last_level {
         RangeTombstoneUse::Delete
-    } else if composes_operands(config) {
+    } else if config.merge_operator.is_some() {
         RangeTombstoneUse::Boundary
     } else {
         return None;
@@ -3801,6 +3803,7 @@ fn run_subcompaction(
                 .with_fresh_values(FreshValues {
                     options: blob_opts.clone(),
                     compression: rc.blob_compression,
+                    cells: opts.config.merges_cells(),
                 }),
             )
         }
@@ -5222,6 +5225,7 @@ fn merge_tables(
                     .with_fresh_values(FreshValues {
                         options: blob_opts.clone(),
                         compression: rc.blob_compression,
+                        cells: opts.config.merges_cells(),
                     }),
                 )
             }

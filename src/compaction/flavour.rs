@@ -1629,6 +1629,11 @@ fn tally_block(
 pub(crate) struct FreshValues {
     pub(crate) options: crate::KvSeparationOptions,
     pub(crate) compression: crate::CompressionType,
+    /// Whether the cells of rows written as cells are separated too: a row a
+    /// cell merge folded keeps its new cells inline until written here, while
+    /// a flush separates every written row's cells, so only a tree with a
+    /// cell merge operator has any to separate.
+    pub(crate) cells: bool,
 }
 
 impl RelocatingCompaction {
@@ -1773,6 +1778,43 @@ impl RelocatingCompaction {
 
         let mut cells = decode_row(&item.value)?;
         let mut rewritten = false;
+        // A folded row's new cells at or above their threshold go beside the
+        // frames this pass relocates, each owned by the row, as a flush
+        // separates them; they are new, so none points into a rewritten file
+        // and the pass below leaves them be.
+        if let Some(fresh) = self.fresh.as_ref().filter(|fresh| fresh.cells) {
+            let options = &fresh.options;
+            let class = options
+                .lifetime_classifier()
+                .class_of(&item.key.user_key, false);
+            for field in &mut cells {
+                let RowCell::Value(bytes) = field.cell else {
+                    continue;
+                };
+                // A stored cell is at most `u32::MAX` bytes.
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let threshold = crate::config::cell_threshold(
+                    &options.cell_separation_thresholds,
+                    options.separation_threshold,
+                    field.column,
+                );
+                if len < threshold {
+                    continue;
+                }
+                let indirection = self.blob_writer.write_fresh(
+                    &item.key.user_key,
+                    item.key.seqno,
+                    bytes,
+                    fresh.compression,
+                    class,
+                )?;
+                field.cell = RowCell::Ref {
+                    indirection,
+                    owner: true,
+                };
+                rewritten = true;
+            }
+        }
         for field in &mut cells {
             let RowCell::Ref { indirection, .. } = &mut field.cell else {
                 continue;

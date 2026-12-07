@@ -178,4 +178,49 @@ pub trait MergeOperator: Send + Sync + RefUnwindSafe + 'static {
     fn composes_operands(&self) -> bool {
         false
     }
+
+    /// Whether, in a blob tree, a key whose operands sit on a row written as
+    /// cells, or on no base, merges field by field through
+    /// [`Self::merge_cells`] into a row written as cells, instead of through
+    /// [`Self::merge`] onto the row's logical value.
+    ///
+    /// Defaults to `false`: every merge goes through [`Self::merge`]. A base
+    /// stored whole always does. A standard tree has no rows written as
+    /// cells and never asks.
+    fn merges_cells(&self) -> bool {
+        false
+    }
+
+    /// Merges `operands` onto `base`, the key's row written as cells, or
+    /// `None` when the key has no base (never written, or deleted), and
+    /// returns the merged row's columns, in any order. Asked only where
+    /// [`Self::merges_cells`] holds.
+    ///
+    /// `operands` are in ascending sequence number order, as for
+    /// [`Self::merge`], and the same contract holds: the same base and
+    /// operands give the same row every time, before a fold and after it.
+    ///
+    /// See [`BaseCells`](crate::blob_tree::field_row::BaseCells) and
+    /// [`MergedCell`](crate::blob_tree::field_row::MergedCell) for what a
+    /// merge reads and keeps, and the
+    /// [`field_row`](crate::blob_tree::field_row) module for an example.
+    ///
+    /// # Errors
+    ///
+    /// The operator's own refusal, usually [`crate::Error::MergeOperator`],
+    /// which the default returns; reading a referenced cell through
+    /// [`BaseCells::cell`](crate::blob_tree::field_row::BaseCells::cell)
+    /// fails as a read does. The merged row is refused with
+    /// [`crate::Error::CellRow`] when a column is not a field id, two cells
+    /// name one column, a fixed-width cell is not its type's width, or a kept
+    /// column is not in the base.
+    fn merge_cells(
+        &self,
+        key: &[u8],
+        base: Option<&crate::blob_tree::field_row::BaseCells<'_>>,
+        operands: &[&[u8]],
+    ) -> crate::Result<alloc::vec::Vec<crate::blob_tree::field_row::MergedCell>> {
+        let _ = (key, base, operands);
+        Err(crate::Error::MergeOperator)
+    }
 }

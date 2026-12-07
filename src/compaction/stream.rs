@@ -194,6 +194,35 @@ pub(crate) trait StreamFilter {
     ) -> crate::Result<(ValueType, UserValue)> {
         Ok((ValueType::Value, value))
     }
+
+    /// Whether a chain over a row written as cells, or over no base, folds
+    /// through the tree's cell merge operator here: the stream must also be
+    /// able to read the objects the operator asks for.
+    fn merges_cells(&self) -> bool {
+        false
+    }
+
+    /// Folds `operands` onto `base`, a row written as cells or no base,
+    /// through the cell merge operator, into the merged row with its new
+    /// cells inline. Reached only where [`Self::merges_cells`] holds.
+    fn merge_cells(
+        &mut self,
+        _key: &[u8],
+        _base: Option<&[u8]>,
+        _operands: &[&[u8]],
+    ) -> crate::Result<UserValue> {
+        Err(crate::Error::MergeOperator)
+    }
+
+    /// Where a merged row's cells are written: each value cell at or above
+    /// its column's threshold into the value log, as an owning reference.
+    fn place_merged_cells(
+        &mut self,
+        _key: &crate::key::InternalKey,
+        row: UserValue,
+    ) -> crate::Result<UserValue> {
+        Ok(row)
+    }
 }
 
 /// A [`StreamFilter`] that does not modify anything
@@ -276,6 +305,12 @@ pub(crate) struct CompactionStream<'a, I: Iterator<Item = Item>, F: StreamFilter
 
     /// Whether the input past the last head taken is known to hold another key.
     key_ended: bool,
+
+    /// Whether the tree's operator merges chains over a row written as cells,
+    /// or over no base, field by field: a stream whose filter cannot do that
+    /// fold leaves such a chain to one that can, rather than fold it through
+    /// the whole-value merge into what a read would not return.
+    cell_merge: bool,
 }
 
 impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
@@ -300,6 +335,7 @@ impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
             completeness: None,
             transform_marker: None,
             key_ended: false,
+            cell_merge: false,
         }
     }
 }
@@ -325,7 +361,16 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             completeness: self.completeness,
             transform_marker: self.transform_marker,
             key_ended: self.key_ended,
+            cell_merge: self.cell_merge,
         }
+    }
+
+    /// Declares that the tree has a cell merge operator (see the
+    /// `cell_merge` field).
+    #[must_use]
+    pub(crate) fn with_cell_merge(mut self, cell_merge: bool) -> Self {
+        self.cell_merge = cell_merge;
+        self
     }
 
     /// Whether the row after the last one emitted is known to carry a user key
@@ -599,6 +644,12 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
         let mut collected: Vec<InternalValue> = vec![head];
         let mut base_value: Option<UserValue> = None;
         let mut found_boundary = false;
+        // A chain over a row written as cells, or over no base, folds into a
+        // row written as cells; the base row is kept as it is, its objects
+        // read only as the cell operator asks.
+        let cells = self.filter.merges_cells();
+        let cell_tree = cells || self.cell_merge;
+        let mut base_row: Option<UserValue> = None;
 
         // Collect remaining same-key entries
         loop {
@@ -668,6 +719,15 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                             watcher.on_dropped(&next);
                         }
                         self.note_transform();
+                    } else if cells && next.key.value_type == ValueType::CellRow {
+                        // The fold replaces the base row. The objects it owned
+                        // pass to the merged row where it keeps them, and are
+                        // charged where it does not, by the dropped-version
+                        // accounting, which settles the key once it ends.
+                        if let Some(watcher) = &mut self.dropped_callback {
+                            watcher.on_dropped(&next);
+                        }
+                        base_row = Some(next.value);
                     } else if matches!(
                         next.key.value_type,
                         ValueType::Indirection | ValueType::CellRow
@@ -698,6 +758,19 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                     }
                     self.drain_key(&user_key)?;
                     break;
+                }
+                ValueType::Tombstone | ValueType::WeakTombstone if cell_tree && !cells => {
+                    // The chain folds through the cell operator, which this
+                    // stream cannot run: it goes back as it is, the tombstone
+                    // with it, to fold where the operator can.
+                    collected.push(next);
+                    let mut iter = collected.into_iter();
+                    #[expect(clippy::expect_used, reason = "collected always has head")]
+                    let first = iter
+                        .next()
+                        .expect("collected should contain at least one element");
+                    self.pending.extend(iter);
+                    return Ok(first);
                 }
                 ValueType::Tombstone | ValueType::WeakTombstone => {
                     // Tombstone kills base — merge with no base. The tombstone
@@ -799,7 +872,11 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
         // raises none of this.
         let no_proven_base = !found_boundary && !self.evict_tombstones;
         let oldest_seqno = collected.last().map_or(head_seqno, |entry| entry.key.seqno);
+        // Nor where a cell operator may meet the base: what kind of base the
+        // composed operand lands on is unknown here, and the cell operator
+        // carries no composition law.
         let composes = merge_op.composes_operands()
+            && !cell_tree
             && self.filter.keeps_everything()
             && self.rt_comparator.is_some()
             && self.inputs_hold_the_chain(user_key.as_ref(), oldest_seqno, head_seqno);
@@ -808,7 +885,12 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                 self.covered_by_applied_tombstone(oldest.key.user_key.as_ref(), oldest.key.seqno)
             });
         let compose_only = no_proven_base && composes && !crosses_barrier;
-        if no_proven_base && !compose_only {
+        // An absent base is the cell operator's to fold onto, as a tombstone
+        // boundary is (see that arm). Nothing was consumed for it here: a
+        // tombstone boundary went back in that arm, and a covered base can be
+        // deleted only by a compaction, whose filter folds cells.
+        let leave_to_cells = cell_tree && !cells && base_value.is_none();
+        if (no_proven_base && !compose_only) || leave_to_cells {
             let mut iter = collected.into_iter();
             #[expect(clippy::expect_used, reason = "collected always has head")]
             let first = iter
@@ -842,6 +924,29 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             !compose_only || !collected.is_empty(),
             "a composing chain the barrier check passed cannot be emptied here",
         );
+
+        // A row written as cells, or no base, folds into a row written as
+        // cells, the base's kept references with it (their ownership passes
+        // with the dropped base, see above). Composition is off here, so this
+        // is always a proven base.
+        if cells && base_value.is_none() {
+            let row = {
+                let operand_refs: Vec<&[u8]> =
+                    collected.iter().rev().map(|e| e.value.as_ref()).collect();
+                self.filter
+                    .merge_cells(&user_key, base_row.as_deref(), &operand_refs)?
+            };
+            let mut result =
+                InternalValue::from_components(user_key, row, head_seqno, ValueType::CellRow);
+            // A result an applicable tombstone deletes is dropped by the
+            // caller, so its new cells stay inline rather than land in the
+            // value log as objects nothing references.
+            if !self.covered_and_deletable(result.key.user_key.as_ref(), head_seqno) {
+                let row = core::mem::replace(&mut result.value, UserValue::empty());
+                result.value = self.filter.place_merged_cells(&result.key, row)?;
+            }
+            return Ok(result);
+        }
 
         // Operand values in chronological order (ascending seqno): `collected`
         // holds them newest-first, so reading it backwards is that order.
@@ -1033,10 +1138,13 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
     fn next_inner(&mut self) -> Option<Item> {
         loop {
             // Pending entries (from a declined fold) go through the same pipeline.
-            let next = self
-                .pending
-                .pop_front()
-                .map_or_else(|| self.inner.next(), |e| Some(Ok(e)));
+            // An operand among them is not merged again: the rest of its chain
+            // waits in `pending` too, ahead of what `inner` still holds of the
+            // key, so collecting from `inner` would fold it past a tombstone or
+            // a base queued behind it.
+            let pending = self.pending.pop_front();
+            let declined = pending.is_some();
+            let next = pending.map_or_else(|| self.inner.next(), |e| Some(Ok(e)));
             let mut head = fail_iter!(next?);
             self.key_ended = false;
 
@@ -1074,6 +1182,11 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                     }
                 }
             }
+            // The merge arms below see an operand only where it may fold: still
+            // an operand once the filter has spoken (a removed one is a
+            // tombstone, which folds nothing), and not one a declined chain
+            // re-emits.
+            let merges = head.key.value_type.is_merge_operand() && !declined;
 
             if let Some(peeked) = self.inner.peek() {
                 let Ok(peeked) = peeked else {
@@ -1106,9 +1219,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                     // NOTE: Only item of this key and thus latest version, so return it no matter what
                     // For a lone merge operand with a merge operator and below GC threshold,
                     // collapse via partial merge (result stays MergeOperand if no base found)
-                    if head.key.value_type.is_merge_operand()
-                        && head.key.seqno < self.gc_watermark
-                        && self.merge_operator.is_some()
+                    if merges && head.key.seqno < self.gc_watermark && self.merge_operator.is_some()
                     {
                         head = fail_iter!(self.resolve_with_operator(head));
                     }
@@ -1166,8 +1277,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                 } else if peeked.key.seqno < self.gc_watermark {
                     // Merge operands below GC watermark: collapse via merge operator.
                     // Both head AND peeked must be below threshold for MVCC safety.
-                    if head.key.value_type.is_merge_operand() && head.key.seqno < self.gc_watermark
-                    {
+                    if merges && head.key.seqno < self.gc_watermark {
                         if self.merge_operator.is_some() {
                             let mut merged = fail_iter!(self.resolve_with_operator(head));
                             // Drop the merged result if an applicable tombstone
@@ -1233,7 +1343,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                 self.note_transform();
                 self.note_neutral_drop();
                 continue;
-            } else if head.key.value_type.is_merge_operand() && head.key.seqno < self.gc_watermark {
+            } else if merges && head.key.seqno < self.gc_watermark {
                 // Last stream item is a MergeOperand below GC — partial merge.
                 if self.merge_operator.is_some() {
                     head = fail_iter!(self.resolve_with_operator(head));
