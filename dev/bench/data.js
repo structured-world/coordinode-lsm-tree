@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796681801221,
+  "lastUpdate": 1796681806147,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -137226,6 +137226,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.41956909,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebe4412dfb0eeaf369c5803e18d7ceda182ce811",
+          "message": "chore(deps): update rlimit requirement from 0.11 to 0.12 (#1122)\n\nUpdates the requirements on [rlimit](https://github.com/Nugine/rlimit)\nto permit the latest version.\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/Nugine/rlimit/blob/main/CHANGELOG.md\">rlimit's\nchangelog</a>.</em></p>\n<blockquote>\n<h2><a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.11.0...v0.12.0\">0.12.0</a>\n- 2026-11-23</h2>\n<ul>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/100\">#100</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/100\">Nugine/rlimit#100</a>):\nGate <code>[sg]etrlimit</code> on availability, so targets whose libc\nlacks them (e.g. Fuchsia) compile and return\n<code>io::ErrorKind::Unsupported</code>.</li>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/101\">#101</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/101\">Nugine/rlimit#101</a>):\nBuild-check Fuchsia targets in CI and upgrade the codegen to libc-cfg\n0.4.0.</li>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/102\">#102</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/102\">Nugine/rlimit#102</a>):\nPublish releases through crates.io Trusted Publishing.</li>\n<li>Remove the <code>once_cell</code> dev-dependency.</li>\n<li>Update libc bindings (libc 0.2.191).</li>\n<li>Bump dependencies and GitHub Actions.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.10.2...v0.11.0\">0.11.0</a>\n- 2026-02-02</h2>\n<ul>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/71\">#71</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/71\">Nugine/rlimit#71</a>):\nAdd system-wide file descriptor limits support (<code>SysLimits</code>)\non Linux/Android.</li>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/75\">#75</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/75\">Nugine/rlimit#75</a>):\nFix <code>setmaxstdio</code> crash on Windows when values exceed\n<code>c_int::MAX</code>.</li>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/78\">#78</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/78\">Nugine/rlimit#78</a>):\nDocument number casting safety across platform boundaries.</li>\n<li>Bump MSRV to 1.65.0.</li>\n<li>Update libc bindings (libc 0.2.180).</li>\n</ul>\n<h2><a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.10.1...v0.10.2\">0.10.2</a>\n- 2024-09-01</h2>\n<ul>\n<li>Update libc bindings.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.10.0...v0.10.1\">0.10.1</a>\n- 2023-07-20</h2>\n<ul>\n<li>Update libc bindings.</li>\n<li>Fix incorrect build script. ([Issue <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/55\">#55</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/55\">Nugine/rlimit#55</a>))</li>\n</ul>\n<h2><a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.9.1...v0.10.0\">0.10.0</a>\n- 2023-07-04</h2>\n<ul>\n<li>Update libc bindings.</li>\n<li>Add <code>Resource::get_soft</code> and\n<code>Resource::get_hard</code>.</li>\n</ul>\n<p>The MSRV of v0.10.* is explicitly guaranteed to be 1.60.0.</p>\n<p>If you have any idea that can help <code>rlimit</code> reach v1.0,\nplease leave your comments in <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/27\">this\nissue</a>.</p>\n<h2><a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.9.0...v0.9.1\">0.9.1</a>\n- 2023-01-30</h2>\n<ul>\n<li>[PR <a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/46\">#46</a>](<a\nhref=\"https://redirect.github.com/Nugine/rlimit/pull/46\">Nugine/rlimit#46</a>):\n<code>prlimit</code> and <code>ProcLimits</code> are available on\nAndroid.</li>\n</ul>\n<!-- raw HTML omitted -->\n</blockquote>\n<p>... (truncated)</p>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/cfe2f4f6a6ad90a79e5dd92ecbc638ac3901f042\"><code>cfe2f4f</code></a>\nrelease v0.12.0</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/e7f6f85f21d6231c48aecf0ddb517f4941b478fd\"><code>e7f6f85</code></a>\nci: publish to crates.io with trusted publishing (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/102\">#102</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/d271eb0d0e2b24824995727c870be925f5855748\"><code>d271eb0</code></a>\nfeat: upgrade libc-cfg to 0.4.0 and build-check Fuchsia targets (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/101\">#101</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/bea2789bedbd5732cc3a44610d363ce369a5a085\"><code>bea2789</code></a>\nfeat: gate [sg]etrlimit on availability (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/100\">#100</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/358972a251cd2542b6c6ac264e2fbb9ba9f9124b\"><code>358972a</code></a>\nbuild(deps): bump libc (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/98\">#98</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/06a89e5f6addb690a56e45552ce1b8c63c5c70bb\"><code>06a89e5</code></a>\nbuild(deps): bump cross-platform-actions/action (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/96\">#96</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/3872265c5895dd8f4f27c5cf2dce286cd01a785b\"><code>3872265</code></a>\nfix(codegen): upgrade libc-cfg to 0.3.7 (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/99\">#99</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/1844917d1d0fb1161f1bbe2ab65fda4c01bdb4b1\"><code>1844917</code></a>\nbuild(deps): bump cross-platform-actions/action (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/94\">#94</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/51b560e67a2b76d34d13fb97aec2a45a0a76f30d\"><code>51b560e</code></a>\nfix(codegen): upgrade libc-cfg to 0.3.6 (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/95\">#95</a>)</li>\n<li><a\nhref=\"https://github.com/Nugine/rlimit/commit/bc8dee01acb14a1af36f29925ef347dcc247b4ec\"><code>bc8dee0</code></a>\nbuild(deps): bump libc in the dependencies group across 1 directory (<a\nhref=\"https://redirect.github.com/Nugine/rlimit/issues/92\">#92</a>)</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/Nugine/rlimit/compare/v0.11.0...v0.12.0\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-07T20:19:43Z",
+          "tree_id": "91ac73389a9fc0251c09fad06ee6062ed3897fc6",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/ebe4412dfb0eeaf369c5803e18d7ceda182ce811"
+        },
+        "date": 1796681804928,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 2584.012,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 222.272976ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 752.6120000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 210.961169ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 6758.298000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 233.086286ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 38237.757,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 117011.18100000001,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 31.071,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 140.640255,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 1.001650132,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 31.887,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 144.834559,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 1.003961878,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
