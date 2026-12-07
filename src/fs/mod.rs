@@ -1255,11 +1255,18 @@ impl Writeback {
         Some((from, to - from))
     }
 
+    /// Whether anything is reserved past `end`: without it a finished file
+    /// has nothing to give back, and is not handed over to [`Self::release`]
+    /// (which on a writer that hands its buffers to workers waits for them).
+    pub(crate) const fn reserved_past(&self, end: u64) -> bool {
+        self.reserved > end
+    }
+
     /// Gives back what was reserved past `end`, the file's length once it
     /// is finished, on `file`, which every write has reached. A refusal is
     /// logged and costs only the space until the file is removed.
     pub(crate) fn release(&self, file: &dyn FsFile, end: u64) {
-        if self.reserved <= end {
+        if !self.reserved_past(end) {
             return;
         }
         if let Err(error) = file.release_reserved(end, self.reserved - end) {

@@ -1745,7 +1745,9 @@ impl Writer {
         // Every write has reached the file: what was reserved past its end
         // goes back before it is synced or kept.
         let writeback = &self.writeback_bytes;
-        file_writer.with_inner(|file| writeback.release(&**file, end))?;
+        if writeback.reserved_past(end) {
+            file_writer.with_inner(|file| writeback.release(&**file, end))?;
+        }
         // Data and size are all a read of the file needs, so `sync_data`. A
         // deferred file is synced by the install that persists it.
         let kept = if self.durability == crate::config::FlushDurability::Synced {
