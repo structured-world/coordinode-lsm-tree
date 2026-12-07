@@ -80,7 +80,9 @@ fn bench_write_batch(c: &mut Criterion) {
             |b, &size| {
                 let keys: Vec<String> = (0..size).map(|i| format!("key_{i:04}")).collect();
 
-                b.iter_batched(
+                // By reference, so opening and dropping the tree (hundreds of
+                // microseconds of file work) stays outside the timed routine.
+                b.iter_batched_ref(
                     setup_empty_tree,
                     |(tree, _folder)| {
                         let mut batch = WriteBatch::with_capacity(size);
@@ -89,7 +91,7 @@ fn bench_write_batch(c: &mut Criterion) {
                         }
                         tree.apply_batch(batch, 0).unwrap();
                     },
-                    criterion::BatchSize::SmallInput,
+                    criterion::BatchSize::PerIteration,
                 );
             },
         );
@@ -103,14 +105,14 @@ fn bench_write_batch(c: &mut Criterion) {
             |b, &size| {
                 let keys: Vec<String> = (0..size).map(|i| format!("key_{i:04}")).collect();
 
-                b.iter_batched(
+                b.iter_batched_ref(
                     setup_empty_tree,
                     |(tree, _folder)| {
                         for k in &keys {
                             tree.insert(k.as_str(), "value", 0);
                         }
                     },
-                    criterion::BatchSize::SmallInput,
+                    criterion::BatchSize::PerIteration,
                 );
             },
         );
