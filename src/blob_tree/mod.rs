@@ -1158,11 +1158,13 @@ impl BlobTree {
 
     /// Where this tree's values kept in the value log are read from.
     fn blob_source(&self) -> BlobSource {
+        // One snapshot of the runtime config for both settings.
+        let runtime = self.index.runtime_config.load();
         BlobSource {
             tree_id: self.id(),
             cache: Arc::clone(&self.index.config.cache),
-            fill: self.blob_cache_fill(),
-            cold: self.index.runtime_config.load().io.cold_reads(),
+            fill: runtime.blob_cache_fill,
+            cold: runtime.io.cold_reads(),
             #[cfg(feature = "metrics")]
             metrics: Arc::clone(self.metrics()),
         }
