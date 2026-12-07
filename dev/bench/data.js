@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796157946524,
+  "lastUpdate": 1796656088505,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105322,6 +105322,90 @@ window.BENCHMARK_DATA = {
             "value": 396509.60131643567,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.5us | P99.9: 39.2us\nthreads: 1 | elapsed: 0.50s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "86771f95e436ff684d9e48adb5600e8cf45d3c4c",
+          "message": "perf(read): bring the cold large-value read p99 under RocksDB's (#1128)\n\n## Summary\n\n- A cold lookup of a large value or block reads only its own bytes, so\nits p99 drops under RocksDB's in every arm (0.55-0.71 of v8.0.0,\n0.82-0.97 of RocksDB).\n- Opening a file reads its tail once instead of rereading trailer, table\nof contents and sections.\n\n## Changes\n\n- Files of large values and tables of large blocks are read by lookups\nthrough a descriptor advised random access; files of small values keep\nthe kernel's policy.\n- A scan reads such a file through a descriptor of its own, on the\nkernel's readahead.\n- A cold large value or block is read in parts at once under a scheduler\nthat idles between queues on a solid device, a cold 4 MiB one in order\non a solid device, a cold small value alone; the I/O strategy asks the\ndevice whether it rotates.\n- Writeback is no longer started by default; a file's blocks are\nreserved ahead of its writebacks when the reservation leaves at least as\nmuch free.\n- A table, a blob file and a manifest snapshot read their tail in one\nrequest at open and serve the trailer, table of contents and trailing\nsections from it.\n- xxh3's long paths read their secret from cache lines of their own.\n- compare-rocksdb: cold open against RocksDB, shuffled and drawn cold\npasses, drawn warm passes.\n- `ReadAhead` documents the price of reading alone: pages a cold lookup\nbrought in copy out 1-5% slower warm, and a full pass over every 4 MiB\nvalue has a 3 ms median against 1 ms with readahead (still under\nRocksDB's 7.6 ms). Both are what readahead buys with the bytes it reads\npast every value.\n\n## Testing\n\nfmt, clippy (default and all features), docs with warnings denied,\nno-std targets, the full test suite with default and all features, doc\ntests and the tools pass on Linux; tests, clippy and docs on macOS.\nHead-to-head A/B against v8.0.0 on an SSD under BFQ, three alternating\nrounds: cold large reads, warm large reads, scans, cold small reads,\ncold open. Opening on rotating storage was not part of that run.\n\nCloses #1100\nCloses #1124\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Large, cold value and table reads now adapt to storage\ncharacteristics, with scan-specific read-ahead and prefetching.\n* Archive metadata and sections near file ends can be read with fewer\nfile requests.\n* Writeback supports configurable space reservation and releases unused\nreserved space.\n  * Hashing performance benefits from cache-aligned data.\n* **Bug Fixes**\n* With blob-cache filling disabled, reads now fetch values from files\ninstead of using cached values.\n  * Recovery and compaction better handle read failures.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-07T15:15:16+02:00",
+          "tree_id": "8ebaa84c53f4be3004718f7d8d683d537475c5ef",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/86771f95e436ff684d9e48adb5600e8cf45d3c4c"
+        },
+        "date": 1796656087375,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 145008.1860797451,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 17.3us | P99.9: 28.8us\nthreads: 1 | elapsed: 3.69s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3228275.7180544725,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 926042.6716110676,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.5us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 422330.17680732487,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 8.7us | P99.9: 31.4us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3532782.0179699548,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.8us | P99.9: 11.5us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 321717.441979321,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.5us | P99.9: 16.2us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 197487.57238602097,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.6us | P99.9: 22.2us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 939933.2993252932,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.2us | P99.9: 12.1us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1066612.420181126,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 1.4us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 383575.2274429448,
+            "unit": "ops/sec",
+            "extra": "P50: 2.4us | P99: 8.9us | P99.9: 34.7us\nthreads: 1 | elapsed: 0.52s | num: 200000 | iterations: 3"
           }
         ]
       }
