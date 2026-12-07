@@ -231,6 +231,20 @@ impl FsFile for File {
         sys::fadvise(self, hint).map_err(io::Error::from)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            prefetch_raw(self.as_raw_fd(), offset, len)
+        }
+        // Elsewhere the read that follows reads the bytes itself.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -260,6 +274,34 @@ impl FsFile for File {
         }
     }
 
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if !super::leaves_room(free_bytes(self)?, len) {
+                return Ok(());
+            }
+            fallocate_keep_size(self, 0, offset, len)
+        }
+        // Elsewhere the file's blocks are placed as its data is written.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            fallocate_keep_size(self, libc::FALLOC_FL_PUNCH_HOLE, offset, len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
     fn set_write_lifetime(&self, lifetime: super::WriteLifetime) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -272,6 +314,91 @@ impl FsFile for File {
             let _ = lifetime;
             Ok(())
         }
+    }
+}
+
+/// `posix_fadvise(fd, offset, len, POSIX_FADV_WILLNEED)`: the kernel starts
+/// reading the range into the page cache and returns without waiting.
+#[cfg(target_os = "linux")]
+pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prefetched range past the largest file offset",
+        ));
+    };
+    // SAFETY: `fd` is a descriptor the caller holds open; the advice reads
+    // nothing into memory the program sees.
+    let rc = unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) };
+    // `posix_fadvise` returns the error number rather than setting errno.
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(rc).into())
+    }
+}
+
+/// The bytes free to an unprivileged writer on the file system `file` lies
+/// on (`fstatvfs`).
+#[cfg(target_os = "linux")]
+fn free_bytes(file: &File) -> io::Result<u64> {
+    use std::os::unix::io::AsRawFd;
+    let mut stat = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a descriptor valid for the lifetime of `file`, and memory of
+    // the call's result type.
+    #[expect(unsafe_code, reason = "see safety")]
+    let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the call succeeded and filled it.
+    #[expect(unsafe_code, reason = "see safety")]
+    let stat = unsafe { stat.assume_init() };
+    // Saturated: past what a u64 counts is more free space than any
+    // reservation takes, which is all the answer is used for.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::useless_conversion,
+            reason = "the fields are u64 on 64-bit targets, narrower on others"
+        )
+    )]
+    let (blocks, size) = (u64::from(stat.f_bavail), u64::from(stat.f_frsize));
+    Ok(blocks.saturating_mul(size))
+}
+
+/// `fallocate(fd, FALLOC_FL_KEEP_SIZE | mode, offset, len)`: the file's size
+/// stays as it is; with `mode` 0 the range's blocks are reserved, with
+/// `FALLOC_FL_PUNCH_HOLE` they are given back.
+#[cfg(target_os = "linux")]
+fn fallocate_keep_size(file: &File, mode: libc::c_int, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if len == 0 {
+        return Ok(());
+    }
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved range past the largest file offset",
+        ));
+    };
+    // SAFETY: `fd` is a valid open descriptor for the lifetime of `file`; the
+    // mode, offset and length are plain integers.
+    let rc = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_KEEP_SIZE | mode,
+            offset,
+            len,
+        )
+    };
+    if rc == -1 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        Ok(())
     }
 }
 
@@ -674,6 +801,12 @@ impl Fs for StdFs {
         scheduler::idles_between_queues(path)
     }
 
+    /// Linux: from the queues of the disks under `path`.
+    #[cfg(target_os = "linux")]
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        scheduler::rotates(path)
+    }
+
     /// Windows: no directory can be synced (see `sync_directory`), so the
     /// directory sync is reported as doing nothing, and files are synced one
     /// at a time; every other capability is the conservative default.
@@ -787,6 +920,51 @@ pub(crate) fn is_cross_device(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported
     )
+}
+
+/// Whether the page cache holds the byte of `fd` at `offset`, asked with
+/// `cachestat`, which only counts cached pages: a read that returns only
+/// cached bytes (`RWF_NOWAIT`) starts reading the page it misses, a request
+/// of its own ahead of the read that follows, 0.2 to 0.7 ms on a cold 1 MiB
+/// read. `None` where the kernel has no such call (before 6.5).
+#[cfg(target_os = "linux")]
+pub(crate) fn is_cached(fd: i32, offset: u64) -> Option<bool> {
+    /// `cachestat`'s number, the same on every architecture.
+    const SYS_CACHESTAT: libc::c_long = 451;
+
+    #[repr(C)]
+    struct Range {
+        off: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Stat {
+        cache: u64,
+        dirty: u64,
+        writeback: u64,
+        evicted: u64,
+        recently_evicted: u64,
+    }
+
+    let range = Range {
+        off: offset,
+        len: 1,
+    };
+    let mut stat = Stat::default();
+    // SAFETY: a range and a result of the call's layout, a descriptor the
+    // caller holds open.
+    #[expect(unsafe_code, reason = "see safety")]
+    let rc = unsafe {
+        libc::syscall(
+            SYS_CACHESTAT,
+            fd,
+            &raw const range,
+            &raw mut stat,
+            0 as libc::c_uint,
+        )
+    };
+    (rc == 0).then_some(stat.cache > 0)
 }
 
 // ---------------------------------------------------------------------------

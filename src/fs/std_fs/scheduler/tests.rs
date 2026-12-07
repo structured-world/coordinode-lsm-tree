@@ -1,6 +1,6 @@
 use super::{
     active_scheduler, block_device, fdinfo_mount_id, idles_between_queues, listed_device, mount_id,
-    mount_source, split_device, stalls_under,
+    mount_source, rotates_under, split_device, stalls_under,
 };
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -187,6 +187,43 @@ fn bfq_under_a_partition_or_a_mapped_device_is_found() -> std::io::Result<()> {
     let deadline = sysfs("none [mq-deadline] kyber bfq\n")?;
     assert!(!stalls_under(&deadline.path().join("dev/8:17"), 0));
     assert!(!stalls_under(&deadline.path().join("dev/253:0"), 0));
+    Ok(())
+}
+
+/// A partition says whether its disk rotates, and a device-mapper device
+/// what the disk under it says, whatever its own queue reports; a second
+/// disk that rotates makes the device over both one that does, and a disk
+/// that does not say leaves it unknown. Guards against a cold read being
+/// issued in parts on rotating disks behind a volume group.
+#[test]
+fn a_device_rotates_as_the_disks_under_it_do() -> std::io::Result<()> {
+    let root = sysfs("none [mq-deadline] kyber bfq\n")?;
+    let disk = root.path().join("devices/sdb");
+    let mapper = root.path().join("devices/dm-0");
+    // The mapped device's own word is not the one read.
+    std::fs::write(mapper.join("queue/rotational"), "1\n")?;
+
+    assert_eq!(rotates_under(&root.path().join("dev/8:17"), 0), None);
+    std::fs::write(disk.join("queue/rotational"), "0\n")?;
+    assert_eq!(rotates_under(&root.path().join("dev/8:17"), 0), Some(false));
+    assert_eq!(
+        rotates_under(&root.path().join("dev/253:0"), 0),
+        Some(false)
+    );
+
+    let other = root.path().join("devices/sdc");
+    std::fs::create_dir_all(other.join("queue"))?;
+    symlink(&other, mapper.join("slaves/sdc"))?;
+    assert_eq!(
+        rotates_under(&root.path().join("dev/253:0"), 0),
+        None,
+        "a disk that does not say"
+    );
+    std::fs::write(other.join("queue/rotational"), "1\n")?;
+    assert_eq!(rotates_under(&root.path().join("dev/253:0"), 0), Some(true));
+
+    std::fs::write(disk.join("queue/rotational"), "1\n")?;
+    assert_eq!(rotates_under(&root.path().join("dev/8:17"), 0), Some(true));
     Ok(())
 }
 

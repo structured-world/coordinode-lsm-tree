@@ -1,4 +1,5 @@
 use super::*;
+use crate::Slice;
 use test_log::test;
 
 #[test]

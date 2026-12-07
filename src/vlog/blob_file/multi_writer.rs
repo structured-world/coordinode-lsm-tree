@@ -432,11 +432,15 @@ impl MultiWriter {
     }
 
     /// Wires the tree's `Config::writeback_bytes` through to every blob file
-    /// this writer writes (active + rotated).
+    /// this writer writes (active + rotated), each reserving its blocks a
+    /// target size at a time ahead of its writebacks.
     #[must_use]
     pub(crate) fn use_writeback_bytes(mut self, bytes: u64) -> Self {
         self.writeback_bytes = bytes;
-        self.active_writer = self.active_writer.use_writeback_bytes(bytes);
+        self.active_writer = self
+            .active_writer
+            .use_writeback_bytes(bytes)
+            .use_reserve(self.target_size);
         self
     }
 
@@ -475,10 +479,12 @@ impl MultiWriter {
         self
     }
 
-    /// Sets the blob file target size.
+    /// Sets the blob file target size, which every file it writes also
+    /// reserves its blocks by.
     #[must_use]
     pub(crate) fn use_target_size(mut self, bytes: u64) -> Self {
         self.target_size = bytes;
+        self.active_writer = self.active_writer.use_reserve(bytes);
         self
     }
 
@@ -833,6 +839,7 @@ impl MultiWriter {
             .use_dictionary_classes(self.dictionary_classes)
             .use_sync_mode(self.sync_mode)
             .use_writeback_bytes(self.writeback_bytes)
+            .use_reserve(self.target_size)
             .use_clock(self.clock.clone());
         w.durability = self.durability;
         w.keep_open = self.keep_open;
@@ -1068,15 +1075,20 @@ impl MultiWriter {
 
             let file: Arc<dyn FsFile> =
                 Arc::from(fs.open(&path, &crate::fs::FsOpenOptions::new().read(true))?);
+            let read_ahead = crate::file_accessor::ReadAhead::for_values(
+                metadata.item_count,
+                metadata.total_compressed_bytes,
+            );
             let file_accessor = if let Some(dt) = descriptor_table {
                 FileAccessor::DescriptorTable {
                     table: dt,
                     fs: fs.clone(),
+                    read_ahead,
                 }
             } else {
-                FileAccessor::File(file.clone())
+                FileAccessor::pinned_blob_file(file.clone(), read_ahead)
             };
-            file_accessor.insert_for_blob_file((tree_id, blob_file_id).into(), file);
+            file_accessor.insert_for_blob_file((tree_id, blob_file_id).into(), file, read_ahead);
 
             let blob_file = BlobFile(Arc::new(BlobFileInner {
                 checksum,

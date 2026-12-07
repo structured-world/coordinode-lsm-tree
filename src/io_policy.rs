@@ -52,6 +52,48 @@ pub(crate) struct IoStrategy {
     /// flush syncing its table and folder took 0.45-0.5 ms longer through it
     /// than on threads, on ext4 and on Btrfs (`mq-deadline`).
     batch_syncs: bool,
+    /// A cold read of a large value with frames of its own is issued as
+    /// several requests at once, each on a thread started for it.
+    ///
+    /// Under a scheduler that serves each queue in turn (BFQ), on a device
+    /// that does not rotate, the requests of threads just started overlap: a
+    /// cold 1 MiB value read in 0.86 ms against 1.25 ms in one request, a
+    /// 4 MiB one in 3.1 ms against 4.5 ms, at p99 2.6 against 3.4 and 7.5
+    /// against 9.7. Everywhere else measured the parts lost: under
+    /// `mq-deadline` on the same kind of device a 1 MiB value took 1.6 to
+    /// 1.8 times one request, and under BFQ on rotating disks 1.4 to 1.7
+    /// times. So does a device nothing is known about read in one request.
+    cold_read: ColdRead,
+    /// A cold table block of 4 MiB or more is read as requests one after
+    /// another through a descriptor on the kernel's readahead.
+    ///
+    /// On a device that does not rotate the kernel reads ahead of each
+    /// request while the next is asked and leaves the block in large folios:
+    /// against `RocksDB` a cold 4 MiB value read at 0.54-0.56 of its time
+    /// against 0.82, p99 0.78-0.79 against 0.81, and warm reads of it after
+    /// at 0.67 against 0.78. On rotating disks the window it reads past the
+    /// block held the p99 at 1.02-1.05 against 0.98-1.01.
+    large_cold_read: LargeColdRead,
+}
+
+/// How a cold table block of 4 MiB or more is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LargeColdRead {
+    /// As the smaller ones are ([`ColdRead`]).
+    #[default]
+    AsOthers,
+    /// As requests one after another on the kernel's readahead.
+    InOrder,
+}
+
+/// How a cold read of a large value with frames of its own is issued.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ColdRead {
+    /// As one request.
+    #[default]
+    Whole,
+    /// As several requests at once.
+    InParts,
 }
 
 /// How a batch of syncs is issued.
@@ -72,16 +114,73 @@ impl IoStrategy {
         serial_after_writeback: false,
         refill_after_install: false,
         batch_syncs: false,
+        cold_read: ColdRead::Whole,
+        large_cold_read: LargeColdRead::AsOthers,
     };
 
     /// The strategy for a device whose I/O scheduler idles between queues
-    /// (`idles`), or does not.
+    /// (`idles`), or does not, with nothing known of the device itself.
     pub(crate) const fn for_scheduler(idles: bool) -> Self {
         Self {
             serial_after_writeback: idles,
             refill_after_install: idles,
             batch_syncs: idles,
+            cold_read: ColdRead::Whole,
+            large_cold_read: LargeColdRead::AsOthers,
         }
+    }
+
+    /// This strategy on a device that rotates (`Some(true)`), does not, or
+    /// does not say: a cold read is issued in parts only under a scheduler
+    /// that idles between queues on a device known not to rotate, the one
+    /// pairing it measured faster on, and a cold large table block is read
+    /// in order only on a device known not to rotate.
+    #[must_use]
+    pub(crate) const fn on_device(mut self, rotates: Option<bool>) -> Self {
+        let solid = matches!(rotates, Some(false));
+        self.cold_read = if self.batch_syncs && solid {
+            ColdRead::InParts
+        } else {
+            ColdRead::Whole
+        };
+        self.large_cold_read = if solid {
+            LargeColdRead::InOrder
+        } else {
+            LargeColdRead::AsOthers
+        };
+        self
+    }
+
+    /// The strategy for the device under `path` on `fs`, asked now.
+    fn ask(fs: &dyn Fs, path: &Path) -> Self {
+        Self::for_scheduler(fs.idles_between_io_queues(path)).on_device(fs.device_rotates(path))
+    }
+
+    /// Whether a cold read of a large value with frames of its own is issued
+    /// in parts.
+    pub(crate) const fn splits_cold_reads(self) -> bool {
+        matches!(self.cold_read, ColdRead::InParts)
+    }
+
+    /// Whether a cold table block of 4 MiB or more is read in order on the
+    /// kernel's readahead.
+    pub(crate) const fn reads_cold_in_order(self) -> bool {
+        matches!(self.large_cold_read, LargeColdRead::InOrder)
+    }
+
+    /// How a lookup takes a cold large block or value under this strategy.
+    pub(crate) const fn cold_reads(self) -> crate::table::util::ColdReads {
+        crate::table::util::ColdReads {
+            splits: self.splits_cold_reads(),
+            in_order: self.reads_cold_in_order(),
+        }
+    }
+
+    /// Whether the scheduler this strategy was chosen for idles between
+    /// queues.
+    #[cfg(feature = "std")]
+    const fn idles(self) -> bool {
+        self.batch_syncs
     }
 
     /// How a batch of syncs is issued, given whether one of its files started
@@ -177,7 +276,7 @@ impl IoPolicy {
         #[cfg(feature = "std")]
         registry::attach(&self.locations, fs, path, handle);
         #[cfg(not(feature = "std"))]
-        handle.set_io_strategy(IoStrategy::for_scheduler(fs.idles_between_io_queues(path)));
+        handle.set_io_strategy(IoStrategy::ask(fs, path));
     }
 
     /// Switches every tree open with this policy on the location of `path` to
@@ -226,8 +325,9 @@ mod registry {
     }
 
     struct State {
-        /// What the scheduler does; `None` until the first tree's ask.
-        idles: Option<bool>,
+        /// The strategy for what the device and its scheduler do; `None`
+        /// until the first tree's ask.
+        strategy: Option<IoStrategy>,
         trees: Vec<Weak<RuntimeConfigHandle>>,
     }
 
@@ -245,7 +345,7 @@ mod registry {
             backend,
             volume,
             state: parking_lot::Mutex::new(State {
-                idles: None,
+                strategy: None,
                 trees: Vec::new(),
             }),
         });
@@ -267,7 +367,7 @@ mod registry {
         handle: &Arc<RuntimeConfigHandle>,
     ) {
         let Some(volume) = fs.volume_id(path) else {
-            handle.set_io_strategy(IoStrategy::for_scheduler(fs.idles_between_io_queues(path)));
+            handle.set_io_strategy(IoStrategy::ask(fs, path));
             return;
         };
         let location = location(locations, fs.backend_id(), volume);
@@ -276,10 +376,10 @@ mod registry {
         state.trees.push(Arc::downgrade(handle));
         // Asked under the location's lock: two trees opening on one new
         // location ask it once.
-        let idles = *state
-            .idles
-            .get_or_insert_with(|| fs.idles_between_io_queues(path));
-        handle.set_io_strategy(IoStrategy::for_scheduler(idles));
+        let strategy = *state
+            .strategy
+            .get_or_insert_with(|| IoStrategy::ask(fs, path));
+        handle.set_io_strategy(strategy);
         drop(state);
     }
 
@@ -297,15 +397,14 @@ mod registry {
         // a write batching policy, so a wrong one costs speed, never data.
         let location = location(locations, fs.backend_id(), volume);
         let mut state = location.state.lock();
-        let idles = fs.idles_between_io_queues(path);
-        state.idles = Some(idles);
+        let strategy = IoStrategy::ask(fs, path);
+        state.strategy = Some(strategy);
         state.trees.retain(|tree| tree.strong_count() > 0);
-        let strategy = IoStrategy::for_scheduler(idles);
         for tree in state.trees.iter().filter_map(Weak::upgrade) {
             tree.set_io_strategy(strategy);
         }
         drop(state);
-        idles
+        strategy.idles()
     }
 }
 

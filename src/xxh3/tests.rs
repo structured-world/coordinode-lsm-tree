@@ -139,6 +139,19 @@ fn a_seed_derives_its_own_secret_and_zero_keeps_the_default() {
     assert_eq!(super::secret_for(7), super::secret_for(7));
 }
 
+/// The secret the long paths read for the default seed, the one every caller
+/// hashes under, starts a cache line wherever the build places it, through
+/// the one-shot paths and an unseeded hasher alike. Guards the rate of the
+/// long paths, whose 32-byte reads of the secret start every 8 bytes: at an
+/// address the build chose, a change elsewhere moved it and a warm read of a
+/// 1 MiB value slowed from 0.76 to 1.00 of `RocksDB`'s time.
+#[test]
+fn the_default_long_path_secret_starts_a_cache_line() {
+    let line = |secret: &[u8; super::SECRET_LEN]| secret.as_ptr().addr() % 64;
+    assert_eq!(line(&super::ALIGNED_SECRET.0), 0, "the default");
+    assert_eq!(line(Hasher::new().secret()), 0, "an unseeded hasher's");
+}
+
 /// Hashing input in parts gives the digest of the parts joined, whatever the
 /// cut: parts that fill the buffer exactly, overflow it by one, cross a
 /// block, come one byte at a time, or one run long enough for the wide

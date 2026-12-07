@@ -183,9 +183,9 @@ fn a_merge_failing_to_write_an_output_leaves_none_of_its_tables() -> lsm_tree::R
 /// finished outputs of its own.
 #[test]
 fn a_merge_failing_to_read_an_input_leaves_none_of_its_tables() -> lsm_tree::Result<()> {
-    // Past two of the 2 MiB chunks a merge reads its input in, so the second
-    // read from the tables folder is the input's, mid-merge: the outputs are
-    // reopened only once the input is read through.
+    // Past two of the 2 MiB chunks a merge reads its input in, by position,
+    // so the second positioned read from the tables folder is the input's,
+    // mid-merge: the outputs are reopened only once the input is read through.
     fn large(i: u64) -> Vec<u8> {
         let mut v = value(i, 0);
         v.resize(2_600, b'v');
@@ -200,7 +200,7 @@ fn a_merge_failing_to_read_an_input_leaves_none_of_its_tables() -> lsm_tree::Res
 
     assert_fails_cleanly(
         &f,
-        [io_error(FaultOp::Read, "tables", 1)],
+        [io_error(FaultOp::ReadAt, "tables", 1)],
         256 * 1024,
         large,
     )
@@ -261,12 +261,13 @@ fn a_merge_copying_groups_failing_to_read_leaves_none_of_its_tables() -> lsm_tre
             |i| value(i, 0),
         )?;
     }
-    // The scans stream the groups after the first: failing that stream
-    // alone fails a group read part-way through the scan that records it.
-    for skip in [3, 8] {
+    // Every read of the tables is positioned (the scans' and the open of a
+    // finished output's, which reads its end at once), so later positioned
+    // reads, deeper into the merge, fail it as cleanly.
+    for skip in [20, 30, 40] {
         assert_fails_cleanly_at(
             &f,
-            [io_error(FaultOp::Read, "tables", skip)],
+            [io_error(FaultOp::ReadAt, "tables", skip)],
             16 * 1024,
             0,
             |i| value(i, 0),

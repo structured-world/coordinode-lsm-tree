@@ -213,11 +213,12 @@ impl FaultRule {
         self
     }
 
-    /// Restricts a [`FaultOp::ReadAt`] rule to positioned reads at exactly
-    /// `offset`. Lets a test fault ONE section of a file (e.g. a single data
-    /// block) while every other positioned read on the same file proceeds, so
-    /// a fault can isolate one decode-load from the reads a recovery pass makes
-    /// on the same path. Only [`FaultOp::ReadAt`] carries an offset: setting one
+    /// Restricts a [`FaultOp::ReadAt`] rule to positioned reads that cover
+    /// `offset`, as a bad sector fails every read that reaches it. Lets a test
+    /// fault ONE section of a file (e.g. a single data block) while every read
+    /// on the same file that does not reach it proceeds, so a fault can isolate
+    /// one decode-load from the reads a recovery pass makes on the same path.
+    /// Only [`FaultOp::ReadAt`] carries an offset: setting one
     /// on any other op makes the rule UNMATCHABLE (it never fires), so the debug
     /// assertion below catches that mistake instead of silently disabling it.
     #[must_use]
@@ -268,13 +269,17 @@ impl FaultRule {
     }
 
     /// Returns `true` if this [`FaultOp::ReadAt`] rule matches a positioned read
-    /// at `offset` on `path`. An unset [`at_offset`](Self::at_offset) matches
-    /// any offset; a set one matches only that exact offset.
-    fn matches_read_at(&self, path: Option<&Path>, offset: u64) -> bool {
+    /// of `len` bytes at `offset` on `path`. An unset
+    /// [`at_offset`](Self::at_offset) matches any read; a set one matches a
+    /// read that covers that offset, as a bad sector fails every read that
+    /// reaches it (a read of nothing matches at its own offset alone).
+    fn matches_read_at(&self, path: Option<&Path>, offset: u64, len: usize) -> bool {
         if self.op != FaultOp::ReadAt {
             return false;
         }
-        if self.offset.is_some_and(|want| want != offset) {
+        let end = offset.saturating_add(len as u64);
+        let covers = |want: u64| want == offset || (offset < want && want < end);
+        if self.offset.is_some_and(|want| !covers(want)) {
             return false;
         }
         self.matches_path(path)
@@ -313,6 +318,9 @@ pub struct FaultInjector {
     /// Observed `(path, offset, len)` of every `start_writeback`, in call
     /// order: a writeback changes no byte, so only this shows it was asked.
     writeback_log: spin::Mutex<Vec<(PathBuf, u64, u64)>>,
+    /// Observed `(path, offset, len)` of every `prefetch`, in call order: a
+    /// prefetch returns nothing, so only this shows what it asked for.
+    prefetches: spin::Mutex<Vec<(PathBuf, u64, u64)>>,
     /// Observed `(path, len)` of every sequential `write` that reached the
     /// inner backend, in call order: how many calls a file's bytes take to
     /// write is a cost the bytes alone do not show.
@@ -504,13 +512,13 @@ impl FaultInjector {
 
     /// Takes a positional read of `path` at `offset` through the read rules:
     /// counts it, runs its hooks, and returns the error a rule fails it with.
-    fn screen_read(&self, path: Option<&Path>, offset: u64) -> Option<io::Error> {
+    fn screen_read(&self, path: Option<&Path>, offset: u64, len: usize) -> Option<io::Error> {
         self.count_read();
         #[cfg(test)]
         if let Some(path) = path {
             self.run_read_hooks(path, offset);
         }
-        match self.check_read_at(path, offset) {
+        match self.check_read_at(path, offset, len) {
             Some(Fault::Error(kind)) => Some(fault_error(kind, FaultOp::ReadAt)),
             _ => None,
         }
@@ -538,7 +546,7 @@ impl FaultInjector {
         if let Some(path) = &path {
             self.run_read_hooks(path, offset);
         }
-        let (fault, rule, generation) = self.check_read_at_counted(path.as_deref(), offset);
+        let (fault, rule, generation) = self.check_read_at_counted(path.as_deref(), offset, len);
         let error = match fault {
             Some(Fault::Error(kind)) => Some(fault_error(kind, FaultOp::ReadAt)),
             _ => None,
@@ -577,7 +585,8 @@ impl FaultInjector {
             if let Some(path) = &path {
                 self.run_read_hooks(path, offset);
             }
-            let (fault, rule, generation) = self.check_read_at_counted(path.as_deref(), offset);
+            let (fault, rule, generation) =
+                self.check_read_at_counted(path.as_deref(), offset, len);
             spent.push(Screened::Counted { rule, generation });
             if let Some(Fault::Error(kind)) = fault {
                 return (at, Some(fault_error(kind, FaultOp::ReadAt)), spent);
@@ -776,6 +785,7 @@ impl FaultInjector {
         self.directory_sync_log.lock().clear();
         self.syncs.lock().clear();
         self.writeback_log.lock().clear();
+        self.prefetches.lock().clear();
         self.write_log.lock().clear();
         self.punch_log.lock().clear();
         #[cfg(test)]
@@ -841,6 +851,18 @@ impl FaultInjector {
             .collect()
     }
 
+    /// The `(offset, len)` ranges `prefetch` was asked for on files whose
+    /// path contains `substr`, in call order.
+    #[must_use]
+    pub fn prefetches_for(&self, substr: &str) -> Vec<(u64, u64)> {
+        self.prefetches
+            .lock()
+            .iter()
+            .filter(|(p, ..)| p.to_string_lossy().contains(substr))
+            .map(|&(_, offset, len)| (offset, len))
+            .collect()
+    }
+
     /// The lengths of the sequential writes that reached the inner backend on
     /// files whose path contains `substr`, in call order.
     #[must_use]
@@ -882,18 +904,28 @@ impl FaultInjector {
         None
     }
 
-    /// Consults the rules for a positioned [`FaultOp::ReadAt`] at `offset` on
-    /// `path`, honouring an [`at_offset`](FaultRule::at_offset) scope. Advances
-    /// the matched rule's skip/fire counters exactly like [`check`](Self::check).
-    fn check_read_at(&self, path: Option<&Path>, offset: u64) -> Option<Fault> {
+    /// Consults the rules for a positioned [`FaultOp::ReadAt`] of `len` bytes
+    /// at `offset` on `path`, honouring an [`at_offset`](FaultRule::at_offset)
+    /// scope. Advances the matched rule's skip/fire counters exactly like
+    /// [`check`](Self::check).
+    fn check_read_at(&self, path: Option<&Path>, offset: u64, len: usize) -> Option<Fault> {
         let mut rules = self.rules.lock();
         for rule in rules.iter_mut() {
-            if !rule.matches_read_at(path, offset) {
+            if !rule.matches_read_at(path, offset, len) {
                 continue;
             }
             return Self::fire(rule);
         }
         None
+    }
+
+    /// Runs `f` with the descriptors of the handles opened through this
+    /// injector's wrapper shown on this thread, as a batched read shows them:
+    /// for a test of a path that asks the page cache by descriptor, which a
+    /// wrapper hiding them would always find warm.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn lending_descriptors<R>(&self, f: impl FnOnce() -> R) -> R {
+        lend_descriptors(self, f)
     }
 
     /// Counts a read and consults the rules for it as [`Self::check_read_at`]
@@ -903,12 +935,13 @@ impl FaultInjector {
         &self,
         path: Option<&Path>,
         offset: u64,
+        len: usize,
     ) -> (Option<Fault>, Option<(usize, Spent)>, u64) {
         let mut rules = self.rules.lock();
         self.count_read();
         let generation = self.generation.load(core::sync::atomic::Ordering::Relaxed);
         for (index, rule) in rules.iter_mut().enumerate() {
-            if !rule.matches_read_at(path, offset) {
+            if !rule.matches_read_at(path, offset, len) {
                 continue;
             }
             let (fault, spent) = Self::fire_traced(rule);
@@ -1292,6 +1325,10 @@ impl<F: Fs> Fs for FaultFs<F> {
         self.inner.idles_between_io_queues(path)
     }
 
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        self.inner.device_rotates(path)
+    }
+
     fn try_disable_cow(&self, path: &Path) -> io::Result<()> {
         self.inner.try_disable_cow(path)
     }
@@ -1611,14 +1648,19 @@ impl FsFile for FaultFile {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        if let Some(error) = self.injector.screen_read(Some(&self.path), offset) {
+        if let Some(error) = self
+            .injector
+            .screen_read(Some(&self.path), offset, buf.len())
+        {
             return Err(error);
         }
         self.inner.read_at(buf, offset)
     }
 
     fn read_at_buf(&self, buf: &mut super::ReadBuf<'_>, offset: u64) -> io::Result<()> {
-        if let Some(error) = self.injector.screen_read(Some(&self.path), offset) {
+        // The backends read the whole buffer from `offset`, filled or not.
+        let len = buf.capacity();
+        if let Some(error) = self.injector.screen_read(Some(&self.path), offset, len) {
             return Err(error);
         }
         self.inner.read_at_buf(buf, offset)
@@ -1658,6 +1700,14 @@ impl FsFile for FaultFile {
         self.inner.set_write_lifetime(lifetime)
     }
 
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.injector
+            .prefetches
+            .lock()
+            .push((self.path.clone(), offset, len));
+        self.inner.prefetch(offset, len)
+    }
+
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {
         self.injector
             .writeback_log
@@ -1670,6 +1720,14 @@ impl FsFile for FaultFile {
             return Err(fault_error(kind, FaultOp::StartWriteback));
         }
         self.inner.start_writeback(offset, len)
+    }
+
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.reserve(offset, len)
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.release_reserved(offset, len)
     }
 }
 

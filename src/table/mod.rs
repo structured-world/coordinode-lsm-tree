@@ -59,7 +59,7 @@ pub(crate) mod zone_map;
     clippy::needless_borrows_for_generic_args,
     reason = "test code"
 )]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "std"))]
 #[expect(clippy::expect_used, reason = "test code")]
@@ -7621,7 +7621,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::default();
+        let fd = LookupFd::splitting(self.cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -7747,7 +7747,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::default();
+        let fd = LookupFd::splitting(self.cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -7892,7 +7892,7 @@ impl Table {
         }
 
         // The filter, index and data blocks this lookup reads share the file.
-        let fd = LookupFd::default();
+        let fd = LookupFd::splitting(self.cold_reads());
         let bloom = self.check_bloom(key, key_hash, &fd)?;
         self.count_probe(&bloom);
         if bloom.should_skip() {
@@ -9729,14 +9729,29 @@ impl Table {
         log::debug!("Recovering table from file {}", file_path.display());
         let mut file = fs.open(&file_path, &FsOpenOptions::new().read(true))?;
         let file_path = Arc::new(file_path);
-        let file_len = file.metadata()?.len;
 
         #[cfg(feature = "metrics")]
         metrics
             .table_file_opened_uncached
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
-        let trailer = crate::sfa::Reader::from_reader(&mut file)?;
+        // The archive's trailer and table of contents and the sections an
+        // open reads (metadata, index, filter and the rest) lie at the
+        // table's end: a live open reads it once and serves every read below
+        // out of it, falling back to a read per section when that read fails
+        // on damage ([`crate::file_tail::FileTail::open`]). A salvage reads
+        // each section by itself, so a damaged one fails or degrades alone.
+        let (trailer, tail, file_len) = if salvage {
+            let file_len = file.metadata()?.len;
+            (crate::sfa::Reader::from_reader(&mut file)?, None, file_len)
+        } else {
+            let mut tail = crate::file_tail::FileTail::open(&*file)?;
+            let trailer = tail.archive(&*file)?;
+            let file_len = tail.file_len();
+            (trailer, Some(tail), file_len)
+        };
+        let file_handle: Arc<dyn FsFile> = Arc::from(file);
+        let reading = crate::file_tail::TailFile::new(file_handle.as_ref(), tail);
         let regions = ParsedRegions::parse_from_toc(trailer.toc())?;
 
         log::trace!("Reading meta block, with meta_ptr={:?}", regions.metadata);
@@ -9782,7 +9797,7 @@ impl Table {
                 (regions.metadata, "TAIL", regions.metadata_mid, "MID")
             };
         let metadata = match ParsedMeta::load_with_handle(
-            &*file,
+            &reading,
             &first_handle,
             expected_id,
             encryption.as_deref(),
@@ -9809,7 +9824,7 @@ impl Table {
                     // `std::fs::metadata` (which would also bypass the
                     // pluggable `Fs` backend).
                     match ParsedMeta::load_with_handle(
-                        &*file,
+                        &reading,
                         &second_handle,
                         expected_id,
                         encryption.as_deref(),
@@ -9929,15 +9944,21 @@ impl Table {
                 None
             };
 
-        let file_handle: Arc<dyn FsFile> = Arc::from(file);
-
+        // A table's lookups read with the kernel's readahead off. Around a
+        // large block the kernel would read as much again that nothing asked
+        // for; around a small one it waits for a window of neighbours, which
+        // cost cold lookups 1.07-1.30 of RocksDB's time at p99. A lookup's
+        // cold small block asks for its neighbours in the background instead,
+        // once it is read (`prefetch_neighbours`).
+        let read_ahead = crate::file_accessor::ReadAhead::Off;
         let file_accessor = if let Some(dt) = descriptor_table {
             FileAccessor::DescriptorTable {
                 table: dt,
                 fs: fs.clone(),
+                read_ahead,
             }
         } else {
-            FileAccessor::File(file_handle.clone())
+            FileAccessor::pinned_table(file_handle.clone(), read_ahead)
         };
 
         let block_index = if regions.index.is_some() {
@@ -9948,7 +9969,7 @@ impl Table {
 
             let block = Self::read_tli(
                 &regions,
-                file_handle.as_ref(),
+                &reading,
                 metadata.id,
                 metadata.index_block_compression,
                 encryption.as_deref(),
@@ -9977,7 +9998,7 @@ impl Table {
 
             let block = Self::read_tli(
                 &regions,
-                file_handle.as_ref(),
+                &reading,
                 metadata.id,
                 metadata.index_block_compression,
                 encryption.as_deref(),
@@ -10020,7 +10041,7 @@ impl Table {
         let pinned_filter_index = if let Some(filter_tli_handle) = regions.filter_tli {
             let load = || -> crate::Result<IndexBlock> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     filter_tli_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10104,7 +10125,7 @@ impl Table {
                     );
 
                     let block = Block::from_file(
-                        file_handle.as_ref(),
+                        &reading,
                         filter_handle,
                         crate::table::block::BlockIdentity {
                             table_id: metadata.id,
@@ -10207,7 +10228,7 @@ impl Table {
         let range_tombstones = if let Some(rt_handle) = regions.range_tombstones {
             log::trace!("Loading range tombstone block, with rt_ptr={rt_handle:?}");
             let block = Block::from_file(
-                file_handle.as_ref(),
+                &reading,
                 rt_handle,
                 crate::table::block::BlockIdentity {
                     table_id: metadata.id,
@@ -10266,7 +10287,7 @@ impl Table {
         // transform the writer used for this uncompressed meta section.
         let block_layout = if let Some(bl_handle) = regions.block_layout {
             let block = Block::from_file(
-                file_handle.as_ref(),
+                &reading,
                 bl_handle,
                 crate::table::block::BlockIdentity {
                     table_id: metadata.id,
@@ -10314,7 +10335,7 @@ impl Table {
         let seqno_bounds = if let Some(sb_handle) = regions.seqno_bounds {
             let load = || -> crate::Result<crate::table::seqno_bounds::SeqnoBoundsMap> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     sb_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10377,7 +10398,7 @@ impl Table {
         let zone_map = if let Some(zm_handle) = regions.zone_map {
             let load = || -> crate::Result<crate::table::zone_map::ZoneMap> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     zm_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10435,7 +10456,7 @@ impl Table {
         let mut delete_bitmap = if let Some(db_handle) = regions.delete_bitmap {
             let load = || -> crate::Result<crate::table::delete_bitmap::DeleteBitmap> {
                 let block = Block::from_file(
-                    file_handle.as_ref(),
+                    &reading,
                     db_handle,
                     crate::table::block::BlockIdentity {
                         table_id: metadata.id,
@@ -10511,6 +10532,39 @@ impl Table {
             }
         }
 
+        // The index the open walks below, for the delete mask and the locator.
+        // A volatile index would load its block from the file again for each
+        // walk; the open holds it in the tail it read, so it is built from
+        // there, once. Its load failing fails the open where the delete walk
+        // needs it, as walking the volatile index would, and otherwise only
+        // disables the locator.
+        let walks = !delete_bitmap.is_empty() || regions.locator.is_some();
+        let held;
+        let walk_index = if walks && matches!(block_index, BlockIndexImpl::VolatileFull(_)) {
+            match Self::read_tli(
+                &regions,
+                &reading,
+                metadata.id,
+                metadata.index_block_compression,
+                encryption.as_deref(),
+                metadata.ecc_params,
+            )
+            .and_then(|block| FullBlockIndex::new(block, comparator.clone()))
+            {
+                Ok(index) => {
+                    held = BlockIndexImpl::Full(index);
+                    Some(&held)
+                }
+                Err(e) if !delete_bitmap.is_empty() => return Err(e),
+                Err(e) => {
+                    log::warn!("retrieval-ribbon locator disabled: index load failed: {e:?}");
+                    None
+                }
+            }
+        } else {
+            Some(&block_index)
+        };
+
         // Cache each data block's first global row position (file offset -> start
         // row) once on open, so positional delete masking is O(1) per block on
         // every read instead of recomputing cumulative row counts. Empty when the
@@ -10521,8 +10575,12 @@ impl Table {
             let mut map = crate::HashMap::default();
             let mut start: u32 = 0;
             // Part of opening the table, not a read a caller made, so it stays
-            // out of the read counters like the locator walk below.
-            let walk = block_index.iter().with_charge(ReadCharge::Maintenance);
+            // out of the read counters like the locator walk below. A failed
+            // load of the walk's index returned above.
+            let walk = walk_index
+                .unwrap_or(&block_index)
+                .iter()
+                .with_charge(ReadCharge::Maintenance);
             for keyed in walk {
                 let keyed = keyed?;
                 map.insert(keyed.offset().0, start);
@@ -10551,7 +10609,7 @@ impl Table {
         let locator_block = match regions.locator {
             None => None,
             Some(loc_handle) => match Block::from_file(
-                file_handle.as_ref(),
+                &reading,
                 loc_handle,
                 crate::table::block::BlockIdentity {
                     table_id: metadata.id,
@@ -10599,7 +10657,7 @@ impl Table {
                 rebuildable_section_degraded = true;
                 return None;
             }
-            let walk = block_index.iter().with_charge(ReadCharge::Maintenance);
+            let walk = walk_index?.iter().with_charge(ReadCharge::Maintenance);
             let blocks: Vec<BlockHandle> = walk
                 .map(|r| r.map(|kbh| *kbh.as_ref()))
                 .collect::<crate::Result<Vec<_>>>()
@@ -11414,6 +11472,28 @@ impl Table {
     /// bound it with, or the default for a table no tree owns.
     pub(crate) fn read_budget(&self) -> crate::config::ReadBudget {
         self.0.read_budget.get().copied().unwrap_or_default()
+    }
+
+    /// How a lookup reads a cold large data block, under its tree's I/O
+    /// strategy: in parts, a block of a megabyte or more, and in order, one
+    /// of 4 MiB or more, in a table whose blocks average a megabyte (large
+    /// values kept in the table). A table of smaller blocks answers from its
+    /// metadata alone.
+    fn cold_reads(&self) -> util::ColdReads {
+        #[cfg(feature = "std")]
+        {
+            let metadata = &self.metadata;
+            let large = metadata.data_block_count > 0
+                && metadata.file_size / crate::file::SPLIT_MIN as u64 >= metadata.data_block_count;
+            match self.0.runtime_config.get() {
+                // One byte, not a snapshot: asked before the filter and the
+                // caches, which answer most lookups without the file.
+                Some(runtime) if large => runtime.cold_reads(),
+                _ => util::ColdReads::default(),
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        util::ColdReads::default()
     }
 
     /// The most a scan of this table opened now reads ahead in one request:

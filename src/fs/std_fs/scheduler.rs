@@ -40,6 +40,54 @@ pub(super) fn idles_between_queues(folder: &Path) -> bool {
     )
 }
 
+/// Whether a disk under `folder` rotates: `None` when its disks cannot be
+/// read, or one of them does not say. A file system over several devices is
+/// judged by the one its mount names, as [`block_device`] says: a wrong answer
+/// on a mixed one picks a read shape, never risks data.
+pub(super) fn rotates(folder: &Path) -> Option<bool> {
+    let (major, minor) = split_device(block_device(folder)?);
+    rotates_under(
+        &Path::new("/sys/dev/block").join(format!("{major}:{minor}")),
+        0,
+    )
+}
+
+/// Whether the device whose sysfs folder (or a link to it) is `device`
+/// rotates: a stacked device by the disks under it (any that rotates makes
+/// it one that does), a disk by its queue's `rotational`.
+fn rotates_under(device: &Path, depth: u8) -> Option<bool> {
+    if depth > MAX_STACK {
+        return None;
+    }
+    // A partition's queue is its disk's, the folder above it.
+    let disk = if device.join("partition").exists() {
+        device.join("..")
+    } else {
+        device.to_path_buf()
+    };
+    // A `slaves/` that cannot be read is taken for none: sysfs refusing it
+    // costs a read shape, never data.
+    let below: Vec<_> = fs::read_dir(disk.join("slaves"))
+        .map_or_default(|slaves| slaves.filter_map(Result::ok).collect());
+    if below.is_empty() {
+        let line = read_text(&disk.join("queue").join("rotational"))?;
+        return match line.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+    }
+    let mut rotates = Some(false);
+    for slave in below {
+        match rotates_under(&slave.path(), depth + 1) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => rotates = None,
+        }
+    }
+    rotates
+}
+
 /// The device number of the block device `folder` lies on.
 fn block_device(folder: &Path) -> Option<u64> {
     // A tree being created has no folder yet: its nearest existing ancestor

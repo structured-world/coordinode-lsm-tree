@@ -1364,6 +1364,10 @@ impl Fs for CrashFs {
         self.inner.idles_between_io_queues(path)
     }
 
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        self.inner.device_rotates(path)
+    }
+
     fn try_disable_cow(&self, path: &Path) -> io::Result<()> {
         self.inner.try_disable_cow(path)
     }
@@ -1494,6 +1498,19 @@ impl FsFile for CrashFile {
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {
         // Writeback makes nothing durable; only a sync does.
         self.inner.start_writeback(offset, len)
+    }
+
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.prefetch(offset, len)
+    }
+
+    // A reservation changes neither the file's size nor its bytes.
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.reserve(offset, len)
+    }
+
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.release_reserved(offset, len)
     }
 
     fn metadata(&self) -> io::Result<FsMetadata> {

@@ -336,6 +336,8 @@ pub mod import;
 #[doc(hidden)]
 pub mod file;
 
+pub(crate) mod file_tail;
+
 pub(crate) mod filter_budget;
 
 /// Pluggable filesystem abstraction for I/O backends.

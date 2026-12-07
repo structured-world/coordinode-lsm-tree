@@ -89,6 +89,8 @@ pub use queued_buf::QueuedBuf;
 pub use read_buf::{ReadBuf, ReadResult};
 #[cfg(feature = "std")]
 pub use std_fs::StdFs;
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) use std_fs::is_cached;
 #[cfg(feature = "std")]
 pub(crate) use std_fs::is_cross_device;
 
@@ -1098,6 +1100,21 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
         Ok(())
     }
 
+    /// Asks for the `len` bytes at `offset` to be read into the page cache
+    /// in the background, so a read of them that follows does not wait on
+    /// the device. Nothing is waited for and nothing is returned to read.
+    ///
+    /// Advisory like [`Self::hint`]: the default is a no-op; the std backend
+    /// issues `posix_fadvise(POSIX_FADV_WILLNEED)` on Linux.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call.
+    fn prefetch(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
     /// Starts writing back the `len` bytes written at `offset` without
     /// waiting for them: a later sync then has little left to write, and a
     /// large file does not hold the device for one long flush at its end.
@@ -1110,6 +1127,41 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
     ///
     /// Returns the error of the system call.
     fn start_writeback(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
+    /// Reserves the device's blocks for the `len` bytes at `offset`, ahead of
+    /// writing them, without changing the file's size: a file written back a
+    /// range at a time while other files are written beside it is otherwise
+    /// placed a range at a time, between theirs, and a read across two of its
+    /// ranges seeks on rotating storage.
+    ///
+    /// The default is a no-op; the std backend issues
+    /// `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, and skips a reservation
+    /// that would leave less free space than it takes: on a nearly full
+    /// device the blocks a file has not filled yet would be taken from the
+    /// files written beside it, which then run out of space.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call. A reservation is advisory, so
+    /// a caller treats a refusal as "no reservation", never as a failed write.
+    fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
+    /// Gives back blocks [`Self::reserve`] took past the file's end, the
+    /// `len` bytes at `offset`, without changing its size.
+    ///
+    /// The default is a no-op; the std backend issues
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call.
+    fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
         let _ = (offset, len);
         Ok(())
     }
@@ -1132,9 +1184,23 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
 
 /// How a file's writer asks for writeback as it writes: every `bytes` it
 /// wrote (`0` for never), until a request is refused.
+///
+/// A file written back a range at a time is placed on the device a range at
+/// a time, between the ranges of the files written beside it (a flush writes
+/// a table and a blob file at once): a 64 MiB file came out in 46 to 63
+/// pieces against one without writeback, and a cold 1 MiB read across two
+/// of them seeked on rotating storage. So the file's blocks are reserved
+/// ahead of each request, `reserve` bytes at a time (the size the file is
+/// cut at), and what it did not fill is given back when it is finished
+/// ([`Self::release`]), as `RocksDB` does for its outputs.
 pub(crate) struct Writeback {
     /// The bytes written between two requests, `0` for no requests.
     pub(crate) bytes: u64,
+    /// The bytes reserved at a time, `0` for no reservation.
+    reserve: u64,
+    /// The end of what is reserved, as asked (a reservation made on a
+    /// worker is asked here first).
+    reserved: u64,
     /// Set by a refused request made on the calling thread.
     refused: bool,
     /// Set by a refused request made on a worker: made once the writer hands
@@ -1144,14 +1210,67 @@ pub(crate) struct Writeback {
     refused_on_worker: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
 }
 
+/// Whether reserving `len` bytes leaves at least as much free as it takes,
+/// of `free` bytes free: a reservation's unfilled blocks must not take the
+/// space the files written beside it need. Every backend that reserves asks
+/// this first.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux backends reserve")
+)]
+pub(crate) const fn leaves_room(free: u64, len: u64) -> bool {
+    match len.checked_mul(2) {
+        Some(need) => free >= need,
+        None => false,
+    }
+}
+
 impl Writeback {
-    /// Requests every `bytes` written, `0` for none.
+    /// Requests every `bytes` written, `0` for none, reserving nothing.
     pub(crate) const fn every(bytes: u64) -> Self {
         Self {
             bytes,
+            reserve: 0,
+            reserved: 0,
             refused: false,
             #[cfg(feature = "std")]
             refused_on_worker: None,
+        }
+    }
+
+    /// Precedes each request by reserving the file's blocks `reserve` bytes
+    /// at a time past what is reserved, `0` for none.
+    pub(crate) const fn set_reserve(&mut self, reserve: u64) {
+        self.reserve = reserve;
+    }
+
+    /// The range to reserve before a request for the bytes up to `end`:
+    /// whole steps of [`Self::reserve`] past what is reserved, or none.
+    fn reservation(&mut self, end: u64) -> Option<(u64, u64)> {
+        if self.reserve == 0 || end <= self.reserved {
+            return None;
+        }
+        let to = end.div_ceil(self.reserve).checked_mul(self.reserve)?;
+        let from = core::mem::replace(&mut self.reserved, to);
+        Some((from, to - from))
+    }
+
+    /// Whether anything is reserved past `end`: without it a finished file
+    /// has nothing to give back, and is not handed over to [`Self::release`]
+    /// (which on a writer that hands its buffers to workers waits for them).
+    pub(crate) const fn reserved_past(&self, end: u64) -> bool {
+        self.reserved > end
+    }
+
+    /// Gives back what was reserved past `end`, the file's length once it
+    /// is finished, on `file`, which every write has reached. A refusal is
+    /// logged and costs only the space until the file is removed.
+    pub(crate) fn release(&self, file: &dyn FsFile, end: u64) {
+        if !self.reserved_past(end) {
+            return;
+        }
+        if let Err(error) = file.release_reserved(end, self.reserved - end) {
+            log::warn!("blocks reserved past a finished file's end not given back: {error}");
         }
     }
 
@@ -1182,9 +1301,17 @@ impl Writeback {
             self.bytes = 0;
             return Ok(());
         }
+        let reservation = offset
+            .checked_add(len)
+            .and_then(|end| self.reservation(end));
         if writer.writes_here() {
             // Made here, once what was written before it reached the file.
-            let refused = writer.with_inner(|file| file.start_writeback(offset, len))?;
+            let refused = writer.with_inner(|file| {
+                if let Some((from, size)) = reservation {
+                    reserve_blocks(&**file, from, size);
+                }
+                file.start_writeback(offset, len)
+            })?;
             if let Err(error) = refused {
                 log::warn!(
                     "writeback hint refused, the file is written back by its final sync: {error}"
@@ -1203,6 +1330,9 @@ impl Writeback {
         }
         let refused = alloc::sync::Arc::clone(refused);
         writer.after_writes(move |file| {
+            if let Some((from, size)) = reservation {
+                reserve_blocks(&**file, from, size);
+            }
             // A request queued before an earlier one was refused is not made.
             if refused.load(Relaxed) {
                 return;
@@ -1234,8 +1364,14 @@ impl Writeback {
             self.bytes = 0;
             return Ok(());
         }
+        let reservation = offset
+            .checked_add(len)
+            .and_then(|end| self.reservation(end));
         let refused = &mut self.refused;
         writer.after_writes(|file| {
+            if let Some((from, size)) = reservation {
+                reserve_blocks(&**file, from, size);
+            }
             if let Err(error) = file.start_writeback(offset, len) {
                 log::warn!(
                     "writeback hint refused, the file is written back by its final sync: {error}"
@@ -1244,6 +1380,15 @@ impl Writeback {
             }
         })?;
         Ok(())
+    }
+}
+
+/// Reserves `len` bytes of `file`'s blocks at `from` ([`FsFile::reserve`]).
+/// Advisory: a file system that cannot, or a device too full to, leaves the
+/// file placed as its writes come.
+fn reserve_blocks(file: &dyn FsFile, from: u64, len: u64) {
+    if let Err(error) = file.reserve(from, len) {
+        log::debug!("blocks not reserved ahead of a file's writeback: {error}");
     }
 }
 
@@ -2310,6 +2455,20 @@ pub trait Fs: Send + Sync + 'static {
     fn idles_between_io_queues(&self, path: &Path) -> bool {
         let _ = path;
         false
+    }
+
+    /// Whether the device under `path` rotates, where the backend can tell:
+    /// requests issued side by side queue behind one another's seeks on a
+    /// device that does, so a cold read of a large value is issued in parts
+    /// only on one that does not, and there only under a scheduler that
+    /// overlaps them (see [`crate::IoPolicy`]).
+    ///
+    /// Asked with [`Self::idles_between_io_queues`], once per location. The
+    /// default is `None`: nothing known about the device, which reads a value
+    /// in one request.
+    fn device_rotates(&self, path: &Path) -> Option<bool> {
+        let _ = path;
+        None
     }
 
     /// Requests that per-file copy-on-write be disabled for the file at `path`.

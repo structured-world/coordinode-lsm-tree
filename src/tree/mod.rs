@@ -3968,10 +3968,15 @@ impl Tree {
         self.config
             .kv_separation_opts
             .is_some()
-            .then(|| crate::blob_tree::BlobSource {
+            .then(|| {
+                let runtime = self.runtime_config.load();
+                (runtime.blob_cache_fill, runtime.io.cold_reads())
+            })
+            .map(|(fill, cold)| crate::blob_tree::BlobSource {
                 tree_id: self.id,
                 cache: Arc::clone(&self.config.cache),
-                fill: self.runtime_config.load().blob_cache_fill,
+                fill,
+                cold,
                 #[cfg(feature = "metrics")]
                 metrics: Arc::clone(&self.0.metrics),
             })
@@ -7055,7 +7060,7 @@ impl Tree {
                 continue;
             }
             let path = blobs_folder.join(id.to_string());
-            let mut file = match config
+            let file = match config
                 .fs
                 .open(&path, &crate::fs::FsOpenOptions::new().read(true))
             {
@@ -7071,15 +7076,8 @@ impl Tree {
             // frame is checked, its payload not decoded, and the dictionary
             // the file stores of its own, which the recovery of the blob files
             // reads next.
-            let checked =
-                crate::vlog::read_meta_and_frames(&mut file, id).and_then(|(meta, frames)| {
-                    crate::vlog::verify_frames(&*file, &frames)?;
-                    #[cfg(zstd_any)]
-                    crate::vlog::read_file_dictionary(&mut file, &meta)?;
-                    #[cfg(not(zstd_any))]
-                    let _ = meta;
-                    Ok(())
-                });
+            let checked = crate::vlog::read_blob_tail(&*file, id)
+                .and_then(|tail| crate::vlog::verify_frames(&*file, &tail.1));
             match checked {
                 Ok(()) => {}
                 Err(e) if e.is_environmental() => return Err(e),

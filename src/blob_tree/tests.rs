@@ -98,6 +98,272 @@ fn blob_reads_never_cached_leave_the_cache_as_it_was() -> crate::Result<()> {
     Ok(())
 }
 
+/// A lookup reads a file of large values through the descriptor advised
+/// random access; a forward scan, once it is reading its values, reads the
+/// same file through a descriptor of its own, which the kernel reads ahead of.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Result<()> {
+    use crate::{AbstractTree, Guard as _, file_accessor::ReadAhead};
+
+    const KEYS: u32 = 4;
+    const LEN: usize = 512 * 1_024;
+
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+    .blob_compression(crate::CompressionType::None)
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for i in 0..KEYS {
+        tree.insert(format!("k{i:04}"), vec![b'v'; LEN], u64::from(i));
+    }
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    assert_eq!(blob_file.0.meta.read_ahead(), ReadAhead::Off);
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+
+    assert_eq!(
+        tree.get("k0000", crate::SeqNo::MAX)?.map(|v| v.len()),
+        Some(LEN)
+    );
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Off)
+            .is_some(),
+        "a lookup reads through the advised descriptor"
+    );
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_none(),
+        "and opens no other"
+    );
+
+    for item in tree.iter(crate::SeqNo::MAX, None) {
+        assert_eq!(item.into_inner()?.1.len(), LEN);
+    }
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_some(),
+        "the scan read its values through a descriptor of its own"
+    );
+    Ok(())
+}
+
+/// A tree whose device and scheduler reward it reads a cold large value and
+/// returns it as written, stored as it is and compressed: one under 4 MiB in
+/// parts it does not divide into evenly, and one of 4 MiB in order. Where the file system keeps
+/// no page cache to drop (a memory file system) the value is read whole,
+/// which returns the same bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()> {
+    use crate::{AbstractTree, fs::FsFile as _};
+
+    for compression in [
+        crate::CompressionType::None,
+        #[cfg(feature = "lz4")]
+        crate::CompressionType::Lz4,
+    ] {
+        let folder = crate::get_tmp_folder();
+        let crate::AnyTree::Blob(tree) = crate::Config::new(
+            folder.path(),
+            crate::SequenceNumberCounter::default(),
+            crate::SequenceNumberCounter::default(),
+        )
+        .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+        .blob_compression(compression)
+        .open()?
+        else {
+            panic!("a tree with kv separation opens as a blob tree");
+        };
+        // Bytes no codec shrinks, so both values stay large on disk.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut value = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state.to_le_bytes()[0]
+                })
+                .collect()
+        };
+        let (even, odd) = (value(4 << 20), value((3 << 20) + 4_099));
+        tree.insert("even", &even, 0);
+        tree.insert("odd", &odd, 1);
+        tree.flush_active_memtable(0)?;
+        tree.index.runtime_config.set_io_strategy(
+            crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)),
+        );
+
+        for blob_file in tree.current_version().blob_files.iter() {
+            let file = std::fs::File::open(&blob_file.0.path)?;
+            file.sync_all()?;
+            file.hint(crate::fs::FileHint::WriteOnce)?;
+        }
+        assert_eq!(
+            tree.get("even", crate::SeqNo::MAX)?.as_deref(),
+            Some(&even[..]),
+            "{compression:?}"
+        );
+        assert_eq!(
+            tree.get("odd", crate::SeqNo::MAX)?.as_deref(),
+            Some(&odd[..]),
+            "{compression:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A lookup reads a cold value of 4 MiB or more in order, through the blob
+/// file's descriptor on the kernel's readahead, where its tree's I/O strategy
+/// says the device does not rotate, and through the lookup's descriptor alone
+/// where it rotates. Guards both ways: read in one request under random advice
+/// a 4 MiB value read warm after it at 0.71-0.72 of `RocksDB`'s time against
+/// 0.66-0.67 on main, and in order on rotating disks a 4 MiB block's p99 rose
+/// to 1.02-1.05.
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead, fs::FsFile as _};
+
+    // On the disk under the build's own folder: a memory file system keeps
+    // the pages a drop asks to free, and no read is cold.
+    let folder = crate::table::tests::build_disk_folder()?;
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+    .blob_compression(crate::CompressionType::None)
+    .blob_cache_fill(crate::config::BlobCacheFill::Never)
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let value: Vec<u8> = (0..4 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    tree.insert("large", &value, 0);
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+    let file = std::fs::File::open(&blob_file.0.path)?;
+    file.sync_all()?;
+    if !crate::table::tests::evicts(&file)? {
+        return Ok(());
+    }
+
+    // Whether a cold lookup under `strategy` opened the file's descriptor on
+    // the kernel's readahead.
+    let read_cold = |strategy: crate::io_policy::IoStrategy| -> crate::Result<bool> {
+        tree.index.runtime_config.set_io_strategy(strategy);
+        descriptors.remove_for_blob_file(&id);
+        file.hint(crate::fs::FileHint::WriteOnce)?;
+        assert!(
+            crate::file::is_cold(&file, 0),
+            "the case under test: the value is out of the page cache"
+        );
+        assert_eq!(
+            tree.get("large", crate::SeqNo::MAX)?.as_deref(),
+            Some(&value[..]),
+            "the value read"
+        );
+        Ok(descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_some())
+    };
+
+    let rotating = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(true));
+    assert!(!read_cold(rotating)?, "in one request on rotating disks");
+    let solid = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
+    assert!(
+        read_cold(solid)?,
+        "in order on a device that does not rotate"
+    );
+    Ok(())
+}
+
+/// A lookup reads a file of small values through the descriptor advised
+/// random access too, as one of large values: left on the kernel's policy, a
+/// cold lookup of a small value waited for the readahead window around it, at
+/// up to 1.15 of `RocksDB`'s time at p99.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_lookup_of_small_values_reads_with_readahead_off() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead};
+
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in 0..64u32 {
+        tree.insert(key.to_be_bytes(), vec![b'v'; 1_024], u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    assert_eq!(blob_file.0.meta.read_ahead(), ReadAhead::Kernel);
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+    assert!(tree.get(7u32.to_be_bytes(), crate::SeqNo::MAX)?.is_some());
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Off)
+            .is_some(),
+        "a lookup reads through the descriptor advised random access"
+    );
+    Ok(())
+}
+
 /// The policy changes on a live tree: values read after it is set never to
 /// cache stay out, and values read after it is set back go in.
 #[test]
@@ -178,12 +444,15 @@ fn a_scan_not_caching_reads_ahead_into_its_own_store() -> crate::Result<()> {
     Ok(())
 }
 
-/// A scan set not to cache what it reads still serves the frames the cache
-/// holds from it: its read-ahead plans no read of a frame the cache has, so
-/// values cached while the tree cached them are read again from nowhere.
+/// A read set not to cache what it reads asks the cache for no value with
+/// frames of its own: such a value is the page cache's to keep, so one cached
+/// while the tree cached them is read from its file all the same, by a point
+/// read, each its own request, and by a scan, which reads them ahead.
 #[cfg(feature = "metrics")]
 #[test]
-fn a_scan_not_caching_reads_nothing_the_cache_holds() -> crate::Result<()> {
+fn a_read_not_caching_asks_the_cache_for_no_value_of_its_own_frames() -> crate::Result<()> {
+    use crate::AbstractTree;
+
     const KEYS: u32 = 64;
 
     let folder = crate::get_tmp_folder();
@@ -192,19 +461,26 @@ fn a_scan_not_caching_reads_nothing_the_cache_holds() -> crate::Result<()> {
     tree.update_runtime_config(|c| c.blob_cache_fill = crate::config::BlobCacheFill::Never)?;
 
     let reads = tree.metrics().blob_read_count();
+    for i in 0..KEYS {
+        assert_eq!(
+            tree.get(format!("k{i:04}"), crate::SeqNo::MAX)?
+                .map(|v| v.len()),
+            Some(4 * 1_024)
+        );
+    }
+    assert_eq!(
+        tree.metrics().blob_read_count() - reads,
+        KEYS as usize,
+        "every point read read its value from the file"
+    );
+
     let prefetched = tree.metrics().blob_bytes_prefetched();
     for item in tree.iter(crate::SeqNo::MAX, None) {
         assert_eq!(item.into_inner()?.1.len(), 4 * 1_024);
     }
-    assert_eq!(
-        tree.metrics().blob_read_count(),
-        reads,
-        "no frame read again"
-    );
-    assert_eq!(
-        tree.metrics().blob_bytes_prefetched(),
-        prefetched,
-        "nothing read ahead"
+    assert!(
+        tree.metrics().blob_bytes_prefetched() > prefetched,
+        "the scan read its values ahead from the file"
     );
     Ok(())
 }
@@ -487,6 +763,9 @@ fn a_dangling_indirection_resolves_to_an_error() -> crate::Result<()> {
         tree.id(),
         &tree.index.config.cache,
         crate::config::BlobCacheFill::Always,
+        crate::vlog::ValueRead::Lookup {
+            cold: crate::table::util::ColdReads::default(),
+        },
         &[],
         &version,
         #[cfg(feature = "metrics")]

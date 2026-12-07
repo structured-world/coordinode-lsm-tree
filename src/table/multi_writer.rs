@@ -1427,11 +1427,15 @@ impl MultiWriter {
     }
 
     /// Wires the tree's `Config::writeback_bytes` through to the inner
-    /// [`Writer`] and every successor.
+    /// [`Writer`] and every successor, each reserving its blocks a target
+    /// size at a time ahead of its writebacks.
     #[must_use]
     pub(crate) fn use_writeback_bytes(mut self, bytes: u64) -> Self {
         self.writeback_bytes = bytes;
-        self.writer = self.writer.use_writeback_bytes(bytes);
+        self.writer = self
+            .writer
+            .use_writeback_bytes(bytes)
+            .use_reserve(self.target_size);
         self
     }
 
@@ -1921,7 +1925,8 @@ impl MultiWriter {
             .use_sync_mode(self.sync_mode)
             .use_durability(self.durability)
             .use_keep_open(self.keep_open)
-            .use_writeback_bytes(self.writeback_bytes);
+            .use_writeback_bytes(self.writeback_bytes)
+            .use_reserve(self.target_size);
         if let Some((policy, algo)) = self.kv_checksum {
             new_writer = new_writer.use_kv_checksums(policy, algo);
         }

@@ -301,6 +301,45 @@ fn the_scan_read_ahead_word_follows_the_published_snapshot() {
     assert_eq!(handle.scan_read_ahead(), 8_192);
 }
 
+/// The cold-read shape a lookup loads from the handle is the published
+/// strategy's: the one the handle was built with, then each new strategy's,
+/// and kept across a config update, which keeps the strategy too.
+#[test]
+fn the_cold_reads_word_follows_the_published_strategy() {
+    use crate::io_policy::IoStrategy;
+
+    let handle = RuntimeConfigHandle::new(RuntimeConfig::default());
+    assert_eq!(handle.cold_reads(), handle.load().io.cold_reads());
+
+    for strategy in [
+        IoStrategy::for_scheduler(true).on_device(Some(false)),
+        IoStrategy::for_scheduler(false).on_device(Some(true)),
+        IoStrategy::NONE,
+    ] {
+        handle.set_io_strategy(strategy);
+        assert_eq!(handle.cold_reads(), strategy.cold_reads(), "{strategy:?}");
+    }
+    let splitting = IoStrategy::for_scheduler(true).on_device(Some(false));
+    handle.set_io_strategy(splitting);
+    handle
+        .try_update(|cfg| cfg.scan_read_ahead = 8_192)
+        .unwrap();
+    assert_eq!(handle.cold_reads(), splitting.cold_reads());
+}
+
+/// Both answers survive the byte a lookup loads them from.
+#[test]
+fn cold_reads_round_trip_their_bits() {
+    use crate::table::util::ColdReads;
+
+    for splits in [false, true] {
+        for in_order in [false, true] {
+            let cold = ColdReads { splits, in_order };
+            assert_eq!(ColdReads::from_bits(cold.to_bits()), cold);
+        }
+    }
+}
+
 #[test]
 fn snapshot_held_during_update_is_unchanged() {
     // A snapshot captured before update() must remain at the

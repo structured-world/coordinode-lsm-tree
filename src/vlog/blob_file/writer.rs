@@ -734,7 +734,17 @@ impl Writer {
     /// none.
     #[must_use]
     pub(crate) fn use_writeback_bytes(mut self, bytes: u64) -> Self {
-        self.writeback_bytes = crate::fs::Writeback::every(bytes);
+        self.writeback_bytes.bytes = bytes;
+        self
+    }
+
+    /// Reserves the file's blocks `bytes` at a time ahead of its writebacks,
+    /// the size it is cut at, so it lies on the device in one piece rather
+    /// than one per writeback (see [`crate::fs::Writeback`]); `0` reserves
+    /// none.
+    #[must_use]
+    pub(crate) fn use_reserve(mut self, bytes: u64) -> Self {
+        self.writeback_bytes.set_reserve(bytes);
         self
     }
 
@@ -1730,16 +1740,22 @@ impl Writer {
 
         let checksummed = self.writer.into_inner()?;
         let checksum = checksummed.checksum();
+        let end = checksummed.position();
+        let mut file_writer = checksummed.into_inner();
+        // Every write has reached the file: what was reserved past its end
+        // goes back before it is synced or kept.
+        let writeback = &self.writeback_bytes;
+        if writeback.reserved_past(end) {
+            file_writer.with_inner(|file| writeback.release(&**file, end))?;
+        }
         // Data and size are all a read of the file needs, so `sync_data`. A
         // deferred file is synced by the install that persists it.
         let kept = if self.durability == crate::config::FlushDurability::Synced {
             let sync_mode = self.sync_mode;
-            checksummed
-                .into_inner()
-                .with_inner(|file| FsFile::sync_data_with(&**file, sync_mode))??;
+            file_writer.with_inner(|file| FsFile::sync_data_with(&**file, sync_mode))??;
             None
         } else {
-            crate::io::kept_open(self.keep_open, checksummed.into_inner(), self.sync_mode)?
+            crate::io::kept_open(self.keep_open, file_writer, self.sync_mode)?
         };
 
         Ok((metadata, checksum, frames, kept))

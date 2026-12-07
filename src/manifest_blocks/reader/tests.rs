@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     fs::MemFs, manifest_blocks::writer::ManifestArchiveWriter, runtime_config::RuntimeConfig,
 };
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 fn fresh_fs() -> MemFs {
@@ -102,6 +103,41 @@ fn reader_opens_clean_manifest_via_tail() {
     assert!(reader.section("format_version").is_some());
     assert!(reader.section("tree_type").is_some());
     assert!(reader.section("nonexistent").is_none());
+}
+
+/// A snapshot of the usual size opens and serves its sections with one
+/// read: its size hint, footer and every section come out of the end read
+/// at open. Guards the open against a request per footer and section, a
+/// seek each on rotating storage.
+#[test]
+fn a_small_snapshot_is_read_with_one_request() {
+    use crate::fs::FaultFs;
+
+    let fs = fresh_fs();
+    let path = Path::new("/m/one-read");
+    write_manifest(
+        &fs,
+        path,
+        RuntimeConfig::default(),
+        &[
+            ("format_version", &[5]),
+            ("tree_type", &[0]),
+            ("comparator_name", b"u64-big-endian"),
+        ],
+    );
+    let fault = FaultFs::new(fs);
+    let injector = fault.injector();
+    let mut reader =
+        ManifestArchiveReader::open(path, &fault, Arc::new(RuntimeConfig::default()), None)
+            .unwrap();
+    for name in ["format_version", "tree_type", "comparator_name"] {
+        reader.read_section(name).unwrap();
+    }
+    assert_eq!(
+        injector.read_count(),
+        1,
+        "one read opens and serves the snapshot"
+    );
 }
 
 #[test]

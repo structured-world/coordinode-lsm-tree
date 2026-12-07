@@ -422,7 +422,7 @@ fn read_objects(
     let mut items = Vec::with_capacity(fetches.len());
     for fetch in &fetches {
         let key = rows.keys.get(fetch.row).ok_or(MISSING_BATCH_COLUMN)?;
-        items.push((&**key, fetch.indirection.vhandle, 0));
+        items.push((&**key, fetch.indirection.vhandle, fetch.indirection.stored));
     }
     prefetched.retain_for(&items);
     if fetches.len() > 1 {

@@ -219,6 +219,17 @@ pub(crate) struct LookupFd {
     held: Option<HeldFd>,
     /// The data block this read last took, for the row gate's simulation.
     data_block: core::cell::Cell<Option<crate::row_gate::BlockSeen>>,
+    /// Whether a block of [`crate::file::SPLIT_MIN`] or more this read takes
+    /// from the file is read in parts when cold.
+    #[cfg(feature = "std")]
+    splits: bool,
+    /// Whether a cold data block of [`crate::file::IN_ORDER_MIN`] or more this read takes
+    /// is read in order through the table's scan descriptor.
+    #[cfg(feature = "std")]
+    in_order: bool,
+    /// Whether the read is a scan's, which takes the table's scan descriptor
+    /// ([`FileAccessor::get_or_open_table_for`]).
+    scan: bool,
 }
 
 /// The data blocks a forward scan reads from its table's file, read ahead.
@@ -535,6 +546,24 @@ struct HeldFd {
 }
 
 impl LookupFd {
+    /// A read that takes a cold block of [`crate::file::SPLIT_MIN`] or more
+    /// in parts as `cold.splits` says, and a cold data block of
+    /// [`crate::file::IN_ORDER_MIN`] or more in order as `cold.in_order` says.
+    #[cfg(feature = "std")]
+    pub(crate) fn splitting(cold: ColdReads) -> Self {
+        Self {
+            splits: cold.splits,
+            in_order: cold.in_order,
+            ..Self::default()
+        }
+    }
+
+    /// Without `std` no read is issued in parts or in order.
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn splitting(_cold: ColdReads) -> Self {
+        Self::default()
+    }
+
     /// Notes the data block this read took: its offset and what it weighs.
     #[inline]
     pub(crate) fn note_data_block(&self, offset: u64, weight: u64) {
@@ -580,6 +609,7 @@ impl LookupFd {
             table_id,
             path,
             charge,
+            self.scan,
             #[cfg(feature = "metrics")]
             metrics,
         )?;
@@ -596,6 +626,7 @@ impl LookupFd {
         charge: ReadCharge,
         #[cfg(feature = "metrics")] metrics: &Metrics,
     ) -> crate::io::Result<alloc::sync::Arc<dyn crate::fs::FsFile>> {
+        let scan = self.scan;
         match self.fd.into_inner() {
             Some((fd, _)) => Ok(fd),
             None => Self::open(
@@ -603,6 +634,7 @@ impl LookupFd {
                 table_id,
                 path,
                 charge,
+                scan,
                 #[cfg(feature = "metrics")]
                 metrics,
             ),
@@ -610,18 +642,22 @@ impl LookupFd {
     }
 
     /// Takes the table's file from the descriptor cache, or opens it, counting
-    /// the access.
+    /// the access: the scan descriptor for a scan's read.
     fn open(
         file_accessor: &FileAccessor,
         table_id: &GlobalTableId,
         path: &Path,
         charge: ReadCharge,
+        scan: bool,
         #[cfg(feature = "metrics")] metrics: &Metrics,
     ) -> crate::io::Result<alloc::sync::Arc<dyn crate::fs::FsFile>> {
         let (fd, cache_event) = if charge.touches_cache() {
-            file_accessor.get_or_open_table(table_id, path)?
+            file_accessor.get_or_open_table_for(table_id, path, scan)?
         } else {
-            (file_accessor.peek_or_open_table(table_id, path)?, None)
+            (
+                file_accessor.peek_or_open_table_for(table_id, path, scan)?,
+                None,
+            )
         };
 
         // Only descriptor-table accesses are cache events; a pinned FD (None)
@@ -659,6 +695,13 @@ impl ScanFd {
             fd: core::cell::OnceCell::new(),
             held: self.0.take(),
             data_block: core::cell::Cell::new(None),
+            // Measured the same in parts: a scan reads its blocks in order.
+            #[cfg(feature = "std")]
+            splits: false,
+            // Its descriptor already reads ahead of it.
+            #[cfg(feature = "std")]
+            in_order: false,
+            scan: true,
         }
     }
 
@@ -958,6 +1001,51 @@ pub(crate) fn load_block_missed(
     )
 }
 
+/// Bytes a lookup's cold small data block asks for after it, in the background.
+#[cfg(feature = "std")]
+const NEIGHBOURS_PREFETCH: u64 = 128 * 1024;
+
+/// How a read takes a cold large block or value, as the I/O strategy of the
+/// device under its tree says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColdReads {
+    /// In parts at once (`crate::file::read_exact_split`).
+    pub(crate) splits: bool,
+    /// In order on the kernel's readahead, a block or value of 4 MiB or more.
+    pub(crate) in_order: bool,
+}
+
+impl ColdReads {
+    /// The two answers in one byte, for a word a lookup loads alone.
+    pub(crate) const fn to_bits(self) -> u8 {
+        (self.splits as u8) | ((self.in_order as u8) << 1)
+    }
+
+    /// The answers [`Self::to_bits`] packed.
+    #[cfg(feature = "std")]
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self {
+            splits: bits & 1 != 0,
+            in_order: bits & 2 != 0,
+        }
+    }
+}
+
+/// Asks for the bytes after the data block at `handle` in the background,
+/// once a lookup has read the block from the device: the table's descriptor
+/// is advised random access, so the read took only the block, and the
+/// lookups after it that land nearby find their blocks on their way.
+#[cfg(feature = "std")]
+#[cold]
+fn prefetch_neighbours(file: &dyn crate::fs::FsFile, handle: &BlockHandle) {
+    let Some(end) = handle.offset().0.checked_add(u64::from(handle.size())) else {
+        return;
+    };
+    if let Err(refused) = file.prefetch(end, NEIGHBOURS_PREFETCH) {
+        log::debug!("prefetch after the block ending at {end} refused: {refused}");
+    }
+}
+
 /// [`load_block_missed`], inlined into each of its two callers.
 #[expect(
     clippy::too_many_arguments,
@@ -1050,6 +1138,18 @@ fn missed_block(
     // Timed from here, where it no longer waits on anything but the read and
     // decode, for the estimate that decides whether misses share loads.
     let timer = crate::cache::Cache::time_load();
+    #[cfg(feature = "std")]
+    let frame_read =
+        if pace.is_none() && fd.splits && handle.size() as usize >= crate::file::SPLIT_MIN {
+            crate::table::block::FrameRead::PartsIfCold
+        } else {
+            crate::table::block::FrameRead::paced(pace)
+        };
+    #[cfg(not(feature = "std"))]
+    let frame_read = crate::table::block::FrameRead::paced(pace);
+    #[cfg(feature = "std")]
+    let reads_in_order =
+        fd.in_order && handle.size() as usize >= crate::file::IN_ORDER_MIN && encryption.is_none();
     let fd = fd.resolve(
         file_accessor,
         &table_id,
@@ -1120,26 +1220,94 @@ fn missed_block(
         }
         _ => None,
     };
-    let read = match decoded {
-        Some(read) => {
-            // A block that failed out of the window is read from the file
-            // when it is read again: the window is not kept to fail it twice.
-            if read.is_err()
-                && let Some(ahead) = ahead
-            {
-                ahead.scan.forget();
-            }
-            read
+    let read = if let Some(read) = decoded {
+        // A block that failed out of the window is read from the file
+        // when it is read again: the window is not kept to fail it twice.
+        if read.is_err()
+            && let Some(ahead) = ahead
+        {
+            ahead.scan.forget();
         }
-        None => Block::from_file_issuing_paced(
+        read
+    } else {
+        // A lookup's cold small block, read alone under the random-access
+        // advice, asks for the blocks after it once it is read.
+        // A cold block of 4 MiB or more, where the device takes it so, is
+        // read in order through the table's descriptor on the kernel's
+        // readahead, when the table has one beside the lookup's.
+        #[cfg(feature = "std")]
+        let large = u64::from(handle.size()) >= crate::file_accessor::ReadAhead::LARGE_VALUE_BYTES;
+        #[cfg(feature = "std")]
+        let asked = ahead.is_none()
+            && pace.is_none()
+            && block_type == BlockType::Data
+            && (!large || reads_in_order);
+        #[cfg(feature = "std")]
+        let cold = asked && crate::file::is_cold(fd, *handle.offset());
+        #[cfg(feature = "std")]
+        let prefetch = cold && !large;
+        #[cfg(feature = "std")]
+        let in_order = if cold && reads_in_order {
+            LookupFd::open(
+                file_accessor,
+                &table_id,
+                path,
+                charge,
+                true,
+                #[cfg(feature = "metrics")]
+                metrics,
+            )
+            // A descriptor that fails to open leaves the read to the lookup's,
+            // which reads the block as it would without one.
+            .ok()
+            .filter(|scan| !core::ptr::addr_eq(alloc::sync::Arc::as_ptr(scan), fd))
+        } else {
+            None
+        };
+        // A block found warm above is read in one request, not asked again.
+        #[cfg(feature = "std")]
+        let frame_read = if reads_in_order && asked && !cold {
+            crate::table::block::FrameRead::Whole
+        } else {
+            frame_read
+        };
+        #[cfg(feature = "std")]
+        let read = if let Some(scan) = &in_order {
+            Block::from_file_issuing_paced(
+                scan.as_ref(),
+                *handle,
+                identity,
+                &transform,
+                on_issue,
+                crate::table::block::FrameRead::InOrder,
+                &mut produced,
+            )
+        } else {
+            Block::from_file_issuing_paced(
+                fd,
+                *handle,
+                identity,
+                &transform,
+                on_issue,
+                frame_read,
+                &mut produced,
+            )
+        };
+        #[cfg(not(feature = "std"))]
+        let read = Block::from_file_issuing_paced(
             fd,
             *handle,
             identity,
             &transform,
             on_issue,
-            pace,
+            frame_read,
             &mut produced,
-        ),
+        );
+        #[cfg(feature = "std")]
+        if prefetch && read.is_ok() {
+            prefetch_neighbours(fd, handle);
+        }
+        read
     };
     // What the transform produced, counted once per block that actually ran
     // one. Paired with the per-role `*_io_requested` above: those record what

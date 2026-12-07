@@ -401,6 +401,167 @@ pub fn read_exact(file: &dyn FsFile, offset: u64, size: usize) -> crate::io::Res
     read_exact_paced(file, offset, size, None)
 }
 
+/// The fewest bytes a cold read is issued in parts for: below it the threads
+/// cost what the parts save.
+#[cfg(feature = "std")]
+pub(crate) const SPLIT_MIN: usize = 1 << 20;
+
+/// The parts a split read is issued as.
+#[cfg(feature = "std")]
+const SPLIT_PARTS: usize = 4;
+
+/// Whether the page cache holds nothing of `file` at `offset`, where the
+/// backend can tell: a read of it waits for the device.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) fn is_cold(file: &dyn FsFile, offset: u64) -> bool {
+    file.backing_fd()
+        .and_then(|fd| crate::fs::is_cached(fd, offset))
+        == Some(false)
+}
+
+/// Elsewhere nothing tells, and no read is taken for a cold one.
+#[cfg(all(feature = "std", not(target_os = "linux")))]
+pub(crate) fn is_cold(_file: &dyn FsFile, _offset: u64) -> bool {
+    false
+}
+
+/// [`read_exact`], issued as [`SPLIT_PARTS`] requests at once, each but the
+/// first on a thread started for it. Under a scheduler that serves each
+/// thread's queue in turn, on a device that does not seek, the requests of
+/// threads just started overlap, and a cold read of a megabyte or more takes
+/// about two thirds of one request's time; threads kept across reads do not
+/// overlap there. Under other schedulers and on rotating disks the parts
+/// measured slower than one request, so the caller issues them only where
+/// the tree's I/O strategy says to.
+///
+/// # Errors
+///
+/// A part's I/O error; a short part is
+/// [`crate::io::ErrorKind::UnexpectedEof`].
+#[cfg(feature = "std")]
+pub(crate) fn read_exact_split(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+) -> crate::io::Result<Slice> {
+    fn read_part(
+        file: &dyn FsFile,
+        memory: &mut [core::mem::MaybeUninit<u8>],
+        at: Option<u64>,
+    ) -> crate::io::Result<()> {
+        let at = at.ok_or_else(|| {
+            crate::io::Error::new(
+                crate::io::ErrorKind::InvalidInput,
+                "read_exact_split: offset past the largest file position",
+            )
+        })?;
+        let len = memory.len();
+        let mut target = ReadBuf::uninit(memory);
+        file.read_at_buf(&mut target, at)?;
+        if target.filled() != len {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::UnexpectedEof,
+                "read_exact_split: a part came back short",
+            ));
+        }
+        Ok(())
+    }
+
+    let mut slice = UnfilledSlice::new(size);
+    let part_len = size.div_ceil(SPLIT_PARTS).max(1);
+    let read = std::thread::scope(|scope| {
+        let mut parts = slice.uninit_mut().chunks_mut(part_len).enumerate();
+        let first = parts.next();
+        // At most `SPLIT_PARTS - 1` parts on threads of their own, so their
+        // handles fit on the stack.
+        let mut started: [Option<std::thread::ScopedJoinHandle<'_, crate::io::Result<()>>>;
+            SPLIT_PARTS - 1] = [const { None }; SPLIT_PARTS - 1];
+        let mut read = Ok(());
+        for ((i, memory), slot) in parts.zip(started.iter_mut()) {
+            let at = offset.checked_add((i * part_len) as u64);
+            match std::thread::Builder::new()
+                .spawn_scoped(scope, move || read_part(file, memory, at))
+            {
+                Ok(handle) => *slot = Some(handle),
+                // No thread to be had: the part's memory went with the
+                // refused closure, so the read fails rather than panics.
+                Err(error) => {
+                    read = Err(crate::io::Error::from(error));
+                    break;
+                }
+            }
+        }
+        if read.is_ok() {
+            read = first.map_or(Ok(()), |(_, memory)| read_part(file, memory, Some(offset)));
+        }
+        for part in started.into_iter().flatten() {
+            let part = part
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            if read.is_ok() {
+                read = part;
+            }
+        }
+        read
+    });
+    read?;
+    // SAFETY: every part filled its memory whole, as checked, and the parts
+    // cover the slice.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
+}
+
+/// The bytes a read in order asks for at a time.
+#[cfg(feature = "std")]
+const IN_ORDER_CHUNK: usize = 128 * 1024;
+
+/// The fewest bytes a cold read is issued in order for: past a smaller read
+/// the window the kernel reads ahead weighs on it, and a cold 1 MiB read's
+/// p99 went from 0.81 to 1.24 of `RocksDB`'s on `NVMe`.
+#[cfg(feature = "std")]
+pub(crate) const IN_ORDER_MIN: usize = 4 * 1024 * 1024;
+
+/// [`read_exact`], issued as requests of [`IN_ORDER_CHUNK`] one after
+/// another, through a descriptor on the kernel's readahead: the kernel sees
+/// them follow one another, reads ahead of each into large folios, and a
+/// warm read later copies out of those faster than out of the single pages
+/// one request of the whole leaves.
+///
+/// # Errors
+///
+/// A request's I/O error; a short read is
+/// [`crate::io::ErrorKind::UnexpectedEof`].
+#[cfg(feature = "std")]
+pub(crate) fn read_exact_in_order(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+) -> crate::io::Result<Slice> {
+    let mut slice = UnfilledSlice::new(size);
+    let mut at = offset;
+    for memory in slice.uninit_mut().chunks_mut(IN_ORDER_CHUNK) {
+        let len = memory.len();
+        let mut target = ReadBuf::uninit(memory);
+        file.read_at_buf(&mut target, at)?;
+        if target.filled() != len {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::UnexpectedEof,
+                "read_exact_in_order: a request came back short",
+            ));
+        }
+        at = at.checked_add(len as u64).ok_or_else(|| {
+            crate::io::Error::new(
+                crate::io::ErrorKind::InvalidInput,
+                "read_exact_in_order: offset past the largest file position",
+            )
+        })?;
+    }
+    // SAFETY: every request filled its memory whole, as checked, and the
+    // requests cover the slice.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
+}
+
 /// [`read_exact`], a portion at a time under `pace` (see [`read_at_paced`]).
 pub(crate) fn read_exact_paced(
     file: &dyn FsFile,

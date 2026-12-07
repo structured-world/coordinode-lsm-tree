@@ -6,7 +6,7 @@ use crate::io::{LittleEndian, ReadBytesExt};
 #[cfg(not(feature = "std"))]
 use crate::io::{Read, Write};
 use crate::{
-    CompressionType, InternalValue, KeyRange, SeqNo, Slice,
+    CompressionType, InternalValue, KeyRange, SeqNo,
     checksum::ChecksumType,
     coding::{Decode, Encode},
     comparator::default_comparator,
@@ -112,6 +112,13 @@ impl Metadata {
         self.total_compressed_bytes - self.block_frame_bytes
     }
 
+    /// Who reads ahead of a lookup's read of this file, from the mean size
+    /// of its values on disk.
+    #[must_use]
+    pub(crate) const fn read_ahead(&self) -> crate::file_accessor::ReadAhead {
+        crate::file_accessor::ReadAhead::for_values(self.item_count, self.total_compressed_bytes)
+    }
+
     pub(crate) fn encode_into<W: Write>(&self, writer: &mut W) -> crate::Result<()> {
         fn meta(key: &str, value: &[u8]) -> InternalValue {
             InternalValue::from_components(key, value, 0, crate::ValueType::Value)
@@ -188,7 +195,7 @@ impl Metadata {
         Ok(())
     }
 
-    pub(crate) fn from_slice(slice: &Slice) -> crate::Result<Self> {
+    pub(crate) fn from_slice(slice: &[u8]) -> crate::Result<Self> {
         let reader = &mut &slice[..];
 
         // Check header

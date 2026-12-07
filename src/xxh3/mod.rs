@@ -79,6 +79,25 @@ const DEFAULT_SECRET: [u8; SECRET_LEN] = [
     0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
 ];
 
+/// A secret a long input's stripes read, on cache lines of its own.
+///
+/// A stripe's 32-byte reads of the secret start every 8 bytes, so where the
+/// secret lies decides how many of them straddle two cache lines. Left at
+/// whatever address the build gave a byte array, a change elsewhere in the
+/// crate moved it and a warm read of a 1 MiB value, its checksum the most of
+/// its cycles, went from 0.76 to 1.00 of `RocksDB`'s time on a Broadwell
+/// host, the same instructions at half the rate.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Secret([u8; SECRET_LEN]);
+
+/// [`DEFAULT_SECRET`] on its own cache lines, for the long paths. A constant
+/// reference, not a `static`: its bytes stay visible where a long path inlines
+/// with seed zero, so the last stripe's and the scramble's secret words fold
+/// into the code as they do from the plain constant (a `static` is reached
+/// through the GOT and costs 4 loads a call, 18% of a 300-byte xxh3-128).
+const ALIGNED_SECRET: &Secret = &Secret(DEFAULT_SECRET);
+
 // The short paths inline into their callers. A long input makes one call:
 // into the baseline kernel's digest, which holds the loop and the merge
 // (a `#[target_feature]` function inlines only into its like), or on x86-64
@@ -142,7 +161,7 @@ pub(crate) fn hash128_with_seed(input: &[u8], seed: u64) -> u128 {
 fn wide64(input: &[u8], seed: u64) -> u64 {
     let derived;
     let secret = if seed == 0 {
-        &DEFAULT_SECRET
+        &ALIGNED_SECRET.0
     } else {
         derived = secret_for(seed);
         &derived
@@ -156,7 +175,7 @@ fn wide64(input: &[u8], seed: u64) -> u64 {
 fn wide128(input: &[u8], seed: u64) -> u128 {
     let derived;
     let secret = if seed == 0 {
-        &DEFAULT_SECRET
+        &ALIGNED_SECRET.0
     } else {
         derived = secret_for(seed);
         &derived
@@ -166,6 +185,11 @@ fn wide128(input: &[u8], seed: u64) -> u128 {
 
 /// The secret `seed` derives from the default one: the default itself for
 /// seed zero.
+///
+/// A plain array, not a [`Secret`]: a cache-line aligned value on the stack
+/// has every long path realign its frame, 4 instructions a call and 7 to 14%
+/// of a 300-byte xxh3-128's cycles, whatever the seed, and no caller derives
+/// a secret outside the tests.
 fn secret_for(seed: u64) -> [u8; SECRET_LEN] {
     if seed == 0 {
         return DEFAULT_SECRET;
@@ -279,7 +303,9 @@ pub(crate) struct Hasher {
     done: usize,
     total: u64,
     seed: u64,
-    /// A seeded hasher's secret; an unseeded one uses [`DEFAULT_SECRET`].
+    /// A seeded hasher's secret; an unseeded one uses [`ALIGNED_SECRET`]. A
+    /// plain array, so the hasher on its caller's stack needs no realigned
+    /// frame (see [`secret_for`]).
     seeded: Option<[u8; SECRET_LEN]>,
 }
 
@@ -311,7 +337,7 @@ impl Hasher {
     }
 
     fn secret(&self) -> &[u8; SECRET_LEN] {
-        self.seeded.as_ref().unwrap_or(&DEFAULT_SECRET)
+        self.seeded.as_ref().unwrap_or(&ALIGNED_SECRET.0)
     }
 
     /// The buffered input not yet accumulated.
@@ -362,7 +388,7 @@ impl Hasher {
             *buffered += input.len();
             return;
         }
-        let secret = seeded.as_ref().unwrap_or(&DEFAULT_SECRET);
+        let secret = seeded.as_ref().unwrap_or(&ALIGNED_SECRET.0);
         if *buffered > 0 {
             // Fill the buffer and accumulate it: more input follows, so its
             // last stripe is not the input's last.

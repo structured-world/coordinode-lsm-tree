@@ -17392,10 +17392,13 @@ fn repair_propagates_a_transient_manifest_probe_failure() -> crate::Result<()> {
     // `WouldBlock`, not `Interrupted`: std's buffered reads transparently
     // retry EINTR, so a permanently armed Interrupted would spin forever.
     let fault = FaultFs::new((*memfs).clone());
-    fault.injector().arm(
-        FaultRule::new(FaultOp::Read, Fault::Error(ErrorKind::WouldBlock))
-            .on_path(root.join("v").to_string_lossy()),
-    );
+    // Every read of the snapshot, by cursor or by position.
+    for op in [FaultOp::Read, FaultOp::ReadAt] {
+        fault.injector().arm(
+            FaultRule::new(op, Fault::Error(ErrorKind::WouldBlock))
+                .on_path(root.join("v").to_string_lossy()),
+        );
+    }
     let result = Config::new(
         &root,
         SequenceNumberCounter::default(),
@@ -18720,10 +18723,13 @@ fn open_or_repair_propagates_transient_io_without_repairing() -> crate::Result<(
         .collect();
 
     let fault = FaultFs::new((*memfs).clone());
-    fault.injector().arm(
-        FaultRule::new(FaultOp::Read, Fault::Error(ErrorKind::WouldBlock))
-            .on_path(root.join("v").to_string_lossy()),
-    );
+    // Every read of the snapshot, by cursor or by position.
+    for op in [FaultOp::Read, FaultOp::ReadAt] {
+        fault.injector().arm(
+            FaultRule::new(op, Fault::Error(ErrorKind::WouldBlock))
+                .on_path(root.join("v").to_string_lossy()),
+        );
+    }
     let result = Config::new(
         &root,
         SequenceNumberCounter::default(),

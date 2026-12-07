@@ -402,8 +402,9 @@ pub enum BlobCacheFill {
     /// Every value read from a blob file is cached, and a scan reads its
     /// values ahead into the cache.
     Always,
-    /// No value of a frame of its own read from a blob file is cached: values
-    /// large enough to be separated are mostly read once, and cached they
+    /// No value of a frame of its own read from a blob file is cached, nor is
+    /// the cache asked for one: it lies in its file as it is handed out, so
+    /// the operating system's page cache keeps it, and cached here as well it
     /// would evict the index, filter and data blocks of every tree sharing the
     /// cache. A packed small value read as its record alone is cached all the
     /// same once the cache has filled, where it takes the place of what it
@@ -1496,7 +1497,7 @@ impl Default for Config {
             manifest_recovery_mode: ManifestRecoveryMode::AbsoluteConsistency,
             sync_mode: SyncMode::Normal,
             flush_durability: FlushDurability::Synced,
-            writeback_bytes: 1_024 * 1_024,
+            writeback_bytes: 0,
             table_target_size: DEFAULT_TABLE_TARGET_SIZE,
             directory_lock: true,
             #[cfg(feature = "std")]
@@ -3104,16 +3105,29 @@ impl Config {
     }
 
     /// Sets how many bytes a table or blob file gathers before its writer
-    /// starts writing them back, without waiting (default 1 MiB; `0` starts
-    /// none).
+    /// asks the device to start writing them back, without waiting; `0`, the
+    /// default, asks for none, as `RocksDB`'s `bytes_per_sync` defaults to.
     ///
-    /// The final sync of a large file otherwise writes all its dirty pages at
-    /// once, and on a device shared with the caller's journal that burst
-    /// delays the journal's own syncs. Writeback makes nothing durable; the
-    /// final sync still does. Only Linux starts one
-    /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`); elsewhere this is unused.
-    /// A blob file checks after each value it writes, so a value larger than
-    /// this is written back once it is whole.
+    /// Without it a file reaches the device by the page cache's own writeback
+    /// and by its final sync, which then writes whatever is still dirty.
+    /// Writeback makes nothing durable; the final sync still does. Only Linux
+    /// starts one (`sync_file_range(SYNC_FILE_RANGE_WRITE)`); elsewhere this
+    /// is unused. A blob file checks after each value it writes, so a value
+    /// larger than this is written back once it is whole. While it is on, a
+    /// writer also reserves its file's blocks a target size at a time ahead
+    /// of each request, and gives back what is left past the file's end.
+    ///
+    /// What it does, measured against `RocksDB` on a flush of 64 MiB of large
+    /// values with a request every megabyte:
+    ///
+    /// - on an `NVMe` device the writes overlap the device: 0.83 of its time
+    ///   with the requests, 0.91-0.97 without;
+    /// - on rotating storage each request is waited on, once per value of a
+    ///   megabyte or more: 1 MiB values at 1.20 with them, 0.91 without;
+    /// - the file reaches the device in pieces, several requests beside the
+    ///   caller's journal on a shared device instead of one sync, and under
+    ///   [`FlushDurability::Deferred`] it also writes out tables a compaction
+    ///   removes before any persist needs them.
     ///
     /// # Examples
     ///

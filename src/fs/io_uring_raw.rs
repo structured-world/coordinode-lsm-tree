@@ -1225,6 +1225,21 @@ pub(crate) fn statfs_available_raw(path: &core::ffi::CStr) -> Result<u64, Error>
     Ok(buf.f_bavail.saturating_mul(frsize))
 }
 
+/// [`statfs_available_raw`] of the file system `fd` lies on (`fstatfs`).
+///
+/// # Errors
+/// Returns an [`Error`] if the `fstatfs` syscall fails.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn fstatfs_available_raw(fd: i32) -> Result<u64, Error> {
+    let mut buf = Statfs::default();
+    // SAFETY: `fd` is a descriptor the caller holds open; `buf` is a valid,
+    // writable Statfs the kernel fills on success.
+    unsafe { syscall2(Sysno::fstatfs, fd as usize, &raw mut buf as usize) }
+        .map_err(|e| err("fstatfs", e))?;
+    let frsize = buf.f_frsize as u64;
+    Ok(buf.f_bavail.saturating_mul(frsize))
+}
+
 /// The `f_type` magic of the file system backing `path`, from `statfs(path,
 /// &buf)`. x86-64 / aarch64 only (see [`Statfs`]).
 ///
@@ -1270,6 +1285,8 @@ const POSIX_FADV_NORMAL: usize = 0;
 const POSIX_FADV_RANDOM: usize = 1;
 #[cfg(target_pointer_width = "64")]
 const POSIX_FADV_SEQUENTIAL: usize = 2;
+#[cfg(target_pointer_width = "64")]
+const POSIX_FADV_WILLNEED: usize = 3;
 #[cfg(all(target_pointer_width = "64", not(target_arch = "s390x")))]
 const POSIX_FADV_DONTNEED: usize = 4;
 #[cfg(all(target_pointer_width = "64", target_arch = "s390x"))]
@@ -1465,6 +1482,32 @@ fn punch_hole_raw(path: &core::ffi::CStr, offset: u64, len: u64) -> Result<(), E
             Sysno::fallocate,
             fd.0 as usize,
             (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) as usize,
+            off as usize,
+            length as usize,
+        )
+    }
+    .map_err(|e| err("fallocate", e))?;
+    Ok(())
+}
+
+/// `fallocate(fd, mode, offset, len)` on a descriptor the caller holds open,
+/// `mode` carrying `FALLOC_FL_KEEP_SIZE`; an empty range is no call.
+///
+/// # Errors
+/// Returns an [`Error`] if `fallocate` fails (e.g. `EOPNOTSUPP`).
+#[cfg(target_pointer_width = "64")]
+fn fallocate_fd_raw(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    let (off, length, _) = extent(offset, len)?;
+    // SAFETY: `fd` is a descriptor the caller holds open; mode and range are
+    // plain values the kernel checks.
+    unsafe {
+        syscall4(
+            Sysno::fallocate,
+            fd as usize,
+            mode as usize,
             off as usize,
             length as usize,
         )
@@ -1670,6 +1713,33 @@ fn fadvise_raw(fd: i32, hint: super::FileHint) -> Result<(), Error> {
         Err(e) if e.into_raw() == errno::EINVAL => Ok(()),
         Err(e) => Err(err("fadvise64", e)),
     }
+}
+
+/// `fadvise64(fd, offset, len, POSIX_FADV_WILLNEED)`: the kernel starts
+/// reading the range into the page cache and returns without waiting. 64-bit
+/// targets only, where each argument is one register; an empty range is no
+/// call.
+///
+/// # Errors
+/// Returns an [`Error`] if `fadvise64` refuses the descriptor or the range.
+#[cfg(target_pointer_width = "64")]
+fn prefetch_raw(fd: i32, offset: u64, len: u64) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a descriptor the caller owns; the range and the advice
+    // are plain values the kernel bounds-checks.
+    unsafe {
+        syscall4(
+            Sysno::fadvise64,
+            fd as usize,
+            offset as usize,
+            len as usize,
+            POSIX_FADV_WILLNEED,
+        )
+    }
+    .map_err(|e| err("fadvise64(WILLNEED)", e))?;
+    Ok(())
 }
 
 // SAFETY: `IoUringRaw`'s raw pointers address `mmap` regions it owns for its
@@ -1915,6 +1985,39 @@ impl FsFile for IoUringRawFile {
     #[cfg(target_pointer_width = "64")]
     fn start_writeback(&self, offset: u64, len: u64) -> crate::io::Result<()> {
         start_writeback_raw(self.fd, offset, len)
+    }
+
+    // 32-bit targets keep the no-op default, as for `start_writeback`.
+    #[cfg(target_pointer_width = "64")]
+    fn prefetch(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        prefetch_raw(self.fd, offset, len)?;
+        Ok(())
+    }
+
+    // 32-bit targets keep the no-op defaults, as for `start_writeback`.
+    // A reservation is made only while it leaves as much free as it takes
+    // (`leaves_room`), as on the std backend; where the free space cannot be
+    // read (a target whose `statfs` layout this layer does not know), none.
+    #[cfg(target_pointer_width = "64")]
+    fn reserve(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if crate::fs::leaves_room(fstatfs_available_raw(self.fd)?, len) {
+            fallocate_fd_raw(self.fd, FALLOC_FL_KEEP_SIZE, offset, len)?;
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (offset, len);
+        Ok(())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn release_reserved(&self, offset: u64, len: u64) -> crate::io::Result<()> {
+        fallocate_fd_raw(
+            self.fd,
+            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        )?;
+        Ok(())
     }
 
     fn set_write_lifetime(&self, lifetime: super::WriteLifetime) -> crate::io::Result<()> {

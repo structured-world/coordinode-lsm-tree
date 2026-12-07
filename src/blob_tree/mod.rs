@@ -53,6 +53,10 @@ pub struct Guard {
     /// Present when this guard came from a scan that can read ahead; resolving
     /// a value through it is what arms that read-ahead.
     prefetch: Option<Arc<ScanPrefetch>>,
+    /// Whether a forward scan already reading its values handed this guard
+    /// out: its value is then read as the scan's next one in its file, with
+    /// the kernel's readahead, not as a lookup reads it.
+    scan: bool,
 }
 
 /// The values a scan read ahead for one item.
@@ -90,7 +94,8 @@ impl IterGuard for Guard {
         // selective scan into a full read of the value log. A caller that
         // wants every value uses `into_inner`, and that is what arms it.
         if pred(&kv.key.user_key) {
-            resolve(self.source, self.fill, self.prefetched, kv).map(|(k, v)| (k, Some(v)))
+            resolve(self.source, self.fill, self.prefetched, self.scan, kv)
+                .map(|(k, v)| (k, Some(v)))
         } else {
             Ok((kv.key.user_key, None))
         }
@@ -118,7 +123,7 @@ impl IterGuard for Guard {
         if let Some(p) = &self.prefetch {
             p.note_resolved();
         }
-        resolve(self.source, self.fill, self.prefetched, self.kv?)
+        resolve(self.source, self.fill, self.prefetched, self.scan, self.kv?)
     }
 }
 
@@ -130,6 +135,7 @@ fn resolve(
     source: Option<(crate::BlobTree, Version)>,
     fill: crate::config::BlobCacheFill,
     prefetched: AheadValues,
+    scan: bool,
     kv: InternalValue,
 ) -> RangeItem {
     match (prefetched, source) {
@@ -139,6 +145,15 @@ fn resolve(
             tree.id(),
             &tree.index.config.cache,
             fill,
+            // A guard a scan has not armed yet reads its value as a lookup
+            // of the scan's own, in one request: it is the scan's first.
+            if scan {
+                crate::vlog::ValueRead::Scan
+            } else {
+                crate::vlog::ValueRead::Lookup {
+                    cold: crate::table::util::ColdReads::default(),
+                }
+            },
             prefetched.as_slice(),
             &version,
             #[cfg(feature = "metrics")]
@@ -264,10 +279,21 @@ type FinishedBlobs = (
     )>,
 );
 
+/// The key and value `item` stands for in `version`: a value in a blob file
+/// read through `cache` under `fill` as `read` says, unless `prefetched`
+/// holds it.
+#[cfg_attr(
+    feature = "metrics",
+    expect(
+        clippy::too_many_arguments,
+        reason = "where a value is read from, how, what is already read of it, and where it is counted"
+    )
+)]
 pub(crate) fn resolve_value_handle(
     tree_id: TreeId,
     cache: &crate::Cache,
     fill: crate::config::BlobCacheFill,
+    read: crate::vlog::ValueRead,
     prefetched: &[(crate::vlog::ValueHandle, UserValue)],
     version: &Version,
     #[cfg(feature = "metrics")] metrics: &crate::metrics::Metrics,
@@ -279,7 +305,8 @@ pub(crate) fn resolve_value_handle(
             fill,
             #[cfg(feature = "metrics")]
             Some(metrics),
-        );
+        )
+        .reading(read);
         let value = field_row::resolve_row(&item.value, |vptr| {
             if let Some(value) = prefetched_value(prefetched, &vptr.vhandle) {
                 return Ok(value);
@@ -315,7 +342,8 @@ pub(crate) fn resolve_value_handle(
             fill,
             #[cfg(feature = "metrics")]
             Some(metrics),
-        );
+        )
+        .reading(read);
 
         // An indirection naming a blob file the version does not hold is
         // damage, reported as such, the way a cell row's dangling reference is.
@@ -383,11 +411,20 @@ pub(crate) struct BlobSource {
     /// Whether the values read through it go into the cache, as the tree's
     /// runtime config said when the read began.
     pub(crate) fill: crate::config::BlobCacheFill,
+    /// How a cold read of a large value is issued (in parts, in order), as
+    /// the device under the tree rewards, by the tree's runtime config when
+    /// the read began.
+    pub(crate) cold: crate::table::util::ColdReads,
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl BlobSource {
+    /// How a lookup through this source reads a value.
+    const fn lookup(&self) -> crate::vlog::ValueRead {
+        crate::vlog::ValueRead::Lookup { cold: self.cold }
+    }
+
     /// The value `item` stands for in `version`: read from the value log when
     /// it is an indirection, its own bytes otherwise.
     pub(crate) fn value(&self, version: &Version, item: InternalValue) -> crate::Result<UserValue> {
@@ -395,6 +432,7 @@ impl BlobSource {
             self.tree_id,
             &self.cache,
             self.fill,
+            self.lookup(),
             &[],
             version,
             #[cfg(feature = "metrics")]
@@ -433,6 +471,7 @@ impl BlobSource {
             self.tree_id,
             &item.key.user_key,
             &vptr.vhandle,
+            vptr.stored,
             range,
             &self.cache,
         )?
@@ -467,7 +506,17 @@ impl BlobSource {
             return ValuePlan::Alone;
         };
         let vhandle = indirection.vhandle;
-        let cached = self.cache.get_blob_frame(self.tree_id, vhandle.frame_at());
+        // A value with frames of its own that this read does not cache is
+        // kept by the page cache alone: the cache is not asked for it.
+        let own = matches!(
+            indirection.stored,
+            crate::blob_tree::handle::Stored::Frames(_)
+        );
+        let cached = if own && !self.fill.fills() {
+            None
+        } else {
+            self.cache.get_blob_frame(self.tree_id, vhandle.frame_at())
+        };
         if let Some(frame) = &cached
             && frame.header.kind != FrameKind::Head
         {
@@ -556,7 +605,7 @@ impl BlobSource {
         let id = crate::GlobalTableId::from((self.tree_id, blob_file.id()));
         Ok(blob_file
             .file_accessor()
-            .get_or_open_blob_file(&id, &blob_file.0.path)?
+            .get_or_open_blob_file(&id, &blob_file.0.path, blob_file.0.meta.read_ahead())?
             .0)
     }
 
@@ -703,12 +752,25 @@ impl BlobSource {
         key: &[u8],
         indirection: &BlobIndirection,
     ) -> crate::Result<UserValue> {
+        self.object_read(version, key, indirection, self.lookup())
+    }
+
+    /// [`Self::object`], read as `read` says: a lookup's descriptor, or a
+    /// scan's, which the kernel reads ahead of.
+    fn object_read(
+        &self,
+        version: &Version,
+        key: &[u8],
+        indirection: &BlobIndirection,
+        read: crate::vlog::ValueRead,
+    ) -> crate::Result<UserValue> {
         Accessor::new(
             &version.blob_files,
             self.fill,
             #[cfg(feature = "metrics")]
             Some(&self.metrics),
         )
+        .reading(read)
         .get_stored(
             self.tree_id,
             key,
@@ -721,8 +783,8 @@ impl BlobSource {
         ))
     }
 
-    /// [`Self::object`], taken from `local` when [`Self::prefetch`] read it
-    /// ahead there.
+    /// [`Self::object`] for a scan, taken from `local` when [`Self::prefetch`]
+    /// read it ahead there, and read through a scan's descriptor otherwise.
     #[cfg(feature = "columnar")]
     pub(crate) fn object_prefetched(
         &self,
@@ -733,7 +795,7 @@ impl BlobSource {
     ) -> crate::Result<UserValue> {
         match local.get(key, &indirection.vhandle) {
             Some(object) => Ok(object),
-            None => self.object(version, key, indirection),
+            None => self.object_read(version, key, indirection, crate::vlog::ValueRead::Scan),
         }
     }
 
@@ -741,13 +803,14 @@ impl BlobSource {
     /// read fills) in as few requests as their places in the blob files
     /// allow, for [`Self::object_prefetched`] to find them: into the cache
     /// when the read caches what it reads, else into `local`. A run of objects
-    /// close together in one file is one read. Best effort: an object it does
-    /// not read is read on its own when asked for.
+    /// close together in one file is one read, through a scan's descriptor.
+    /// Best effort: an object it does not read is read on its own when asked
+    /// for.
     #[cfg(feature = "columnar")]
     pub(crate) fn prefetch(
         &self,
         version: &Version,
-        items: &mut Vec<(&[u8], crate::vlog::ValueHandle, usize)>,
+        items: &mut Vec<(&[u8], crate::vlog::ValueHandle, handle::Stored)>,
         local: &mut crate::vlog::Prefetched,
     ) {
         let into = if self.fill.fills() {
@@ -761,6 +824,7 @@ impl BlobSource {
             #[cfg(feature = "metrics")]
             Some(&self.metrics),
         )
+        .reading(crate::vlog::ValueRead::Scan)
         .prefetch(
             self.tree_id,
             items,
@@ -1017,6 +1081,9 @@ impl BlobTree {
         target_seqno: SeqNo,
     ) -> crate::Result<impl Iterator<Item = ScanSinceEvent> + use<>> {
         let fill = self.blob_cache_fill();
+        // Change events come in sequence order, not in the order their
+        // values lie in the blob files: each is a lookup.
+        let read = self.value_lookup();
         self.index
             .scan_since_seqno_with(target_seqno, true, |version, entry| {
                 let seqno = entry.key.seqno;
@@ -1024,6 +1091,7 @@ impl BlobTree {
                     self.id(),
                     &self.index.config.cache,
                     fill,
+                    read,
                     &[],
                     version,
                     #[cfg(feature = "metrics")]
@@ -1079,12 +1147,24 @@ impl BlobTree {
         self.index.runtime_config.load().blob_cache_fill
     }
 
+    /// How a lookup beginning now reads a value from a blob file: in parts or
+    /// in order when it is large and cold and the device under the tree
+    /// rewards it.
+    fn value_lookup(&self) -> crate::vlog::ValueRead {
+        crate::vlog::ValueRead::Lookup {
+            cold: self.index.runtime_config.load().io.cold_reads(),
+        }
+    }
+
     /// Where this tree's values kept in the value log are read from.
     fn blob_source(&self) -> BlobSource {
+        // One snapshot of the runtime config for both settings.
+        let runtime = self.index.runtime_config.load();
         BlobSource {
             tree_id: self.id(),
             cache: Arc::clone(&self.index.config.cache),
-            fill: self.blob_cache_fill(),
+            fill: runtime.blob_cache_fill,
+            cold: runtime.io.cold_reads(),
             #[cfg(feature = "metrics")]
             metrics: Arc::clone(self.metrics()),
         }
@@ -1110,6 +1190,7 @@ impl BlobTree {
     ) -> crate::Result<impl Iterator<Item = ScanSinceEvent> + use<K, R>> {
         let bounds = crate::tree::range_to_user_bounds(&range);
         let fill = self.blob_cache_fill();
+        let read = self.value_lookup();
         self.index.scan_since_seqno_scoped(
             target_seqno,
             true,
@@ -1119,6 +1200,7 @@ impl BlobTree {
                     self.id(),
                     &self.index.config.cache,
                     fill,
+                    read,
                     &[],
                     version,
                     #[cfg(feature = "metrics")]
@@ -1594,6 +1676,7 @@ fn blob_guard(
         prefetched: AheadValues::None,
         kv: item,
         prefetch: None,
+        scan: false,
     })
 }
 
@@ -1684,7 +1767,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
         // The indirection is decoded from a BORROWED view of the value. Cloning
         // it would bump a refcount per item on the scan's hottest loop, for a
         // cursor that is dropped three lines later.
-        let mut handles: Vec<(&[u8], crate::vlog::ValueHandle, usize)> =
+        let mut handles: Vec<(&[u8], crate::vlog::ValueHandle, handle::Stored)> =
             Vec::with_capacity(self.buf.len());
         for item in &self.buf {
             let Ok(kv) = item else { continue };
@@ -1693,7 +1776,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
                 // an indirection is; warming them is the same read-ahead.
                 if let Ok(refs) = field_row::row_refs(&kv.value) {
                     for (vptr, _) in refs {
-                        handles.push((&kv.key.user_key, vptr.vhandle, 0));
+                        handles.push((&kv.key.user_key, vptr.vhandle, vptr.stored));
                     }
                 }
                 continue;
@@ -1704,7 +1787,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
             let Ok(vptr) = BlobIndirection::decode_slice(&kv.value) else {
                 continue;
             };
-            handles.push((&kv.key.user_key, vptr.vhandle, 0));
+            handles.push((&kv.key.user_key, vptr.vhandle, vptr.stored));
         }
 
         // Of what the window before read ahead, only a block this one shares
@@ -1719,7 +1802,8 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
             self.state.fill,
             #[cfg(feature = "metrics")]
             Some(self.tree.metrics()),
-        );
+        )
+        .scanning(true);
 
         // Into the cache when the scan caches what it reads, else into its own
         // store, where the guards of the window's items take their values.
@@ -1744,7 +1828,9 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
         );
     }
 
-    fn guard(&self, item: crate::Result<InternalValue>) -> IterGuardImpl {
+    /// The guard of `item`, handed out from the scan's front when `forward`
+    /// is set.
+    fn guard(&self, item: crate::Result<InternalValue>, forward: bool) -> IterGuardImpl {
         let prefetched = match &item {
             Ok(kv) if !self.local.is_empty() => take_prefetched(&self.local, kv),
             _ => AheadValues::None,
@@ -1765,6 +1851,10 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> PrefetchScan<I> {
             } else {
                 Some(self.state.clone())
             },
+            // Armed, the scan is reading its values, front to back as they
+            // lie in their files: the order the kernel reads ahead of. Its
+            // first value, and a walk from the back, are read as lookups.
+            scan: forward && self.armed,
         })
     }
 }
@@ -1786,7 +1876,7 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> Iterator for PrefetchScan
             Some(item) => item,
             None => self.inner.next()?,
         };
-        Some(self.guard(item))
+        Some(self.guard(item, true))
     }
 }
 
@@ -1809,13 +1899,13 @@ impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>> DoubleEndedIte
         // `inner` directly and reads its values one at a time, as before.
         if !self.inner_back_done {
             if let Some(item) = self.inner.next_back() {
-                return Some(self.guard(item));
+                return Some(self.guard(item, false));
             }
             self.inner_back_done = true;
         }
 
         let item = self.buf.pop_back()?;
-        Some(self.guard(item))
+        Some(self.guard(item, false))
     }
 }
 

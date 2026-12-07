@@ -14,6 +14,9 @@ struct Scheduled {
     inner: MemFs,
     volume: u64,
     idles: AtomicBool,
+    /// Whether its device rotates: 0 for one that does not say, 1 for one
+    /// that does not rotate, 2 for one that does.
+    rotation: core::sync::atomic::AtomicU8,
     asked: AtomicUsize,
     /// How often an attach or a refresh asked which backend it is, the last
     /// call each makes before it takes its location's lock.
@@ -37,6 +40,7 @@ impl Scheduled {
             inner: MemFs::new(),
             volume,
             idles: AtomicBool::new(idles),
+            rotation: core::sync::atomic::AtomicU8::new(0),
             asked: AtomicUsize::new(0),
             located: AtomicUsize::new(0),
             hold: None,
@@ -57,6 +61,12 @@ impl Fs for Scheduled {
             }
         }
         idles
+    }
+    fn device_rotates(&self, _path: &Path) -> Option<bool> {
+        match self.rotation.load(Ordering::SeqCst) {
+            0 => None,
+            rotation => Some(rotation == 2),
+        }
     }
     /// Volume `0` stands for a backend that names no volume.
     fn volume_id(&self, _path: &Path) -> Option<u64> {
@@ -97,6 +107,59 @@ impl Fs for Scheduled {
 
 fn handle() -> Arc<RuntimeConfigHandle> {
     Arc::new(RuntimeConfigHandle::new(RuntimeConfig::default()))
+}
+
+/// The writebacks a flush of 8 values of 64 KiB started while it wrote its
+/// table, on a device that rotates as `rotation` says (see
+/// [`Scheduled::rotation`]), with writeback asked every `writeback` bytes
+/// when given and the default otherwise.
+fn flush_writebacks(rotation: u8, writeback: Option<u64>) -> crate::Result<u64> {
+    use crate::fs::{CountingFs, WriteOrigin};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+
+    let scheduled = Scheduled::on_volume(0xc2, false);
+    scheduled.rotation.store(rotation, Ordering::SeqCst);
+    let counting = Arc::new(CountingFs::new(Arc::new(scheduled)));
+    let fs: Arc<dyn Fs> = counting.clone();
+    let mut config = Config::new(
+        "/flush",
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(fs)
+    .use_io_policy(Arc::new(IoPolicy::new()));
+    if let Some(bytes) = writeback {
+        config = config.writeback_bytes(bytes);
+    }
+    let tree = config.open()?;
+    let value = alloc::vec![7u8; 64 * 1_024];
+    for key in 0..8u64 {
+        tree.insert(key.to_be_bytes(), value.as_slice(), key);
+    }
+    tree.flush_active_memtable(0)?;
+    Ok(counting
+        .stats()
+        .snapshot()
+        .origin(WriteOrigin::FlushTable)
+        .writebacks)
+}
+
+/// A flush starts no writeback by default, as `RocksDB`'s `bytes_per_sync`
+/// defaults to none, and starts it every configured number of bytes on any
+/// device, rotating or not: the device does not override the setting. Guards
+/// the default against the per-value wait the requests cost on rotating
+/// storage, and the setting against being dropped where it was asked for.
+#[test]
+fn a_flush_starts_writeback_only_as_configured() -> crate::Result<()> {
+    for rotation in [0, 1, 2] {
+        assert_eq!(flush_writebacks(rotation, None)?, 0, "default, {rotation}");
+        assert!(
+            flush_writebacks(rotation, Some(64 * 1_024))? > 0,
+            "configured, {rotation}"
+        );
+        assert_eq!(flush_writebacks(rotation, Some(0))?, 0, "off, {rotation}");
+    }
+    Ok(())
 }
 
 /// A tree on a device whose scheduler idles between queues flushes under the
@@ -164,6 +227,89 @@ fn a_location_is_asked_once_for_every_tree_on_it() {
     for tree in [&first, &second] {
         assert_eq!(tree.load().io, IoStrategy::for_scheduler(true));
     }
+}
+
+/// A cold read of a large value is issued in parts only under a scheduler
+/// that idles between queues on a device known not to rotate: a device that
+/// rotates or says nothing, and any device under a scheduler that does not
+/// idle, read in one request. Guards against parts issued where they
+/// measured slower than one request (rotating disks, `mq-deadline`).
+#[test]
+fn a_cold_read_is_split_only_under_an_idling_scheduler_off_rotation() {
+    let idling = IoStrategy::for_scheduler(true);
+    assert!(!idling.splits_cold_reads());
+    assert!(!idling.on_device(None).splits_cold_reads());
+    assert!(!idling.on_device(Some(true)).splits_cold_reads());
+    assert!(idling.on_device(Some(false)).splits_cold_reads());
+    assert_eq!(idling.on_device(None), idling);
+
+    let other = IoStrategy::for_scheduler(false);
+    for rotates in [None, Some(true), Some(false)] {
+        assert!(!other.on_device(rotates).splits_cold_reads());
+    }
+    for rotates in [None, Some(true)] {
+        assert_eq!(other.on_device(rotates), other);
+    }
+    assert!(!IoStrategy::NONE.splits_cold_reads());
+}
+
+/// A cold table block of 4 MiB or more is read in order on any device known
+/// not to rotate, whatever its scheduler, and as the smaller ones on a device
+/// that rotates or says nothing. Guards the warm reads after a cold one on a
+/// solid device (0.67 of `RocksDB`'s time read in order, 0.78 in one request)
+/// and the p99 of a cold read on rotating disks (1.02-1.05 in order, 0.98-1.01
+/// in one request).
+#[test]
+fn a_cold_large_block_is_read_in_order_only_off_rotation() {
+    for idles in [true, false] {
+        let strategy = IoStrategy::for_scheduler(idles);
+        assert!(!strategy.reads_cold_in_order());
+        assert!(strategy.on_device(Some(false)).reads_cold_in_order());
+        assert!(!strategy.on_device(Some(true)).reads_cold_in_order());
+        assert!(!strategy.on_device(None).reads_cold_in_order());
+    }
+    assert!(!IoStrategy::NONE.reads_cold_in_order());
+}
+
+/// A tree opening on a device that does not rotate splits its cold reads,
+/// and a refresh after the device under the location changed (a volume
+/// moved onto rotating disks) switches every tree on it back to one request.
+#[test]
+fn a_tree_splits_cold_reads_as_its_device_says_now() {
+    let fs = Scheduled::on_volume(0xa7, true);
+    fs.rotation.store(1, Ordering::SeqCst);
+    let policy = IoPolicy::new();
+    let (first, second) = (handle(), handle());
+    policy.attach(&fs, Path::new("/a"), &first);
+    policy.attach(&fs, Path::new("/b"), &second);
+    for tree in [&first, &second] {
+        assert_eq!(
+            tree.load().io,
+            IoStrategy::for_scheduler(true).on_device(Some(false))
+        );
+        assert!(tree.load().io.splits_cold_reads());
+    }
+
+    fs.rotation.store(2, Ordering::SeqCst);
+    assert!(policy.refresh(&fs, Path::new("/a")), "it still idles");
+    for tree in [&first, &second] {
+        assert!(!tree.load().io.splits_cold_reads());
+        assert_eq!(tree.load().io, IoStrategy::for_scheduler(true));
+    }
+
+    // A backend that names no volume is asked at each attach.
+    let loose = Scheduled::on_volume(0, true);
+    loose.rotation.store(1, Ordering::SeqCst);
+    let tree = handle();
+    policy.attach(&loose, Path::new("/c"), &tree);
+    assert!(tree.load().io.splits_cold_reads());
+
+    // The same device under a scheduler that does not idle reads whole.
+    let plain = Scheduled::on_volume(0xa8, false);
+    plain.rotation.store(1, Ordering::SeqCst);
+    let tree = handle();
+    policy.attach(&plain, Path::new("/d"), &tree);
+    assert!(!tree.load().io.splits_cold_reads());
 }
 
 /// After the scheduler of a device changes, a refresh asks it again and

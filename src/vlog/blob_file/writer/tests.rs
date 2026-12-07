@@ -491,8 +491,8 @@ fn values_beginning_like_a_trained_dictionary_still_build_a_raw_one() -> crate::
         meta.compression
     );
 
-    let mut file = crate::fs::Fs::open(&StdFs, &path, &crate::fs::FsOpenOptions::new().read(true))?;
-    let dict = crate::vlog::read_file_dictionary(&mut file, &meta)?;
+    let file = crate::fs::Fs::open(&StdFs, &path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let dict = crate::vlog::read_file_dictionary(&*file, &meta)?;
     let decoded = decode_all(
         &std::fs::read(&path)?,
         &frames,
@@ -537,9 +537,8 @@ fn single_and_chunked_values_build_a_file_dictionary() -> crate::Result<()> {
             meta.compression
         );
 
-        let mut file =
-            crate::fs::Fs::open(&StdFs, &path, &crate::fs::FsOpenOptions::new().read(true))?;
-        let dict = crate::vlog::read_file_dictionary(&mut file, &meta)?;
+        let file = crate::fs::Fs::open(&StdFs, &path, &crate::fs::FsOpenOptions::new().read(true))?;
+        let dict = crate::vlog::read_file_dictionary(&*file, &meta)?;
         assert!(
             dict.is_some(),
             "{value_len}-byte values: the file stores no dictionary"

@@ -43,11 +43,12 @@
 //! [`HEAD_FOOTER_RESERVED_SIZE`]: crate::manifest_blocks::HEAD_FOOTER_RESERVED_SIZE
 
 #[cfg(not(feature = "std"))]
-use crate::io::{Cursor, Read, Seek, SeekFrom};
+use crate::io::Cursor;
 use crate::io::{LittleEndian, ReadBytesExt};
 use crate::path::{Path, PathBuf};
 use crate::{
     encryption::EncryptionProvider,
+    file_tail::FileTail,
     fs::{Fs, FsFile, FsOpenOptions},
     manifest_blocks::{
         HEAD_FOOTER_RESERVED_SIZE, MANIFEST_TABLE_ID_SENTINEL, MAX_MANIFEST_BLOCK_SIZE,
@@ -61,7 +62,7 @@ use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
 #[cfg(feature = "std")]
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::Cursor;
 
 /// Reader over an already-validated manifest file: holds the parsed
 /// footer payload and an open file handle for on-demand section
@@ -71,10 +72,14 @@ pub struct ManifestArchiveReader {
     /// and to support reopening in tests.
     path: PathBuf,
 
-    /// Open file handle, positioned arbitrarily; [`Self::read_section`]
-    /// seeks each time and reads exactly one Block per call so
-    /// successive lookups do not depend on the cursor.
+    /// Open file handle; every read is positioned, so successive lookups
+    /// do not depend on a cursor.
     file: Box<dyn FsFile>,
+
+    /// The file's end, read once at open: a snapshot of the usual size is
+    /// held whole, so its footer, head mirror and sections are served from
+    /// memory instead of a request each.
+    tail: FileTail,
 
     /// Verified footer payload — the table of contents that every
     /// [`Self::read_section`] / [`Self::section`] lookup consults.
@@ -174,8 +179,9 @@ impl ManifestArchiveReader {
         runtime: Arc<RuntimeConfig>,
         encryption: Option<Arc<dyn EncryptionProvider>>,
     ) -> crate::Result<Self> {
-        let mut file = fs.open(path, &FsOpenOptions::new().read(true))?;
-        let file_len = file_size(fs, path)?;
+        let file = fs.open(path, &FsOpenOptions::new().read(true))?;
+        let mut tail = FileTail::open(&*file)?;
+        let file_len = tail.file_len();
 
         // Front gate: file must hold at least the head-mirror
         // reservation. Anything shorter cannot recover via either
@@ -212,11 +218,12 @@ impl ManifestArchiveReader {
                 "tail size hint absent — file truncated to head reservation only",
             )
         } else {
-            match read_tail_footer(&mut file, file_len, &footer_transform) {
+            match read_tail_footer(&mut tail, &*file, file_len, &footer_transform) {
                 Ok(footer) => {
                     return Ok(Self {
                         path: path.to_path_buf(),
                         file,
+                        tail,
                         footer,
                         source: FooterSource::Tail,
                         runtime,
@@ -238,10 +245,11 @@ impl ManifestArchiveReader {
         };
 
         // ---- Head mirror (fallback) ------------------------------
-        match read_head_footer(&mut file, &footer_transform) {
+        match read_head_footer(&mut tail, &*file, &footer_transform) {
             Ok(footer) => Ok(Self {
                 path: path.to_path_buf(),
                 file,
+                tail,
                 footer,
                 source: FooterSource::Head,
                 runtime,
@@ -312,10 +320,10 @@ impl ManifestArchiveReader {
     }
 
     /// Read and verify the section Block for `name`, returning the
-    /// decoded payload bytes. Each call performs one seek + one
-    /// `Block::from_reader`; no internal caching, so callers that
-    /// repeatedly request the same section should keep the bytes
-    /// themselves.
+    /// decoded payload bytes. The Block comes out of the file's end read
+    /// at open when it lies there, and by a request of its own otherwise;
+    /// each call decodes afresh, so callers that repeatedly request the
+    /// same section should keep the bytes themselves.
     ///
     /// # Errors
     ///
@@ -357,7 +365,7 @@ impl ManifestArchiveReader {
                 "TOC entry block_size exceeds MAX_MANIFEST_BLOCK_SIZE",
             ));
         }
-        let file_len = self.file.metadata()?.len;
+        let file_len = self.tail.file_len();
         let end = block_offset.checked_add(u64::from(block_size)).ok_or(
             crate::Error::ManifestFooterInvalid("TOC entry overflows u64 file offset"),
         )?;
@@ -367,25 +375,29 @@ impl ManifestArchiveReader {
             ));
         }
 
-        self.file.seek(SeekFrom::Start(block_offset))?;
-        let mut block_bytes = vec![0u8; block_size as usize];
-        self.file.read_exact(&mut block_bytes)?;
-
-        validate_block_header_fits(&block_bytes, HeaderContext::SectionExact)?;
         let identity = BlockIdentity {
             table_id: MANIFEST_TABLE_ID_SENTINEL,
             block_type: BlockType::Manifest,
             dict_id: 0,
             window_log: 0,
         };
-        // A manifest block is found through its TOC, which commits its
-        // checksum, so its stored checksum is not bound to an offset.
-        let block = Block::from_reader(
-            &mut Cursor::new(&block_bytes),
-            identity,
-            &build_transform(&self.runtime, self.encryption.as_deref()),
-            ChecksumAt::Unbound,
-        )?;
+        let transform = build_transform(&self.runtime, self.encryption.as_deref());
+        let block = self.tail.with_at(
+            &*self.file,
+            block_offset,
+            block_size as usize,
+            |block_bytes| -> crate::Result<Block> {
+                validate_block_header_fits(block_bytes, HeaderContext::SectionExact)?;
+                // A manifest block is found through its TOC, which commits its
+                // checksum, so its stored checksum is not bound to an offset.
+                Block::from_reader(
+                    &mut Cursor::new(block_bytes),
+                    identity,
+                    &transform,
+                    ChecksumAt::Unbound,
+                )
+            },
+        )??;
         // Defence in depth: `Block::from_reader` today does NOT bind
         // `header.block_type` to the caller-supplied `identity.block_type`
         // (the `identity` arg is plumbed for the AAD-bound encrypt
@@ -582,13 +594,19 @@ fn build_transform<'a>(
 
 /// Try to load the footer from the tail of the file.
 fn read_tail_footer(
-    file: &mut Box<dyn FsFile>,
+    tail: &mut FileTail,
+    file: &dyn FsFile,
     file_len: u64,
     transform: &BlockTransform<'_>,
 ) -> crate::Result<FooterPayload> {
     // Read the trailing size hint (last 4 bytes).
-    file.seek(SeekFrom::Start(file_len - TAIL_FOOTER_SIZE_HINT_BYTES))?;
-    let footer_size = u64::from(file.read_u32::<LittleEndian>()?);
+    #[expect(clippy::cast_possible_truncation, reason = "the size hint is 4 bytes")]
+    let footer_size = u64::from(tail.with_at(
+        file,
+        file_len - TAIL_FOOTER_SIZE_HINT_BYTES,
+        TAIL_FOOTER_SIZE_HINT_BYTES as usize,
+        |mut hint| hint.read_u32::<LittleEndian>(),
+    )??);
 
     // Validate the hint: footer Block must fit BETWEEN the head
     // reservation and the trailing size hint.
@@ -621,32 +639,35 @@ fn read_tail_footer(
         .ok_or(crate::Error::ManifestFooterInvalid(
             "trailing footer-size hint underflows file length",
         ))?;
-    file.seek(SeekFrom::Start(footer_offset))?;
-    // Read the footer Block into a buffer first so we can pass an
-    // owned `Cursor` to `Block::from_reader` (which requires
-    // `Sized`). The footer is bounded at 4 KiB by the writer-side
-    // check, so the buffer is small.
+    // The footer is bounded at 4 KiB by the writer-side check, so the
+    // buffer is small.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "footer_size <= HEAD_FOOTER_RESERVED_SIZE = 4 KiB, fits any platform's usize"
     )]
-    let mut footer_buf = vec![0u8; footer_size as usize];
-    file.read_exact(&mut footer_buf)?;
-    validate_block_header_fits(&footer_buf, HeaderContext::FooterExact)?;
+    let footer_len = footer_size as usize;
     let identity = BlockIdentity {
         table_id: MANIFEST_TABLE_ID_SENTINEL,
         block_type: BlockType::ManifestFooter,
         dict_id: 0,
         window_log: 0,
     };
-    // The footer is written twice, byte for byte, at the head and the tail,
-    // so its checksum cannot be bound to either offset.
-    let block = Block::from_reader(
-        &mut Cursor::new(&footer_buf),
-        identity,
-        transform,
-        ChecksumAt::Unbound,
-    )?;
+    let block = tail.with_at(
+        file,
+        footer_offset,
+        footer_len,
+        |footer_buf| -> crate::Result<Block> {
+            validate_block_header_fits(footer_buf, HeaderContext::FooterExact)?;
+            // The footer is written twice, byte for byte, at the head and the
+            // tail, so its checksum cannot be bound to either offset.
+            Block::from_reader(
+                &mut Cursor::new(footer_buf),
+                identity,
+                transform,
+                ChecksumAt::Unbound,
+            )
+        },
+    )??;
     if block.header.block_type != BlockType::ManifestFooter {
         return Err(crate::Error::ManifestFooterInvalid(
             "tail footer slot decoded as non-ManifestFooter block",
@@ -657,10 +678,10 @@ fn read_tail_footer(
 
 /// Try to load the footer from the head mirror at offset 0.
 fn read_head_footer(
-    file: &mut Box<dyn FsFile>,
+    tail: &mut FileTail,
+    file: &dyn FsFile,
     transform: &BlockTransform<'_>,
 ) -> crate::Result<FooterPayload> {
-    file.seek(SeekFrom::Start(0))?;
     // Read the whole 4 KiB reservation. The Block decoder is
     // self-bounding via the header's declared length, so the
     // trailing zero pad is harmless — Block::from_reader will stop
@@ -669,42 +690,35 @@ fn read_head_footer(
         clippy::cast_possible_truncation,
         reason = "HEAD_FOOTER_RESERVED_SIZE = 4 KiB, fits in usize on every supported target"
     )]
-    let mut head_buf = vec![0u8; HEAD_FOOTER_RESERVED_SIZE as usize];
-    file.read_exact(&mut head_buf)?;
-
-    // Empty reservation: writer ran with manifest_footer_mirror=false.
-    if head_buf.iter().all(|&b| b == 0) {
-        return Err(crate::Error::ManifestFooterInvalid(
-            "head mirror unpopulated (manifest_footer_mirror was off at write)",
-        ));
-    }
-
-    validate_block_header_fits(&head_buf, HeaderContext::FooterPadded)?;
+    let head_len = HEAD_FOOTER_RESERVED_SIZE as usize;
     let identity = BlockIdentity {
         table_id: MANIFEST_TABLE_ID_SENTINEL,
         block_type: BlockType::ManifestFooter,
         dict_id: 0,
         window_log: 0,
     };
-    // Byte-identical to the tail footer, so unbound like it.
-    let block = Block::from_reader(
-        &mut Cursor::new(&head_buf),
-        identity,
-        transform,
-        ChecksumAt::Unbound,
-    )?;
+    let block = tail.with_at(file, 0, head_len, |head_buf| -> crate::Result<Block> {
+        // Empty reservation: writer ran with manifest_footer_mirror=false.
+        if head_buf.iter().all(|&b| b == 0) {
+            return Err(crate::Error::ManifestFooterInvalid(
+                "head mirror unpopulated (manifest_footer_mirror was off at write)",
+            ));
+        }
+        validate_block_header_fits(head_buf, HeaderContext::FooterPadded)?;
+        // Byte-identical to the tail footer, so unbound like it.
+        Block::from_reader(
+            &mut Cursor::new(head_buf),
+            identity,
+            transform,
+            ChecksumAt::Unbound,
+        )
+    })??;
     if block.header.block_type != BlockType::ManifestFooter {
         return Err(crate::Error::ManifestFooterInvalid(
             "head mirror slot decoded as non-ManifestFooter block",
         ));
     }
     FooterPayload::decode(&block.data[..])
-}
-
-/// Query the file's on-disk size via the FS metadata API. Used at
-/// open to bound the tail-footer lookup before any read.
-fn file_size(fs: &dyn Fs, path: &Path) -> crate::Result<u64> {
-    Ok(fs.metadata(path)?.len)
 }
 
 #[cfg(test)]

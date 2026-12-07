@@ -727,6 +727,16 @@ impl WorkloadInputs {
             kind: values,
         }
     }
+
+    /// The keys and values of [`drawn_order`]`(len, draw)`, in its order.
+    fn drawn(&self, draw: usize) -> Self {
+        let order = drawn_order(self.keys.len(), draw);
+        Self {
+            keys: order.iter().map(|&i| self.keys[i]).collect(),
+            values: order.iter().map(|&i| self.values[i].clone()).collect(),
+            kind: self.kind,
+        }
+    }
 }
 
 /// RocksDB `Options` as a read-tuned deployment sets them, the one RocksDB
@@ -1342,8 +1352,15 @@ fn point_read_variant(
     }
     series.retain(|&(label, ..)| run.wants_engine(label));
 
+    // With `COMPARE_WARM_DRAW=<d>` an arm drops its files from the page cache
+    // once open, then warms and reads only the keys of a `d` draw: the page
+    // cache holds what reading those values left there, not what a pass over
+    // every value of a file read past them.
+    let warm_draw = draw_of("COMPARE_WARM_DRAW");
     for n in run.sizes_of(spec.sizes) {
         let inputs = WorkloadInputs::of(n, spec.values);
+        let drawn = warm_draw.map(|draw| inputs.drawn(draw));
+        let reads = drawn.as_ref().unwrap_or(&inputs);
         // Every arm opened and checked before the rounds: they only ever pay
         // for reads, never for open / write / flush.
         let warm: Vec<(&'static str, WarmEngine)> = series
@@ -1358,7 +1375,10 @@ fn point_read_variant(
                     &inputs,
                     seeds,
                 );
-                verify_point_reads(&warm, &inputs);
+                if warm_draw.is_some() {
+                    drop_page_cache(warm.dir());
+                }
+                verify_point_reads(&warm, reads);
                 (label, warm)
             })
             .collect();
@@ -1366,11 +1386,12 @@ fn point_read_variant(
             .iter()
             .map(|(label, warm)| paired::Arm {
                 label,
-                routine: point_read_routine(warm, &inputs),
+                routine: point_read_routine(warm, reads),
                 metrics: None,
             })
             .collect();
-        run.measure(group_name, n, arms);
+        // Timed per read: a draw reads fewer keys than are stored.
+        run.measure_ops(group_name, n, reads.keys.len() as u64, arms);
     }
 }
 
@@ -1588,6 +1609,13 @@ fn point_read_cold_variant(
                         drop_page_cache(dir.path());
                         let mut nanos = cold_reads(engine, compression, dir.path(), inputs);
                         total += Duration::from_nanos(nanos.iter().sum());
+                        // With `COMPARE_COLD_TRACE` set, the pass's reads in
+                        // the order they were made, in microseconds: which
+                        // reads are the slow ones is lost in the quantiles.
+                        if std::env::var_os("COMPARE_COLD_TRACE").is_some() {
+                            let micros: Vec<u64> = nanos.iter().map(|n| n / 1_000).collect();
+                            eprintln!("cold trace {}: {micros:?}", engine.label());
+                        }
                         sample.set(ColdSample {
                             read_p50_us: quantile_us(&mut nanos, 500),
                             read_p99_us: quantile_us(&mut nanos, 990),
@@ -1598,7 +1626,86 @@ fn point_read_cold_variant(
                 .with_metrics(move || last.get().metrics())
             })
             .collect();
-        run.measure(group_name, n, arms);
+        // Timed per read: a drawn pass reads fewer keys than are stored.
+        run.measure_ops(group_name, n, cold_keys(&inputs).len() as u64, arms);
+    }
+}
+
+/// Workload: open an engine cold and answer its first read.
+///
+/// Every iteration copies the seed state into a fresh directory, drops the
+/// copy's pages from the OS page cache and times the engine's open on it with
+/// an empty block cache together with one get, so an engine that defers part
+/// of its open to the first read pays it inside the timing as well.
+fn open_cold_variant(
+    run: &mut Run,
+    group_name: &str,
+    compression: Compression,
+    spec: Spec,
+    seeds: &mut SeedStates,
+) {
+    if !run.wants(group_name) {
+        return;
+    }
+    let engines: Vec<Engine> = run
+        .engines_of(spec.engines)
+        .into_iter()
+        .filter(|engine| !matches!(engine, Engine::SurrealKv))
+        .collect();
+    for n in run.sizes_of(spec.sizes) {
+        let inputs = WorkloadInputs::of(n, spec.values);
+        let arms = engines
+            .iter()
+            .map(|&engine| {
+                let seed = seeds
+                    .seed(engine, compression, IndexStrategy::Binary, &inputs)
+                    .to_path_buf();
+                let key = inputs.keys.first().expect("a seeded key");
+                paired::Arm::new(engine.label(), move |iters| {
+                    let mut total = Duration::ZERO;
+                    for _ in 0..iters {
+                        let dir = copy_of(&seed);
+                        drop_page_cache(dir.path());
+                        total += open_and_read(engine, compression, dir.path(), key);
+                    }
+                    total
+                })
+            })
+            .collect();
+        // Timed per open: an iteration opens once, however many keys it holds.
+        run.measure_ops(group_name, n, 1, arms);
+    }
+}
+
+/// The time `engine` takes to open on `dir` and answer a get of `key`.
+fn open_and_read(engine: Engine, compression: Compression, dir: &Path, key: &[u8; 16]) -> Duration {
+    match engine {
+        Engine::Ours | Engine::BlobTree(_) => {
+            let at = std::time::Instant::now();
+            let tree = open_ours(
+                dir,
+                compression,
+                engine.kv_separated(),
+                IndexStrategy::Binary,
+                false,
+            )
+            .expect("ours open: open");
+            let got = tree.get(key, MAX_SEQNO).expect("ours open: get");
+            let took = at.elapsed();
+            assert!(got.is_some(), "ours open: key unexpectedly missing");
+            took
+        }
+        Engine::RocksDb | Engine::RocksDbBlob(_) => {
+            let at = std::time::Instant::now();
+            let db = open_rocksdb(dir, compression, false, engine.blob_files());
+            let got = db
+                .get_pinned_opt(key, &rocksdb_read_options())
+                .expect("rocksdb open: get");
+            let took = at.elapsed();
+            assert!(got.is_some(), "rocksdb open: key unexpectedly missing");
+            took
+        }
+        Engine::SurrealKv => unreachable!("surrealkv is not seeded"),
     }
 }
 
@@ -1610,7 +1717,8 @@ fn cold_reads(
     dir: &Path,
     inputs: &WorkloadInputs,
 ) -> Vec<u64> {
-    let mut nanos = Vec::with_capacity(inputs.keys.len());
+    let keys = cold_keys(inputs);
+    let mut nanos = Vec::with_capacity(keys.len());
     let mut time = |read: &mut dyn FnMut()| {
         let at = std::time::Instant::now();
         read();
@@ -1626,7 +1734,7 @@ fn cold_reads(
                 false,
             )
             .expect("ours cold: open");
-            for key in &inputs.keys {
+            for key in keys {
                 time(&mut || {
                     let got = tree.get(key, MAX_SEQNO).expect("ours cold: get");
                     assert!(got.is_some(), "ours cold: key unexpectedly missing");
@@ -1637,7 +1745,7 @@ fn cold_reads(
         Engine::RocksDb | Engine::RocksDbBlob(_) => {
             let db = open_rocksdb(dir, compression, false, engine.blob_files());
             let read_opts = rocksdb_read_options();
-            for key in &inputs.keys {
+            for key in keys {
                 time(&mut || {
                     let got = db
                         .get_pinned_opt(key, &read_opts)
@@ -1650,6 +1758,54 @@ fn cold_reads(
         Engine::SurrealKv => unreachable!("surrealkv is not seeded"),
     }
     nanos
+}
+
+/// The keys a cold pass reads, in the order it reads them: every key in
+/// insertion order, or with `COMPARE_COLD_DRAW=<d>` one key in `d`, drawn and
+/// ordered by a fixed shuffle.
+///
+/// Insertion order steps through the key space by the golden ratio, so a read
+/// never lands next to an earlier one until every other key has been read:
+/// whatever the kernel reads past a request is the request of a later read,
+/// and reading ahead of a point read looks free. A drawn pass reads a part of
+/// the store in an order with no such spacing, as lookups do, so bytes read
+/// past a request are mostly bytes nothing asks for.
+fn cold_keys(inputs: &WorkloadInputs) -> Vec<&[u8; 16]> {
+    match draw_of("COMPARE_COLD_DRAW") {
+        None => inputs.keys.iter().collect(),
+        Some(draw) => drawn_order(inputs.keys.len(), draw)
+            .into_iter()
+            .map(|i| &inputs.keys[i])
+            .collect(),
+    }
+}
+
+/// The count `d` of a `<var>=<d>` draw, or `None` when `var` is unset.
+fn draw_of(var: &str) -> Option<usize> {
+    let draw = std::env::var(var).ok()?;
+    Some(
+        draw.parse()
+            .ok()
+            .filter(|d| *d > 0)
+            .unwrap_or_else(|| panic!("{var}: not a count: {draw}")),
+    )
+}
+
+/// One index in `draw` of `0..len`, drawn and ordered by a Fisher-Yates
+/// shuffle on a fixed xorshift stream: the same indices in the same order for
+/// every engine and every pass.
+fn drawn_order(len: usize, draw: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    for i in (1..len).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = usize::try_from(state % (i as u64 + 1)).expect("an index");
+        order.swap(i, j);
+    }
+    order.truncate((len / draw).max(1));
+    order
 }
 
 /// Drops the pages of every file under `dir` from the OS page cache, so the
@@ -2135,6 +2291,10 @@ fn bench_seeded(run: &mut Run) {
             &mut seeds,
         );
     }
+    open_cold_variant(run, "open_cold", none, cold, &mut seeds);
+    for (suffix, spec) in BLOB_SPECS {
+        open_cold_variant(run, &format!("open_cold{suffix}"), none, *spec, &mut seeds);
+    }
     multi_get_variant(
         run,
         "multi_get",
@@ -2230,6 +2390,15 @@ enum WarmEngine {
 }
 
 impl WarmEngine {
+    /// The directory holding the engine's files.
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Ours { _dir, .. } | Self::RocksDb { _dir, .. } | Self::SurrealKv { _dir, .. } => {
+                _dir.path()
+            }
+        }
+    }
+
     /// Builds the warm state for `engine` with the matched per-engine
     /// configuration (`compression` on both; `strategy` selects the data-block
     /// hash index on both ours and RocksDB, ribbon / `rows` are ours-only),
@@ -4512,6 +4681,10 @@ const GROUP_NOTES: &[(&str, &str)] = &[
         "One get per stored key on an engine opened on a fresh copy of the state, its files dropped from the OS page cache and its block cache empty. Only the reads are timed, each on its own; beside the mean, their p50 and p99.",
     ),
     (
+        "open_cold",
+        "An engine opened on a fresh copy of the state, its files dropped from the OS page cache and its block cache empty, and one get: the open and the get timed together, so work an engine defers to its first read is counted too.",
+    ),
+    (
         "multi_get",
         "One batched lookup of the whole key set on a warm engine (RocksDB: batched_multi_get_cf). The groups of 1 and 4 MiB values give both engines a 128 MiB block cache, above the 64 MiB one batch reads: at 16 MiB RocksDB's HyperClockCache kept a batch's blocks past its capacity (64 MiB measured) while ours admitted none of them, so the group compared two cache policies and not two batched reads.",
     ),
@@ -4763,12 +4936,19 @@ impl Run {
             .collect()
     }
 
-    fn measure(&mut self, group: &str, n: u64, mut arms: Vec<paired::Arm<'_>>) {
+    fn measure(&mut self, group: &str, n: u64, arms: Vec<paired::Arm<'_>>) {
+        self.measure_ops(group, n, n, arms);
+    }
+
+    /// [`Self::measure`] for a routine whose iteration makes `ops`
+    /// operations rather than one per stored key: a drawn part of the keys,
+    /// or one open.
+    fn measure_ops(&mut self, group: &str, n: u64, ops: u64, mut arms: Vec<paired::Arm<'_>>) {
         arms.retain(|arm| self.wants_engine(arm.label));
         if arms.is_empty() {
             return;
         }
-        let results = paired::run(group, n, &baseline_of, arms, &self.settings);
+        let results = paired::run(group, n, ops, &baseline_of, arms, &self.settings);
         self.results.extend(results);
     }
 }
