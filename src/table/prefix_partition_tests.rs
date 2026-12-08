@@ -268,3 +268,42 @@ fn a_prefix_past_the_last_partition_is_ruled_out_by_the_index() -> crate::Result
     );
     Ok(())
 }
+
+/// Opening a table asks for its filter's partitions, the whole section in one
+/// background read: a cold read of a key or a prefix no table holds then finds
+/// the partition it probes in the page cache, rather than waiting on the
+/// device for it table after table.
+#[test]
+fn opening_a_table_asks_for_its_filter_partitions_in_one_read() -> crate::Result<()> {
+    let fault = crate::fs::FaultFs::new(crate::fs::MemFs::new());
+    let injector = fault.injector();
+    let tree = Config::new(
+        "/prefetch",
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_fs(fault)
+    .data_block_size_policy(BlockSizePolicy::all(512))
+    .filter_block_partitioning_policy(PinningPolicy::all(true))
+    .filter_block_partition_size_policy(BlockSizePolicy::all(256))
+    .prefix_extractor(Arc::new(UpToColon))
+    .open()?;
+    fill(&tree)?;
+    let table = the_table(&tree);
+    let name = table
+        .path
+        .file_name()
+        .expect("a table file")
+        .to_string_lossy()
+        .into_owned();
+    let section = table
+        .regions
+        .filter
+        .expect("a partitioned filter writes its partitions' section");
+    let asked = injector.prefetches_for(&name);
+    assert!(
+        asked.contains(&(section.offset().0, u64::from(section.size()))),
+        "the partitions' section {section:?} among {asked:?}",
+    );
+    Ok(())
+}

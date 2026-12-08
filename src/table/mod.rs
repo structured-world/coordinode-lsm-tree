@@ -10119,6 +10119,22 @@ impl Table {
             None
         };
 
+        // The partitions of a partitioned filter are asked for at open, the
+        // whole section in one background read: a cold point read or prefix
+        // scan of a key no table holds touches a partition per table, and
+        // reading each as it is probed waited on the device per table.
+        if !salvage
+            && pinned_filter_index.is_some()
+            && let Some(partitions) = regions.filter
+            && let Err(refused) =
+                file_handle.prefetch(partitions.offset().0, u64::from(partitions.size()))
+        {
+            log::debug!(
+                "prefetch of the filter partitions of {:?} refused: {refused}",
+                metadata.id
+            );
+        }
+
         // TODO: FilterBlock newtype
         //
         // In SALVAGE mode the source filter is never PINNED (the destination
