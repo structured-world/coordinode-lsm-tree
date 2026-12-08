@@ -128,6 +128,33 @@ pub(crate) trait FilterWriter<W: crate::io::Write + crate::io::Seek> {
     fn set_key_range(&mut self, first: &UserKey, last: &UserKey);
 }
 
+/// Pushes onto `hashes` the hash of each prefix `extractor` emits for `key`
+/// that the previous key did not have at the same position, and records them
+/// in `previous`. Keys arrive sorted, so the keys sharing a prefix are
+/// adjacent and its repeats are dropped here; tokens that repeat out of order
+/// are left to the build's dedup.
+fn push_prefix_hashes(
+    extractor: &dyn PrefixExtractor,
+    key: &[u8],
+    previous: &mut Vec<u64>,
+    hashes: &mut Vec<u64>,
+) {
+    for (position, prefix) in extractor.prefixes(key).enumerate() {
+        let hash = crate::hash::hash64(prefix);
+        match previous.get_mut(position) {
+            Some(seen) if *seen == hash => {}
+            Some(seen) => {
+                *seen = hash;
+                hashes.push(hash);
+            }
+            None => {
+                previous.push(hash);
+                hashes.push(hash);
+            }
+        }
+    }
+}
+
 /// The on-disk bytes of an uncompressed filter block of `len` payload bytes.
 fn framed_filter_len(
     len: u64,

@@ -66,15 +66,17 @@ impl FullFilterWriter {
         }
     }
 
-    /// A writer holding `hashes`, one per key, already registered elsewhere.
+    /// A writer holding `hashes`, those of `keys` keys and their prefixes,
+    /// already registered elsewhere.
     pub(crate) fn over_hashes(
         bloom_policy: BloomConstructionPolicy,
         hashes: Vec<u64>,
+        keys: usize,
         sizing: Option<crate::filter_budget::FilterPlan>,
         key_range: Option<(UserKey, UserKey)>,
     ) -> Self {
         Self {
-            keys: hashes.len(),
+            keys,
             bloom_hash_buffer: hashes,
             sizing,
             key_range,
@@ -262,20 +264,12 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
         // about one hash per distinct token. `finish` still sorts and dedups,
         // for an extractor whose tokens are not prefixes of the key.
         if let Some(extractor) = &self.prefix_extractor {
-            for (position, prefix) in extractor.prefixes(key.as_ref()).enumerate() {
-                let hash = crate::hash::hash64(prefix);
-                match self.previous_prefixes.get_mut(position) {
-                    Some(previous) if *previous == hash => {}
-                    Some(previous) => {
-                        *previous = hash;
-                        self.bloom_hash_buffer.push(hash);
-                    }
-                    None => {
-                        self.previous_prefixes.push(hash);
-                        self.bloom_hash_buffer.push(hash);
-                    }
-                }
-            }
+            super::push_prefix_hashes(
+                extractor.as_ref(),
+                key,
+                &mut self.previous_prefixes,
+                &mut self.bloom_hash_buffer,
+            );
         }
 
         Ok(self.bloom_hash_buffer.len() - before)

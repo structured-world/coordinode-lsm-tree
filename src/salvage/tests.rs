@@ -2571,6 +2571,23 @@ fn salvage_refuses_a_corrupt_filter_index_that_may_hide_a_deletion() -> crate::R
     Ok(())
 }
 
+/// Whether `table`'s filter may hold `prefix`, asked as a scan over it asks:
+/// no filter answering rules nothing out.
+fn may_hold_prefix(table: &crate::table::Table, prefix: &[u8]) -> crate::Result<bool> {
+    let (lower, upper) = crate::range::prefix_to_range(prefix);
+    let answer = table.prefix_filter_answer(
+        crate::hash::hash64(prefix),
+        (
+            lower.as_ref().map(AsRef::as_ref),
+            upper.as_ref().map(AsRef::as_ref),
+        ),
+    )?;
+    Ok(!matches!(
+        answer,
+        Some(crate::table::KeyFilterAnswer::Absent | crate::table::KeyFilterAnswer::PastPartitions)
+    ))
+}
+
 /// The rebuilt filter must carry the source's PREFIX hashes: the SST names
 /// its extractor but cannot run it, so the salvage writer can only index
 /// prefixes when the caller threads the tree's extractor through
@@ -2593,12 +2610,11 @@ fn salvage_preserves_prefix_filter_hashes() -> crate::Result<()> {
 
     // Sanity: the SOURCE's filter answers the prefix probes (keys are
     // `key000NN`, so the indexed 4-byte prefixes are `key0`).
-    let prefix_hash = crate::hash::hash64(b"key0");
     {
         let table = open_under(source.clone(), &fs, &extractor)?;
         assert!(table.has_prefix_filter(), "the source filter is asked");
         assert!(
-            table.maybe_contains_prefix(prefix_hash)?,
+            may_hold_prefix(&table, b"key0")?,
             "the source filter indexes the prefix",
         );
     }
@@ -2621,7 +2637,7 @@ fn salvage_preserves_prefix_filter_hashes() -> crate::Result<()> {
         "the salvaged copy's filter indexes the extractor's prefixes, and says so"
     );
     assert!(
-        table.maybe_contains_prefix(prefix_hash)?,
+        may_hold_prefix(&table, b"key0")?,
         "the salvaged copy's filter must keep the source's prefix hashes",
     );
     Ok(())
@@ -2657,7 +2673,6 @@ fn salvage_without_a_prefix_extractor_keeps_a_key_filter_prefix_scans_read_past(
         "all rows recovered: {report:?}"
     );
 
-    let prefix_hash = crate::hash::hash64(b"key0");
     let table = open_under(dest, &fs, &extractor)?;
     assert_eq!(
         table.metadata.filter_hashes,
@@ -2672,7 +2687,7 @@ fn salvage_without_a_prefix_extractor_keeps_a_key_filter_prefix_scans_read_past(
     // Its filter holds no prefix: asked, it would rule `key0` out and hide
     // every recovered row from a prefix scan.
     assert!(
-        table.maybe_contains_prefix(prefix_hash)?,
+        may_hold_prefix(&table, b"key0")?,
         "without the extractor the salvaged copy must not report a prefix as definitely absent",
     );
     Ok(())

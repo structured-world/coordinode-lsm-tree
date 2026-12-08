@@ -70,6 +70,10 @@ mod skip_tests;
 #[expect(clippy::expect_used, reason = "test code")]
 mod lookup_fd_tests;
 
+#[cfg(all(test, feature = "std"))]
+#[expect(clippy::expect_used, reason = "test code")]
+mod prefix_partition_tests;
+
 pub use block::{Block, BlockOffset};
 pub use data_block::DataBlock;
 pub use id::{GlobalTableId, TableId};
@@ -6591,7 +6595,7 @@ impl Table {
                     continue;
                 }
                 let user_key: &[u8] = &entry.key.user_key;
-                let maybe_present = if let Some(idx) = &probe.index {
+                let filter: Option<&FilterBlock> = if let Some(idx) = &probe.index {
                     let mut iter = idx.iter(table.comparator.clone());
                     iter.seek(user_key, crate::seqno::MAX_SEQNO);
                     let Some(part_handle) = iter.next() else {
@@ -6625,28 +6629,28 @@ impl Table {
                             "filter partition is present but empty for an existing key",
                         ));
                     }
-                    filter.maybe_contains_hash(key_hash)?
-                } else if let Some(filter) = &probe.full {
-                    filter.maybe_contains_hash(key_hash)?
+                    Some(filter)
                 } else {
-                    true
+                    probe.full.as_ref()
                 };
-                if !maybe_present {
+                let Some(filter) = filter else {
+                    probe.prev_key = Some(entry.key.user_key.clone());
+                    continue;
+                };
+                if !filter.maybe_contains_hash(key_hash)? {
                     return Err(crate::Error::InvalidHeader(
                         "filter reports an existing key as definitely absent",
                     ));
                 }
-                // A full filter also indexes every PREFIX the extractor
-                // emits for a key, and `maybe_contains_prefix` trusts it to
-                // SKIP whole tables on a prefix scan. A filter rebuilt from
-                // complete-key hashes alone (a salvage without the extractor)
-                // passes the key probe above yet turns every prefix into a
-                // false negative — the table silently vanishes from prefix
-                // scans. Probe each emitted prefix hash too. Partitioned
-                // filters stay conservative (their prefix probe is
-                // deliberately best-effort), so this runs only for a full
-                // filter with a configured extractor.
-                if let (Some(filter), Some(extractor)) = (&probe.full, &probe.prefix_extractor) {
+                // The filter, or the key's partition, also indexes every
+                // PREFIX the extractor emits for the key, and
+                // `prefix_filter_answer` trusts it to SKIP whole tables on a
+                // prefix scan. A filter rebuilt from complete-key hashes alone
+                // (a salvage without the extractor) passes the key probe above
+                // yet turns every prefix into a false negative — the table
+                // silently vanishes from prefix scans. Probe each emitted
+                // prefix hash too.
+                if let Some(extractor) = &probe.prefix_extractor {
                     for prefix in extractor.prefixes(user_key) {
                         let prefix_hash = crate::hash::hash64(prefix);
                         if !filter.maybe_contains_hash(prefix_hash)? {
@@ -11819,21 +11823,89 @@ impl Table {
         Ok(true)
     }
 
-    /// Checks the bloom filter for a prefix hash.
+    /// What the table's filter says of the prefix hashing to `prefix_hash`,
+    /// which a scan reads over `bounds`: `None` when no filter answers for it.
     ///
-    /// Returns `Ok(true)` if the prefix may exist in this table (or if no
-    /// filter is available), `Ok(false)` if the prefix is definitely absent.
+    /// Prefix scans use it to skip tables that hold no key under the prefix.
+    /// The prefix must have been indexed at write time via a
+    /// [`PrefixExtractor`](crate::PrefixExtractor): a table whose filter
+    /// indexes another extractor's prefixes, or none, cannot rule it out.
     ///
-    /// This is used by prefix scans to skip segments that contain no keys
-    /// with a matching prefix. The prefix must have been indexed at write
-    /// time via a [`PrefixExtractor`](crate::PrefixExtractor): a table whose
-    /// filter indexes another extractor's prefixes, or none, cannot rule the
-    /// prefix out and answers `Ok(true)`.
-    pub(crate) fn maybe_contains_prefix(&self, prefix_hash: u64) -> crate::Result<bool> {
+    /// A partitioned filter is asked in the partitions `bounds` reach, each
+    /// indexing the prefixes of its own keys, and answers absent only when
+    /// every one of them does.
+    pub(crate) fn prefix_filter_answer(
+        &self,
+        prefix_hash: u64,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+    ) -> crate::Result<Option<KeyFilterAnswer>> {
         if self.prefix_filter.is_none() {
-            return Ok(true);
+            return Ok(None);
         }
-        self.bloom_may_contain_hash(prefix_hash)
+        if let Some(filter_idx) = &self.pinned_filter_index {
+            return self
+                .partitioned_prefix_answer(filter_idx, prefix_hash, bounds)
+                .map(Some);
+        }
+        if !self.key_check_consults_filter(false) {
+            // No filter, or a partitioned one whose index a salvage open
+            // could not read.
+            return Ok(None);
+        }
+        Ok(Some(if self.bloom_may_contain_hash(prefix_hash)? {
+            KeyFilterAnswer::MayContain
+        } else {
+            KeyFilterAnswer::Absent
+        }))
+    }
+
+    /// [`Self::prefix_filter_answer`] of a partitioned filter under
+    /// `filter_idx`: each partition holds the keys past the previous one's
+    /// last key through its own, so the partitions `bounds` reach are those
+    /// from the first ending at or past the lower bound on, while the
+    /// previous one ended below the upper bound. The first passing the prefix
+    /// ends the walk; a well-behaved extractor's absent prefix reaches at
+    /// most two, any partition wholly inside the range holding it.
+    fn partitioned_prefix_answer(
+        &self,
+        filter_idx: &IndexBlock,
+        prefix_hash: u64,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+    ) -> crate::Result<KeyFilterAnswer> {
+        let mut iter = filter_idx.iter(self.comparator.clone());
+        if let Bound::Included(lower) | Bound::Excluded(lower) = bounds.0 {
+            // Partitions are written with seqno 0; MAX_SEQNO as for a key.
+            iter.seek(lower, crate::seqno::MAX_SEQNO);
+        }
+        let mut previous: Option<KeyedBlockHandle> = None;
+        for handle in iter {
+            if let (Some(previous), Bound::Included(upper) | Bound::Excluded(upper)) =
+                (&previous, bounds.1)
+                && self.comparator.compare(previous.end_key(), upper) != core::cmp::Ordering::Less
+            {
+                break;
+            }
+            let handle = handle.materialize(filter_idx.as_slice());
+            let block = self.load_block(
+                handle.as_ref(),
+                BlockType::Filter,
+                CompressionType::None,
+                #[cfg(zstd_any)]
+                None,
+                &LookupFd::default(),
+            )?;
+            if FilterBlock::new(block).maybe_contains_hash(prefix_hash)? {
+                return Ok(KeyFilterAnswer::MayContain);
+            }
+            previous = Some(handle);
+        }
+        Ok(if previous.is_some() {
+            KeyFilterAnswer::Absent
+        } else {
+            // The range lies past the last partition: the index alone rules
+            // it out, with no filter answering.
+            KeyFilterAnswer::PastPartitions
+        })
     }
 
     /// Whether [`Self::maybe_contains_prefix`] asks the filter at all: the

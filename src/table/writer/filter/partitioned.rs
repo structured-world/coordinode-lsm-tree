@@ -59,10 +59,18 @@ pub(crate) struct PartitionedFilterWriter {
     #[cfg(zstd_any)]
     zstd_two_pass_seed: bool,
 
-    // Accepted to keep the FilterWriter API uniform — written by
-    // set_prefix_extractor but not read (partitioned filters cannot be
-    // probed by prefix hash; see Table::maybe_contains_prefix).
+    /// The extractor whose prefixes each partition indexes beside its keys.
     prefix_extractor: Option<Arc<dyn PrefixExtractor>>,
+
+    /// The previous key's prefix hashes, by position, since the open
+    /// partition began. Keys arrive sorted, so a prefix's keys are adjacent
+    /// and its repeats are dropped here; cleared where a partition ends, so
+    /// the next partition indexes the prefixes of its own keys.
+    previous_prefixes: Vec<u64>,
+
+    /// Keys registered since the open partition began, fewer than its hashes
+    /// under a prefix extractor.
+    open_keys: usize,
 
     encryption: Option<Arc<dyn EncryptionProvider>>,
 
@@ -120,10 +128,21 @@ struct WholeHold {
     /// Hashes at which the filter's bound first passes `limit`, worked out
     /// with `spill_hashes`; 0 until then.
     hashes: usize,
-    /// The key each partition would end on, one per `spill_hashes` hashes.
-    ends: Vec<UserKey>,
+    /// Where each partition would end, cut as an unheld writer spills: past
+    /// `spill_hashes` hashes since the previous end, at the end of a key.
+    ends: Vec<HeldEnd>,
     /// The table's key range, for a sized full filter.
     key_range: Option<(UserKey, UserKey)>,
+}
+
+/// The end of a partition a held filter would have spilled.
+struct HeldEnd {
+    /// The partition's last key.
+    key: UserKey,
+    /// The held hashes up to and including that key's.
+    hashes: usize,
+    /// The held keys up to and including it.
+    keys: usize,
 }
 
 impl PartitionedFilterWriter {
@@ -149,6 +168,8 @@ impl PartitionedFilterWriter {
             zstd_two_pass_seed: true,
 
             prefix_extractor: None,
+            previous_prefixes: Vec::new(),
+            open_keys: 0,
 
             encryption: None,
             table_id: 0,
@@ -290,18 +311,25 @@ impl PartitionedFilterWriter {
         }
     }
 
-    /// Partitions a filter that has outgrown its hold. Each key in `ends`
-    /// closes a partition: what follows the last one stays open, as it would
-    /// had the writer never held.
-    fn release_hold(&mut self, ends: Vec<UserKey>) -> crate::Result<()> {
-        let spill = self.spill_hashes;
+    /// Partitions a filter that has outgrown its hold. Each of `ends` closes
+    /// a partition: what follows the last one stays open, as it would had the
+    /// writer never held.
+    fn release_hold(&mut self, ends: Vec<HeldEnd>) -> crate::Result<()> {
         let hashes = core::mem::take(&mut self.bloom_hash_buffer);
-        let (closed, open) = hashes.split_at(ends.len() * spill);
-        for (partition, end) in closed.chunks_exact(spill).zip(ends) {
-            self.last_key = Some(end.clone());
-            self.spill_filter_partition(&end, partition.to_vec())?;
+        let (mut from_hash, mut from_key) = (0, 0);
+        for end in ends {
+            let partition = hashes
+                .get(from_hash..end.hashes)
+                .ok_or(crate::Error::InvalidHeader("held filter partition bounds"))?;
+            self.last_key = Some(end.key.clone());
+            self.spill_filter_partition(&end.key, partition.to_vec(), end.keys - from_key)?;
+            (from_hash, from_key) = (end.hashes, end.keys);
         }
+        let open = hashes
+            .get(from_hash..)
+            .ok_or(crate::Error::InvalidHeader("held filter partition bounds"))?;
         self.bloom_hash_buffer.extend_from_slice(open);
+        self.open_keys -= from_key;
         Ok(())
     }
 
@@ -316,6 +344,7 @@ impl PartitionedFilterWriter {
     fn partition_settings(&self) -> PartitionSettings {
         PartitionSettings {
             bloom_policy: self.bloom_policy,
+            dedup: self.prefix_extractor.is_some(),
             sizing: self
                 .sizing
                 .as_ref()
@@ -338,14 +367,17 @@ impl PartitionedFilterWriter {
         (lower, key.clone())
     }
 
-    /// Builds the open partition from `hashes`, taken out of
-    /// `bloom_hash_buffer` by the caller, on a worker when the writer has
-    /// any and here otherwise.
-    fn spill_filter_partition(&mut self, key: &UserKey, hashes: Vec<u64>) -> crate::Result<()> {
+    /// Builds the open partition from `hashes`, those of its `keys` keys and
+    /// their prefixes, taken out of `bloom_hash_buffer` by the caller, on a
+    /// worker when the writer has any and here otherwise.
+    fn spill_filter_partition(
+        &mut self,
+        key: &UserKey,
+        hashes: Vec<u64>,
+        keys: usize,
+    ) -> crate::Result<()> {
         let partition_index = self.tli_handles.len() + self.pending_count();
         let range = self.partition_range(key);
-        self.table_hashes += hashes.len();
-        self.largest_partition = self.largest_partition.max(hashes.len());
         if self.sizing.is_some() {
             self.spilled_key = Some(key.clone());
         }
@@ -383,20 +415,22 @@ impl PartitionedFilterWriter {
             if let Some(parallel) = self.parallel.as_mut() {
                 parallel.submit(PartitionJob {
                     hashes,
+                    keys,
                     partition_index,
                     range,
                 });
             }
             return Ok(());
         }
-        let bytes_written = build_partition(
+        let built = build_partition(
             &self.partition_settings(),
             hashes,
+            keys,
             partition_index,
             &range,
             &mut self.final_filter_buffer,
         )?;
-        self.record_partition(key, bytes_written);
+        self.record_partition(key, built);
         Ok(())
     }
 
@@ -425,11 +459,9 @@ impl PartitionedFilterWriter {
             filter,
             &mut self.final_filter_buffer,
         )?;
-        self.record_partition(end_key, bytes);
         let hashes = usize::try_from(hashes)
             .map_err(|_| crate::Error::InvalidHeader("filter partition hash count"))?;
-        self.table_hashes += hashes;
-        self.largest_partition = self.largest_partition.max(hashes);
+        self.record_partition(end_key, BuiltPartition { bytes, hashes });
         self.last_key = Some(end_key.clone());
         Ok(())
     }
@@ -442,9 +474,12 @@ impl PartitionedFilterWriter {
         0
     }
 
-    /// Adds the partition just appended to `final_filter_buffer`, `bytes`
-    /// long and ending at `key`, to the top-level index.
-    fn record_partition(&mut self, key: &UserKey, bytes: u32) {
+    /// Adds the partition just appended to `final_filter_buffer`, ending at
+    /// `key`, to the top-level index, and counts its hashes.
+    fn record_partition(&mut self, key: &UserKey, built: BuiltPartition) {
+        let BuiltPartition { bytes, hashes } = built;
+        self.table_hashes += hashes;
+        self.largest_partition = self.largest_partition.max(hashes);
         self.tli_handles.push(KeyedBlockHandle::new(
             key.clone(),
             0,
@@ -474,10 +509,14 @@ impl PartitionedFilterWriter {
                 "parallel filter partitions out of step with their keys",
             )));
         };
-        let (framed, bytes) = built?;
-        debug_assert_eq!(framed.len(), bytes as usize, "a partition is its frame");
+        let (framed, built) = built?;
+        debug_assert_eq!(
+            framed.len(),
+            built.bytes as usize,
+            "a partition is its frame"
+        );
         self.final_filter_buffer.extend_from_slice(&framed);
-        self.record_partition(&partition.key, bytes);
+        self.record_partition(&partition.key, built);
         Ok(())
     }
 
@@ -566,6 +605,10 @@ impl PartitionedFilterWriter {
 /// What every partition of one table is built and framed under.
 struct PartitionSettings {
     bloom_policy: BloomConstructionPolicy,
+    /// Whether a partition's hashes may repeat out of order, as tokens of a
+    /// prefix extractor that are not prefixes of the key can: they are sorted
+    /// and deduplicated before the build, as a full filter's are.
+    dedup: bool,
     /// The filter budget plan a sized partition picks its width by. Not a
     /// [`crate::filter_budget::FilterPlan`]: a pool thread may let go of it
     /// after the rewrite has ended, which must not delay the end.
@@ -578,17 +621,31 @@ struct PartitionSettings {
 /// A partition's key range: from its lower bound through its last key.
 type PartitionRange = (Bound<UserKey>, UserKey);
 
-/// Builds the filter of `hashes`, over the keys of `range`, and frames it
-/// onto `out`, returning the framed length. The frame's checksum is left
+/// A partition built and framed.
+#[derive(Clone, Copy)]
+struct BuiltPartition {
+    /// Its framed length.
+    bytes: u32,
+    /// The hashes its filter holds.
+    hashes: usize,
+}
+
+/// Builds the filter of `hashes`, those of the `keys` keys of `range` and
+/// their prefixes, and frames it onto `out`. The frame's checksum is left
 /// unbound: its place in the file is known only when `finish` writes the
 /// partitions out.
 fn build_partition(
     settings: &PartitionSettings,
-    hashes: Vec<u64>,
+    mut hashes: Vec<u64>,
+    keys: usize,
     partition_index: usize,
     range: &PartitionRange,
     out: &mut Vec<u8>,
-) -> crate::Result<u32> {
+) -> crate::Result<BuiltPartition> {
+    if settings.dedup {
+        hashes.sort_unstable();
+        hashes.dedup();
+    }
     let hash_count = hashes.len();
     let sizing = settings.sizing.as_deref().map(|sizing| {
         let (lower, upper) = range;
@@ -600,12 +657,11 @@ fn build_partition(
             ),
         )
     });
-    // A partition holds key hashes only (see `register_key`).
     let filter_bytes = super::build_filter(
         settings.bloom_policy,
         sizing,
         hashes,
-        hash_count,
+        keys,
         settings.encryption.as_deref(),
         settings.ecc,
     )?;
@@ -629,7 +685,11 @@ fn build_partition(
         );
         return Err(crate::Error::Unrecoverable);
     }
-    frame_partition(settings, &filter_bytes, out)
+    let bytes = frame_partition(settings, &filter_bytes, out)?;
+    Ok(BuiltPartition {
+        bytes,
+        hashes: hash_count,
+    })
 }
 
 /// Frames the partition filter `filter_bytes` onto `out` and returns the
@@ -671,6 +731,8 @@ fn frame_partition(
 #[cfg(feature = "std")]
 struct PartitionJob {
     hashes: Vec<u64>,
+    /// The keys whose hashes, and their prefixes', `hashes` are.
+    keys: usize,
     /// Its place among the table's partitions, for the failure log.
     partition_index: usize,
     /// The keys it covers, which a sized partition picks its width over.
@@ -680,19 +742,20 @@ struct PartitionJob {
 #[cfg(feature = "std")]
 impl crate::table::writer::ordered_pipeline::OrderedJob for PartitionJob {
     type Context = PartitionSettings;
-    /// The framed partition and its framed length.
-    type Output = crate::Result<(Vec<u8>, u32)>;
+    /// The framed partition, and its length and hashes.
+    type Output = crate::Result<(Vec<u8>, BuiltPartition)>;
 
     fn run(self, settings: &PartitionSettings) -> Self::Output {
         let mut framed = Vec::new();
-        let bytes = build_partition(
+        let built = build_partition(
             settings,
             self.hashes,
+            self.keys,
             self.partition_index,
             &self.range,
             &mut framed,
         )?;
-        Ok((framed, bytes))
+        Ok((framed, built))
     }
 }
 
@@ -745,7 +808,7 @@ impl ParallelPartitions {
         }
     }
 
-    fn take_next(&mut self) -> Option<crate::Result<(Vec<u8>, u32)>> {
+    fn take_next(&mut self) -> Option<crate::Result<(Vec<u8>, BuiltPartition)>> {
         self.pipeline.as_mut()?.take_next()
     }
 }
@@ -845,13 +908,22 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
 
     fn register_key(&mut self, key: &UserKey, key_hash: u64) -> crate::Result<usize> {
         debug_assert_eq!(key_hash, crate::hash::hash64(key), "the hash of this key");
+        let before = self.bloom_hash_buffer.len();
         self.bloom_hash_buffer.push(key_hash);
+        self.open_keys += 1;
 
-        // NOTE: Prefix hashes are NOT inserted for partitioned filters.
-        // Table::maybe_contains_prefix returns Ok(true) for partitioned/TLI
-        // filters (partition index is keyed by user key, not prefix hash),
-        // so prefix hashes would only increase CPU and filter size with no
-        // read-side benefit.
+        // Each partition indexes the prefixes of its own keys, so a prefix
+        // whose keys cross a partition's end is in every partition they fall
+        // in: a prefix scan asks the partitions its range reaches.
+        if let Some(extractor) = &self.prefix_extractor {
+            super::push_prefix_hashes(
+                extractor.as_ref(),
+                key,
+                &mut self.previous_prefixes,
+                &mut self.bloom_hash_buffer,
+            );
+        }
+        let added = self.bloom_hash_buffer.len() - before;
 
         if self.sizing.is_some() && self.first_key.is_none() {
             self.first_key = Some(key.clone());
@@ -863,15 +935,21 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
         }
         if let Some(hold) = self.hold.as_mut() {
             let held = self.bloom_hash_buffer.len();
-            if held.is_multiple_of(self.spill_hashes) {
-                hold.ends.push(UserKey::new(key));
+            let since = held - hold.ends.last().map_or(0, |end| end.hashes);
+            if since >= self.spill_hashes {
+                hold.ends.push(HeldEnd {
+                    key: UserKey::new(key),
+                    hashes: held,
+                    keys: self.open_keys,
+                });
+                self.previous_prefixes.clear();
             }
             if held >= hold.hashes {
                 let ends = core::mem::take(&mut hold.ends);
                 self.hold = None;
                 self.release_hold(ends)?;
             }
-            return Ok(1);
+            return Ok(added);
         }
         if self.bloom_hash_buffer.len() >= self.spill_hashes {
             // Owned bytes: the partition index keeps this key until the table
@@ -888,10 +966,12 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
             let old_cap = self.bloom_hash_buffer.capacity();
             let hashes =
                 core::mem::replace(&mut self.bloom_hash_buffer, Vec::with_capacity(old_cap));
-            self.spill_filter_partition(&end, hashes)?;
+            let keys = core::mem::take(&mut self.open_keys);
+            self.previous_prefixes.clear();
+            self.spill_filter_partition(&end, hashes, keys)?;
         }
 
-        Ok(1)
+        Ok(added)
     }
 
     fn held_bytes(&self) -> u64 {
@@ -905,10 +985,11 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
         );
         let (pending_hashes, pending_framed) = self.pending_bytes();
         let held_ends = self.hold.as_ref().map_or(0, |hold| {
-            hold.ends.capacity() * core::mem::size_of::<UserKey>()
-                + hold.ends.iter().map(|end| end.len()).sum::<usize>()
+            hold.ends.capacity() * core::mem::size_of::<HeldEnd>()
+                + hold.ends.iter().map(|end| end.key.len()).sum::<usize>()
         });
-        (self.final_filter_buffer.capacity() + hashes + tli + held_ends) as u64
+        let prefixes = self.previous_prefixes.capacity() * core::mem::size_of::<u64>();
+        (self.final_filter_buffer.capacity() + hashes + prefixes + tli + held_ends) as u64
             + pending_hashes
             + pending_framed
     }
@@ -1028,10 +1109,14 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
             let whole: Box<dyn FilterWriter<W>> = Box::new(super::FullFilterWriter::over_hashes(
                 self.bloom_policy,
                 core::mem::take(&mut self.bloom_hash_buffer),
+                self.open_keys,
                 self.sizing.take(),
                 hold.key_range,
             ));
+            // The extractor only tells the full filter its hashes may repeat
+            // out of order: they are registered already.
             return whole
+                .set_prefix_extractor(self.prefix_extractor.take())
                 .use_encryption(self.encryption.take())
                 .use_table_id(self.table_id)
                 .use_ecc(self.ecc)
@@ -1051,7 +1136,8 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
             let last_key = last_key.expect("the open partition has a last key");
             // No partition follows the last one, so the buffer goes whole.
             let hashes = core::mem::take(&mut self.bloom_hash_buffer);
-            self.spill_filter_partition(last_key, hashes)?;
+            let keys = core::mem::take(&mut self.open_keys);
+            self.spill_filter_partition(last_key, hashes, keys)?;
         }
         // Every partition is in the buffer, in spill order, before any of
         // them is bound to its place in the file.

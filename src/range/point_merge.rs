@@ -342,7 +342,7 @@ impl TableFilter {
         // The partition-aware filter seeks by the key itself.
         Self(filter_answer(
             FilterQuery {
-                prefix_hash: None,
+                prefix: None,
                 key_hash: Some(crate::hash::hash64(key)),
                 bloom_key: Some(key),
                 #[cfg(feature = "metrics")]

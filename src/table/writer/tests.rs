@@ -1271,9 +1271,9 @@ fn the_size_hint_counts_the_extractor_name_the_meta_records() -> crate::Result<(
         "hint {hint} for a {size}-byte table without a filter",
     );
 
-    // A partitioned filter indexes no prefix and names no extractor either.
+    // A partitioned filter indexes the prefixes and names the extractor too.
     // Its other estimates run above a table this small, so what is checked is
-    // that the hint does not carry the name.
+    // that the hint counts the name and does not count it twice over.
     let path = dir.path().join("3");
     let mut writer = Writer::new(path.clone(), 3, 0, Arc::new(StdFs))?
         .use_partitioned_filter()

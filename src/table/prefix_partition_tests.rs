@@ -1,0 +1,270 @@
+//! A partitioned filter indexes the prefixes of its keys, partition by
+//! partition, and a prefix scan asks the partitions its range reaches.
+
+use super::{BlockType, CompressionType, FilterBlock, KeyFilterAnswer, LookupFd, Table};
+use crate::config::{BlockSizePolicy, PinningPolicy};
+use crate::table::block::decoder::ParsedItem as _;
+use crate::{AbstractTree, AnyTree, Config, SeqNo, SequenceNumberCounter, UserKey};
+use alloc::sync::Arc;
+use test_log::test;
+
+/// Groups of keys: `g000:` through `g049:`, each over 100 keys.
+const GROUPS: u32 = 50;
+const PER_GROUP: u32 = 100;
+
+/// The bytes through the first `:`.
+struct UpToColon;
+impl crate::PrefixExtractor for UpToColon {
+    fn name(&self) -> &'static str {
+        "up-to-colon"
+    }
+
+    fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+        Box::new(
+            key.iter()
+                .position(|&b| b == b':')
+                .and_then(|at| key.get(..=at))
+                .into_iter(),
+        )
+    }
+}
+
+fn key(group: u32, i: u32) -> String {
+    format!("g{group:03}:{i:03}")
+}
+
+/// A tree whose filters are partitioned at every level into partitions of
+/// 256 bytes, so a group's 100 keys run across partition ends.
+fn tree(dir: &std::path::Path, extractor: bool) -> crate::Result<AnyTree> {
+    let config = Config::new(
+        dir,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .data_block_size_policy(BlockSizePolicy::all(512))
+    .filter_block_partitioning_policy(PinningPolicy::all(true))
+    .filter_block_partition_size_policy(BlockSizePolicy::all(256));
+    let config = if extractor {
+        config.prefix_extractor(Arc::new(UpToColon))
+    } else {
+        config
+    };
+    config.open()
+}
+
+/// Writes every group's keys and compacts them into the last level.
+fn fill(tree: &AnyTree) -> crate::Result<()> {
+    let mut seqno = 0;
+    for group in 0..GROUPS {
+        for i in 0..PER_GROUP {
+            tree.insert(key(group, i), "value", seqno);
+            seqno += 1;
+        }
+    }
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(u64::MAX, 0)?;
+    Ok(())
+}
+
+fn the_table(tree: &AnyTree) -> Table {
+    let version = tree.current_version();
+    let mut tables = version.iter_tables();
+    let table = tables.next().expect("the keys make a table").clone();
+    assert!(tables.next().is_none(), "one table");
+    assert!(
+        table.pinned_filter_index.is_some(),
+        "the case under test: a partitioned filter"
+    );
+    table
+}
+
+/// What `table`'s filter says of `prefix`, asked as a scan over it asks.
+fn prefix_answer(table: &Table, prefix: &[u8]) -> crate::Result<Option<KeyFilterAnswer>> {
+    let (lower, upper) = crate::range::prefix_to_range(prefix);
+    table.prefix_filter_answer(
+        crate::hash::hash64(prefix),
+        (
+            lower.as_ref().map(AsRef::as_ref),
+            upper.as_ref().map(AsRef::as_ref),
+        ),
+    )
+}
+
+/// The partitions of `table`'s filter, each as its last key and its filter.
+fn partitions(table: &Table) -> crate::Result<Vec<(UserKey, FilterBlock)>> {
+    let index = table
+        .pinned_filter_index
+        .as_ref()
+        .expect("a partitioned filter");
+    let mut partitions = Vec::new();
+    for handle in index.iter(table.comparator.clone()) {
+        let handle = handle.materialize(index.as_slice());
+        let block = table.load_block(
+            handle.as_ref(),
+            BlockType::Filter,
+            CompressionType::None,
+            #[cfg(zstd_any)]
+            None,
+            &LookupFd::default(),
+        )?;
+        partitions.push((handle.end_key().clone(), FilterBlock::new(block)));
+    }
+    Ok(partitions)
+}
+
+/// A prefix scan over a table whose partitioned filter holds no key under the
+/// prefix skips the table by the filter, reading none of its data blocks:
+/// the prefix lies within the table's key range, between two groups, so only
+/// the filter can rule it out. Before partitions indexed prefixes, every such
+/// scan read a data block.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_prefix_scan_skips_a_partitioned_table_holding_no_key_under_it() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = tree(dir.path(), true)?;
+    fill(&tree)?;
+    let table = the_table(&tree);
+    assert_eq!(
+        table.metadata.prefix_extractor.as_deref(),
+        Some(&b"up-to-colon"[..]),
+        "the table names the extractor its partitions index"
+    );
+    assert!(table.has_prefix_filter());
+
+    let metrics = Arc::clone(&table.metrics);
+    let (loads, skips) = (
+        metrics.data_block_load_count(),
+        metrics.prefix_bloom_skips(),
+    );
+    // Between two groups, inside the table's key range: past the last group
+    // the key range alone rules a prefix out.
+    let gaps = GROUPS - 1;
+    for group in 0..gaps {
+        // `g007x:` sorts after every `g007:` key and before `g008:`.
+        let absent = format!("g{group:03}x:");
+        assert_eq!(
+            tree.prefix(&absent, SeqNo::MAX, None).count(),
+            0,
+            "{absent}"
+        );
+    }
+    assert_eq!(
+        metrics.data_block_load_count(),
+        loads,
+        "data blocks read by scans of prefixes the table holds no key under"
+    );
+    assert_eq!(
+        metrics.prefix_bloom_skips() - skips,
+        gaps as usize,
+        "each scan skipped the table by its filter"
+    );
+
+    // A prefix the table holds is let through and read whole.
+    for group in [0, 7, GROUPS - 1] {
+        let present = format!("g{group:03}:");
+        assert_eq!(
+            tree.prefix(&present, SeqNo::MAX, None).count(),
+            PER_GROUP as usize,
+            "{present}"
+        );
+    }
+    Ok(())
+}
+
+/// Every partition holds the prefix of every key it covers, so a prefix whose
+/// keys run across a partition's end is found from each partition they fall
+/// in: no false negative wherever a scan's range starts. The verification
+/// probe, which a repair trusts, agrees.
+#[test]
+fn every_partition_holds_the_prefixes_of_its_keys() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = tree(dir.path(), true)?;
+    fill(&tree)?;
+    let table = the_table(&tree);
+    let partitions = partitions(&table)?;
+    assert!(partitions.len() > 10, "{} partitions", partitions.len());
+
+    let mut spanning = 0;
+    let mut at = 0;
+    for group in 0..GROUPS {
+        let prefix = format!("g{group:03}:");
+        let hash = crate::hash::hash64(prefix.as_bytes());
+        let mut first_partition = None;
+        for i in 0..PER_GROUP {
+            let key = key(group, i);
+            while partitions
+                .get(at)
+                .is_some_and(|(end, _)| key.as_bytes() > end.as_ref())
+            {
+                at += 1;
+            }
+            let (_, filter) = partitions.get(at).expect("a partition covers the key");
+            assert!(
+                filter.maybe_contains_hash(hash)?,
+                "partition {at} covers {key} yet answers its prefix absent"
+            );
+            first_partition.get_or_insert(at);
+        }
+        if first_partition != Some(at) {
+            spanning += 1;
+        }
+        assert_eq!(
+            prefix_answer(&table, prefix.as_bytes())?,
+            Some(KeyFilterAnswer::MayContain),
+            "{prefix}"
+        );
+    }
+    assert!(
+        spanning >= 10,
+        "the case under test: groups across a partition's end, {spanning} of them"
+    );
+
+    let extractor: Arc<dyn crate::PrefixExtractor> = Arc::new(UpToColon);
+    table
+        .verify_reconcile_gates(Some(&extractor), false)
+        .map_err(|(gate, e)| {
+            log::error!("gate {gate:?} failed");
+            e
+        })?;
+    Ok(())
+}
+
+/// A table whose partitioned filter was written without prefixes names no
+/// extractor, as every table partitioned before partitions indexed prefixes:
+/// opened under an extractor, its filter is not asked of a prefix, and a scan
+/// reads it whole.
+#[test]
+fn a_partitioned_filter_without_prefixes_is_not_asked_of_one() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let tree = tree(dir.path(), false)?;
+        fill(&tree)?;
+    }
+    let tree = tree(dir.path(), true)?;
+    let table = the_table(&tree);
+    assert_eq!(table.metadata.prefix_extractor, None);
+    assert!(!table.has_prefix_filter());
+    assert_eq!(prefix_answer(&table, b"g007:")?, None);
+    assert_eq!(prefix_answer(&table, b"g007x:")?, None);
+    assert_eq!(
+        tree.prefix("g007:", SeqNo::MAX, None).count(),
+        PER_GROUP as usize
+    );
+    Ok(())
+}
+
+/// A range past the last partition, which a table's key range reaches only by
+/// a range tombstone's end, is ruled out by the partition index alone, no
+/// filter answering, so no probe is counted for it.
+#[test]
+fn a_prefix_past_the_last_partition_is_ruled_out_by_the_index() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = tree(dir.path(), true)?;
+    fill(&tree)?;
+    let table = the_table(&tree);
+    assert_eq!(
+        prefix_answer(&table, b"h:")?,
+        Some(KeyFilterAnswer::PastPartitions)
+    );
+    Ok(())
+}

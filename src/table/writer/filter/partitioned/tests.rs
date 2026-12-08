@@ -81,6 +81,19 @@ mod parallel {
         }
     }
 
+    /// The first nine bytes of a key: `key{i:08}` shares one with 99 others,
+    /// a run of keys a 256-byte partition's end falls inside of.
+    struct NineBytes;
+    impl crate::prefix::PrefixExtractor for NineBytes {
+        fn name(&self) -> &'static str {
+            "nine-bytes"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            Box::new(key.get(..9).into_iter())
+        }
+    }
+
     /// How a table's filter is configured.
     #[derive(Clone)]
     struct Setup {
@@ -91,6 +104,8 @@ mod parallel {
         keys: u32,
         /// Bytes the filter is held whole up to, if at all.
         hold: Option<u64>,
+        /// The extractor whose prefixes the partitions index, if any.
+        extractor: Option<Arc<dyn crate::prefix::PrefixExtractor>>,
     }
 
     impl Setup {
@@ -102,6 +117,14 @@ mod parallel {
                 encryption: None,
                 keys,
                 hold: None,
+                extractor: None,
+            }
+        }
+
+        fn with_prefixes(self) -> Self {
+            Self {
+                extractor: Some(Arc::new(NineBytes)),
+                ..self
             }
         }
 
@@ -123,6 +146,7 @@ mod parallel {
                 .use_table_id(7)
                 .use_ecc(self.ecc)
                 .use_encryption(self.encryption.clone())
+                .set_prefix_extractor(self.extractor.clone())
                 .use_parallel(parallel);
             let mut last_key = None;
             for i in 0..self.keys {
@@ -137,7 +161,21 @@ mod parallel {
             file.start("data")?;
             file.write_all(&[0; 64])?;
             let output = writer.finish(&mut file, last_key.as_ref())?;
-            assert_eq!(output.hashes, u64::from(self.keys), "one hash per key");
+            if self.extractor.is_none() {
+                assert_eq!(output.hashes, u64::from(self.keys), "one hash per key");
+            } else {
+                // A prefix per 100 keys, and again in each partition its
+                // keys run on into.
+                let prefixes = u64::from(self.keys.div_ceil(100));
+                assert!(
+                    output.hashes >= u64::from(self.keys) + prefixes
+                        && output.hashes <= u64::from(self.keys) + prefixes + output.blocks as u64,
+                    "{} hashes over {} keys in {} blocks",
+                    output.hashes,
+                    self.keys,
+                    output.blocks,
+                );
+            }
             Ok((file.get_mut().get_ref().get_ref().clone(), output.blocks))
         }
     }
@@ -183,6 +221,7 @@ mod parallel {
                     ..Setup::new(20_000)
                 },
             ),
+            ("prefixes", Setup::new(20_000).with_prefixes()),
         ];
         #[cfg(feature = "page_ecc")]
         let setups = {
@@ -222,25 +261,73 @@ mod parallel {
 
     /// A filter that outgrows its hold writes what a writer that never held
     /// writes, byte for byte, at any limit: on the writer's thread and on
-    /// workers, the limit crossed anywhere in a partition or at once.
+    /// workers, the limit crossed anywhere in a partition or at once, and with
+    /// prefixes, which make a key's hashes more than one and so end the held
+    /// partitions where an unheld writer spills, at the end of a key.
     #[test]
     fn a_released_hold_writes_what_partitioning_from_the_start_writes() -> crate::Result<()> {
-        let setup = Setup::new(5_000);
-        let (from_the_start, partitions) = setup.write(None, &|| {})?;
-        assert!(partitions > 10, "{partitions} partitions");
-        // Past 3 000 keys, from a limit of no block at all.
-        let bytes = BloomConstructionPolicy::default().filter_size_bound(3_000) as u64;
-        for limit in [0, 1, 256, 257, 1_000, bytes] {
-            let held = Setup {
-                hold: Some(limit),
-                ..setup.clone()
-            };
-            let (serial, serial_partitions) = held.write(None, &|| {})?;
-            assert_eq!(serial_partitions, partitions, "limit {limit}");
-            assert!(serial == from_the_start, "limit {limit}: serial");
-            let (parallel, _) = held.write(Some(workers(Arc::new(InlineSpawner), 4)), &|| {})?;
-            assert!(parallel == from_the_start, "limit {limit}: on workers");
+        for setup in [Setup::new(5_000), Setup::new(5_000).with_prefixes()] {
+            let prefixes = setup.extractor.is_some();
+            let (from_the_start, partitions) = setup.write(None, &|| {})?;
+            assert!(partitions > 10, "{partitions} partitions");
+            // Past 3 000 keys, from a limit of no block at all.
+            let bytes = BloomConstructionPolicy::default().filter_size_bound(3_000) as u64;
+            for limit in [0, 1, 256, 257, 1_000, bytes] {
+                let held = Setup {
+                    hold: Some(limit),
+                    ..setup.clone()
+                };
+                let (serial, serial_partitions) = held.write(None, &|| {})?;
+                assert_eq!(
+                    serial_partitions, partitions,
+                    "limit {limit}, prefixes {prefixes}"
+                );
+                assert!(
+                    serial == from_the_start,
+                    "limit {limit}, prefixes {prefixes}: serial"
+                );
+                let (parallel, _) =
+                    held.write(Some(workers(Arc::new(InlineSpawner), 4)), &|| {})?;
+                assert!(
+                    parallel == from_the_start,
+                    "limit {limit}, prefixes {prefixes}: on workers"
+                );
+            }
         }
+        Ok(())
+    }
+
+    /// A filter with prefixes that stays under its limit writes what a full
+    /// filter writer under the same extractor writes, byte for byte.
+    #[test]
+    fn a_kept_hold_with_prefixes_writes_what_a_full_filter_writes() -> crate::Result<()> {
+        use crate::table::writer::filter::FullFilterWriter;
+        let keys = 5_000_u32;
+        let policy = BloomConstructionPolicy::default();
+        let held = Setup {
+            hold: Some(policy.filter_size_bound(2 * keys as usize) as u64),
+            ..Setup::new(keys).with_prefixes()
+        };
+        let (held_bytes, blocks) = held.write(None, &|| {})?;
+        assert_eq!(blocks, 1, "one block");
+
+        let mut full: Box<dyn FilterWriter<W>> = Box::new(FullFilterWriter::new(policy));
+        full = full
+            .use_table_id(7)
+            .set_prefix_extractor(held.extractor.clone());
+        let mut last_key = None;
+        for i in 0..keys {
+            let key: crate::UserKey = format!("key{i:08}").into_bytes().into();
+            full.register_key(&key, crate::hash::hash64(&key))?;
+            last_key = Some(key);
+        }
+        let mut file = crate::sfa::Writer::from_writer(crate::checksum::ChecksummedWriter::new(
+            std::io::Cursor::new(Vec::new()),
+        ));
+        file.start("data")?;
+        file.write_all(&[0; 64])?;
+        full.finish(&mut file, last_key.as_ref())?;
+        assert_eq!(held_bytes, *file.get_mut().get_ref().get_ref());
         Ok(())
     }
 

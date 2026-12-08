@@ -1593,8 +1593,6 @@ fn a_prefix_spanning_several_tables_counts_no_negative() -> crate::Result<()> {
         SequenceNumberCounter::default(),
     )
     .data_block_size_policy(BlockSizePolicy::all(512))
-    // Full filters hold the prefixes; partitioned ones answer no prefix.
-    .filter_block_partitioning_policy(crate::config::PinningPolicy::all(false))
     .prefix_extractor(Arc::new(UpToColon))
     .filter_advisor(Some(FilterAdvisor::new(u64::MAX)))
     .open()?;
@@ -1659,7 +1657,8 @@ fn a_prefix_reaching_a_table_by_a_range_tombstone_counts_its_miss() -> crate::Re
     // Uncompressed, so the tables the compaction cuts are the same whatever
     // codecs are built in.
     .data_block_compression_policy(crate::config::CompressionPolicy::disabled())
-    // Full filters hold the prefixes; partitioned ones answer no prefix.
+    // Full filters: the prefix reaches the w table past its last key, which
+    // a partitioned filter's index rules out before any filter is asked.
     .filter_block_partitioning_policy(crate::config::PinningPolicy::all(false))
     .prefix_extractor(Arc::new(WithDecoy))
     .filter_advisor(Some(FilterAdvisor::new(u64::MAX)))
