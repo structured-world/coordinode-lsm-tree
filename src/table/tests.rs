@@ -12254,6 +12254,54 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
     Ok(())
 }
 
+/// A lookup that misses the block cache and finds its small data block in the
+/// page cache asks the kernel nothing about the block before reading it: the
+/// read says by its own time whether it waited on the device. Guards warm
+/// point reads, which paid a residency syscall on every block-cache miss and
+/// took 1.21 of `RocksDB`'s time over a million keys against 1.01 without it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_warm_small_lookup_asks_the_page_cache_nothing() -> crate::Result<()> {
+    use crate::AbstractTree;
+
+    let folder = tempdir()?;
+    let fault = crate::fs::FaultFs::new(StdFs);
+    let injector = fault.injector();
+    let crate::AnyTree::Standard(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_fs(fault)
+    // No block cache: every lookup reads its block from the file.
+    .use_cache(Arc::new(crate::Cache::with_capacity_bytes(0)))
+    .open()?
+    else {
+        panic!("a tree without kv separation opens as a standard one");
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for key in 0..256u64 {
+        tree.insert(key.to_be_bytes(), incompressible(&mut state, 1_024), key);
+    }
+    tree.flush_active_memtable(0)?;
+    let get = || injector.lending_descriptors(|| tree.get(0u64.to_be_bytes(), SeqNo::MAX));
+    // The first read leaves the block in the page cache.
+    assert!(get()?.is_some());
+
+    injector.clear();
+    assert!(get()?.is_some());
+    assert!(
+        injector.read_count() > 0,
+        "the case under test: a read of the file"
+    );
+    assert_eq!(
+        injector.descriptor_ask_count(),
+        0,
+        "the page cache asked about a block the lookup read anyway"
+    );
+    Ok(())
+}
+
 /// A table opens with one read of its end: the archive's trailer, table of
 /// contents, metadata, pinned index and filter and the other sections an open
 /// reads are served out of it. Guards the open against a request per
