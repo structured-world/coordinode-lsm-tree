@@ -206,7 +206,7 @@ impl PrefixExtractor for Colon {
     }
 }
 
-fn flushes() -> lsm_tree::Result<()> {
+fn flushes(only: Option<&str>) -> lsm_tree::Result<()> {
     type Variant = (&'static str, fn(Config) -> Config);
     let variants: [Variant; 5] = [
         ("default", |c| c),
@@ -224,6 +224,9 @@ fn flushes() -> lsm_tree::Result<()> {
     ];
     for keys in [10_000_u64, 100_000] {
         for (name, variant) in variants {
+            if only.is_some_and(|o| o != name) {
+                continue;
+            }
             let fs = lsm_tree::fs::MemFs::new();
             let tree = variant(
                 Config::new(
@@ -328,15 +331,18 @@ fn main() -> lsm_tree::Result<()> {
     eprintln!(
         "filter_build: built with the mimalloc feature, allocation counts, bytes and peak heap read zero"
     );
-    // `cargo bench` passes `--bench`; a filter argument selects one part.
-    let only: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    // `cargo bench` passes `--bench`; a filter argument selects one part, and
+    // a second one a single flush variant (so a profile holds that one alone).
+    let mut args = std::env::args().skip(1).filter(|a| !a.starts_with('-'));
+    let only: Option<String> = args.next();
+    let variant: Option<String> = args.next();
     if only.as_deref().is_none_or(|o| "filters".contains(o)) {
         eprintln!("[filter_build/filters]");
         filter_builds();
     }
     if only.as_deref().is_none_or(|o| "flushes".contains(o)) {
         eprintln!("[filter_build/flushes]");
-        flushes()?;
+        flushes(variant.as_deref())?;
     }
     if only.as_deref().is_none_or(|o| "layouts".contains(o)) {
         eprintln!("[filter_build/layouts]");
