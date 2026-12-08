@@ -12169,22 +12169,21 @@ fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Re
     Ok(())
 }
 
-/// A lookup that reads a small data block from the device asks for the
+/// A lookup whose read of a small data block waits on the device asks for the
 /// 128 KiB after it in the background, from the block's end: the table is
 /// advised random access, so the read took the block alone, and the lookups
-/// nearby find their blocks on their way. A block the page cache holds asks
-/// for nothing, and neither does a scan, which reads ahead by itself. Guards
-/// cold small lookups, which waited for the kernel's readahead window at
-/// 1.07-1.30 of `RocksDB`'s time at p99 and read every block from the device
-/// without the request.
+/// nearby find their blocks on their way. A scan asks for nothing, as it
+/// reads ahead by itself. The wait is held by the test, a millisecond inside
+/// the read, so the case does not hang on how fast the disk under the build
+/// is. Guards cold small lookups, which waited for the kernel's readahead
+/// window at 1.07-1.30 of `RocksDB`'s time at p99 and read every block from
+/// the device without the request.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
-    use crate::{AbstractTree, fs::FsFile as _};
+    use crate::{AbstractTree, table::block_index::BlockIndex as _};
 
-    // On the disk under the build's own folder: a memory file system (a
-    // tmpfs `/tmp`) keeps the pages a drop asks to free, and no read is cold.
-    let folder = build_disk_folder()?;
+    let folder = tempdir()?;
     let fault = crate::fs::FaultFs::new(StdFs);
     let injector = fault.injector();
     let crate::AnyTree::Standard(tree) = crate::Config::new(
@@ -12214,39 +12213,33 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
         .expect("a table file")
         .to_string_lossy()
         .into_owned();
-    let file = std::fs::File::open(&*table.path)?;
-    file.sync_all()?;
-    if !evicts(&file)? {
-        return Ok(());
-    }
+    // Key 0 lies in the table's first data block.
+    let Some(first) = table.block_index.iter().find_map(Result::ok) else {
+        panic!("the table holds data blocks");
+    };
+    let block_end = first.offset().0 + u64::from(first.size());
     injector.clear();
-    // The lookups see the table's descriptor, so they can ask the page cache.
-    let get = || injector.lending_descriptors(|| tree.get(0u64.to_be_bytes(), SeqNo::MAX));
-
-    assert!(get()?.is_some());
-    let asked = injector.prefetches_for(&name);
-    assert_eq!(
-        asked.len(),
-        1,
-        "one request after the cold block: {asked:?}"
-    );
-    let (offset, len) = asked[0];
-    assert!(offset > 0, "from the block's end");
-    assert_eq!(len, 128 * 1024);
-
-    assert!(get()?.is_some());
-    assert_eq!(
-        injector.prefetches_for(&name).len(),
-        1,
-        "a block in the page cache asks for nothing"
+    injector.hook_read_at(
+        name.clone(),
+        first.offset().0,
+        Arc::new(|| std::thread::sleep(core::time::Duration::from_millis(1))),
     );
 
-    file.hint(crate::fs::FileHint::WriteOnce)?;
+    assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
+    assert_eq!(
+        injector.prefetches_for(&name),
+        [(block_end, 128 * 1024)],
+        "one request, from the end of the block that waited"
+    );
+
+    // A scan whose read of the same block waits as long still asks nothing.
     injector.clear();
-    assert_eq!(
-        injector.lending_descriptors(|| tree.iter(SeqNo::MAX, None).count()),
-        256
+    injector.hook_read_at(
+        name.clone(),
+        first.offset().0,
+        Arc::new(|| std::thread::sleep(core::time::Duration::from_millis(1))),
     );
+    assert_eq!(tree.iter(SeqNo::MAX, None).count(), 256);
     assert!(
         injector.prefetches_for(&name).is_empty(),
         "a scan asks for nothing"

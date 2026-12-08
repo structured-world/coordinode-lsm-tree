@@ -1271,7 +1271,10 @@ fn missed_block(
         #[cfg(feature = "std")]
         let frame_read = if reads_in_order && asked && !cold {
             crate::table::block::FrameRead::Whole
-        } else if asked && !large {
+        } else if cfg!(target_os = "linux") && asked && !large {
+            // Timed only where asking for the neighbours reaches the kernel:
+            // elsewhere `StdFs::prefetch` does nothing, and the timing would
+            // buy no prefetch.
             crate::table::block::FrameRead::Timed(&waited)
         } else {
             frame_read

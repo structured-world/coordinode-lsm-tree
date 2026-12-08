@@ -1790,11 +1790,8 @@ impl Block {
                 FrameRead::PartsIfCold if crate::file::is_cold(file, offset) => {
                     crate::file::read_exact_split(file, offset, size)?
                 }
-                FrameRead::Timed(_) => {
-                    let started = read.started();
-                    let buf = crate::file::read_exact_paced(file, offset, size, None)?;
-                    read.finished(started);
-                    buf
+                FrameRead::Timed(waited) => {
+                    crate::file::read_exact_timed(file, offset, size, waited)?
                 }
                 _ => crate::file::read_exact_paced(file, offset, size, pace)?,
             };

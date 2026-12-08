@@ -874,6 +874,28 @@ fn a_renamed_handle_is_matched_by_its_open_path_by_descriptor_too() -> io::Resul
     Ok(())
 }
 
+/// The descriptors a lent handle shows are counted, and only those: a handle
+/// outside a loan shows none and counts nothing, and a clear starts the count
+/// over. A path that asks the page cache about a file asks by its descriptor,
+/// so the count is what a test of such a path asserts on.
+#[test]
+fn the_descriptors_lent_handles_show_are_counted() -> io::Result<()> {
+    let fs = FaultFs::new(DescriptorFs::new(true));
+    let files = two_readable(&fs)?;
+    let injector = fs.injector();
+
+    assert_eq!(files[0].backing_fd(), None, "outside a loan");
+    assert_eq!(injector.descriptor_ask_count(), 0);
+
+    let shown = lend_descriptors(&injector, || files[0].backing_fd());
+    assert!(shown.is_some(), "inside the loan");
+    assert_eq!(injector.descriptor_ask_count(), 1);
+
+    injector.clear();
+    assert_eq!(injector.descriptor_ask_count(), 0, "cleared");
+    Ok(())
+}
+
 /// A request on a file this wrapper did not open is still counted, and one
 /// whose offset overflows is left for the backend to refuse.
 #[test]
