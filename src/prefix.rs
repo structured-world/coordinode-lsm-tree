@@ -76,17 +76,54 @@ pub trait PrefixExtractor:
     /// and generally unnecessary.
     ///
     /// The returned iterator must be finite and yield a small number of
-    /// prefixes per key (typically 1–5). It is called on the write path
-    /// for every key during flush and compaction.
+    /// prefixes per key (typically 1–5).
     ///
-    /// # Performance note
-    ///
-    /// Returns `Box<dyn Iterator>` for object safety (`Arc<dyn PrefixExtractor>`).
-    /// Most extractors yield 1–5 prefixes per key, so the allocation is negligible
-    /// compared to the bloom hash + I/O cost. A callback-based `for_each_prefix`
-    /// alternative could avoid this allocation but would expand the trait API
-    /// surface; consider adding it if profiling shows measurable overhead.
+    /// The engine asks for the prefixes through
+    /// [`for_each_prefix`](Self::for_each_prefix), whose default calls this.
     fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a>;
+
+    /// Calls `emit` with each prefix [`prefixes`](Self::prefixes) yields for
+    /// `key`, in the same order.
+    ///
+    /// The write path calls it for every key a flush or a compaction writes.
+    /// The default boxes the iterator of `prefixes`, one allocation per key;
+    /// an extractor that overrides this with the same prefixes, emitted
+    /// directly, spares that allocation. The two must agree, or a prefix scan
+    /// may skip a table holding a match.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::PrefixExtractor;
+    ///
+    /// /// The first four bytes of a key.
+    /// struct FirstFour;
+    ///
+    /// impl PrefixExtractor for FirstFour {
+    ///     fn name(&self) -> &'static str {
+    ///         "fixed-4"
+    ///     }
+    ///
+    ///     fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+    ///         Box::new(key.get(..4).into_iter())
+    ///     }
+    ///
+    ///     fn for_each_prefix(&self, key: &[u8], emit: &mut dyn FnMut(&[u8])) {
+    ///         if let Some(prefix) = key.get(..4) {
+    ///             emit(prefix);
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// let mut seen = Vec::new();
+    /// FirstFour.for_each_prefix(b"user:42", &mut |p| seen.push(p.to_vec()));
+    /// assert_eq!(seen, vec![b"user".to_vec()]);
+    /// ```
+    fn for_each_prefix(&self, key: &[u8], emit: &mut dyn FnMut(&[u8])) {
+        for prefix in self.prefixes(key) {
+            emit(prefix);
+        }
+    }
 
     // NOTE: Renamed from `is_valid_prefix_boundary` (added in PR #43, never
     // released). No deprecated shim needed — no downstream consumers exist.
@@ -118,6 +155,36 @@ pub trait PrefixExtractor:
     fn is_valid_scan_boundary(&self, prefix: &[u8]) -> bool {
         !prefix.is_empty() && self.prefixes(prefix).any(|p| p == prefix)
     }
+}
+
+/// Pushes onto `hashes` the hash of each prefix `extractor` emits for `key`,
+/// whose own hash is `key_hash`, unless it is that hash, or one emitted
+/// already for `key` or for the previous key, whose prefix hashes `previous`
+/// holds and is left holding `key`'s. Keys arrive sorted, so every key between
+/// two keys with a prefix has that prefix too: its repeats are adjacent and
+/// all dropped here, which spares a filter build a sort. A token emitted again
+/// after a gap (one that is not a prefix of the key, or an extractor skipping
+/// it for some keys) stays in twice, which costs the filter its bits but loses
+/// no member.
+pub(crate) fn push_prefix_hashes(
+    extractor: &dyn PrefixExtractor,
+    key: &[u8],
+    key_hash: u64,
+    previous: &mut alloc::vec::Vec<u64>,
+    hashes: &mut alloc::vec::Vec<u64>,
+) {
+    // The previous key's hashes come first; `key`'s follow them as they are
+    // emitted, and replace them at the end. An extractor emits a handful per
+    // key, so the scan and the shift stay within a cache line or two.
+    let seen = previous.len();
+    extractor.for_each_prefix(key, &mut |prefix| {
+        let hash = crate::hash::hash64(prefix);
+        if hash != key_hash && !previous.contains(&hash) {
+            hashes.push(hash);
+        }
+        previous.push(hash);
+    });
+    previous.drain(..seen);
 }
 
 /// Computes the prefix hash for bloom-filter-based table skipping.

@@ -58,9 +58,9 @@ fn a_prefix_shared_by_adjacent_keys_is_buffered_once() -> crate::Result<()> {
     Ok(())
 }
 
-/// The key up to its colon, after its first byte when the key runs past the
-/// colon: the shared prefix moves to another place in the sequence from one
-/// key to the next.
+/// The key up to its colon, after its first byte when the key runs two bytes
+/// or more past the colon: the shared prefix moves to another place in the
+/// sequence from one key to the next.
 struct ColonAfterFirstByte;
 
 impl PrefixExtractor for ColonAfterFirstByte {
@@ -72,20 +72,20 @@ impl PrefixExtractor for ColonAfterFirstByte {
         let Some(colon) = key.iter().position(|b| *b == b':') else {
             return Box::new(core::iter::empty());
         };
-        let first = key.get(..1).filter(|_| key.len() > colon + 1);
+        let first = key.get(..1).filter(|_| key.len() > colon + 2);
         Box::new(first.into_iter().chain(key.get(..=colon)))
     }
 }
 
 /// A prefix the previous key emitted is not buffered again for the next key
-/// wherever it falls in the next key's sequence: `ab:` then `ab:1` buffer the
-/// two key hashes, `ab:` once and `a`, not `ab:` a second time because it
+/// wherever it falls in the next key's sequence: `ab:1` then `ab:12` buffer
+/// the two key hashes, `ab:` once and `a`, not `ab:` a second time because it
 /// moved from first to second.
 #[test]
 fn a_shared_prefix_is_buffered_once_when_it_moves_in_the_sequence() -> crate::Result<()> {
     let mut writer = FullFilterWriter::new(BloomConstructionPolicy::default());
     writer.prefix_extractor = Some(Arc::new(ColonAfterFirstByte));
-    for key in ["ab:", "ab:1"] {
+    for key in ["ab:1", "ab:12"] {
         let key: crate::UserKey = key.as_bytes().into();
         super::FilterWriter::<W>::register_key(&mut writer, &key, crate::hash::hash64(&key))?;
     }

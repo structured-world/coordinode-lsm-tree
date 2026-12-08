@@ -593,10 +593,11 @@ impl Writer {
     /// Hashes one entry of `key` registers in this writer's filter, at the
     /// most: the key, and each prefix its extractor yields of it.
     pub(crate) fn filter_hashes_bound(&self, key: &[u8]) -> u64 {
-        1 + self
-            .prefix_extractor
-            .as_ref()
-            .map_or(0, |extractor| extractor.prefixes(key).count() as u64)
+        let mut hashes = 1;
+        if let Some(extractor) = &self.prefix_extractor {
+            extractor.for_each_prefix(key, &mut |_| hashes += 1);
+        }
+        hashes
     }
 
     /// Hashes the entries of a table recording `meta` register in this

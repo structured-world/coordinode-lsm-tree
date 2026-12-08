@@ -836,9 +836,10 @@ fn an_ingestion_told_its_entries_keeps_room_for_the_later_prefix_hashes() -> cra
     Ok(())
 }
 
-/// The hashes a flush counts for its filters are the distinct ones, as the
-/// writer deduplicates them before building: an extractor whose token is the
-/// key itself, or repeats a token out of position, adds none.
+/// The hashes a flush counts for its filters are those the writer buffers,
+/// which drops repeats as keys arrive: an extractor whose token is the key
+/// itself, or that repeats a token within a key or after the key before,
+/// adds none.
 #[test]
 fn a_flush_counts_its_filter_hashes_as_the_writer_deduplicates_them() {
     /// The whole key, then its first byte twice at two positions.

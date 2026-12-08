@@ -259,14 +259,14 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
         self.keys += 1;
         self.bloom_hash_buffer.push(key_hash);
 
-        // A prefix the previous key had at the same position is a repeat and
-        // is dropped here, so the buffer, and the estimates taken from it, hold
-        // about one hash per distinct token. `finish` still sorts and dedups,
-        // for an extractor whose tokens are not prefixes of the key.
+        // A prefix the previous key had is a repeat and is dropped here, so
+        // the buffer, and the estimates taken from it, hold one hash per
+        // distinct token of a run of keys.
         if let Some(extractor) = &self.prefix_extractor {
             super::push_prefix_hashes(
                 extractor.as_ref(),
                 key,
+                key_hash,
                 &mut self.previous_prefixes,
                 &mut self.bloom_hash_buffer,
             );

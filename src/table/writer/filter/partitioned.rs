@@ -962,6 +962,7 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
             super::push_prefix_hashes(
                 extractor.as_ref(),
                 key,
+                key_hash,
                 &mut self.previous_prefixes,
                 &mut self.bloom_hash_buffer,
             );
@@ -982,7 +983,17 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                 // would index for it, should the hold be released.
                 hold.carry_pending = false;
                 if let Some(end) = hold.ends.last_mut() {
-                    end.next_prefixes.clone_from(&self.previous_prefixes);
+                    // Pushed as a writer that just spilled pushes them: each
+                    // once, and none equal to the key's own hash.
+                    for (at, &hash) in self.previous_prefixes.iter().enumerate() {
+                        let repeat = self
+                            .previous_prefixes
+                            .get(..at)
+                            .is_some_and(|earlier| earlier.contains(&hash));
+                        if hash != key_hash && !repeat {
+                            end.next_prefixes.push(hash);
+                        }
+                    }
                     end.next_pushed = added - 1;
                 }
             }

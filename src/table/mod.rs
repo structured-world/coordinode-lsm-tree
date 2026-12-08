@@ -6651,13 +6651,16 @@ impl Table {
                 // silently vanishes from prefix scans. Probe each emitted
                 // prefix hash too.
                 if let Some(extractor) = &probe.prefix_extractor {
-                    for prefix in extractor.prefixes(user_key) {
-                        let prefix_hash = crate::hash::hash64(prefix);
-                        if !filter.maybe_contains_hash(prefix_hash)? {
-                            return Err(crate::Error::InvalidHeader(
-                                "filter reports an existing key's prefix as definitely absent",
-                            ));
+                    let mut probed = Ok(true);
+                    extractor.for_each_prefix(user_key, &mut |prefix| {
+                        if matches!(probed, Ok(true)) {
+                            probed = filter.maybe_contains_hash(crate::hash::hash64(prefix));
                         }
+                    });
+                    if !probed? {
+                        return Err(crate::Error::InvalidHeader(
+                            "filter reports an existing key's prefix as definitely absent",
+                        ));
                     }
                 }
                 probe.prev_key = Some(entry.key.user_key.clone());

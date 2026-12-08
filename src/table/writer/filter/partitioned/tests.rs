@@ -297,6 +297,46 @@ mod parallel {
         Ok(())
     }
 
+    /// The whole key, then its first nine bytes twice: tokens a writer drops
+    /// within the key, besides the repeats across keys.
+    struct NineBytesRepeated;
+    impl crate::prefix::PrefixExtractor for NineBytesRepeated {
+        fn name(&self) -> &'static str {
+            "nine-bytes-repeated"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            let nine = key.get(..9).unwrap_or(key);
+            Box::new([key, nine, nine].into_iter())
+        }
+    }
+
+    /// A released hold writes what partitioning from the start writes, byte
+    /// for byte, under an extractor that repeats tokens within a key and
+    /// emits the key itself: the partition after a held end indexes its first
+    /// key's prefixes as a writer that just spilled indexes them.
+    #[test]
+    fn a_released_hold_drops_repeats_within_a_key_as_partitioning_from_the_start_does()
+    -> crate::Result<()> {
+        let setup = Setup {
+            extractor: Some(Arc::new(NineBytesRepeated)),
+            ..Setup::new(5_000)
+        };
+        let (from_the_start, partitions) = setup.write(None, &|| {})?;
+        assert!(partitions > 10, "{partitions} partitions");
+        let bytes = BloomConstructionPolicy::default().filter_size_bound(3_000) as u64;
+        for limit in [0, 1, 256, 257, 1_000, bytes] {
+            let held = Setup {
+                hold: Some(limit),
+                ..setup.clone()
+            };
+            let (serial, serial_partitions) = held.write(None, &|| {})?;
+            assert_eq!(serial_partitions, partitions, "limit {limit}");
+            assert!(serial == from_the_start, "limit {limit}");
+        }
+        Ok(())
+    }
+
     /// A filter with prefixes that stays under its limit writes what a full
     /// filter writer under the same extractor writes, byte for byte.
     #[test]

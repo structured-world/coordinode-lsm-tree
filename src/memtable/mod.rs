@@ -31,10 +31,10 @@ use spin::RwLock;
 
 pub use crate::tree::inner::MemtableId;
 
-/// The distinct keys among `keys`, in the table's key order, and the distinct
-/// hashes a table filter built over them holds: one per key and, with
-/// `prefixes`, one per prefix, as a full filter deduplicates them before it
-/// builds. Versions of a key add none.
+/// The distinct keys among `keys`, in the table's key order, and the hashes a
+/// table filter built over them holds: one per key and, with `prefixes`, one
+/// per prefix each time the keys take it up, as the filter writer buffers
+/// them. Versions of a key add none.
 ///
 /// Counted over all of `keys` at once: a flush rotating into several tables
 /// hashes a prefix spanning two of them in each, so the count runs short by
@@ -45,8 +45,10 @@ pub(crate) fn filter_count(
 ) -> crate::filter_budget::FilterCount {
     let mut distinct = 0u64;
     let mut previous: Option<crate::UserKey> = None;
-    // Without an extractor a filter holds one hash a key, and needs no list.
-    let mut hashes: Vec<u64> = Vec::new();
+    // The hashes the writer would buffer, counted rather than kept: the
+    // prefix hashes of one key pass through `prefix_hashes` only.
+    let mut hashes = 0u64;
+    let mut prefix_hashes: Vec<u64> = Vec::new();
     let mut previous_prefixes: Vec<u64> = Vec::new();
     for key in keys {
         if previous
@@ -57,35 +59,23 @@ pub(crate) fn filter_count(
         }
         distinct += 1;
         if let Some(extractor) = prefixes {
-            hashes.push(crate::hash::hash64(&key));
-            // A prefix the key before had at the same position is a repeat,
-            // dropped here to keep the list short, as the writer does.
-            for (position, prefix) in extractor.prefixes(&key).enumerate() {
-                let hash = crate::hash::hash64(prefix);
-                match previous_prefixes.get_mut(position) {
-                    Some(previous) if *previous == hash => {}
-                    Some(previous) => {
-                        *previous = hash;
-                        hashes.push(hash);
-                    }
-                    None => {
-                        previous_prefixes.push(hash);
-                        hashes.push(hash);
-                    }
-                }
-            }
+            // A prefix the key before had is a repeat, dropped as the writer
+            // drops it.
+            hashes += 1;
+            let before = prefix_hashes.len();
+            crate::prefix::push_prefix_hashes(
+                extractor,
+                &key,
+                crate::hash::hash64(&key),
+                &mut previous_prefixes,
+                &mut prefix_hashes,
+            );
+            hashes += (prefix_hashes.len() - before) as u64;
+            prefix_hashes.clear();
         }
         previous = Some(key);
     }
-    let hashes = if prefixes.is_some() {
-        // Tokens equal to a key, or repeated out of position, the writer
-        // drops when it sorts its hashes.
-        hashes.sort_unstable();
-        hashes.dedup();
-        u64::try_from(hashes.len()).unwrap_or(u64::MAX)
-    } else {
-        distinct
-    };
+    let hashes = if prefixes.is_some() { hashes } else { distinct };
     crate::filter_budget::FilterCount {
         keys: distinct,
         hashes,
