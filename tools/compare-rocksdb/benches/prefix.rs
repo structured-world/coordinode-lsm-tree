@@ -55,6 +55,12 @@ impl PrefixExtractor for FixedPrefix {
         Box::new(key.get(..PREFIX_LEN).into_iter())
     }
 
+    fn for_each_prefix(&self, key: &[u8], emit: &mut dyn FnMut(&[u8])) {
+        if let Some(prefix) = key.get(..PREFIX_LEN) {
+            emit(prefix);
+        }
+    }
+
     fn is_valid_scan_boundary(&self, prefix: &[u8]) -> bool {
         prefix.len() == PREFIX_LEN
     }

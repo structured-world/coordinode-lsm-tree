@@ -204,6 +204,14 @@ impl PrefixExtractor for Colon {
                 .map(move |(i, _)| &key[..=i]),
         )
     }
+
+    fn for_each_prefix(&self, key: &[u8], emit: &mut dyn FnMut(&[u8])) {
+        for (i, b) in key.iter().enumerate() {
+            if *b == b':' {
+                emit(&key[..=i]);
+            }
+        }
+    }
 }
 
 fn flushes(only: Option<&str>) -> lsm_tree::Result<()> {
