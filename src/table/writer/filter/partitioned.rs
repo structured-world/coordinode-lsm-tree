@@ -62,10 +62,11 @@ pub(crate) struct PartitionedFilterWriter {
     /// The extractor whose prefixes each partition indexes beside its keys.
     prefix_extractor: Option<Arc<dyn PrefixExtractor>>,
 
-    /// The previous key's prefix hashes, by position, since the open
-    /// partition began. Keys arrive sorted, so a prefix's keys are adjacent
-    /// and its repeats are dropped here; cleared where a partition ends, so
-    /// the next partition indexes the prefixes of its own keys.
+    /// The previous key's prefix hashes. Keys arrive sorted, so a prefix's
+    /// keys are adjacent and its repeats are dropped here; cleared where a
+    /// partition is spilled, so the next partition indexes the prefixes of
+    /// its own keys (a held end keeps them instead, see
+    /// [`HeldEnd::next_prefixes`]).
     previous_prefixes: Vec<u64>,
 
     /// Keys registered since the open partition began, fewer than its hashes
@@ -131,6 +132,9 @@ struct WholeHold {
     /// Where each partition would end, cut as an unheld writer spills: past
     /// `spill_hashes` hashes since the previous end, at the end of a key.
     ends: Vec<HeldEnd>,
+    /// Set from the last end until the key after it, which fills that end's
+    /// [`HeldEnd::next_prefixes`].
+    carry_pending: bool,
     /// The table's key range, for a sized full filter.
     key_range: Option<(UserKey, UserKey)>,
 }
@@ -143,6 +147,13 @@ struct HeldEnd {
     hashes: usize,
     /// The held keys up to and including it.
     keys: usize,
+    /// The next key's prefix hashes, all of them. The held buffer has only
+    /// those this key did not share, as a whole filter needs; the partition
+    /// after this end indexes them all if the hold is released.
+    next_prefixes: Vec<u64>,
+    /// How many of the next key's prefix hashes the held buffer has, after
+    /// that key's hash.
+    next_pushed: usize,
 }
 
 impl PartitionedFilterWriter {
@@ -195,6 +206,7 @@ impl PartitionedFilterWriter {
             limit,
             hashes: 0,
             ends: Vec::new(),
+            carry_pending: false,
             key_range: None,
         });
         self
@@ -314,21 +326,61 @@ impl PartitionedFilterWriter {
     /// Partitions a filter that has outgrown its hold. Each of `ends` closes
     /// a partition: what follows the last one stays open, as it would had the
     /// writer never held.
-    fn release_hold(&mut self, ends: Vec<HeldEnd>) -> crate::Result<()> {
+    /// Partitions a filter that has outgrown its hold. Each of `ends` closes
+    /// a partition: what follows the last one stays open, as it would had the
+    /// writer never held. A partition after an end indexes again the prefixes
+    /// its first key shares with the end, which the held buffer has once.
+    /// `carry_pending`: the key after the last end has not arrived, so the
+    /// writer forgets the end's prefixes and that key indexes its own in the
+    /// open partition, as after an unheld spill.
+    fn release_hold(&mut self, ends: Vec<HeldEnd>, carry_pending: bool) -> crate::Result<()> {
+        // The hashes of a partition the held buffer has from `held`, in the
+        // order a writer partitioning from the start would have pushed them:
+        // the first key's hash, then all of its prefix hashes, of which the
+        // held buffer has the `pushed` it did not share with the end before.
+        fn partition_hashes(held: &[u64], first_prefixes: Option<(&[u64], usize)>) -> Vec<u64> {
+            let Some((prefixes, pushed)) = first_prefixes else {
+                return held.to_vec();
+            };
+            let (first, rest) = held.split_at(1.min(held.len()));
+            let rest = rest.get(pushed..).unwrap_or_default();
+            let mut out = Vec::with_capacity(first.len() + prefixes.len() + rest.len());
+            out.extend_from_slice(first);
+            out.extend_from_slice(prefixes);
+            out.extend_from_slice(rest);
+            out
+        }
+
         let hashes = core::mem::take(&mut self.bloom_hash_buffer);
         let (mut from_hash, mut from_key) = (0, 0);
+        let mut first_prefixes: Option<(Vec<u64>, usize)> = None;
         for end in ends {
             let partition = hashes
                 .get(from_hash..end.hashes)
                 .ok_or(crate::Error::InvalidHeader("held filter partition bounds"))?;
+            let partition = partition_hashes(
+                partition,
+                first_prefixes.as_ref().map(|(p, n)| (p.as_slice(), *n)),
+            );
             self.last_key = Some(end.key.clone());
-            self.spill_filter_partition(&end.key, partition.to_vec(), end.keys - from_key)?;
+            self.spill_filter_partition(&end.key, partition, end.keys - from_key)?;
             (from_hash, from_key) = (end.hashes, end.keys);
+            first_prefixes = Some((end.next_prefixes, end.next_pushed));
         }
         let open = hashes
             .get(from_hash..)
             .ok_or(crate::Error::InvalidHeader("held filter partition bounds"))?;
-        self.bloom_hash_buffer.extend_from_slice(open);
+        if carry_pending {
+            // Nothing is held past the last end: the next key indexes its own
+            // prefixes in the open partition, as after an unheld spill.
+            self.bloom_hash_buffer.extend_from_slice(open);
+            self.previous_prefixes.clear();
+        } else {
+            self.bloom_hash_buffer = partition_hashes(
+                open,
+                first_prefixes.as_ref().map(|(p, n)| (p.as_slice(), *n)),
+            );
+        }
         self.open_keys -= from_key;
         Ok(())
     }
@@ -344,7 +396,6 @@ impl PartitionedFilterWriter {
     fn partition_settings(&self) -> PartitionSettings {
         PartitionSettings {
             bloom_policy: self.bloom_policy,
-            dedup: self.prefix_extractor.is_some(),
             sizing: self
                 .sizing
                 .as_ref()
@@ -605,10 +656,6 @@ impl PartitionedFilterWriter {
 /// What every partition of one table is built and framed under.
 struct PartitionSettings {
     bloom_policy: BloomConstructionPolicy,
-    /// Whether a partition's hashes may repeat out of order, as tokens of a
-    /// prefix extractor that are not prefixes of the key can: they are sorted
-    /// and deduplicated before the build, as a full filter's are.
-    dedup: bool,
     /// The filter budget plan a sized partition picks its width by. Not a
     /// [`crate::filter_budget::FilterPlan`]: a pool thread may let go of it
     /// after the rewrite has ended, which must not delay the end.
@@ -636,16 +683,12 @@ struct BuiltPartition {
 /// partitions out.
 fn build_partition(
     settings: &PartitionSettings,
-    mut hashes: Vec<u64>,
+    hashes: Vec<u64>,
     keys: usize,
     partition_index: usize,
     range: &PartitionRange,
     out: &mut Vec<u8>,
 ) -> crate::Result<BuiltPartition> {
-    if settings.dedup {
-        hashes.sort_unstable();
-        hashes.dedup();
-    }
     let hash_count = hashes.len();
     let sizing = settings.sizing.as_deref().map(|sizing| {
         let (lower, upper) = range;
@@ -934,20 +977,36 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
             self.settle_thresholds();
         }
         if let Some(hold) = self.hold.as_mut() {
+            if hold.carry_pending {
+                // The first key past an end: what the partition after the end
+                // would index for it, should the hold be released.
+                hold.carry_pending = false;
+                if let Some(end) = hold.ends.last_mut() {
+                    end.next_prefixes.clone_from(&self.previous_prefixes);
+                    end.next_pushed = added - 1;
+                }
+            }
             let held = self.bloom_hash_buffer.len();
-            let since = held - hold.ends.last().map_or(0, |end| end.hashes);
+            // Counted as an unheld writer counts the open partition, which
+            // has the prefixes its first key shared with the end before it.
+            let since = hold.ends.last().map_or(held, |end| {
+                held - end.hashes + end.next_prefixes.len() - end.next_pushed
+            });
             if since >= self.spill_hashes {
                 hold.ends.push(HeldEnd {
                     key: UserKey::new(key),
                     hashes: held,
                     keys: self.open_keys,
+                    next_prefixes: Vec::new(),
+                    next_pushed: 0,
                 });
-                self.previous_prefixes.clear();
+                hold.carry_pending = self.prefix_extractor.is_some();
             }
             if held >= hold.hashes {
                 let ends = core::mem::take(&mut hold.ends);
+                let carry_pending = hold.carry_pending;
                 self.hold = None;
-                self.release_hold(ends)?;
+                self.release_hold(ends, carry_pending)?;
             }
             return Ok(added);
         }
@@ -986,7 +1045,13 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
         let (pending_hashes, pending_framed) = self.pending_bytes();
         let held_ends = self.hold.as_ref().map_or(0, |hold| {
             hold.ends.capacity() * core::mem::size_of::<HeldEnd>()
-                + hold.ends.iter().map(|end| end.key.len()).sum::<usize>()
+                + hold
+                    .ends
+                    .iter()
+                    .map(|end| {
+                        end.key.len() + end.next_prefixes.capacity() * core::mem::size_of::<u64>()
+                    })
+                    .sum::<usize>()
         });
         let prefixes = self.previous_prefixes.capacity() * core::mem::size_of::<u64>();
         (self.final_filter_buffer.capacity() + hashes + prefixes + tli + held_ends) as u64
@@ -1113,10 +1178,7 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                 self.sizing.take(),
                 hold.key_range,
             ));
-            // The extractor only tells the full filter its hashes may repeat
-            // out of order: they are registered already.
             return whole
-                .set_prefix_extractor(self.prefix_extractor.take())
                 .use_encryption(self.encryption.take())
                 .use_table_id(self.table_id)
                 .use_ecc(self.ecc)

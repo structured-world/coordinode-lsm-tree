@@ -346,27 +346,12 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
             return Ok(super::FilterOutput::default());
         }
 
-        // A prefix extractor emits one token per prefix per key, and prefixes
-        // repeat across neighbouring keys by construction — that is what a
-        // prefix is. Duplicates add no members, so deduplicating costs a sort
-        // and removes real tokens: fewer slots to solve, a smaller payload,
-        // and a faster build. Under the row-major layout the saving was in
-        // slots only; now every removed token would also have cost `r` bits.
-        //
-        // Gated on the extractor being configured. Without one, `register_key`
-        // pushes exactly one hash per key over a key set that is already
-        // unique, so a duplicate needs a 64-bit hash collision — the sort
-        // would be pure cost on the write path.
-        let has_prefix_tokens = self.prefix_extractor.is_some();
-        let mut hashes = core::mem::take(&mut self.bloom_hash_buffer);
-        let raw = hashes.len();
-        if has_prefix_tokens {
-            hashes.sort_unstable();
-            hashes.dedup();
-        }
+        // A prefix's repeats were dropped as its keys arrived (see
+        // `push_prefix_hashes`), so the buffer goes to the build unsorted.
+        let hashes = core::mem::take(&mut self.bloom_hash_buffer);
         let n = hashes.len();
 
-        log::trace!("Constructing BuRR filter with {n} entries ({raw} before dedup)");
+        log::trace!("Constructing BuRR filter with {n} entries");
 
         // no-std: caller-provided Clock trait (timing is trace-only here)
         #[cfg(feature = "std")]
