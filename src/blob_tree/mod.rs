@@ -1466,7 +1466,9 @@ impl BlobTree {
         // the base's references, from the same read's version. The merge
         // walks the key's sources again, as a plain read's merge does after
         // its lookup found an operand; the lookup's blocks are cached by then.
-        // A base stored whole is refused unread.
+        // Walking every key that way instead costs a row without operands five
+        // times its lookup and saves a tenth on a row with them. A base
+        // stored whole is refused unread.
         let item = if item.key.value_type.is_merge_operand()
             && self.index.config.merges_cells()
             && let Some(merge_operator) = &self.index.config.merge_operator

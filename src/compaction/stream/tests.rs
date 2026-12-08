@@ -1126,6 +1126,58 @@ mod merge_operator_tests {
 
     #[test]
     #[expect(clippy::unwrap_used, reason = "test assertion")]
+    fn merge_onto_a_range_deleted_tombstone_off_the_last_level_keeps_the_entries()
+    -> crate::Result<()> {
+        // "new"@4 above a range tombstone at 3, "old"@2 and a point tombstone
+        // @1 below it. A read resolves the key to "new": the range tombstone
+        // hides "old". Off the last level this compaction may not drop "old",
+        // so taking the covered point tombstone as the chain's boundary would
+        // fold "old" into a value at seqno 4, above the range tombstone, and
+        // bring it back. A covered tombstone ends the chain as a covered base
+        // does: everything goes back unchanged.
+        let entries = vec![
+            InternalValue::from_components(
+                b"a".as_ref(),
+                b"new".as_ref(),
+                4,
+                ValueType::MergeOperand,
+            ),
+            InternalValue::from_components(
+                b"a".as_ref(),
+                b"old".as_ref(),
+                2,
+                ValueType::MergeOperand,
+            ),
+            InternalValue::from_components(b"a".as_ref(), b"".as_ref(), 1, ValueType::Tombstone),
+        ];
+
+        let cmp = crate::comparator::default_comparator();
+        let rt = RangeTombstone::new(
+            UserKey::from(b"a".as_ref()),
+            UserKey::from(b"b".as_ref()),
+            3,
+        );
+
+        let iter = entries.into_iter().map(Ok);
+        let mut iter = CompactionStream::new(iter, 1_000)
+            .with_merge_operator(Some(merge_op()))
+            .with_range_tombstone_barriers(vec![rt], cmp);
+
+        let first = iter.next().unwrap()?;
+        assert_eq!(first.key.value_type, ValueType::MergeOperand);
+        assert_eq!(&*first.value, b"new");
+        let second = iter.next().unwrap()?;
+        assert_eq!(second.key.value_type, ValueType::MergeOperand);
+        assert_eq!(&*second.value, b"old");
+        let third = iter.next().unwrap()?;
+        assert_eq!(third.key.value_type, ValueType::Tombstone);
+        iter_closed!(iter);
+
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test assertion")]
     fn composing_operator_above_a_range_tombstone_still_folds() -> crate::Result<()> {
         // The same barrier, but both operands sit above it, so no chain crosses
         // it and the fold is free to happen.

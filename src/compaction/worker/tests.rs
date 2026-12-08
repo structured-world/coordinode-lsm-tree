@@ -1388,6 +1388,94 @@ fn tight_space_slice_defers_the_compaction_filter() -> crate::Result<()> {
     Ok(())
 }
 
+/// A tight-space slice decides each row only after the merge stream emits it,
+/// and may end before the row. A merged value the stream wrote to a blob file
+/// on its way there would stay in the slice's installed output with no row
+/// owning it and no garbage charged for it. So a slice keeps what its merges
+/// produce inline, as it keeps its rows, and writes no blob file for them; the
+/// next compaction with room separates them.
+#[test]
+fn tight_space_slice_keeps_merged_values_inline() -> crate::Result<()> {
+    struct Concat;
+    impl crate::MergeOperator for Concat {
+        fn merge(
+            &self,
+            _key: &[u8],
+            base_value: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> crate::Result<crate::UserValue> {
+            let mut out = base_value.map_or_default(<[u8]>::to_vec);
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Ok(out.into())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let capfs = capfs::CapacityFs::new();
+    let shared: Arc<dyn crate::fs::Fs> = Arc::new(capfs.clone());
+    let config = Config::new(
+        dir.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .data_block_size_policy(BlockSizePolicy::all(512))
+    .with_kv_separation(Some(
+        KvSeparationOptions::default().separation_threshold(100),
+    ))
+    .with_merge_operator(Some(Arc::new(Concat)))
+    .with_shared_fs(Arc::clone(&shared));
+    let tree = match config.open()? {
+        crate::AnyTree::Blob(t) => t,
+        crate::AnyTree::Standard(_) => panic!("expected Blob tree"),
+    };
+    // Bases and operands under the threshold, folding into values over it.
+    for i in 0..TIGHT_SPACE_KEYS {
+        tree.insert(tight_space_key(i).as_bytes(), vec![0xCDu8; 64], i);
+    }
+    tree.flush_active_memtable(0)?;
+    for i in 0..TIGHT_SPACE_KEYS {
+        tree.merge(
+            tight_space_key(i).as_bytes(),
+            vec![0xEFu8; 64],
+            TIGHT_SPACE_KEYS + i,
+        );
+    }
+    tree.flush_active_memtable(0)?;
+    assert_eq!(tree.blob_file_count(), 0, "nothing is separated before");
+    let used = tree.storage_stats()?.used_bytes;
+
+    capfs.set_available_space(used / 4);
+    tree.index.update_runtime_config(|c| {
+        c.storage_admission_check = true;
+        c.tight_space_compaction = true;
+    })?;
+    let result = tree.major_compact(64 * 1024 * 1024, crate::MAX_SEQNO)?;
+    assert_eq!(
+        result.action,
+        crate::compaction::CompactionAction::Merged,
+        "tight-space must have engaged and merged, got {result:?}",
+    );
+
+    assert_eq!(
+        tree.blob_file_count(),
+        0,
+        "a slice writes no blob file for the values its merges produce",
+    );
+    let mut expected = vec![0xCDu8; 64];
+    expected.extend_from_slice(&[0xEFu8; 64]);
+    for i in 0..TIGHT_SPACE_KEYS {
+        assert_eq!(
+            tree.get(tight_space_key(i).as_bytes(), crate::MAX_SEQNO)?
+                .as_deref(),
+            Some(expected.as_slice()),
+            "key {i} reads its merged value",
+        );
+    }
+    Ok(())
+}
+
 /// A last-level tight-space slice defers bottommost GC (tombstone drop, RT
 /// application, seqno zeroing), so its output is a SUPERSET of every input's
 /// consumed prefix. Pins the resurrection-safety consequence end to end: a

@@ -3676,8 +3676,12 @@ fn run_subcompaction(
 
     let mut filter_blob_writer = None;
     // A relocating pass separates the filter's new values into its own blob
-    // output, beside the frames it relocates (see `FilterBlobOutput`).
+    // output, beside the frames it relocates (see `FilterBlobOutput`). A
+    // governed slice keeps them inline: the stream writes them before the
+    // governor decides the row, and an object written for a row the slice
+    // ends before would stay in its output with no row owning it.
     let relocating = relocation.is_some() && opts.config.kv_separation_opts.is_some();
+    let stream_separates = !relocating && governor.is_none();
     // Filter-only transform counter (see `TransformCounters::filter`): read
     // after `produce` to decide the install's retention effect.
     let filter_marker = Arc::new(portable_atomic::AtomicU64::new(0));
@@ -3687,7 +3691,7 @@ fn run_subcompaction(
         version,
         FilterBlobOutput {
             folder: blobs_folder,
-            writer: (!relocating).then_some(&mut filter_blob_writer),
+            writer: stream_separates.then_some(&mut filter_blob_writer),
             runtime: rc,
         },
         &filter_ctx,

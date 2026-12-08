@@ -767,6 +767,22 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                     return Ok(first);
                 }
                 ValueType::Tombstone | ValueType::WeakTombstone => {
+                    // A covered tombstone ends the chain as a covered base does:
+                    // the operands between it and the range tombstone are
+                    // covered too, and this compaction may not drop them, so
+                    // folding here would republish them under the head's seqno.
+                    if self.rt_use == RangeTombstoneUse::Boundary
+                        && self.covered_by_applied_tombstone(user_key.as_ref(), next.key.seqno)
+                    {
+                        collected.push(next);
+                        let mut iter = collected.into_iter();
+                        #[expect(clippy::expect_used, reason = "collected always has head")]
+                        let first = iter
+                            .next()
+                            .expect("collected should contain at least one element");
+                        self.pending.extend(iter);
+                        return Ok(first);
+                    }
                     // Tombstone kills base — merge with no base. The tombstone
                     // itself is consumed by the fold, so the output no longer
                     // carries it: a visibility transform.
