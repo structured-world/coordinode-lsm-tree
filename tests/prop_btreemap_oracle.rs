@@ -605,6 +605,10 @@ fn verify_cdc(tree: &Tree, oracle: &Oracle, gc_floor: u64) -> Result<(), TestCas
                 key: key.to_vec(),
                 operand: operand.to_vec(),
             }),
+            // This suite writes no row as cells, so none comes back.
+            ScanSinceEvent::InsertCells { .. } => {
+                unreachable!("no row is written as cells: {event:?}")
+            }
         })
         .collect();
     prop_assert_eq!(

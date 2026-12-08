@@ -1363,11 +1363,13 @@ fn collect_version_tombstones(version: &Version) -> Vec<crate::range_tombstone::
 
 /// Which range tombstones a compaction is given, and what it may do with them.
 ///
-/// The bottommost one deletes what they cover. A composing merge operator needs
-/// them anywhere, as chain boundaries only: a range tombstone between two
-/// operands ends the chain, and a fold across it would produce one operand
-/// newer than the still-propagating tombstone. Gathering them costs a pass over
-/// the version, so nothing is gathered when neither applies.
+/// The bottommost one deletes what they cover. A tree that merges needs them
+/// anywhere, as chain boundaries only: a range tombstone between two operands
+/// ends the chain, and so does one over the base, which a fold must not take
+/// (it would write the deleted base's state under the operand's seqno, newer
+/// than the still-propagating tombstone); nor may a composition cross one.
+/// Gathering them costs a pass over the version, so nothing is gathered when
+/// neither applies.
 fn range_tombstone_plan(
     version: &Version,
     is_last_level: bool,
@@ -1378,7 +1380,7 @@ fn range_tombstone_plan(
 )> {
     let use_ = if is_last_level {
         RangeTombstoneUse::Delete
-    } else if composes_operands(config) {
+    } else if config.merge_operator.is_some() {
         RangeTombstoneUse::Boundary
     } else {
         return None;
@@ -3674,8 +3676,12 @@ fn run_subcompaction(
 
     let mut filter_blob_writer = None;
     // A relocating pass separates the filter's new values into its own blob
-    // output, beside the frames it relocates (see `FilterBlobOutput`).
+    // output, beside the frames it relocates (see `FilterBlobOutput`). A
+    // governed slice keeps them inline: the stream writes them before the
+    // governor decides the row, and an object written for a row the slice
+    // ends before would stay in its output with no row owning it.
     let relocating = relocation.is_some() && opts.config.kv_separation_opts.is_some();
+    let stream_separates = !relocating && governor.is_none();
     // Filter-only transform counter (see `TransformCounters::filter`): read
     // after `produce` to decide the install's retention effect.
     let filter_marker = Arc::new(portable_atomic::AtomicU64::new(0));
@@ -3685,7 +3691,7 @@ fn run_subcompaction(
         version,
         FilterBlobOutput {
             folder: blobs_folder,
-            writer: (!relocating).then_some(&mut filter_blob_writer),
+            writer: stream_separates.then_some(&mut filter_blob_writer),
             runtime: rc,
         },
         &filter_ctx,
@@ -3801,6 +3807,7 @@ fn run_subcompaction(
                 .with_fresh_values(FreshValues {
                     options: blob_opts.clone(),
                     compression: rc.blob_compression,
+                    cells: opts.config.merges_cells(),
                 }),
             )
         }
@@ -5222,6 +5229,7 @@ fn merge_tables(
                     .with_fresh_values(FreshValues {
                         options: blob_opts.clone(),
                         compression: rc.blob_compression,
+                        cells: opts.config.merges_cells(),
                     }),
                 )
             }

@@ -282,6 +282,23 @@ impl MergeRead {
         merge_operator: &Arc<dyn MergeOperator>,
         blob_source: Option<&BlobSource>,
     ) -> crate::Result<Option<InternalValue>> {
+        self.finish_with(
+            super_version,
+            merge_operator,
+            blob_source.map(|source| ValueLog {
+                source,
+                version: &super_version.version,
+            }),
+        )
+    }
+
+    /// [`Self::finish`], a base read from `value_log`.
+    fn finish_with(
+        self,
+        super_version: &SuperVersion,
+        merge_operator: &Arc<dyn MergeOperator>,
+        value_log: impl crate::mvcc_stream::SeparatedBase,
+    ) -> crate::Result<Option<InternalValue>> {
         let Self {
             mut entries,
             hiding,
@@ -307,10 +324,7 @@ impl MergeRead {
             Some(Arc::clone(merge_operator)),
             super_version.active_memtable.comparator.clone(),
         )
-        .with_value_log(blob_source.map(|source| ValueLog {
-            source,
-            version: &super_version.version,
-        }))
+        .with_value_log(value_log)
         .with_suppression_below(hiding)
         .next()
         .transpose()?;
@@ -394,6 +408,31 @@ pub(crate) fn resolve_point_merge(
         walk.take_table(filter.versions(next.table, key, seqno))?;
     }
     walk.finish(merge_operator, blob_source)
+}
+
+/// [`resolve_point_merge`] for a read that wants a row written as cells: a
+/// base stored whole is refused with [`crate::Error::BlobRef`] before it is
+/// read or merged.
+pub(crate) fn resolve_point_merge_cells(
+    super_version: &SuperVersion,
+    key: &[u8],
+    seqno: SeqNo,
+    merge_operator: &Arc<dyn MergeOperator>,
+    blob_source: &BlobSource,
+) -> crate::Result<Option<InternalValue>> {
+    let mut walk = MergeWalk::new(super_version, key, seqno);
+    while let Some(next) = walk.next_table()? {
+        let filter = TableFilter::of(next.table, key);
+        walk.take_table(filter.versions(next.table, key, seqno))?;
+    }
+    walk.into_read().finish_with(
+        super_version,
+        merge_operator,
+        crate::mvcc_stream::CellRowsOnly(ValueLog {
+            source: blob_source,
+            version: &super_version.version,
+        }),
+    )
 }
 
 /// Takes one source's versions of the key, newest first, down to its first

@@ -740,6 +740,66 @@ mod merge_operator_tests {
         Arc::new(ConcatMerge)
     }
 
+    /// Turns every merge operand into a tombstone, as a filter's remove does.
+    struct RemovesOperands;
+
+    impl StreamFilter for RemovesOperands {
+        fn filter_item(&mut self, item: &InternalValue) -> crate::Result<StreamFilterVerdict> {
+            Ok(if item.key.value_type.is_merge_operand() {
+                StreamFilterVerdict::Replace((ValueType::Tombstone, UserValue::empty()))
+            } else {
+                StreamFilterVerdict::Keep
+            })
+        }
+    }
+
+    /// An operand the filter removes is a tombstone, not an operand: it does
+    /// not fold onto the base below it, which it deletes.
+    #[test]
+    fn an_operand_the_filter_removes_does_not_fold_onto_the_base() -> crate::Result<()> {
+        let vec = stream!["a", "op", "M", "a", "base", "V"];
+        let rows: Vec<InternalValue> = CompactionStream::new(vec.iter().cloned().map(Ok), 1_000)
+            .with_filter(RemovesOperands)
+            .with_merge_operator(Some(merge_op()))
+            .collect::<crate::Result<_>>()?;
+        let types: Vec<_> = rows.iter().map(|row| row.key.value_type).collect();
+        assert_eq!(types, [ValueType::Tombstone], "{rows:?}");
+        Ok(())
+    }
+
+    /// A chain the stream declined to fold goes out as it came in: an operand
+    /// re-emitted from `pending` does not collect the versions still in the
+    /// input, past the tombstone queued behind it, and fold onto the value that
+    /// tombstone deleted.
+    #[test]
+    fn a_declined_chain_does_not_fold_past_its_queued_tombstone() -> crate::Result<()> {
+        let vec = stream![
+            "a", "op3", "M", "a", "op2", "M", "a", "", "T", "a", "deleted", "V"
+        ];
+        // A flush of a tree whose cell operator it cannot run declines the
+        // chain at the tombstone.
+        let rows: Vec<InternalValue> = CompactionStream::new(vec.iter().cloned().map(Ok), 1_000)
+            .with_merge_operator(Some(merge_op()))
+            .with_cell_merge(true)
+            .collect::<crate::Result<_>>()?;
+        assert!(
+            rows.iter()
+                .all(|row| !row.value.windows(7).any(|w| w == b"deleted")),
+            "the deleted value came back: {rows:?}"
+        );
+        let types: Vec<_> = rows.iter().map(|row| row.key.value_type).collect();
+        assert_eq!(
+            types,
+            [
+                ValueType::MergeOperand,
+                ValueType::MergeOperand,
+                ValueType::Tombstone
+            ],
+            "{rows:?}"
+        );
+        Ok(())
+    }
+
     /// A writer skips its key comparison for a row the stream says starts a
     /// key, so such a row must share its key with no earlier one, a chain the
     /// stream declined to fold and re-emits from `pending` included: the input
@@ -1066,6 +1126,58 @@ mod merge_operator_tests {
 
     #[test]
     #[expect(clippy::unwrap_used, reason = "test assertion")]
+    fn merge_onto_a_range_deleted_tombstone_off_the_last_level_keeps_the_entries()
+    -> crate::Result<()> {
+        // "new"@4 above a range tombstone at 3, "old"@2 and a point tombstone
+        // @1 below it. A read resolves the key to "new": the range tombstone
+        // hides "old". Off the last level this compaction may not drop "old",
+        // so taking the covered point tombstone as the chain's boundary would
+        // fold "old" into a value at seqno 4, above the range tombstone, and
+        // bring it back. A covered tombstone ends the chain as a covered base
+        // does: everything goes back unchanged.
+        let entries = vec![
+            InternalValue::from_components(
+                b"a".as_ref(),
+                b"new".as_ref(),
+                4,
+                ValueType::MergeOperand,
+            ),
+            InternalValue::from_components(
+                b"a".as_ref(),
+                b"old".as_ref(),
+                2,
+                ValueType::MergeOperand,
+            ),
+            InternalValue::from_components(b"a".as_ref(), b"".as_ref(), 1, ValueType::Tombstone),
+        ];
+
+        let cmp = crate::comparator::default_comparator();
+        let rt = RangeTombstone::new(
+            UserKey::from(b"a".as_ref()),
+            UserKey::from(b"b".as_ref()),
+            3,
+        );
+
+        let iter = entries.into_iter().map(Ok);
+        let mut iter = CompactionStream::new(iter, 1_000)
+            .with_merge_operator(Some(merge_op()))
+            .with_range_tombstone_barriers(vec![rt], cmp);
+
+        let first = iter.next().unwrap()?;
+        assert_eq!(first.key.value_type, ValueType::MergeOperand);
+        assert_eq!(&*first.value, b"new");
+        let second = iter.next().unwrap()?;
+        assert_eq!(second.key.value_type, ValueType::MergeOperand);
+        assert_eq!(&*second.value, b"old");
+        let third = iter.next().unwrap()?;
+        assert_eq!(third.key.value_type, ValueType::Tombstone);
+        iter_closed!(iter);
+
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test assertion")]
     fn composing_operator_above_a_range_tombstone_still_folds() -> crate::Result<()> {
         // The same barrier, but both operands sit above it, so no chain crosses
         // it and the fold is free to happen.
@@ -1258,6 +1370,50 @@ mod merge_operator_tests {
             "the range-deleted base value must reach the drop callback"
         );
 
+        Ok(())
+    }
+
+    /// Refuses a merge of no operands, as an operator may.
+    struct RefusesEmpty;
+
+    impl crate::merge_operator::MergeOperator for RefusesEmpty {
+        fn merge(
+            &self,
+            key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> crate::Result<UserValue> {
+            if operands.is_empty() {
+                return Err(crate::Error::MergeOperator);
+            }
+            ConcatMerge.merge(key, base, operands)
+        }
+    }
+
+    /// A chain a range tombstone deletes whole, operands and base, leaves
+    /// nothing to merge: the key goes without the operator being asked, as a
+    /// read suppresses it without asking.
+    #[test]
+    fn a_chain_a_range_tombstone_deletes_whole_asks_no_merge() -> crate::Result<()> {
+        let entries = vec![
+            InternalValue::from_components(
+                b"a".as_ref(),
+                b"op".as_ref(),
+                1,
+                ValueType::MergeOperand,
+            ),
+            InternalValue::from_components(b"a".as_ref(), b"base".as_ref(), 0, ValueType::Value),
+        ];
+        let rt = RangeTombstone::new(
+            UserKey::from(b"a".as_ref()),
+            UserKey::from(b"b".as_ref()),
+            2,
+        );
+        let rows: Vec<InternalValue> = CompactionStream::new(entries.into_iter().map(Ok), 3)
+            .with_merge_operator(Some(Arc::new(RefusesEmpty)))
+            .with_range_tombstone_application(vec![rt], crate::comparator::default_comparator())
+            .collect::<crate::Result<_>>()?;
+        assert!(rows.is_empty(), "{rows:?}");
         Ok(())
     }
 

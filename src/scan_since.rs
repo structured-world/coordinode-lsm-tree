@@ -8,6 +8,32 @@
 
 use crate::{SeqNo, Slice};
 
+/// A field of a row written as cells, as an
+/// [`InsertCells`](ScanSinceEvent::InsertCells) event carries it: its column,
+/// its type and its bytes, resolved from a blob file when it was kept there.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanSinceCell {
+    /// The column identifier.
+    pub column: u16,
+    /// The physical type of the field.
+    pub tag: crate::table::column_type::TypeTag,
+    /// The field's bytes.
+    pub value: Slice,
+}
+
+impl ScanSinceCell {
+    /// The field as a [`Field`](crate::blob_tree::field_row::Field) to write
+    /// back, its bytes as a value cell.
+    #[must_use]
+    pub fn field(&self) -> crate::blob_tree::field_row::Field<'_> {
+        crate::blob_tree::field_row::Field {
+            column: self.column,
+            tag: self.tag,
+            cell: crate::blob_tree::field_row::Cell::Value(&self.value),
+        }
+    }
+}
+
 /// A single change event emitted by [`Tree::scan_since_seqno`](crate::Tree::scan_since_seqno).
 ///
 /// Each event carries the sequence number at which the change was committed.
@@ -41,6 +67,15 @@ use crate::{SeqNo, Slice};
 /// When a value is stored out-of-line in a blob file, the blob is resolved and
 /// the real value is carried in the [`Insert`](Self::Insert) event, so the
 /// consumer never needs access to the source's blob files to replicate.
+///
+/// # Rows written as cells
+///
+/// A row written as cells is carried as an [`InsertCells`](Self::InsertCells)
+/// event, its fields with their columns and types, every referenced field's
+/// object resolved. Replayed as a row written as cells
+/// ([`BlobTree::insert_cells`](crate::BlobTree::insert_cells)), it keeps its
+/// shape on the replica, so a later operand merges onto it field by field as
+/// it does at the source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ScanSinceEvent {
     /// A record was written (or overwritten) at `seqno`.
@@ -52,6 +87,17 @@ pub enum ScanSinceEvent {
         /// Value written at `seqno` (resolved from a blob file if the entry
         /// was KV-separated).
         value: Slice,
+        /// Sequence number at which the write was committed.
+        seqno: SeqNo,
+    },
+
+    /// A row written as cells was written (or overwritten) at `seqno`.
+    InsertCells {
+        /// User key that was written.
+        key: Slice,
+        /// The row's fields in column order, each with its object's bytes
+        /// when it was kept in a blob file.
+        cells: alloc::vec::Vec<ScanSinceCell>,
         /// Sequence number at which the write was committed.
         seqno: SeqNo,
     },
@@ -114,6 +160,7 @@ impl ScanSinceEvent {
     pub fn seqno(&self) -> SeqNo {
         match self {
             Self::Insert { seqno, .. }
+            | Self::InsertCells { seqno, .. }
             | Self::MergeOperand { seqno, .. }
             | Self::PointTombstone { seqno, .. }
             | Self::WeakTombstone { seqno, .. }
@@ -127,6 +174,7 @@ impl ScanSinceEvent {
     pub fn key(&self) -> &Slice {
         match self {
             Self::Insert { key, .. }
+            | Self::InsertCells { key, .. }
             | Self::MergeOperand { key, .. }
             | Self::PointTombstone { key, .. }
             | Self::WeakTombstone { key, .. } => key,
@@ -159,13 +207,16 @@ impl ScanSinceEvent {
                 ScanSinceEvent::MergeOperand { .. } => 2,
                 ScanSinceEvent::PointTombstone { .. } => 3,
                 ScanSinceEvent::WeakTombstone { .. } => 4,
+                ScanSinceEvent::InsertCells { .. } => 5,
             }
         }
         fn payload(e: &ScanSinceEvent) -> (&Slice, Option<&Slice>) {
             match e {
                 ScanSinceEvent::Insert { key, value, .. } => (key, Some(value)),
                 ScanSinceEvent::MergeOperand { key, operand, .. } => (key, Some(operand)),
-                ScanSinceEvent::PointTombstone { key, .. }
+                // A row's fields are compared after the key, in `cells`.
+                ScanSinceEvent::InsertCells { key, .. }
+                | ScanSinceEvent::PointTombstone { key, .. }
                 | ScanSinceEvent::WeakTombstone { key, .. } => (key, None),
                 ScanSinceEvent::RangeTombstone {
                     start_key, end_key, ..
@@ -176,5 +227,18 @@ impl ScanSinceEvent {
             .cmp(&other.seqno())
             .then_with(|| rank(self).cmp(&rank(other)))
             .then_with(|| payload(self).cmp(&payload(other)))
+            .then_with(|| cells(self).cmp(cells(other)))
     }
+}
+
+/// The fields an event carries beyond its key, each as an ordered tuple, for
+/// [`ScanSinceEvent::grouping_order`]; empty for every other kind.
+fn cells(e: &ScanSinceEvent) -> impl Iterator<Item = (u16, (u8, u8), &Slice)> {
+    let cells = match e {
+        ScanSinceEvent::InsertCells { cells, .. } => cells.as_slice(),
+        _ => &[],
+    };
+    cells
+        .iter()
+        .map(|cell| (cell.column, cell.tag.to_wire(), &cell.value))
 }

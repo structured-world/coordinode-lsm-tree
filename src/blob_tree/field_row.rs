@@ -280,6 +280,303 @@ impl RowCells {
     }
 }
 
+/// A column of a merged row: new bytes, or the base's cell kept as it is.
+///
+/// A [`MergeOperator`](crate::MergeOperator) whose
+/// [`merges_cells`](crate::MergeOperator::merges_cells) holds merges, in a
+/// blob tree, a key whose operands sit on a row written as cells, or on no
+/// base at all (never written, or deleted), field by field through
+/// [`merge_cells`](crate::MergeOperator::merge_cells): the result is a row
+/// written as cells, and the objects of the fields it keeps are not read. A
+/// key whose base is stored whole merges through
+/// [`merge`](crate::MergeOperator::merge).
+///
+/// # Reference rules
+///
+/// - A [`MergedCell::Kept`] column keeps the base's cell: a value cell keeps
+///   its bytes, a reference keeps its object, which is not read, and passes
+///   to the merged row. While the merged row is the key's newest version the
+///   object stays live, and a compaction folding the operands writes the
+///   merged row holding the same object (same blob file, same place in it).
+/// - A [`MergedCell::Value`] column holds new bytes. A value at or above its
+///   column's separation threshold is written to a blob file when the merged
+///   row is folded into a table, as a flush separates a written row's cells.
+///   The base's object for that column, if it had one, is released once no
+///   version holds it.
+/// - A column of the base the result does not name is gone from the merged
+///   row, and its object with it, as for a replaced column.
+///
+/// A read merges as a compaction folds, so a read before the fold and after
+/// it returns the same row, and an operator must give the same result for
+/// the same base and operands every time it is asked (see the
+/// [`MergeOperator`](crate::MergeOperator) contract, which applies here too).
+///
+/// # Examples
+///
+/// A record whose operands set its status field, leaving its body (kept in a
+/// blob file) where it is:
+///
+/// ```
+/// # use lsm_tree::{AbstractTree, Config, KvSeparationOptions, MergeOperator, SequenceNumberCounter, UserValue};
+/// use lsm_tree::blob_tree::field_row::{BaseCells, Field, MergedCell, TypeTag};
+///
+/// const STATUS: u16 = 3;
+///
+/// struct SetStatus;
+///
+/// impl MergeOperator for SetStatus {
+///     // A base stored whole: the last status wins.
+///     fn merge(
+///         &self,
+///         _key: &[u8],
+///         base: Option<&[u8]>,
+///         operands: &[&[u8]],
+///     ) -> lsm_tree::Result<UserValue> {
+///         Ok(UserValue::from(operands.last().copied().or(base).unwrap_or_default()))
+///     }
+///
+///     fn merges_cells(&self) -> bool {
+///         true
+///     }
+///
+///     fn merge_cells(
+///         &self,
+///         _key: &[u8],
+///         base: Option<&BaseCells<'_>>,
+///         operands: &[&[u8]],
+///     ) -> lsm_tree::Result<Vec<MergedCell>> {
+///         // Every column of the base but the status is kept as it is.
+///         let mut merged: Vec<MergedCell> = base
+///             .into_iter()
+///             .flat_map(BaseCells::columns)
+///             .filter(|column| column.column != STATUS)
+///             .map(|column| MergedCell::Kept(column.column))
+///             .collect();
+///         if let Some(status) = operands.last() {
+///             merged.push(MergedCell::Value {
+///                 column: STATUS,
+///                 tag: TypeTag::Bytes,
+///                 bytes: UserValue::from(*status),
+///             });
+///         }
+///         Ok(merged)
+///     }
+/// }
+///
+/// # let folder = lsm_tree::get_tmp_folder();
+/// let tree = Config::new(folder.path(), SequenceNumberCounter::default(), SequenceNumberCounter::default())
+///     .with_kv_separation(Some(KvSeparationOptions::default().separation_threshold(16)))
+///     .with_merge_operator(Some(std::sync::Arc::new(SetStatus)))
+///     .open()?;
+/// # let lsm_tree::AnyTree::Blob(tree) = tree else { unreachable!() };
+/// let body = vec![b'x'; 1_000];
+/// tree.insert_cells("doc", &[Field::bytes(STATUS, b"draft"), Field::bytes(4, &body)], 0)?;
+/// tree.flush_active_memtable(0)?;
+/// tree.merge("doc", "final", 1);
+///
+/// // The merged row keeps the body by reference; only the status is read.
+/// let row = tree.get_cells("doc", 2)?.expect("written");
+/// assert_eq!(&*row.resolve(STATUS)?.expect("status"), b"final");
+/// # Ok::<(), lsm_tree::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergedCell {
+    /// A column holding new bytes.
+    Value {
+        /// The column identifier.
+        column: u16,
+        /// The physical type of the value.
+        tag: TypeTag,
+        /// The value.
+        bytes: crate::UserValue,
+    },
+    /// The base's cell in this column, kept with its type: a value cell's
+    /// bytes, or a reference's object, which is not read.
+    Kept(u16),
+}
+
+/// A column of the base row a
+/// [`MergeOperator::merge_cells`](crate::MergeOperator::merge_cells) merges
+/// onto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseColumn {
+    /// The column identifier.
+    pub column: u16,
+    /// The physical type of the field.
+    pub tag: TypeTag,
+    /// The length of the field's value in bytes. Where the bytes are kept (in
+    /// the row or in a blob file) is not shown: a flush moves a cell between
+    /// the two without changing the row, so a merge must not depend on it.
+    pub len: u32,
+}
+
+/// The base row a
+/// [`MergeOperator::merge_cells`](crate::MergeOperator::merge_cells) merges
+/// onto: its columns, and each cell read on demand.
+///
+/// A value cell costs nothing to read; a referenced cell's object is read
+/// from its blob file only when [`Self::cell`] asks for it.
+pub struct BaseCells<'a> {
+    key: &'a [u8],
+    fields: &'a [RowField<'a>],
+    objects: &'a dyn ObjectSource,
+}
+
+impl core::fmt::Debug for BaseCells<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BaseCells")
+            .field("columns", &self.columns().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BaseCells<'_> {
+    /// The row's columns in ascending order.
+    pub fn columns(&self) -> impl Iterator<Item = BaseColumn> + '_ {
+        self.fields.iter().map(|field| BaseColumn {
+            column: field.column,
+            tag: field.tag,
+            len: match field.cell {
+                // A stored cell is at most `u32::MAX` bytes.
+                RowCell::Value(bytes) => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+                RowCell::Ref { indirection, .. } => indirection.size,
+            },
+        })
+    }
+
+    /// The bytes of the cell in `column`, its object's for a reference, read
+    /// only now; `None` when the row has no such column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object cannot be read or differs from the
+    /// size its reference records.
+    pub fn cell(&self, column: u16) -> crate::Result<Option<crate::UserValue>> {
+        let Ok(at) = self
+            .fields
+            .binary_search_by_key(&column, |field| field.column)
+        else {
+            return Ok(None);
+        };
+        let Some(field) = self.fields.get(at) else {
+            return Ok(None);
+        };
+        match &field.cell {
+            RowCell::Value(bytes) => Ok(Some(crate::UserValue::from(*bytes))),
+            RowCell::Ref { indirection, .. } => {
+                let object = self.objects.object(self.key, indirection)?;
+                if object.len() != indirection.size as usize {
+                    return Err(Error::InvalidHeader(
+                        "field row: referenced object differs from its recorded size",
+                    ));
+                }
+                Ok(Some(object))
+            }
+        }
+    }
+}
+
+/// Reads the object a base row's reference names, for [`BaseCells::cell`].
+pub(crate) trait ObjectSource {
+    fn object(&self, key: &[u8], indirection: &BlobIndirection) -> crate::Result<crate::UserValue>;
+}
+
+/// Merges `operands` onto `base`, an encoded row or no base, through
+/// `operator`, and returns the merged row encoded. A kept reference never
+/// owns its object here: in a read the row is not stored, and in a fold the
+/// compaction passes the dropped base's ownership on to it.
+///
+/// # Errors
+///
+/// What the operator returns, a malformed base, or a merged row refused as
+/// [`MergeOperator::merge_cells`](crate::MergeOperator::merge_cells)
+/// describes.
+pub(crate) fn merge_cells(
+    operator: &dyn crate::MergeOperator,
+    key: &[u8],
+    base: Option<&[u8]>,
+    operands: &[&[u8]],
+    objects: &dyn ObjectSource,
+) -> crate::Result<Vec<u8>> {
+    merge_cells_placed(operator, key, base, operands, objects, &mut |_, _| Ok(None))
+}
+
+/// Where a merged row's value cell in a column goes: the indirection of the
+/// object its bytes were written to, or `None` to keep them in the row.
+pub(crate) type PlaceCell<'p> =
+    dyn FnMut(u16, &[u8]) -> crate::Result<Option<BlobIndirection>> + 'p;
+
+/// [`merge_cells`], each value cell of the merged row offered to `place`
+/// once the row is known to be well formed: an indirection it returns, for
+/// bytes it wrote to a blob file, makes the cell a reference the row owns,
+/// and `None` keeps the bytes in the row. The row is encoded once, with its
+/// placed cells.
+///
+/// # Errors
+///
+/// As [`merge_cells`], and what `place` returns.
+pub(crate) fn merge_cells_placed(
+    operator: &dyn crate::MergeOperator,
+    key: &[u8],
+    base: Option<&[u8]>,
+    operands: &[&[u8]],
+    objects: &dyn ObjectSource,
+    place: &mut PlaceCell<'_>,
+) -> crate::Result<Vec<u8>> {
+    let base_fields = base.map(decode_row).transpose()?;
+    let base_cells = base_fields.as_deref().map(|fields| BaseCells {
+        key,
+        fields,
+        objects,
+    });
+    let merged = operator.merge_cells(key, base_cells.as_ref(), operands)?;
+    let mut fields = Vec::with_capacity(merged.len());
+    for cell in &merged {
+        fields.push(match cell {
+            MergedCell::Value { column, tag, bytes } => RowField {
+                column: *column,
+                tag: *tag,
+                cell: RowCell::Value(bytes),
+            },
+            MergedCell::Kept(column) => {
+                // A decoded row's columns ascend strictly.
+                let kept = base_fields
+                    .as_deref()
+                    .and_then(|fields| {
+                        fields
+                            .binary_search_by_key(column, |field| field.column)
+                            .ok()
+                            .and_then(|at| fields.get(at))
+                    })
+                    .ok_or(Error::CellRow("a kept column is not in the base"))?;
+                RowField {
+                    column: kept.column,
+                    tag: kept.tag,
+                    cell: match kept.cell {
+                        RowCell::Value(bytes) => RowCell::Value(bytes),
+                        RowCell::Ref { indirection, .. } => RowCell::Ref {
+                            indirection,
+                            owner: false,
+                        },
+                    },
+                }
+            }
+        });
+    }
+    order_fields(&mut fields)?;
+    for field in &mut fields {
+        if let RowCell::Value(bytes) = field.cell
+            && let Some(indirection) = place(field.column, bytes)?
+        {
+            field.cell = RowCell::Ref {
+                indirection,
+                owner: true,
+            };
+        }
+    }
+    encode_row(&fields)
+}
+
 /// A cell of an encoded row: its bytes, or the indirection of its object and
 /// whether this row owns it.
 #[derive(Clone, Copy, Debug)]

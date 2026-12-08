@@ -1271,24 +1271,34 @@ impl ColumnarScan {
         let column = |at: usize| batch.columns.get(at).ok_or(MISSING_BATCH_COLUMN);
         let (keys, kinds) = (column(key_at)?, column(type_at)?);
         // Per row: `None` keeps it as read, `Some(None)` drops it, and
-        // `Some(Some(value))` makes it that value.
-        let mut resolved: Vec<Option<Option<crate::Slice>>> = Vec::with_capacity(rows);
+        // `Some(Some((value, cells)))` makes it that value; `cells` says the
+        // operands merged into a row written as cells, carried as such a row
+        // is, its fields read as late as a stored one's.
+        let mut resolved: Vec<Option<Option<(crate::Slice, bool)>>> = Vec::with_capacity(rows);
         for row in 0..row_count {
             let byte = *kinds.data.get(row as usize).ok_or(MISSING_BATCH_COLUMN)?;
             if crate::ValueType::try_from(byte) != Ok(crate::ValueType::MergeOperand) {
                 resolved.push(None);
                 continue;
             }
-            // Each key is returned once, so each is read once.
+            // Each key is returned once, so each is read once, as a point
+            // read at the scan's snapshot resolves it.
             let key = bytes_column_row(&keys.data, row_count, row)?;
-            resolved.push(Some(Tree::resolve_or_passthrough(
+            let merged = crate::range::resolve_point_merge(
                 &resolver.version,
                 key,
                 self.seqno,
-                Some(&resolver.operator),
-                self.comparator.as_ref(),
-                || resolver.blob_source.clone(),
-            )?));
+                &resolver.operator,
+                resolver.blob_source.as_ref(),
+            )?;
+            resolved.push(Some(match merged {
+                Some(merged) if merged.key.value_type.is_cell_row() => Some((merged.value, true)),
+                Some(merged) => Some((
+                    Tree::merged_value(&resolver.version, merged, resolver.blob_source.as_ref())?,
+                    false,
+                )),
+                None => None,
+            }));
         }
         // Only the raw value is rewritten below, and only a row that carried
         // its value whole holds the raw value under the value column's id: a
@@ -1305,12 +1315,16 @@ impl ColumnarScan {
             .collect();
         let mut outcome = Resolved::default();
         for (row, fix) in (0..row_count).zip(&resolved) {
-            if !matches!(fix, Some(Some(_))) {
+            // Every resolved row's fields come from what it merged into, not
+            // from the operand's own cells. Only a whole merged value cannot
+            // be read by id; a row written as cells reads its fields as a
+            // stored one does.
+            let Some(Some((_, cells))) = fix else {
                 continue;
-            }
+            };
             let key = crate::Slice::from(bytes_column_row(&keys.data, row_count, row)?);
             let raw_rewritten = raw_at.is_some() && whole.is_valid(row);
-            if by_id.iter().any(|&id| !(id == COL_VALUE && raw_rewritten)) {
+            if !cells && by_id.iter().any(|&id| !(id == COL_VALUE && raw_rewritten)) {
                 outcome.unreadable.push(key.clone());
             }
             outcome.keys.push(key);
@@ -1333,7 +1347,7 @@ impl ColumnarScan {
             let mut cells: Vec<Option<&[u8]>> = Vec::with_capacity(out_rows);
             for row in (0..row_count).filter(returned) {
                 cells.push(match resolved.get(row as usize) {
-                    Some(Some(Some(value))) => Some(&**value),
+                    Some(Some(Some((value, _)))) => Some(&**value),
                     _ if old.is_valid(row) => Some(bytes_column_row(&old.data, row_count, row)?),
                     _ => None,
                 });
@@ -1361,6 +1375,7 @@ impl ColumnarScan {
         let mut types: Vec<u8> = Vec::with_capacity(out_rows);
         for row in (0..row_count).filter(returned) {
             types.push(match resolved.get(row as usize) {
+                Some(Some(Some((_, true)))) => u8::from(crate::ValueType::CellRow),
                 Some(Some(_)) => u8::from(crate::ValueType::Value),
                 _ => *kinds.data.get(row as usize).ok_or(MISSING_BATCH_COLUMN)?,
             });

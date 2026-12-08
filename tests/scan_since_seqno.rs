@@ -269,9 +269,9 @@ fn scan_since_resolves_blob_values_on_blob_tree() -> lsm_tree::Result<()> {
     Ok(())
 }
 
-/// A row written as cells comes back as an Insert carrying its logical value,
-/// with the field kept in a blob file read in: the same value a point read
-/// returns, never the encoded row or its reference.
+/// A row written as cells comes back as an `InsertCells` carrying its fields,
+/// the field kept in a blob file read in: never the encoded row or its
+/// reference, and the fields frame to the value a point read returns.
 #[test]
 fn scan_since_resolves_cell_rows_on_blob_tree() -> lsm_tree::Result<()> {
     use lsm_tree::blob_tree::field_row::{FIRST_FIELD_COLUMN, Field};
@@ -291,22 +291,39 @@ fn scan_since_resolves_cell_rows_on_blob_tree() -> lsm_tree::Result<()> {
     assert!(tree.blob_file_count() > 0, "the body must be separated");
 
     let got: Vec<ScanSinceEvent> = tree.scan_since_seqno(0)?.collect();
-    let value = got
+    let cells = got
         .iter()
         .find_map(|e| match e {
-            ScanSinceEvent::Insert { key, value, .. } if &**key == b"doc" => Some(value.to_vec()),
+            ScanSinceEvent::InsertCells { key, cells, .. } if &**key == b"doc" => Some(cells),
             _ => None,
         })
-        .expect("an Insert for the cell row must be emitted");
+        .expect("an InsertCells for the cell row must be emitted");
+    assert_eq!(
+        cells
+            .iter()
+            .map(|cell| (cell.column, cell.value.to_vec()))
+            .collect::<Vec<_>>(),
+        [
+            (FIRST_FIELD_COLUMN, b"draft".to_vec()),
+            (FIRST_FIELD_COLUMN + 1, body.clone()),
+        ],
+        "the separated body is read in"
+    );
+    // Framed as a read frames byte fields: a length, then the bytes.
+    let mut framed = Vec::new();
+    for cell in cells {
+        framed.extend_from_slice(
+            &u32::try_from(cell.value.len())
+                .expect("small")
+                .to_le_bytes(),
+        );
+        framed.extend_from_slice(&cell.value);
+    }
     let read = tree.get("doc", SeqNo::MAX)?.expect("the row reads");
     assert_eq!(
-        value,
+        framed,
         read.to_vec(),
-        "the event carries the row as a read gives it"
-    );
-    assert!(
-        value.windows(body.len()).any(|w| w == body.as_slice()),
-        "the separated body is read in"
+        "the fields frame to the read's value"
     );
     Ok(())
 }
@@ -695,6 +712,7 @@ fn scan_since_replays_a_tied_range_tombstone_first_across_sources() -> lsm_tree:
         .map(|e| match e {
             ScanSinceEvent::RangeTombstone { .. } => "range",
             ScanSinceEvent::Insert { .. } => "insert",
+            ScanSinceEvent::InsertCells { .. } => "cells",
             ScanSinceEvent::PointTombstone { .. } => "point",
             ScanSinceEvent::WeakTombstone { .. } => "weak",
             ScanSinceEvent::MergeOperand { .. } => "merge",

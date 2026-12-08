@@ -2948,10 +2948,28 @@ impl Config {
     ///
     /// When set, enables [`crate::AbstractTree::merge`] which stores partial updates
     /// (operands) that are lazily combined during reads and compaction.
+    ///
+    /// In a blob tree, an operator whose
+    /// [`merges_cells`](MergeOperator::merges_cells) holds merges rows
+    /// written as cells field by field (see
+    /// [`MergeOperator::merge_cells`]). A row a compaction folded is stored as
+    /// cells and reads without the operator, but operands not folded yet are
+    /// merged at every read: until they are, the tree must open with an
+    /// operator that merges them the same way.
     #[must_use]
     pub fn with_merge_operator(mut self, op: Option<Arc<dyn MergeOperator>>) -> Self {
         self.merge_operator = op;
         self
+    }
+
+    /// Whether the tree merges rows written as cells field by field: a blob
+    /// tree whose operator says so. A standard tree has no such rows.
+    pub(crate) fn merges_cells(&self) -> bool {
+        self.kv_separation_opts.is_some()
+            && self
+                .merge_operator
+                .as_ref()
+                .is_some_and(|op| op.merges_cells())
     }
 
     /// Sets a custom user key comparator.

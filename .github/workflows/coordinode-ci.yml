@@ -741,7 +741,10 @@ jobs:
   codecov:
     needs: [changes, lint]
     if: ${{ always() && !cancelled() && needs.lint.result == 'success' && needs.changes.outputs.code != 'false' }}
-    timeout-minutes: 20
+    # The cache key hashes the nightly's commit, so the first run after each
+    # nightly release builds cold: about 21 minutes against 18 with a warm
+    # cache. The limit leaves room for the cold build.
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

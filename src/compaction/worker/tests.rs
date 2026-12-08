@@ -1388,6 +1388,94 @@ fn tight_space_slice_defers_the_compaction_filter() -> crate::Result<()> {
     Ok(())
 }
 
+/// A tight-space slice decides each row only after the merge stream emits it,
+/// and may end before the row. A merged value the stream wrote to a blob file
+/// on its way there would stay in the slice's installed output with no row
+/// owning it and no garbage charged for it. So a slice keeps what its merges
+/// produce inline, as it keeps its rows, and writes no blob file for them; the
+/// next compaction with room separates them.
+#[test]
+fn tight_space_slice_keeps_merged_values_inline() -> crate::Result<()> {
+    struct Concat;
+    impl crate::MergeOperator for Concat {
+        fn merge(
+            &self,
+            _key: &[u8],
+            base_value: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> crate::Result<crate::UserValue> {
+            let mut out = base_value.map_or_default(<[u8]>::to_vec);
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Ok(out.into())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let capfs = capfs::CapacityFs::new();
+    let shared: Arc<dyn crate::fs::Fs> = Arc::new(capfs.clone());
+    let config = Config::new(
+        dir.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .data_block_size_policy(BlockSizePolicy::all(512))
+    .with_kv_separation(Some(
+        KvSeparationOptions::default().separation_threshold(100),
+    ))
+    .with_merge_operator(Some(Arc::new(Concat)))
+    .with_shared_fs(Arc::clone(&shared));
+    let tree = match config.open()? {
+        crate::AnyTree::Blob(t) => t,
+        crate::AnyTree::Standard(_) => panic!("expected Blob tree"),
+    };
+    // Bases and operands under the threshold, folding into values over it.
+    for i in 0..TIGHT_SPACE_KEYS {
+        tree.insert(tight_space_key(i).as_bytes(), vec![0xCDu8; 64], i);
+    }
+    tree.flush_active_memtable(0)?;
+    for i in 0..TIGHT_SPACE_KEYS {
+        tree.merge(
+            tight_space_key(i).as_bytes(),
+            vec![0xEFu8; 64],
+            TIGHT_SPACE_KEYS + i,
+        );
+    }
+    tree.flush_active_memtable(0)?;
+    assert_eq!(tree.blob_file_count(), 0, "nothing is separated before");
+    let used = tree.storage_stats()?.used_bytes;
+
+    capfs.set_available_space(used / 4);
+    tree.index.update_runtime_config(|c| {
+        c.storage_admission_check = true;
+        c.tight_space_compaction = true;
+    })?;
+    let result = tree.major_compact(64 * 1024 * 1024, crate::MAX_SEQNO)?;
+    assert_eq!(
+        result.action,
+        crate::compaction::CompactionAction::Merged,
+        "tight-space must have engaged and merged, got {result:?}",
+    );
+
+    assert_eq!(
+        tree.blob_file_count(),
+        0,
+        "a slice writes no blob file for the values its merges produce",
+    );
+    let mut expected = vec![0xCDu8; 64];
+    expected.extend_from_slice(&[0xEFu8; 64]);
+    for i in 0..TIGHT_SPACE_KEYS {
+        assert_eq!(
+            tree.get(tight_space_key(i).as_bytes(), crate::MAX_SEQNO)?
+                .as_deref(),
+            Some(expected.as_slice()),
+            "key {i} reads its merged value",
+        );
+    }
+    Ok(())
+}
+
 /// A last-level tight-space slice defers bottommost GC (tombstone drop, RT
 /// application, seqno zeroing), so its output is a SUPERSET of every input's
 /// consumed prefix. Pins the resurrection-safety consequence end to end: a
@@ -5285,6 +5373,65 @@ impl crate::MergeOperator for SetMerge {
         set.sort_unstable();
         Ok(set.into())
     }
+}
+
+/// Merges exactly the named tables into level `1`.
+struct MergeIntoLevel(Vec<TableId>, u8);
+
+impl CompactionStrategy for MergeIntoLevel {
+    fn get_name(&self) -> &'static str {
+        "MergeIntoLevelTest"
+    }
+
+    fn choose(&self, _: &Version, _: &Config, _: &CompactionState) -> Choice {
+        Choice::Merge(Input {
+            table_ids: self.0.iter().copied().collect(),
+            dest_level: self.1,
+            canonical_level: self.1,
+            target_size: u64::MAX,
+        })
+    }
+}
+
+/// A compaction off the last level that holds an operand, a range tombstone
+/// and the base it deletes does not fold the operand onto the deleted base:
+/// a read before it merges onto nothing, and so does one after.
+#[test]
+fn a_fold_off_the_last_level_does_not_take_a_range_deleted_base() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let tree = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_merge_operator(Some(Arc::new(SetMerge)))
+    .open()?;
+    tree.insert("k", "a", 0);
+    // The base's table reaches past the deleted range, so it is not dropped
+    // whole: the fold is what meets the base.
+    tree.insert("z", "a", 0);
+    tree.flush_active_memtable(0)?;
+    tree.remove_range("k", "l", 1);
+    tree.merge("k", "b", 2);
+    tree.flush_active_memtable(0)?;
+    assert_eq!(
+        tree.get("k", crate::SeqNo::MAX)?.as_deref(),
+        Some(&b"b"[..])
+    );
+
+    let tables: Vec<TableId> = tree
+        .current_version()
+        .iter_tables()
+        .map(Table::id)
+        .collect();
+    assert_eq!(tables.len(), 2);
+    tree.compact(Arc::new(MergeIntoLevel(tables, 1)), crate::SeqNo::MAX)?;
+    assert_eq!(
+        tree.get("k", crate::SeqNo::MAX)?.as_deref(),
+        Some(&b"b"[..]),
+        "the deleted base came back"
+    );
+    Ok(())
 }
 
 /// Compacts exactly the named table back into the level it already sits in,

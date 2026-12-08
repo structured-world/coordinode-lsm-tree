@@ -127,6 +127,32 @@ impl AccessorShared<'_> {
     }
 }
 
+/// A compaction's objects, which a cell merge operator reads from the
+/// version the compaction runs on.
+impl crate::blob_tree::field_row::ObjectSource for AccessorShared<'_> {
+    /// Only the record asked for, by how it is stored, as a read takes it: of
+    /// a block packing several objects the others are not decoded.
+    fn object(&self, key: &[u8], indirection: &BlobIndirection) -> crate::Result<UserValue> {
+        // Not counted, as every read of a compaction's input.
+        Accessor::new(
+            &self.version.blob_files,
+            self.opts.runtime_config.load().blob_cache_fill,
+            #[cfg(feature = "metrics")]
+            None,
+        )
+        .get_stored(
+            self.opts.tree_id,
+            key,
+            &indirection.vhandle,
+            indirection.stored,
+            &self.opts.config.cache,
+        )?
+        .ok_or(crate::Error::InvalidHeader(
+            "field row: a reference names a blob file the version does not hold",
+        ))
+    }
+}
+
 /// Accessor for the key/value from a compaction filter
 pub struct ItemAccessor<'a> {
     item: &'a InternalValue,
@@ -311,57 +337,7 @@ impl<'a, 'b: 'a> StreamFilterAdapter<'a, 'b> {
             return Err(super::worker::cancelled_compaction());
         }
 
-        let writer = if let Some(writer) = blob_writer {
-            writer
-        } else {
-            // Instantiate writer as necessary, under the compaction's snapshot:
-            // the SSTs it writes and the blob files its filter writes follow one
-            // configuration, and the compaction's hold on that snapshot keeps
-            // the dictionary these files name until they are installed.
-            let rc = self.runtime;
-            let writer = BlobFileWriter::new_for(
-                self.shared.opts.blob_file_id_generator.clone(),
-                self.shared.blobs_folder,
-                self.shared.opts.tree_id,
-                self.shared.opts.config.descriptor_table.clone(),
-                self.shared.opts.config.fs.clone(),
-                crate::fs::WriteOrigin::CompactionBlob,
-            )?
-            .use_output_ledger(self.shared.opts.outputs.clone())
-            .use_target_size(blob_opts.file_target_size)
-            .use_compression(rc.blob_compression)
-            .use_sync_mode(self.shared.opts.config.sync_mode)
-            .use_writeback_bytes(self.shared.opts.config.writeback_bytes)
-            .use_lifetime_groups(blob_opts.lifetime_groups)
-            .use_frame_sizes(blob_opts.frame_sizes())
-            .use_dictionary_classes(blob_opts.dictionary_classes)
-            .use_clock(self.shared.opts.config.clock.clone())
-            .use_key_domains(
-                self.shared.opts.config.key_domains.clone(),
-                self.shared.opts.config.comparator.clone(),
-            );
-
-            // A filter that rewrites a separated value writes a NEW blob file
-            // under the tree's blob policy, so it needs both halves: the
-            // dictionary to compress with, and the set to pin on the file it
-            // produces. Without the first, a `ZstdDict` policy fails the write.
-            #[cfg(zstd_any)]
-            let writer = {
-                let dicts = self.shared.opts.config.current_zstd_dictionaries();
-                writer
-                    .use_zstd_dictionary(dicts.for_compression(rc.blob_compression)?)
-                    .use_zstd_two_pass_seed(rc.zstd_two_pass_seed)
-                    .use_zstd_dictionaries(dicts)
-                    // A zstd file of its new values builds a dictionary of its
-                    // own, as a flush's does.
-                    .use_file_dictionary(blob_opts.file_dictionary)
-            };
-            #[cfg(feature = "std")]
-            let writer =
-                writer.use_parallel_compression(self.shared.opts.config.parallel_compression());
-
-            blob_writer.insert(writer)
-        };
+        let writer = open_writer(&self.shared, self.runtime, blob_opts, blob_writer)?;
 
         // A value the filter writes is new: it has outlived nothing yet.
         writer.select_lifetime_class(
@@ -373,6 +349,63 @@ impl<'a, 'b: 'a> StreamFilterAdapter<'a, 'b> {
 
         Ok((ValueType::Indirection, indirection.encode_into_vec().into()))
     }
+}
+
+/// The blob file writer of a compaction's filter output, opened on the first
+/// value it writes, under the compaction's snapshot: the tables it writes and
+/// the blob files its filter writes follow one configuration, and the
+/// compaction's hold on that snapshot keeps the dictionary these files name
+/// until they are installed.
+fn open_writer<'w>(
+    shared: &AccessorShared<'_>,
+    rc: &crate::runtime_config::RuntimeConfig,
+    blob_opts: &KvSeparationOptions,
+    slot: &'w mut Option<BlobFileWriter>,
+) -> crate::Result<&'w mut BlobFileWriter> {
+    if let Some(writer) = slot {
+        return Ok(writer);
+    }
+    let writer = BlobFileWriter::new_for(
+        shared.opts.blob_file_id_generator.clone(),
+        shared.blobs_folder,
+        shared.opts.tree_id,
+        shared.opts.config.descriptor_table.clone(),
+        shared.opts.config.fs.clone(),
+        crate::fs::WriteOrigin::CompactionBlob,
+    )?
+    .use_output_ledger(shared.opts.outputs.clone())
+    .use_target_size(blob_opts.file_target_size)
+    .use_compression(rc.blob_compression)
+    .use_sync_mode(shared.opts.config.sync_mode)
+    .use_writeback_bytes(shared.opts.config.writeback_bytes)
+    .use_lifetime_groups(blob_opts.lifetime_groups)
+    .use_frame_sizes(blob_opts.frame_sizes())
+    .use_dictionary_classes(blob_opts.dictionary_classes)
+    .use_clock(shared.opts.config.clock.clone())
+    .use_key_domains(
+        shared.opts.config.key_domains.clone(),
+        shared.opts.config.comparator.clone(),
+    );
+
+    // A filter that rewrites a separated value writes a NEW blob file under
+    // the tree's blob policy, so it needs both halves: the dictionary to
+    // compress with, and the set to pin on the file it produces. Without the
+    // first, a `ZstdDict` policy fails the write.
+    #[cfg(zstd_any)]
+    let writer = {
+        let dicts = shared.opts.config.current_zstd_dictionaries();
+        writer
+            .use_zstd_dictionary(dicts.for_compression(rc.blob_compression)?)
+            .use_zstd_two_pass_seed(rc.zstd_two_pass_seed)
+            .use_zstd_dictionaries(dicts)
+            // A zstd file of its new values builds a dictionary of its own,
+            // as a flush's does.
+            .use_file_dictionary(blob_opts.file_dictionary)
+    };
+    #[cfg(feature = "std")]
+    let writer = writer.use_parallel_compression(shared.opts.config.parallel_compression());
+
+    Ok(slot.insert(writer))
 }
 
 impl<'a, 'b: 'a> StreamFilter for StreamFilterAdapter<'a, 'b> {
@@ -397,6 +430,77 @@ impl<'a, 'b: 'a> StreamFilter for StreamFilterAdapter<'a, 'b> {
         value: UserValue,
     ) -> crate::Result<(ValueType, UserValue)> {
         self.handle_write(key, value)
+    }
+
+    fn merges_cells(&self) -> bool {
+        self.shared.opts.config.merges_cells()
+    }
+
+    fn merge_cells(
+        &mut self,
+        key: &InternalKey,
+        base: Option<&[u8]>,
+        operands: &[&[u8]],
+        place: bool,
+    ) -> crate::Result<UserValue> {
+        let Some(operator) = &self.shared.opts.config.merge_operator else {
+            return Err(crate::Error::MergeOperator);
+        };
+        let (shared, runtime) = (&self.shared, self.runtime);
+        // A relocating compaction separates the cells where it writes the
+        // row, beside the frames it moves; a merged row a tombstone deletes
+        // keeps its cells inline, so no object is written for nothing.
+        let target = match (self.blob_opts, self.blob_writer.as_deref_mut()) {
+            (Some(blob_opts), Some(writer)) if place => Some((blob_opts, writer)),
+            _ => None,
+        };
+        let Some((blob_opts, blob_writer)) = target else {
+            return crate::blob_tree::field_row::merge_cells(
+                operator.as_ref(),
+                &key.user_key,
+                base,
+                operands,
+                shared,
+            )
+            .map(UserValue::from);
+        };
+        let class = blob_opts
+            .lifetime_classifier()
+            .class_of(&key.user_key, false);
+        // Each cell at or above its column's threshold goes to a blob file
+        // as an owning reference, as a flush separates a written row's cells,
+        // before the row is encoded.
+        crate::blob_tree::field_row::merge_cells_placed(
+            operator.as_ref(),
+            &key.user_key,
+            base,
+            operands,
+            shared,
+            &mut |column, bytes| {
+                // A stored cell is at most `u32::MAX` bytes.
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let threshold = crate::config::cell_threshold(
+                    &blob_opts.cell_separation_thresholds,
+                    blob_opts.separation_threshold,
+                    column,
+                );
+                if len < threshold {
+                    return Ok(None);
+                }
+                // Debited before it is written, as a separated value is.
+                let opts = shared.opts;
+                if opts
+                    .rate_limiter
+                    .request_interruptible(u64::from(len), || opts.stop_signal.is_stopped())
+                {
+                    return Err(super::worker::cancelled_compaction());
+                }
+                let writer = open_writer(shared, runtime, blob_opts, blob_writer)?;
+                writer.select_lifetime_class(class)?;
+                writer.write(&key.user_key, key.seqno, bytes).map(Some)
+            },
+        )
+        .map(UserValue::from)
     }
 
     fn filter_item(&mut self, item: &InternalValue) -> crate::Result<StreamFilterVerdict> {

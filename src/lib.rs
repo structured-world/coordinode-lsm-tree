@@ -626,7 +626,7 @@ pub use {
     close::{TreeClose, WeakTree},
     descriptor_table::DescriptorTable,
     ingestion::AnyIngestion,
-    scan_since::ScanSinceEvent,
+    scan_since::{ScanSinceCell, ScanSinceEvent},
     tree::Tree,
     vlog::BlobFile,
 };

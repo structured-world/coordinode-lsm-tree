@@ -327,7 +327,17 @@ impl Job {
                 value: match &ctx.merge_operator {
                     Some(operator) => read
                         .finish(&ctx.super_version, operator, ctx.merge_base.as_ref())
-                        .map(|entry| entry.map(|entry| entry.value)),
+                        .and_then(|entry| {
+                            entry
+                                .map(|entry| {
+                                    Tree::merged_value(
+                                        &ctx.super_version,
+                                        entry,
+                                        ctx.merge_base.as_ref(),
+                                    )
+                                })
+                                .transpose()
+                        }),
                     None => Err(misplaced()),
                 },
             },

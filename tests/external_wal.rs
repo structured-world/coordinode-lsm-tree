@@ -980,6 +980,7 @@ fn reconcile_after_repair(
                 // presence tracking is needed either.
                 ScanSinceEvent::WeakTombstone { .. } => {}
                 ScanSinceEvent::Insert { key, seqno, .. }
+                | ScanSinceEvent::InsertCells { key, seqno, .. }
                 | ScanSinceEvent::PointTombstone { key, seqno } => {
                     let floor = superseded_floor.entry(key.to_vec()).or_default();
                     // Seqno 0 is a bottommost-ZEROED survivor: per the
