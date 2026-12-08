@@ -429,7 +429,7 @@ fn classify_block_trailer(
 ) -> crate::Result<EccStatus> {
     let trailer = actual_payload_plus_ecc
         .checked_sub(data_length)
-        .ok_or(crate::Error::InvalidHeader("Block"))?;
+        .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
     if has_recognized_ecc {
         if trailer != ecc_length as usize {
             return Err(crate::Error::InvalidHeader("Block"));
@@ -818,7 +818,7 @@ impl Block {
     ) -> crate::Result<Option<(Slice, EccRecoveryKind)>> {
         let data = bytes
             .get(..data_length as usize)
-            .ok_or(crate::Error::InvalidHeader("Block"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
 
         let computed = Checksum::from_raw(crate::hash::hash128(data));
         if computed == expected {
@@ -833,7 +833,7 @@ impl Block {
 
         let parity = bytes
             .get(data_length as usize..(data_length as usize) + ecc_length as usize)
-            .ok_or(crate::Error::InvalidHeader("Block"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
 
         #[cfg(feature = "page_ecc")]
         {
@@ -1086,7 +1086,7 @@ impl Block {
 
             #[cfg(zstd_any)]
             CompressionType::ZstdDict { level, dict_id } => {
-                let dict = zstd_dict.ok_or(crate::Error::ZstdDictMismatch {
+                let dict = zstd_dict.ok_or_else(|| crate::Error::ZstdDictMismatch {
                     expected: dict_id,
                     got: None,
                 })?;
@@ -1348,7 +1348,7 @@ impl Block {
 
             #[cfg(zstd_any)]
             CompressionType::ZstdDict { dict_id, .. } => {
-                let dict = zstd_dict.ok_or(crate::Error::ZstdDictMismatch {
+                let dict = zstd_dict.ok_or_else(|| crate::Error::ZstdDictMismatch {
                     expected: dict_id,
                     got: None,
                 })?;
@@ -1952,7 +1952,7 @@ impl Block {
             // truncated block could sneak through the trailer check as clean.
             let actual_payload_plus_ecc = block_size
                 .checked_sub(header_len)
-                .ok_or(crate::Error::InvalidHeader("Block"))?;
+                .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
             let actual_data_len = parsed_header.data_length as usize;
             let ecc_status = classify_block_trailer(
                 has_ecc,
@@ -2132,7 +2132,7 @@ impl Block {
             let actual_payload_plus_ecc = buf
                 .len()
                 .checked_sub(header_len)
-                .ok_or(crate::Error::InvalidHeader("Block"))?;
+                .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
             let actual_data_len = parsed_header.data_length as usize;
             let ecc_status = classify_block_trailer(
                 has_ecc,
@@ -2267,7 +2267,7 @@ impl Block {
         // block could sneak through the trailer check as a clean read.
         let actual_payload_plus_ecc = block_size
             .checked_sub(header_len)
-            .ok_or(crate::Error::InvalidHeader("Block"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
         classify_block_trailer(
             has_ecc,
             actual_payload_plus_ecc,
@@ -2280,7 +2280,7 @@ impl Block {
         // data and whether a correction was applied.
         let post_header = buf
             .get(header_len..)
-            .ok_or(crate::Error::InvalidHeader("Block"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
         let mut cursor = crate::io::Cursor::new(post_header);
         let (data, recovery) = Self::read_payload_and_verify(
             &mut cursor,
@@ -2325,7 +2325,7 @@ impl Block {
         };
         let header_bytes = buf
             .get(..header_len)
-            .ok_or(crate::Error::InvalidHeader("Block"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Block"))?;
         let mut frame = alloc::vec::Vec::with_capacity(header_len + data.len() + parity.len());
         frame.extend_from_slice(header_bytes);
         frame.extend_from_slice(&data);

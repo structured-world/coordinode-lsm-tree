@@ -361,7 +361,7 @@ pub(crate) fn decode_as(bytes: &[u8], expected_type: u8) -> crate::Result<Decode
         // checked_add so the bounds guard cannot succeed by wraparound.
         let header_end = pos
             .checked_add(LAYER_HEADER_LEN)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer header"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer header"))?;
         if bytes.len() < header_end {
             return Err(crate::Error::InvalidHeader("BurrFilter layer header"));
         }
@@ -389,7 +389,7 @@ pub(crate) fn decode_as(bytes: &[u8], expected_type: u8) -> crate::Result<Decode
         }
         let expected_blocks = m.div_ceil(usize::from(b));
         let expected_z_len = super::packed::z_byte_len(m, r)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer payload"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
         if num_blocks != expected_blocks || z_byte_len != expected_z_len {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }
@@ -408,10 +408,10 @@ pub(crate) fn decode_as(bytes: &[u8], expected_type: u8) -> crate::Result<Decode
         // overflow.
         let thresholds_end = pos
             .checked_add(num_blocks)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer payload"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
         let z_end = thresholds_end
             .checked_add(z_byte_len)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer payload"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
         if bytes.len() < z_end {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }
@@ -533,7 +533,7 @@ fn walk_first_layer<const EARLY_OUT: bool>(
         // `bytes.len()` and panic at the slice indexing below.
         let header_end = pos
             .checked_add(LAYER_HEADER_LEN)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer header"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer header"))?;
         if bytes.len() < header_end {
             return Err(crate::Error::InvalidHeader("BurrFilter layer header"));
         }
@@ -556,7 +556,7 @@ fn walk_first_layer<const EARLY_OUT: bool>(
         }
         let expected_blocks = m.div_ceil(usize::from(b));
         let expected_z_len = super::packed::z_byte_len(m, r)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer payload"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
         if num_blocks != expected_blocks || z_byte_len != expected_z_len {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }
@@ -569,10 +569,10 @@ fn walk_first_layer<const EARLY_OUT: bool>(
         // overflows usize.
         let thresholds_end = pos
             .checked_add(num_blocks)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer payload"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
         let z_end = thresholds_end
             .checked_add(z_byte_len)
-            .ok_or(crate::Error::InvalidHeader("BurrFilter layer payload"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
         if bytes.len() < z_end {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }

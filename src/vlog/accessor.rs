@@ -474,7 +474,7 @@ impl<'a> Accessor<'a> {
         let frame = head_frame
             .checked_add(1)
             .and_then(|first| first.checked_add(at))
-            .ok_or(crate::Error::InvalidHeader("Blob"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
         self.load(tree_id, blob_file, frame, cache, |bytes, decoded| {
             Reader::decode_chunk(blob_file, head, at, bytes, decoded)
         })

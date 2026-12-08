@@ -316,7 +316,11 @@ impl<'t> StagedRead<'t> {
                 FilterSource::None => Table::answer_bloom(None, hash)?,
                 FilterSource::Pinned(block) => Table::answer_bloom(Some(block), hash)?,
                 FilterSource::Block(handle) => {
-                    let block = self.held(*handle.offset()).ok_or(NOT_HELD)?;
+                    #[expect(
+                        clippy::unnecessary_lazy_evaluations,
+                        reason = "an error built eagerly is dropped on every key that finds its block"
+                    )]
+                    let block = self.held(*handle.offset()).ok_or_else(|| NOT_HELD)?;
                     Table::answer_bloom(Some(&FilterBlock::new(block.clone())), hash)?
                 }
                 FilterSource::PastPartitions => super::BloomResult::PastPartitions,
@@ -409,8 +413,15 @@ impl<'t> StagedRead<'t> {
                 }
             }
             BlockIndexImpl::VolatileFull(index) => {
-                let block =
-                    IndexBlock::new(self.held(*index.handle.offset()).ok_or(NOT_HELD)?.clone());
+                #[expect(
+                    clippy::unnecessary_lazy_evaluations,
+                    reason = "an error built eagerly is dropped on every walk that holds its block"
+                )]
+                let block = IndexBlock::new(
+                    self.held(*index.handle.offset())
+                        .ok_or_else(|| NOT_HELD)?
+                        .clone(),
+                );
                 let open = |key: &[u8]| {
                     OwnedIndexBlockIter::from_block_with_bounds(
                         block.clone(),

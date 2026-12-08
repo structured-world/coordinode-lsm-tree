@@ -153,7 +153,7 @@ impl BlobIndirection {
     #[inline]
     pub(crate) fn decode_slice(value: &[u8]) -> Result<Self, crate::Error> {
         let mut bytes = value;
-        Self::take_from(&mut bytes).ok_or(crate::Error::InvalidHeader("BlobIndirection"))
+        Self::take_from(&mut bytes).ok_or_else(|| crate::Error::InvalidHeader("BlobIndirection"))
     }
 
     /// The indirection off the front of `bytes`; `None` for one that does not

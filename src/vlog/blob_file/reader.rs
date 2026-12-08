@@ -28,7 +28,7 @@ impl<'a> Reader<'a> {
     pub(crate) fn frame_span(blob_file: &BlobFile, frame: u32) -> crate::Result<(u64, usize)> {
         let (start, end) = blob_file
             .frame_span(frame)
-            .ok_or(crate::Error::InvalidHeader("Blob"))?;
+            .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
         let len = usize::try_from(end - start).map_err(|_| crate::Error::InvalidHeader("Blob"))?;
         Ok((start, len))
     }
@@ -296,11 +296,11 @@ pub(crate) fn chunk_frames(
     let (_, chunks) = head.chunk_table()?;
     let first = frame
         .checked_add(1)
-        .ok_or(crate::Error::InvalidHeader("Blob"))?;
+        .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
     let end = first
         .checked_add(chunks)
         .filter(|&end| end as usize <= frames)
-        .ok_or(crate::Error::InvalidHeader("Blob"))?;
+        .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
     Ok(first..end)
 }
 
