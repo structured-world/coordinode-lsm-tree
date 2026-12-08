@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796688459763,
+  "lastUpdate": 1796737491260,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105574,6 +105574,90 @@ window.BENCHMARK_DATA = {
             "value": 398188.049263706,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 9.0us | P99.9: 41.0us\nthreads: 1 | elapsed: 0.50s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2dd94e799a10f2d769322a149145504fc5566822",
+          "message": "feat(blob_tree): merge operands over cell rows by field (#1132)\n\n## Summary\n\n- Merge operands over a row written as cells merge field by field: the\nobjects of the columns a merge keeps are never read, by a read or by the\ncompaction fold, and the folded version stays a cell row holding the\nsame objects.\n\nReplaces #1131.\n\n## Changes\n\n- `MergeOperator` gains `merges_cells` and `merge_cells`, both\ndefaulted. In a blob tree, an operator that merges cells merges a key\nwhose operands sit on a cell row, or on no base, through\n`merge_cells(key, base: Option<&BaseCells>, operands)` into a cell row;\na base stored whole keeps going through `merge`. `BaseCells` lists the\nbase's columns (id, type, length, not where the bytes are kept) and\nreads a referenced cell only when asked; `MergedCell` keeps a base\ncolumn by id (its reference passes on unread) or sets new bytes.\nOperands not yet folded need the operator at every open.\n- Reads: point reads, batched reads and scans (both directions) merge\ninto the cell row. `get_cells` and `range_cells` return it with its\nreferences, a plain `get` resolves it as any cell row, and the columnar\nscan's late materialization reads only the projected columns' objects.\n- Compaction fold: the merged row is written as a cell row. A kept\nreference takes over the dropped base's ownership through the ownership\nledger; new cells at or above their column's threshold are written to a\nblob file and owned by the row, in a standard or a relocating\ncompaction. A replaced column's old object is charged like any dropped\nversion's. A flush reads no blob object, so such a chain stays as\noperands until a compaction.\n- Change scans: a row written as cells comes as\n`ScanSinceEvent::InsertCells` with each field's column, type and\nresolved bytes (`ScanSinceCell::field` hands it back to `insert_cells`),\nfrom both `scan_since_seqno` and `scan_since_seqno_in_range`, so a\nreplica keeps the row's shape and merges later operands onto it as the\nsource does.\n- Shared merge path: a chain a stream declines to fold passes through\nwhole, instead of an operand folding past the tombstone or base queued\nbehind it; whether a head merges is decided after the compaction filter,\nso an operand the filter removes folds nothing; a chain a range\ntombstone deletes whole leaves the key without asking the operator; a\ncompaction off the last level gives every tree that merges its range\ntombstones as chain boundaries, so no fold takes a range-deleted base.\n- `get_cells` over a base stored whole under an operand is refused with\n`BlobRef` before the base is read or merged.\n- Composition of operands without a proven base is off where an operator\nmerges cells: the kind of base the composed operand would meet is\nunknown.\n- Without an operator that merges cells, tables and reads are unchanged.\n\n## Testing\n\nfmt, clippy (default and all features), docs, the no-std target, the\nfull test suite with all features and the doc tests on macOS. The\ncell-merge tests count the bytes read from the body's blob file through\na counting backend: a projected read before and after the fold and the\nfold itself read none of it.\n\nCloses #1126\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Blob-tree rows stored as cells can now be merged by column, while\nlarge values remain eligible for separate blob storage.\n* Change scans now report cell-based inserts and their individual\nfields.\n* Cell-aware merge operators can inspect available columns and request\ncell values as needed.\n* **Bug Fixes**\n* Reads, scans, and compaction now handle cell-based merge results\nconsistently.\n* Merge chains covered by range tombstones no longer fold deleted values\ninto results.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-08T13:46:35+02:00",
+          "tree_id": "4d3630a602037d4b8b920f987cdcccbb47145c17",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2dd94e799a10f2d769322a149145504fc5566822"
+        },
+        "date": 1796737489551,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 85439.05890548874,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 18.1us | P99.9: 47.5us\nthreads: 1 | elapsed: 6.26s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 2957295.1643921197,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 1.5us\nthreads: 1 | elapsed: 0.07s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 892420.5898278974,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.3us | P99.9: 11.6us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 384495.05245223833,
+            "unit": "ops/sec",
+            "extra": "P50: 2.4us | P99: 9.1us | P99.9: 35.4us\nthreads: 1 | elapsed: 0.52s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3141490.567533204,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.8us | P99.9: 13.2us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 277966.6541889752,
+            "unit": "ops/sec",
+            "extra": "P50: 2.9us | P99: 7.6us | P99.9: 21.2us\nthreads: 1 | elapsed: 0.72s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 179651.9395477152,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 11.2us | P99.9: 54.7us\nthreads: 1 | elapsed: 1.11s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 724855.0483801964,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 3.3us | P99.9: 14.2us\nthreads: 1 | elapsed: 0.28s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 955103.251341476,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 1.4us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 231216.34216944387,
+            "unit": "ops/sec",
+            "extra": "P50: 2.5us | P99: 18.7us | P99.9: 193.8us\nthreads: 1 | elapsed: 0.86s | num: 200000 | iterations: 3"
           }
         ]
       }
