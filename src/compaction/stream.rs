@@ -925,6 +925,19 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             "a composing chain the barrier check passed cannot be emptied here",
         );
 
+        // Every operand covered, the head included: the tombstone deleted the
+        // whole chain and its base, so there is nothing to merge, as a read
+        // suppresses the key without asking the operator. The head is covered,
+        // so every caller drops what this returns.
+        if collected.is_empty() {
+            return Ok(InternalValue::from_components(
+                user_key,
+                UserValue::empty(),
+                head_seqno,
+                ValueType::Tombstone,
+            ));
+        }
+
         // A row written as cells, or no base, folds into a row written as
         // cells, the base's kept references with it (their ownership passes
         // with the dropped base, see above). Composition is off here, so this

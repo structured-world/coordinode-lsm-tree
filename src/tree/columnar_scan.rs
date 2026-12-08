@@ -1315,13 +1315,16 @@ impl ColumnarScan {
             .collect();
         let mut outcome = Resolved::default();
         for (row, fix) in (0..row_count).zip(&resolved) {
-            // A merged row written as cells reads its fields as a stored one.
-            if !matches!(fix, Some(Some((_, false)))) {
+            // Every resolved row's fields come from what it merged into, not
+            // from the operand's own cells. Only a whole merged value cannot
+            // be read by id; a row written as cells reads its fields as a
+            // stored one does.
+            let Some(Some((_, cells))) = fix else {
                 continue;
-            }
+            };
             let key = crate::Slice::from(bytes_column_row(&keys.data, row_count, row)?);
             let raw_rewritten = raw_at.is_some() && whole.is_valid(row);
-            if by_id.iter().any(|&id| !(id == COL_VALUE && raw_rewritten)) {
+            if !cells && by_id.iter().any(|&id| !(id == COL_VALUE && raw_rewritten)) {
                 outcome.unreadable.push(key.clone());
             }
             outcome.keys.push(key);

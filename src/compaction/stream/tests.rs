@@ -1321,6 +1321,50 @@ mod merge_operator_tests {
         Ok(())
     }
 
+    /// Refuses a merge of no operands, as an operator may.
+    struct RefusesEmpty;
+
+    impl crate::merge_operator::MergeOperator for RefusesEmpty {
+        fn merge(
+            &self,
+            key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> crate::Result<UserValue> {
+            if operands.is_empty() {
+                return Err(crate::Error::MergeOperator);
+            }
+            ConcatMerge.merge(key, base, operands)
+        }
+    }
+
+    /// A chain a range tombstone deletes whole, operands and base, leaves
+    /// nothing to merge: the key goes without the operator being asked, as a
+    /// read suppresses it without asking.
+    #[test]
+    fn a_chain_a_range_tombstone_deletes_whole_asks_no_merge() -> crate::Result<()> {
+        let entries = vec![
+            InternalValue::from_components(
+                b"a".as_ref(),
+                b"op".as_ref(),
+                1,
+                ValueType::MergeOperand,
+            ),
+            InternalValue::from_components(b"a".as_ref(), b"base".as_ref(), 0, ValueType::Value),
+        ];
+        let rt = RangeTombstone::new(
+            UserKey::from(b"a".as_ref()),
+            UserKey::from(b"b".as_ref()),
+            2,
+        );
+        let rows: Vec<InternalValue> = CompactionStream::new(entries.into_iter().map(Ok), 3)
+            .with_merge_operator(Some(Arc::new(RefusesEmpty)))
+            .with_range_tombstone_application(vec![rt], crate::comparator::default_comparator())
+            .collect::<crate::Result<_>>()?;
+        assert!(rows.is_empty(), "{rows:?}");
+        Ok(())
+    }
+
     #[test]
     #[expect(clippy::unwrap_used, reason = "test assertion")]
     fn compaction_merge_drops_operands_below_range_tombstone() -> crate::Result<()> {

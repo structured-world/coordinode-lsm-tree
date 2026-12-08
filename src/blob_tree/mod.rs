@@ -1462,18 +1462,21 @@ impl BlobTree {
         else {
             return Ok(None);
         };
-        // Operands over the row merge through the cell operator into a row
-        // that keeps the base's references, from the same read's version.
+        // Operands over the row merge field by field into a row that keeps
+        // the base's references, from the same read's version. The merge
+        // walks the key's sources again, as a plain read's merge does after
+        // its lookup found an operand; the lookup's blocks are cached by then.
+        // A base stored whole is refused unread.
         let item = if item.key.value_type.is_merge_operand()
             && self.index.config.merges_cells()
             && let Some(merge_operator) = &self.index.config.merge_operator
         {
-            let Some(merged) = crate::range::resolve_point_merge(
+            let Some(merged) = crate::range::resolve_point_merge_cells(
                 &read.version,
                 key.as_ref(),
                 seqno,
                 merge_operator,
-                Some(&read.source),
+                &read.source,
             )?
             else {
                 return Ok(None);

@@ -51,6 +51,46 @@ pub trait SeparatedBase {
     ) -> crate::Result<UserValue> {
         Err(crate::Error::MergeOperator)
     }
+
+    /// Whether a base stored whole ends the merge with an error rather than
+    /// being read and merged: a read that wants a row written as cells has no
+    /// use for one.
+    fn refuses_whole(&self) -> bool {
+        false
+    }
+}
+
+/// The error a merge for a row written as cells meets on a base stored
+/// whole.
+const NOT_A_CELL_ROW: crate::Error = crate::Error::BlobRef("the key's version is not a cell row");
+
+/// A blob tree's value log for a read that wants a row written as cells: a
+/// base stored whole is refused without being read.
+#[derive(Clone, Copy)]
+pub(crate) struct CellRowsOnly<'v>(pub(crate) ValueLog<'v>);
+
+impl SeparatedBase for CellRowsOnly<'_> {
+    fn read(&self, _base: InternalValue) -> crate::Result<UserValue> {
+        Err(NOT_A_CELL_ROW)
+    }
+
+    fn holds_cells(&self) -> bool {
+        true
+    }
+
+    fn merge_cells(
+        &self,
+        operator: &dyn MergeOperator,
+        key: &[u8],
+        base: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> crate::Result<UserValue> {
+        Some(self.0).merge_cells(operator, key, base, operands)
+    }
+
+    fn refuses_whole(&self) -> bool {
+        true
+    }
 }
 
 /// The reader of a stream that is not a blob tree's and cannot read a
@@ -260,10 +300,7 @@ impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>> MvccStream<I> 
 impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>, P> MvccStream<I, NoValueLog, P> {
     /// Installs the value log a merge reads a base kept there from.
     #[must_use]
-    pub(crate) fn with_value_log(
-        self,
-        value_log: Option<ValueLog<'_>>,
-    ) -> MvccStream<I, Option<ValueLog<'_>>, P> {
+    pub(crate) fn with_value_log<V: SeparatedBase>(self, value_log: V) -> MvccStream<I, V, P> {
         MvccStream {
             inner: self.inner,
             merge_operator: self.merge_operator,
@@ -357,7 +394,8 @@ impl<
         let mut operands: Vec<UserValue> = vec![head.value.clone()];
         let mut base_value: Option<UserValue> = None;
         let mut found_base = false;
-        let cells = merge_op.merges_cells() && self.value_log.holds_cells();
+        // A standard tree's stream never asks the operator.
+        let cells = self.value_log.holds_cells() && merge_op.merges_cells();
         // A base written as cells that merges field by field, kept as its
         // row: its objects are read only as the operator asks.
         let mut base_row: Option<UserValue> = None;
@@ -392,6 +430,10 @@ impl<
             match next.key.value_type {
                 ValueType::MergeOperand => {
                     operands.push(next.value);
+                }
+                ValueType::Value if self.value_log.refuses_whole() => {
+                    self.skip_front = Some(user_key.clone());
+                    return Err(NOT_A_CELL_ROW);
                 }
                 ValueType::Value => {
                     base_value = Some(next.value);
@@ -480,7 +522,7 @@ impl<
         let newest = entries.last().ok_or(crate::Error::Unrecoverable)?;
         let mut operands: Vec<UserValue> = Vec::new();
         let mut base_value: Option<UserValue> = None;
-        let cells = merge_op.merges_cells() && self.value_log.holds_cells();
+        let cells = self.value_log.holds_cells() && merge_op.merges_cells();
         let mut base_row: Option<UserValue> = None;
         let result_seqno = newest.key.seqno;
         let result_key = newest.key.user_key.clone();
@@ -496,6 +538,7 @@ impl<
                 ValueType::MergeOperand => {
                     operands.push(entry.value);
                 }
+                ValueType::Value if self.value_log.refuses_whole() => return Err(NOT_A_CELL_ROW),
                 ValueType::Value => {
                     base_value = Some(entry.value);
                     break;

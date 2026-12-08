@@ -130,11 +130,26 @@ impl AccessorShared<'_> {
 /// A compaction's objects, which a cell merge operator reads from the
 /// version the compaction runs on.
 impl crate::blob_tree::field_row::ObjectSource for AccessorShared<'_> {
+    /// Only the record asked for, by how it is stored, as a read takes it: of
+    /// a block packing several objects the others are not decoded.
     fn object(&self, key: &[u8], indirection: &BlobIndirection) -> crate::Result<UserValue> {
-        self.get_indirect_value(key, &indirection.vhandle)?
-            .ok_or(crate::Error::InvalidHeader(
-                "field row: a reference names a blob file the version does not hold",
-            ))
+        // Not counted, as every read of a compaction's input.
+        Accessor::new(
+            &self.version.blob_files,
+            self.opts.runtime_config.load().blob_cache_fill,
+            #[cfg(feature = "metrics")]
+            None,
+        )
+        .get_stored(
+            self.opts.tree_id,
+            key,
+            &indirection.vhandle,
+            indirection.stored,
+            &self.opts.config.cache,
+        )?
+        .ok_or(crate::Error::InvalidHeader(
+            "field row: a reference names a blob file the version does not hold",
+        ))
     }
 }
 

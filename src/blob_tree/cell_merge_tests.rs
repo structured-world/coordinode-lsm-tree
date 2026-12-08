@@ -49,7 +49,12 @@ impl crate::MergeOperator for SetColumns {
         base: Option<&BaseCells<'_>>,
         operands: &[&[u8]],
     ) -> crate::Result<Vec<MergedCell>> {
-        let read = |column| -> crate::Result<Vec<u8>> {
+        // A column as the operands so far left it, else as the base has it:
+        // the chain folded in parts gives what it gives whole.
+        let read = |set: &[(u16, UserValue)], column| -> crate::Result<Vec<u8>> {
+            if let Some((_, value)) = set.iter().find(|(c, _)| *c == column) {
+                return Ok(value.to_vec());
+            }
             Ok(match base {
                 Some(base) => base.cell(column)?.map_or_else(Vec::new, |v| v.to_vec()),
                 None => Vec::new(),
@@ -60,8 +65,8 @@ impl crate::MergeOperator for SetColumns {
             let (column, value) = match operand.split_first() {
                 Some((b'S', value)) => (STATUS, value.to_vec()),
                 Some((b'B', value)) => (BODY, value.to_vec()),
-                Some((b'A', value)) => (STATUS, [read(STATUS)?, value.to_vec()].concat()),
-                Some((b'L', _)) => (STATUS, read(BODY)?.len().to_string().into_bytes()),
+                Some((b'A', value)) => (STATUS, [read(&set, STATUS)?, value.to_vec()].concat()),
+                Some((b'L', _)) => (STATUS, read(&set, BODY)?.len().to_string().into_bytes()),
                 _ => return Err(crate::Error::MergeOperator),
             };
             set.retain(|(c, _)| *c != column);
@@ -522,6 +527,103 @@ fn a_scan_of_a_merged_row_reads_only_the_projected_objects() -> crate::Result<()
     Ok(())
 }
 
+/// Sets the status to the little-endian `u32` an operand carries, a type the
+/// base's status may not have; keeps every other column.
+#[cfg(feature = "columnar")]
+struct NumberStatus;
+
+#[cfg(feature = "columnar")]
+fn u32_le() -> crate::table::column_type::TypeTag {
+    use crate::table::column_type::{ByteOrder, Number, NumberKind, TypeTag};
+    TypeTag::Number(Number::new(NumberKind::Unsigned, 4, ByteOrder::Little).unwrap())
+}
+
+#[cfg(feature = "columnar")]
+impl crate::MergeOperator for NumberStatus {
+    fn merge(&self, _: &[u8], _: Option<&[u8]>, _: &[&[u8]]) -> crate::Result<UserValue> {
+        Err(crate::Error::MergeOperator)
+    }
+
+    fn merges_cells(&self) -> bool {
+        true
+    }
+
+    fn merge_cells(
+        &self,
+        _key: &[u8],
+        base: Option<&BaseCells<'_>>,
+        operands: &[&[u8]],
+    ) -> crate::Result<Vec<MergedCell>> {
+        let mut merged: Vec<MergedCell> = base
+            .into_iter()
+            .flat_map(BaseCells::columns)
+            .filter(|column| column.column != STATUS)
+            .map(|column| MergedCell::Kept(column.column))
+            .collect();
+        if let Some(number) = operands.last() {
+            merged.push(MergedCell::Value {
+                column: STATUS,
+                tag: u32_le(),
+                bytes: UserValue::from(*number),
+            });
+        }
+        Ok(merged)
+    }
+}
+
+/// A merge that changes a field's type is read as the merged row has it: in
+/// a scan of overlapping columnar tables, a table storing the field under the
+/// base's type does not fail the merged row.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_scan_reads_a_merged_field_under_its_new_type() -> crate::Result<()> {
+    use crate::{Absent, ProjectedField, Projection};
+
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(THRESHOLD),
+    ))
+    .with_merge_operator(Some(Arc::new(NumberStatus)))
+    .open()?
+    else {
+        panic!("a blob tree");
+    };
+    tree.index.update_runtime_config(|rc| rc.columnar = true)?;
+    // The base and its operand in one table, which stores the status as
+    // bytes; a flush leaves the chain to a compaction.
+    tree.insert_cells("doc", &[Field::bytes(STATUS, b"draft")], 0)?;
+    tree.merge("doc", 7u32.to_le_bytes(), 1);
+    tree.flush_active_memtable(0)?;
+    // A table spanning the key, so the scan merges the two.
+    tree.insert("a", "x", 2);
+    tree.insert("z", "x", 2);
+    tree.flush_active_memtable(0)?;
+
+    let projection = Projection::new().field(ProjectedField::new(STATUS, u32_le(), Absent::Null)?);
+    let batches: Vec<_> = tree
+        .columnar_scan(
+            projection,
+            None,
+            SeqNo::MAX,
+            crate::UserKey::from("d")..crate::UserKey::from("e"),
+        )?
+        .collect::<crate::Result<_>>()?;
+    let rows: u32 = batches.iter().map(|b| b.row_count).sum();
+    assert_eq!(rows, 1, "the merged row");
+    let status = batches
+        .iter()
+        .flat_map(|b| b.columns.iter())
+        .find(|c| c.column_id == STATUS)
+        .expect("the status");
+    assert_eq!(&status.data[..4], &7u32.to_le_bytes());
+    Ok(())
+}
+
 /// Before the fold, a read at the snapshot under the operand returns the
 /// base, and a full read the merge; the same reads after a fold that keeps
 /// the snapshot's version agree.
@@ -836,6 +938,32 @@ fn a_repair_keeps_the_folded_row_and_its_owned_body() -> crate::Result<()> {
     Ok(())
 }
 
+/// A cells read of a key stored whole under an operand is refused without
+/// reading the value or merging it.
+#[test]
+fn get_cells_refuses_a_whole_base_unread() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open(folder.path(), Merging::Both, &reads)?;
+    tree.insert("plain", vec![b'w'; 1_000], 0);
+    tree.flush_active_memtable(0)?;
+    tree.merge("plain", "Sx", 1);
+    reads.reset();
+    let refused = tree.get_cells("plain", SeqNo::MAX);
+    assert!(
+        matches!(refused, Err(crate::Error::BlobRef(_))),
+        "{refused:?}"
+    );
+    let blob_bytes: u64 = tree
+        .current_version()
+        .blob_files
+        .iter()
+        .map(|file| reads.of_blob_file(file.id()))
+        .sum();
+    assert_eq!(blob_bytes, 0, "the whole value was not read");
+    Ok(())
+}
+
 /// A standard tree has no rows written as cells: with an operator that merges
 /// cells, a chain over no base still merges through the whole-value merge,
 /// before a fold and in it.
@@ -987,6 +1115,32 @@ fn an_operator_reads_the_cells_it_asks_for() -> crate::Result<()> {
         assert_eq!(row.resolve(BODY)?.as_deref(), Some(&body[..]), "{key}");
     }
     links_hold(&tree)?;
+    Ok(())
+}
+
+/// A chain folded in parts merges as it does whole: two operands reading the
+/// status, one folded before the other is written.
+#[test]
+fn a_chain_folded_in_parts_merges_as_it_does_whole() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open(folder.path(), Merging::Both, &reads)?;
+    for key in ["whole", "parts"] {
+        tree.insert_cells(key, &[Field::bytes(STATUS, b"draft")], 0)?;
+    }
+    tree.merge("whole", "A!", 1);
+    tree.merge("whole", "A?", 2);
+    tree.merge("parts", "A!", 1);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64_000_000, SeqNo::MAX)?;
+    tree.merge("parts", "A?", 2);
+    for key in ["whole", "parts"] {
+        assert_eq!(
+            tree.get(key, SeqNo::MAX)?.as_deref(),
+            Some(&framed(&[b"draft!?"])[..]),
+            "{key}"
+        );
+    }
     Ok(())
 }
 
