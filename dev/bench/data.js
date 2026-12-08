@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796688454950,
+  "lastUpdate": 1796688459763,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -138246,6 +138246,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 1.003961878,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31bd0c52c8641d6cd5388c68a91e2ce11b3f062a",
+          "message": "feat(batch): write rows of cells in a WriteBatch (#1130)\n\n## Summary\n\n- A row written as cells can now be part of a `WriteBatch`, so a caller\ncommitting one batch per tree no longer writes its cell rows ahead of\nthe batch, and a refused batch leaves nothing behind.\n\n## Changes\n\n- `WriteBatch::insert_cells(key, fields)` adds a row of value cells,\nvalidated and encoded when it is added as `BlobTree::insert_cells`\nvalidates one (column ids, duplicate columns, fixed widths, field and\ncell counts). A `Cell::Ref` is refused there with `Error::BlobRef`, the\nbatch unchanged.\n- For the mixed-operation check the row is a put of its own kind: with\nan `insert`, `remove`, `remove_weak` or `merge` of the same key the\nbatch is refused with `Error::MixedOperationBatch`.\n- `apply_batch` checks the whole batch before writing, then inserts the\nrows with the other entries at the batch's seqno, through the memtable\npath `insert_cells` takes; a flush separates their fields by the column\nthresholds.\n- A standard tree refuses a batch holding a row of cells with\n`Error::FeatureUnsupported`, before any entry is written.\n- The write accounting charges a batched row as `insert_cells` does: its\nkey and its fields' bytes. A batch is summed first and charged once\nevery entry is built, with one add per counter per batch.\n- A row whose encoding exceeds `u32::MAX` is refused when it is added\n(on a batch or by `BlobTree::insert_cells`), before a byte is copied.\n- The `write_batch` bench times only building and applying the batch,\nopening and dropping the tree outside the timing, and prints each case's\nP50, P99 and P999.\n- A row's references are encoded once, as the row is written; its size\nis bounded with the longest indirection and counted exactly only near\n`u32::MAX`.\n\n## Testing\n\nfmt, clippy (default and all features), docs with warnings denied,\nno-std targets, the full test suite with default and all features, doc\ntests and the tools pass on Linux; tests, clippy and docs on macOS.\n\nBenchmark against `main` (`benches/batch_ops.rs`, `write_batch/insert`,\nLinux, exclusive host, three alternating rounds, same bench file on both\nsides), median per batch size:\n\n| entries | default: main / this PR | with `metrics`: main / this PR |\n|---|---|---|\n| 10 | 4.8 / 4.2 µs | 4.4 / 4.1 µs |\n| 50 | 13.1 / 13.3 µs | 13.8 / 12.7 µs |\n| 100 | 22.3 / 22.3 µs | 24.4 / 21.6 µs |\n| 500 | 101.5 / 100.9 µs | 107.3 / 98.1 µs |\n\nWithout metrics the batch path is unchanged within noise; with metrics\nit is 8-11% faster, from charging the counters once per batch instead of\nper entry.\n\nCloses #1127\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Write batches can now include field rows on supported trees, with\nvalues becoming visible at the batch’s sequence number.\n* **Bug Fixes**\n* Batches with conflicting operations, unsupported row entries, or\ninvalid cell data are rejected without partially writing other entries.\n  * Oversized encoded rows are rejected before allocation.\n  * Accepted-write metrics now account for batch entries consistently.\n* **Tests**\n* Added coverage for row validation, batch conflicts, sequence\nvisibility, and write accounting.\n* **Chores**\n* Benchmarks now report median, P99, and P999 write times separately\nfrom tree setup.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-07T23:36:28+02:00",
+          "tree_id": "4e2a3937a5a1920a7223e26a73b8e27cf5a9c7d6",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/31bd0c52c8641d6cd5388c68a91e2ce11b3f062a"
+        },
+        "date": 1796688458561,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 698.529,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 164.459876ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 206.6,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 190.582739ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1299.3329999999999,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 265.427535ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6870.416,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 22245.013000000003,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 30.879,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 55.672831,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.416420719,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 32.895,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.737215,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.417468603,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
