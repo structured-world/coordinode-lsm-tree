@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796737497572,
+  "lastUpdate": 1796737502638,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -139266,6 +139266,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.417468603,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2dd94e799a10f2d769322a149145504fc5566822",
+          "message": "feat(blob_tree): merge operands over cell rows by field (#1132)\n\n## Summary\n\n- Merge operands over a row written as cells merge field by field: the\nobjects of the columns a merge keeps are never read, by a read or by the\ncompaction fold, and the folded version stays a cell row holding the\nsame objects.\n\nReplaces #1131.\n\n## Changes\n\n- `MergeOperator` gains `merges_cells` and `merge_cells`, both\ndefaulted. In a blob tree, an operator that merges cells merges a key\nwhose operands sit on a cell row, or on no base, through\n`merge_cells(key, base: Option<&BaseCells>, operands)` into a cell row;\na base stored whole keeps going through `merge`. `BaseCells` lists the\nbase's columns (id, type, length, not where the bytes are kept) and\nreads a referenced cell only when asked; `MergedCell` keeps a base\ncolumn by id (its reference passes on unread) or sets new bytes.\nOperands not yet folded need the operator at every open.\n- Reads: point reads, batched reads and scans (both directions) merge\ninto the cell row. `get_cells` and `range_cells` return it with its\nreferences, a plain `get` resolves it as any cell row, and the columnar\nscan's late materialization reads only the projected columns' objects.\n- Compaction fold: the merged row is written as a cell row. A kept\nreference takes over the dropped base's ownership through the ownership\nledger; new cells at or above their column's threshold are written to a\nblob file and owned by the row, in a standard or a relocating\ncompaction. A replaced column's old object is charged like any dropped\nversion's. A flush reads no blob object, so such a chain stays as\noperands until a compaction.\n- Change scans: a row written as cells comes as\n`ScanSinceEvent::InsertCells` with each field's column, type and\nresolved bytes (`ScanSinceCell::field` hands it back to `insert_cells`),\nfrom both `scan_since_seqno` and `scan_since_seqno_in_range`, so a\nreplica keeps the row's shape and merges later operands onto it as the\nsource does.\n- Shared merge path: a chain a stream declines to fold passes through\nwhole, instead of an operand folding past the tombstone or base queued\nbehind it; whether a head merges is decided after the compaction filter,\nso an operand the filter removes folds nothing; a chain a range\ntombstone deletes whole leaves the key without asking the operator; a\ncompaction off the last level gives every tree that merges its range\ntombstones as chain boundaries, so no fold takes a range-deleted base.\n- `get_cells` over a base stored whole under an operand is refused with\n`BlobRef` before the base is read or merged.\n- Composition of operands without a proven base is off where an operator\nmerges cells: the kind of base the composed operand would meet is\nunknown.\n- Without an operator that merges cells, tables and reads are unchanged.\n\n## Testing\n\nfmt, clippy (default and all features), docs, the no-std target, the\nfull test suite with all features and the doc tests on macOS. The\ncell-merge tests count the bytes read from the body's blob file through\na counting backend: a projected read before and after the fold and the\nfold itself read none of it.\n\nCloses #1126\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Blob-tree rows stored as cells can now be merged by column, while\nlarge values remain eligible for separate blob storage.\n* Change scans now report cell-based inserts and their individual\nfields.\n* Cell-aware merge operators can inspect available columns and request\ncell values as needed.\n* **Bug Fixes**\n* Reads, scans, and compaction now handle cell-based merge results\nconsistently.\n* Merge chains covered by range tombstones no longer fold deleted values\ninto results.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-08T13:46:35+02:00",
+          "tree_id": "4d3630a602037d4b8b920f987cdcccbb47145c17",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2dd94e799a10f2d769322a149145504fc5566822"
+        },
+        "date": 1796737501260,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 616.8960000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 150.188408ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 3780.4230000000002,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 1.10061594s\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1364.9389999999999,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 212.066555ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 4575.982999999999,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 65062.068,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 38.207,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 97.583103,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.699947357,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 40.671,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 102.563839,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.738695727,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
