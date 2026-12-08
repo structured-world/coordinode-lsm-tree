@@ -1242,12 +1242,15 @@ fn missed_block(
             && pace.is_none()
             && block_type == BlockType::Data
             && (!large || reads_in_order);
+        // Only a block read in order is asked about before it is read: how it
+        // is read depends on the answer. A small block's read tells by its
+        // own time whether it waited on the device.
         #[cfg(feature = "std")]
-        let cold = asked && crate::file::is_cold(fd, *handle.offset());
+        let cold = asked && reads_in_order && crate::file::is_cold(fd, *handle.offset());
         #[cfg(feature = "std")]
-        let prefetch = cold && !large;
+        let waited = core::cell::Cell::new(false);
         #[cfg(feature = "std")]
-        let in_order = if cold && reads_in_order {
+        let in_order = if cold {
             LookupFd::open(
                 file_accessor,
                 &table_id,
@@ -1268,6 +1271,8 @@ fn missed_block(
         #[cfg(feature = "std")]
         let frame_read = if reads_in_order && asked && !cold {
             crate::table::block::FrameRead::Whole
+        } else if asked && !large {
+            crate::table::block::FrameRead::Timed(&waited)
         } else {
             frame_read
         };
@@ -1304,7 +1309,7 @@ fn missed_block(
             &mut produced,
         );
         #[cfg(feature = "std")]
-        if prefetch && read.is_ok() {
+        if waited.get() && read.is_ok() {
             prefetch_neighbours(fd, handle);
         }
         read

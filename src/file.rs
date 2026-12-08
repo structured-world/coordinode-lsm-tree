@@ -410,6 +410,12 @@ pub(crate) const SPLIT_MIN: usize = 1 << 20;
 #[cfg(feature = "std")]
 const SPLIT_PARTS: usize = 4;
 
+/// The least time a read of a block under 256 KiB takes when it waited on the
+/// device: out of the page cache such a block is copied in a few
+/// microseconds, while a random read of a solid device takes tens of them.
+#[cfg(feature = "std")]
+pub(crate) const DEVICE_READ: core::time::Duration = core::time::Duration::from_micros(20);
+
 /// Whether the page cache holds nothing of `file` at `offset`, where the
 /// backend can tell: a read of it waits for the device.
 #[cfg(all(feature = "std", target_os = "linux"))]
