@@ -125,6 +125,10 @@
 //! - `seek_random/{1k,10k,70k}` — seek to each (scattered) key and read
 //!   the value at the cursor, on a warm engine. Seek-then-read latency
 //!   (index descent + cursor positioning + block decode).
+//! - `prefix_scan`, `prefix_scan_absent`, `prefix_get`, `prefix_get_absent`
+//!   and their `_cold` siblings: scans of present and absent prefixes and
+//!   gets under them, both engines filtering by prefix through partitioned
+//!   filters (see the `prefix` module).
 //! - `overwrite/{1k,10k,70k}` — rewrite the whole keyspace into an engine
 //!   that already holds one copy (the first copy is written outside the
 //!   timed window). Overwrite cost (memtable churn over existing keys +
@@ -152,6 +156,7 @@
 //! (merge-operator semantics differ across engines) from [#244]'s list.
 
 mod paired;
+mod prefix;
 mod skip_sync;
 
 use skip_sync::{Skip, SkipSyncFs};
@@ -4697,6 +4702,22 @@ const GROUP_NOTES: &[(&str, &str)] = &[
         "A seek to each key in scattered order, reading the value under the cursor.",
     ),
     (
+        "prefix_scan",
+        "Keys of an 8-byte prefix and an 8-byte suffix, 16 under each prefix, in the last level after a full compaction. Both engines extract the prefix into their filters and partition the filters and the index; RocksDB keeps its last-level filter for this workload. A scan of each of 4,096 prefixes spread over the key space, reading the 16 values under it. _cold: a fresh copy dropped from the page cache, each scan timed, its p50 and p99 beside the mean.",
+    ),
+    (
+        "prefix_scan_absent",
+        "As prefix_scan, each prefix one between two written ones that no key carries: the filters decide which tables a scan reads.",
+    ),
+    (
+        "prefix_get",
+        "As prefix_scan, a get of the first key under each prefix: a point read through partitioned filters that hold the prefixes beside the keys.",
+    ),
+    (
+        "prefix_get_absent",
+        "As prefix_get, the key under a prefix no key carries.",
+    ),
+    (
         "major_compact_zstd3",
         "Six overlapping L0 tables merged into one level, 4-thread block compression, no range split. zstd level 3, the level RocksDB applies to bottommost output.",
     ),
@@ -5082,6 +5103,7 @@ fn main() {
     eprintln!("compare-rocksdb: {mode}, {:?}", run.settings);
     bench_write_throughput(&mut run);
     bench_seeded(&mut run);
+    prefix::bench(&mut run);
     bench_overwrite_sustained(&mut run);
     bench_overwrite_skew(&mut run);
     bench_concurrent_mixed(&mut run);

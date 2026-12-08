@@ -25,6 +25,9 @@ name = "compare-rocksdb-bench"
 version = "0.1.0"
 edition = "2024"
 publish = false
+# The one bench target is listed below; the other files under `benches/` are
+# its modules, not targets of their own.
+autobenches = false
 
 [dependencies]
 # Local path dep on the main crate. The `zstd` feature is enabled so
