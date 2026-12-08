@@ -2460,20 +2460,26 @@ impl AbstractTree for BlobTree {
 
         // An operand's size is not the key's: the value is the operands
         // merged onto the base, which only the merge itself knows. Merged from
-        // the same read, which counted this lookup already.
-        if item.key.value_type.is_merge_operand()
+        // the same read, which counted this lookup already. A merge into a
+        // row written as cells is sized from the row, as a stored one is,
+        // without reading the objects it keeps.
+        let item = if item.key.value_type.is_merge_operand()
             && let Some(merge_operator) = &self.index.config.merge_operator
         {
-            #[expect(clippy::cast_possible_truncation, reason = "values are u32 length max")]
-            return Ok(crate::Tree::resolve_point_merge(
+            let Some(merged) = crate::range::resolve_point_merge(
                 &super_version,
                 key,
                 seqno,
                 merge_operator,
                 Some(&self.blob_source()),
             )?
-            .map(|value| value.len() as u32));
-        }
+            else {
+                return Ok(None);
+            };
+            merged
+        } else {
+            item
+        };
 
         Ok(Some(if item.key.value_type.is_indirection() {
             let mut cursor = crate::io::Cursor::new(item.value);

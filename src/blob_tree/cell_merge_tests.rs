@@ -938,6 +938,25 @@ fn a_repair_keeps_the_folded_row_and_its_owned_body() -> crate::Result<()> {
     Ok(())
 }
 
+/// A merged row's size comes from the row, which records every field's
+/// length: the body it keeps is not read for it.
+#[test]
+fn a_merged_row_is_sized_without_reading_its_body() -> crate::Result<()> {
+    let folder = crate::get_tmp_folder();
+    let reads = Reads::default();
+    let tree = open(folder.path(), Merging::Both, &reads)?;
+    let body = vec![b'b'; 1_000];
+    document_with_status_operand(&tree, &body)?;
+    let (body_file, _) = body_object(&tree.get_cells("doc", 1)?.expect("written"))?;
+    reads.reset();
+    assert_eq!(
+        tree.size_of("doc", SeqNo::MAX)?,
+        Some(u32::try_from(framed(&[b"final", &body]).len()).unwrap())
+    );
+    assert_eq!(reads.of_blob_file(body_file), 0, "the body is not read");
+    Ok(())
+}
+
 /// A cells read of a key stored whole under an operand is refused without
 /// reading the value or merging it.
 #[test]

@@ -203,25 +203,19 @@ pub(crate) trait StreamFilter {
     }
 
     /// Folds `operands` onto `base`, a row written as cells or no base,
-    /// through the cell merge operator, into the merged row with its new
-    /// cells inline. Reached only where [`Self::merges_cells`] holds.
+    /// through the operator's cell merge, into the merged row written under
+    /// `key`. With `place`, each value cell at or above its column's
+    /// threshold goes into the value log as an owning reference before the
+    /// row is encoded; without, every cell stays inline. Reached only where
+    /// [`Self::merges_cells`] holds.
     fn merge_cells(
         &mut self,
-        _key: &[u8],
+        _key: &crate::key::InternalKey,
         _base: Option<&[u8]>,
         _operands: &[&[u8]],
+        _place: bool,
     ) -> crate::Result<UserValue> {
         Err(crate::Error::MergeOperator)
-    }
-
-    /// Where a merged row's cells are written: each value cell at or above
-    /// its column's threshold into the value log, as an owning reference.
-    fn place_merged_cells(
-        &mut self,
-        _key: &crate::key::InternalKey,
-        row: UserValue,
-    ) -> crate::Result<UserValue> {
-        Ok(row)
     }
 }
 
@@ -943,21 +937,21 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
         // with the dropped base, see above). Composition is off here, so this
         // is always a proven base.
         if cells && base_value.is_none() {
-            let row = {
-                let operand_refs: Vec<&[u8]> =
-                    collected.iter().rev().map(|e| e.value.as_ref()).collect();
-                self.filter
-                    .merge_cells(&user_key, base_row.as_deref(), &operand_refs)?
-            };
-            let mut result =
-                InternalValue::from_components(user_key, row, head_seqno, ValueType::CellRow);
             // A result an applicable tombstone deletes is dropped by the
             // caller, so its new cells stay inline rather than land in the
             // value log as objects nothing references.
-            if !self.covered_and_deletable(result.key.user_key.as_ref(), head_seqno) {
-                let row = core::mem::replace(&mut result.value, UserValue::empty());
-                result.value = self.filter.place_merged_cells(&result.key, row)?;
-            }
+            let place = !self.covered_and_deletable(user_key.as_ref(), head_seqno);
+            let mut result = InternalValue::from_components(
+                user_key,
+                UserValue::empty(),
+                head_seqno,
+                ValueType::CellRow,
+            );
+            let operand_refs: Vec<&[u8]> =
+                collected.iter().rev().map(|e| e.value.as_ref()).collect();
+            result.value =
+                self.filter
+                    .merge_cells(&result.key, base_row.as_deref(), &operand_refs, place)?;
             return Ok(result);
         }
 

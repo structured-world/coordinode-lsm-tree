@@ -498,6 +498,31 @@ pub(crate) fn merge_cells(
     operands: &[&[u8]],
     objects: &dyn ObjectSource,
 ) -> crate::Result<Vec<u8>> {
+    merge_cells_placed(operator, key, base, operands, objects, &mut |_, _| Ok(None))
+}
+
+/// Where a merged row's value cell in a column goes: the indirection of the
+/// object its bytes were written to, or `None` to keep them in the row.
+pub(crate) type PlaceCell<'p> =
+    dyn FnMut(u16, &[u8]) -> crate::Result<Option<BlobIndirection>> + 'p;
+
+/// [`merge_cells`], each value cell of the merged row offered to `place`
+/// once the row is known to be well formed: an indirection it returns, for
+/// bytes it wrote to a blob file, makes the cell a reference the row owns,
+/// and `None` keeps the bytes in the row. The row is encoded once, with its
+/// placed cells.
+///
+/// # Errors
+///
+/// As [`merge_cells`], and what `place` returns.
+pub(crate) fn merge_cells_placed(
+    operator: &dyn crate::MergeOperator,
+    key: &[u8],
+    base: Option<&[u8]>,
+    operands: &[&[u8]],
+    objects: &dyn ObjectSource,
+    place: &mut PlaceCell<'_>,
+) -> crate::Result<Vec<u8>> {
     let base_fields = base.map(decode_row).transpose()?;
     let base_cells = base_fields.as_deref().map(|fields| BaseCells {
         key,
@@ -539,6 +564,16 @@ pub(crate) fn merge_cells(
         });
     }
     order_fields(&mut fields)?;
+    for field in &mut fields {
+        if let RowCell::Value(bytes) = field.cell
+            && let Some(indirection) = place(field.column, bytes)?
+        {
+            field.cell = RowCell::Ref {
+                indirection,
+                owner: true,
+            };
+        }
+    }
     encode_row(&fields)
 }
 

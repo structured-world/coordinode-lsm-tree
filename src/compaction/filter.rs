@@ -349,49 +349,6 @@ impl<'a, 'b: 'a> StreamFilterAdapter<'a, 'b> {
 
         Ok((ValueType::Indirection, indirection.encode_into_vec().into()))
     }
-
-    /// Moves each value cell of `row`, a row a merge produced, at or above
-    /// its column's threshold into a blob file, as an owning reference, as a
-    /// flush separates a written row's cells; the row as it is when nothing
-    /// reaches its threshold.
-    fn handle_cells(&mut self, key: &InternalKey, row: UserValue) -> crate::Result<UserValue> {
-        let Some(blob_opts) = self.blob_opts else {
-            return Ok(row);
-        };
-        // A relocating compaction separates the cells where it writes the
-        // row, beside the frames it moves.
-        let Some(blob_writer) = self.blob_writer.as_deref_mut() else {
-            return Ok(row);
-        };
-        let (shared, runtime) = (&self.shared, self.runtime);
-        let class = blob_opts
-            .lifetime_classifier()
-            .class_of(&key.user_key, false);
-        let separated = crate::blob_tree::field_row::separate_row(
-            &row,
-            |column| {
-                crate::config::cell_threshold(
-                    &blob_opts.cell_separation_thresholds,
-                    blob_opts.separation_threshold,
-                    column,
-                )
-            },
-            |bytes| {
-                // Debited before it is written, as a separated value is.
-                let opts = shared.opts;
-                if opts
-                    .rate_limiter
-                    .request_interruptible(bytes.len() as u64, || opts.stop_signal.is_stopped())
-                {
-                    return Err(super::worker::cancelled_compaction());
-                }
-                let writer = open_writer(shared, runtime, blob_opts, blob_writer)?;
-                writer.select_lifetime_class(class)?;
-                writer.write(&key.user_key, key.seqno, bytes)
-            },
-        )?;
-        Ok(separated.map_or(row, UserValue::from))
-    }
 }
 
 /// The blob file writer of a compaction's filter output, opened on the first
@@ -481,29 +438,69 @@ impl<'a, 'b: 'a> StreamFilter for StreamFilterAdapter<'a, 'b> {
 
     fn merge_cells(
         &mut self,
-        key: &[u8],
+        key: &InternalKey,
         base: Option<&[u8]>,
         operands: &[&[u8]],
+        place: bool,
     ) -> crate::Result<UserValue> {
         let Some(operator) = &self.shared.opts.config.merge_operator else {
             return Err(crate::Error::MergeOperator);
         };
-        crate::blob_tree::field_row::merge_cells(
+        let (shared, runtime) = (&self.shared, self.runtime);
+        // A relocating compaction separates the cells where it writes the
+        // row, beside the frames it moves; a merged row a tombstone deletes
+        // keeps its cells inline, so no object is written for nothing.
+        let target = match (self.blob_opts, self.blob_writer.as_deref_mut()) {
+            (Some(blob_opts), Some(writer)) if place => Some((blob_opts, writer)),
+            _ => None,
+        };
+        let Some((blob_opts, blob_writer)) = target else {
+            return crate::blob_tree::field_row::merge_cells(
+                operator.as_ref(),
+                &key.user_key,
+                base,
+                operands,
+                shared,
+            )
+            .map(UserValue::from);
+        };
+        let class = blob_opts
+            .lifetime_classifier()
+            .class_of(&key.user_key, false);
+        // Each cell at or above its column's threshold goes to a blob file
+        // as an owning reference, as a flush separates a written row's cells,
+        // before the row is encoded.
+        crate::blob_tree::field_row::merge_cells_placed(
             operator.as_ref(),
-            key,
+            &key.user_key,
             base,
             operands,
-            &self.shared,
+            shared,
+            &mut |column, bytes| {
+                // A stored cell is at most `u32::MAX` bytes.
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let threshold = crate::config::cell_threshold(
+                    &blob_opts.cell_separation_thresholds,
+                    blob_opts.separation_threshold,
+                    column,
+                );
+                if len < threshold {
+                    return Ok(None);
+                }
+                // Debited before it is written, as a separated value is.
+                let opts = shared.opts;
+                if opts
+                    .rate_limiter
+                    .request_interruptible(u64::from(len), || opts.stop_signal.is_stopped())
+                {
+                    return Err(super::worker::cancelled_compaction());
+                }
+                let writer = open_writer(shared, runtime, blob_opts, blob_writer)?;
+                writer.select_lifetime_class(class)?;
+                writer.write(&key.user_key, key.seqno, bytes).map(Some)
+            },
         )
         .map(UserValue::from)
-    }
-
-    fn place_merged_cells(
-        &mut self,
-        key: &InternalKey,
-        row: UserValue,
-    ) -> crate::Result<UserValue> {
-        self.handle_cells(key, row)
     }
 
     fn filter_item(&mut self, item: &InternalValue) -> crate::Result<StreamFilterVerdict> {
