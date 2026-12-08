@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796681806147,
+  "lastUpdate": 1796688449876,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105490,6 +105490,90 @@ window.BENCHMARK_DATA = {
             "value": 242230.02708631908,
             "unit": "ops/sec",
             "extra": "P50: 2.7us | P99: 20.7us | P99.9: 167.0us\nthreads: 1 | elapsed: 0.83s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31bd0c52c8641d6cd5388c68a91e2ce11b3f062a",
+          "message": "feat(batch): write rows of cells in a WriteBatch (#1130)\n\n## Summary\n\n- A row written as cells can now be part of a `WriteBatch`, so a caller\ncommitting one batch per tree no longer writes its cell rows ahead of\nthe batch, and a refused batch leaves nothing behind.\n\n## Changes\n\n- `WriteBatch::insert_cells(key, fields)` adds a row of value cells,\nvalidated and encoded when it is added as `BlobTree::insert_cells`\nvalidates one (column ids, duplicate columns, fixed widths, field and\ncell counts). A `Cell::Ref` is refused there with `Error::BlobRef`, the\nbatch unchanged.\n- For the mixed-operation check the row is a put of its own kind: with\nan `insert`, `remove`, `remove_weak` or `merge` of the same key the\nbatch is refused with `Error::MixedOperationBatch`.\n- `apply_batch` checks the whole batch before writing, then inserts the\nrows with the other entries at the batch's seqno, through the memtable\npath `insert_cells` takes; a flush separates their fields by the column\nthresholds.\n- A standard tree refuses a batch holding a row of cells with\n`Error::FeatureUnsupported`, before any entry is written.\n- The write accounting charges a batched row as `insert_cells` does: its\nkey and its fields' bytes. A batch is summed first and charged once\nevery entry is built, with one add per counter per batch.\n- A row whose encoding exceeds `u32::MAX` is refused when it is added\n(on a batch or by `BlobTree::insert_cells`), before a byte is copied.\n- The `write_batch` bench times only building and applying the batch,\nopening and dropping the tree outside the timing, and prints each case's\nP50, P99 and P999.\n- A row's references are encoded once, as the row is written; its size\nis bounded with the longest indirection and counted exactly only near\n`u32::MAX`.\n\n## Testing\n\nfmt, clippy (default and all features), docs with warnings denied,\nno-std targets, the full test suite with default and all features, doc\ntests and the tools pass on Linux; tests, clippy and docs on macOS.\n\nBenchmark against `main` (`benches/batch_ops.rs`, `write_batch/insert`,\nLinux, exclusive host, three alternating rounds, same bench file on both\nsides), median per batch size:\n\n| entries | default: main / this PR | with `metrics`: main / this PR |\n|---|---|---|\n| 10 | 4.8 / 4.2 µs | 4.4 / 4.1 µs |\n| 50 | 13.1 / 13.3 µs | 13.8 / 12.7 µs |\n| 100 | 22.3 / 22.3 µs | 24.4 / 21.6 µs |\n| 500 | 101.5 / 100.9 µs | 107.3 / 98.1 µs |\n\nWithout metrics the batch path is unchanged within noise; with metrics\nit is 8-11% faster, from charging the counters once per batch instead of\nper entry.\n\nCloses #1127\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Write batches can now include field rows on supported trees, with\nvalues becoming visible at the batch’s sequence number.\n* **Bug Fixes**\n* Batches with conflicting operations, unsupported row entries, or\ninvalid cell data are rejected without partially writing other entries.\n  * Oversized encoded rows are rejected before allocation.\n  * Accepted-write metrics now account for batch entries consistently.\n* **Tests**\n* Added coverage for row validation, batch conflicts, sequence\nvisibility, and write accounting.\n* **Chores**\n* Benchmarks now report median, P99, and P999 write times separately\nfrom tree setup.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-07T23:36:28+02:00",
+          "tree_id": "4e2a3937a5a1920a7223e26a73b8e27cf5a9c7d6",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/31bd0c52c8641d6cd5388c68a91e2ce11b3f062a"
+        },
+        "date": 1796688448774,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 147553.33329691272,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 17.6us | P99.9: 30.3us\nthreads: 1 | elapsed: 3.63s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3186615.704183915,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 993014.5744302232,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 441543.7755959201,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 8.8us | P99.9: 25.3us\nthreads: 1 | elapsed: 0.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3585867.193750895,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.8us | P99.9: 10.4us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 321623.75017975556,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.4us | P99.9: 14.7us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 196387.44605623497,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.7us | P99.9: 20.1us\nthreads: 1 | elapsed: 1.02s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 976867.4133271336,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 11.2us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1054746.6735544438,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.8us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 398188.049263706,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 9.0us | P99.9: 41.0us\nthreads: 1 | elapsed: 0.50s | num: 200000 | iterations: 3"
           }
         ]
       }
