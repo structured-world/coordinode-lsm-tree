@@ -266,35 +266,35 @@ impl<'a> LevelStages<'a> {
 
     /// Asks `out` for the reads of the stage the table at `at` lacks, through
     /// the file it holds; the pass that reached the stage admitted it under
-    /// the cap and the budget.
+    /// the cap and the budget. Both callers hold a staged read with its file:
+    /// `pump` asks in the visit that found both, `opened` just took the file
+    /// back, and no pass changes a table's read while its open is out.
     #[expect(clippy::indexing_slicing, reason = "`at` indexes the level's tables")]
     fn ask_stage<S: ReadSink<'a>>(&mut self, at: usize, out: &mut S) {
         let entry = &mut self.tables[at];
-        let (LevelRead::Staged(read), Some(file)) = (&entry.read, &entry.file) else {
-            // Only a staged read with its file asks for a stage.
-            entry.meta.settle(&mut self.meta_total, 0);
-            return;
-        };
-        let table: &'a Table = entry.table;
-        let (block_type, need) = read.need();
-        let asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
-        table.record_batched_read(block_type, need);
-        entry.meta.in_flight += asked_bytes;
-        entry.meta.settle(&mut self.meta_total, read.held_bytes());
-        for handle in need {
-            out.read(BlockRequest {
-                tag: self.asked.len(),
-                fs: &table.fs,
-                cache: &table.cache,
-                file: Arc::clone(file),
-                offset: *handle.offset(),
-                buf: crate::fs::QueuedBuf::new(handle.size() as usize),
-            });
-            self.asked.push((at, *handle));
-            // Counted once the request is out: an unwind in the loop leaves
-            // only the requests already asked waiting, so a read a caller
-            // keeps after a caught panic still completes them and moves on.
-            entry.waiting += 1;
+        if let (LevelRead::Staged(read), Some(file)) = (&entry.read, &entry.file) {
+            let table: &'a Table = entry.table;
+            let (block_type, need) = read.need();
+            let asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
+            table.record_batched_read(block_type, need);
+            entry.meta.in_flight += asked_bytes;
+            entry.meta.settle(&mut self.meta_total, read.held_bytes());
+            for handle in need {
+                out.read(BlockRequest {
+                    tag: self.asked.len(),
+                    fs: &table.fs,
+                    cache: &table.cache,
+                    file: Arc::clone(file),
+                    offset: *handle.offset(),
+                    buf: crate::fs::QueuedBuf::new(handle.size() as usize),
+                });
+                self.asked.push((at, *handle));
+                // Counted once the request is out: an unwind in the loop
+                // leaves only the requests already asked waiting, so a read a
+                // caller keeps after a caught panic still completes them and
+                // moves on.
+                entry.waiting += 1;
+            }
         }
     }
 
@@ -401,10 +401,9 @@ impl<'a> LevelStages<'a> {
         tally: PlanCounts,
     ) {
         if let Some(entry) = self.tables.get_mut(at) {
-            let (table_seqno, blocks) = plan.map_or_else(
-                || (0, PlannedBlocks::default()),
-                |(_, seqno, _, blocks)| (seqno, blocks),
-            );
+            // No plan is an empty one, which allocates nothing.
+            let (table_seqno, blocks): (SeqNo, PlannedBlocks) =
+                plan.map_or_default(|(_, seqno, _, blocks)| (seqno, blocks));
             entry.read = LevelRead::Planned(table_seqno, blocks, tally);
         }
     }

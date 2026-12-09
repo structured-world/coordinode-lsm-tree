@@ -267,3 +267,41 @@ fn a_warm_columnar_level_answers_from_its_cached_groups() -> lsm_tree::Result<()
     assert!(calls.is_empty(), "a warm level reads nothing: {calls:?}");
     Ok(())
 }
+
+/// A batch over a columnar table and a plain one beside it reads the plain
+/// table's blocks with the batch and loads the groups whose directory the
+/// cache holds in jobs, and answers what key-by-key reads answer.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_batch_over_columnar_and_plain_tables_answers_as_single_reads() -> lsm_tree::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fs = BatchCountFs::default();
+    let tree = columnar_tree(dir.path(), &fs)?;
+    for row in 0..ROWS / 2 {
+        tree.insert(key_for(row), value_for(row), u64::from(row));
+    }
+    tree.flush_active_memtable(0)?;
+    if let AnyTree::Standard(standard) = &tree {
+        standard.update_runtime_config(|cfg| cfg.columnar = false)?;
+    }
+    for row in ROWS / 2..ROWS {
+        tree.insert(key_for(row), value_for(row), u64::from(row));
+    }
+    tree.flush_active_memtable(0)?;
+    drop(tree);
+    let tree = columnar_tree(dir.path(), &fs)?;
+    // Half the columnar groups warm: their directories are cached, so the
+    // batch loads them in jobs beside the blocks it reads.
+    let warmed: Vec<String> = keys().into_iter().take(keys().len() / 4).collect();
+    tree.multi_get(warmed, SeqNo::MAX)?;
+
+    let values = tree.multi_get(keys(), SeqNo::MAX)?;
+
+    assert_answers(&values);
+    let single: Vec<_> = keys()
+        .iter()
+        .map(|key| tree.get(key, SeqNo::MAX))
+        .collect::<lsm_tree::Result<_>>()?;
+    assert_eq!(values, single);
+    Ok(())
+}

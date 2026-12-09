@@ -125,9 +125,11 @@ impl<'t> StagedRead<'t> {
             blocks: PlannedBlocks::default(),
         };
         for at in 0..read.passing.len() {
-            let Some(&(key, _)) = read.passing.get(at).and_then(|&pos| sorted_keys.get(pos)) else {
-                continue;
-            };
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "`at` indexes `passing`, whose entries index `sorted_keys`, by construction"
+            )]
+            let (key, _) = sorted_keys[read.passing[at]];
             match table.filter_source(key) {
                 FilterSource::Block(handle) => read.want(handle, BlockType::Filter),
                 FilterSource::None | FilterSource::Pinned(_) | FilterSource::PastPartitions => {}
@@ -312,15 +314,15 @@ impl<'t> StagedRead<'t> {
 
     /// Checks every key against its filter, keeping the ones that pass, in
     /// place: the keys kept are moved down over the ones skipped.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`at` and `kept <= at` index `passing`, whose entries index `sorted_keys`, by construction"
+    )]
     fn check_filters(&mut self, sorted_keys: &[(&[u8], u64)]) -> crate::Result<()> {
         let mut kept = 0;
         for at in 0..self.passing.len() {
-            let Some(&pos) = self.passing.get(at) else {
-                continue;
-            };
-            let Some(&(key, hash)) = sorted_keys.get(pos) else {
-                continue;
-            };
+            let pos = self.passing[at];
+            let (key, hash) = sorted_keys[pos];
             let answer = match self.table.filter_source(key) {
                 FilterSource::None => Table::answer_bloom(None, hash)?,
                 FilterSource::Pinned(block) => Table::answer_bloom(Some(block), hash)?,
@@ -333,9 +335,7 @@ impl<'t> StagedRead<'t> {
             Table::tally_bloom(&mut self.tally, &answer);
             if !answer.should_skip() {
                 // `kept <= at`: the slot is one already checked.
-                if let Some(slot) = self.passing.get_mut(kept) {
-                    *slot = pos;
-                }
+                self.passing[kept] = pos;
                 kept += 1;
             }
         }
@@ -353,11 +353,11 @@ impl<'t> StagedRead<'t> {
             BlockIndexImpl::TwoLevel(index) => {
                 let comparator = table.comparator.clone();
                 for at in 0..self.passing.len() {
-                    let Some(&(key, _)) =
-                        self.passing.get(at).and_then(|&pos| sorted_keys.get(pos))
-                    else {
-                        continue;
-                    };
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "`at` indexes `passing`, whose entries index `sorted_keys`, by construction"
+                    )]
+                    let (key, _) = sorted_keys[self.passing[at]];
                     let partition = OwnedIndexBlockIter::from_block_with_bounds(
                         index.top_level_index.clone(),
                         comparator.clone(),
