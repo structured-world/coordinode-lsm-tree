@@ -281,7 +281,6 @@ impl<'a> LevelStages<'a> {
         table.record_batched_read(block_type, need);
         entry.meta.in_flight += asked_bytes;
         entry.meta.settle(&mut self.meta_total, read.held_bytes());
-        entry.waiting += need.len();
         for handle in need {
             out.read(BlockRequest {
                 tag: self.asked.len(),
@@ -292,6 +291,10 @@ impl<'a> LevelStages<'a> {
                 buf: crate::fs::QueuedBuf::new(handle.size() as usize),
             });
             self.asked.push((at, *handle));
+            // Counted once the request is out: an unwind in the loop leaves
+            // only the requests already asked waiting, so a read a caller
+            // keeps after a caught panic still completes them and moves on.
+            entry.waiting += 1;
         }
     }
 
