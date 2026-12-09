@@ -195,7 +195,7 @@ pub(crate) fn push_prefix_hashes(
 ///
 /// Used by both `Tree::create_prefix` and `BlobTree::prefix` to avoid
 /// duplicating the boundary-check + hashing logic.
-pub fn compute_prefix_hash(
+pub(crate) fn compute_prefix_hash(
     extractor: Option<&alloc::sync::Arc<dyn PrefixExtractor>>,
     prefix_bytes: &[u8],
 ) -> Option<u64> {
