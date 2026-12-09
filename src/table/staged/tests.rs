@@ -732,3 +732,29 @@ fn a_staged_read_starts_only_where_it_can_answer() {
         StagedStart::Nothing
     ));
 }
+
+/// A stage advanced without the blocks it asked for is refused as damage to
+/// the read, not answered from nothing: a driver that lost a request (here,
+/// the filter stage's request dropped unsupplied) gets an error in a release
+/// build, where the debug assertion on the request list is gone.
+#[test]
+fn a_stage_advanced_without_its_blocks_is_refused() {
+    let batch = batch();
+    let keys: Vec<(&[u8], u64)> = batch.iter().map(|(k, h)| (k.as_slice(), *h)).collect();
+    let dir = tempdir().expect("dir");
+    let table = table(dir.path(), |w| w, false, false, 1_000_000);
+    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true) else {
+        panic!("an unpinned table is staged");
+    };
+    assert!(
+        !read.need().1.is_empty(),
+        "the filter stage asks for its block"
+    );
+    read.need.clear();
+    assert!(matches!(
+        read.advance(&keys),
+        Err(crate::Error::InvalidHeader(
+            "staged read: a stage advanced without a block it needs"
+        ))
+    ));
+}
