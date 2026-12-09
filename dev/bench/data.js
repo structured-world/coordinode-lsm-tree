@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796775906962,
+  "lastUpdate": 1796848480972,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105742,6 +105742,90 @@ window.BENCHMARK_DATA = {
             "value": 413149.28237911453,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 8.8us | P99.9: 28.7us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6fd1e1db3414bdbdbee8692ffc1ab488a3fecfbd",
+          "message": "perf(table): tell a cold small block by its read time (#1135)\n\n## Summary\n\n- A lookup that misses the block cache no longer asks the kernel about\nits small data block before reading it: the read tells by its own time\nwhether it waited on the device.\n- Warm point reads over data larger than the block cache are back at\n8.0.0's speed (1M keys, 16 MiB cache: 1.005 of RocksDB's time against\n1.21 on main), and cold point reads keep the gain of the neighbours'\nprefetch.\n\n## Changes\n\n- `FrameRead::Timed` reads a frame in one request\n(`file::read_exact_timed`) and flags it when the request took at least\n`file::DEVICE_READ` (20 µs), timing the request alone: not the\nallocation of its buffer, not the decode.\n- On Linux, `missed_block` reads a lookup's data block under 256 KiB\ntimed and asks for the 128 KiB after it only when the read waited on the\ndevice; elsewhere the neighbours' prefetch does nothing and the read is\nnot timed. `cachestat` is left to blocks of 4 MiB or more read in order,\nwhose read depends on the answer.\n- `FaultInjector::descriptor_ask_count` counts the descriptors lent\nhandles show, the only way a read asks the page cache about a file.\n\n## Testing\n\n- `a_warm_small_lookup_asks_the_page_cache_nothing` fails on main (one\nresidency ask per warm miss) and passes with the fix.\n- `a_cold_small_lookup_asks_for_the_blocks_after_it` holds the device\nwait itself inside the block's read, so it does not depend on the disk\nor on scheduling.\n- Head-to-head A/B against 8.0.0 over every `point_read*` group on the\nbenchmark host: no group slower than 8.0.0; cold groups at 0.22-0.59 of\nRocksDB's time against 0.79-0.89.\n- Formatting, Clippy and docs pass locally; the full suite runs in CI.\n\nCloses #1134\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Small lookups now prefetch neighboring data blocks only when the\ninitial read is slow, reducing unnecessary data reads.\n  * Scans do not request this lookup prefetch.\n* Warm lookups continue reading without requesting additional file\ndescriptors.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-09T20:46:35+02:00",
+          "tree_id": "a11d0ddcedc07d1088958cf004d20ff1edba6969",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/6fd1e1db3414bdbdbee8692ffc1ab488a3fecfbd"
+        },
+        "date": 1796848479835,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 145269.2467142599,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 16.0us | P99.9: 29.8us\nthreads: 1 | elapsed: 3.68s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3099844.1351871165,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.7us | P99.9: 1.5us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 890345.6764417748,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.1us | P99.9: 12.3us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 439317.74209457,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.2us | P99.9: 29.2us\nthreads: 1 | elapsed: 0.46s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3597594.389364475,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 321804.01787762914,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.3us | P99.9: 19.3us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 194626.49482392785,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.6us | P99.9: 20.2us\nthreads: 1 | elapsed: 1.03s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 980200.6189349382,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1059004.0690483996,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 1.5us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 397373.4891907129,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.7us | P99.9: 37.8us\nthreads: 1 | elapsed: 0.50s | num: 200000 | iterations: 3"
           }
         ]
       }
