@@ -367,7 +367,7 @@ fn cold(run: &mut Run, group: &str, op: Op, seeds: &mut Seeds) {
     }
     for n in run.sizes_of(SIZES) {
         let inputs = Inputs::of(n);
-        let (prefixes, _) = op.reads(&inputs);
+        let (prefixes, expected) = op.reads(&inputs);
         let arms = run
             .engines_of(ENGINES)
             .into_iter()
@@ -384,8 +384,16 @@ fn cold(run: &mut Run, group: &str, op: Op, seeds: &mut Seeds) {
                         let mut nanos = Vec::with_capacity(prefixes.len());
                         for prefix in prefixes {
                             let at = Instant::now();
-                            std::hint::black_box(read(&opened, op, prefix));
+                            let got = std::hint::black_box(read(&opened, op, prefix));
                             nanos.push(u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                            // Checked past the timing: a cold pass verifies its own
+                            // handle, which no warm read may touch first.
+                            assert_eq!(
+                                got,
+                                expected,
+                                "{}: a cold read of {prefix:02x?} found the wrong count",
+                                engine.label()
+                            );
                         }
                         total += Duration::from_nanos(nanos.iter().sum());
                         sample.set(ColdSample {
