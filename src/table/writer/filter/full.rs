@@ -346,9 +346,9 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
             return Ok(super::FilterOutput::default());
         }
 
-        // A prefix's repeats were dropped as its keys arrived (see
-        // `push_prefix_hashes`), so the buffer goes to the build unsorted.
-        let hashes = core::mem::take(&mut self.bloom_hash_buffer);
+        // A prefix's adjacent repeats were dropped as its keys arrived (see
+        // `push_prefix_hashes`); one emitted again after a gap is dropped here.
+        let hashes = super::distinct_hashes(core::mem::take(&mut self.bloom_hash_buffer));
         let n = hashes.len();
 
         log::trace!("Constructing BuRR filter with {n} entries");

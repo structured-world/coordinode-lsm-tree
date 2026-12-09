@@ -162,10 +162,10 @@ pub trait PrefixExtractor:
 /// already for `key` or for the previous key, whose prefix hashes `previous`
 /// holds and is left holding `key`'s. Keys arrive sorted, so every key between
 /// two keys with a prefix has that prefix too: its repeats are adjacent and
-/// all dropped here, which spares a filter build a sort. A token emitted again
-/// after a gap (one that is not a prefix of the key, or an extractor skipping
-/// it for some keys) stays in twice, which costs the filter its bits but loses
-/// no member.
+/// all dropped here, which leaves the filter build a short buffer to take
+/// distinct. A token emitted again after a gap (one that is not a prefix of
+/// the key, or an extractor skipping it for some keys) is pushed again, and
+/// the build drops it.
 pub(crate) fn push_prefix_hashes(
     extractor: &dyn PrefixExtractor,
     key: &[u8],

@@ -119,3 +119,53 @@ fn the_previous_prefixes_are_held() -> crate::Result<()> {
     assert_eq!(super::FilterWriter::<W>::held_bytes(&writer), held as u64);
     Ok(())
 }
+
+/// Three tokens of one set for an even key, of another for an odd one: none
+/// is a prefix of its key, so a token comes back after every gap.
+struct AlternatingTokens;
+
+impl PrefixExtractor for AlternatingTokens {
+    fn name(&self) -> &'static str {
+        "alternating-tokens"
+    }
+
+    fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+        const EVEN: [&[u8]; 3] = [b"e1", b"e2", b"e3"];
+        const ODD: [&[u8]; 3] = [b"o1", b"o2", b"o3"];
+        let odd = key.last().is_some_and(|b| b % 2 == 1);
+        Box::new((if odd { ODD } else { EVEN }).into_iter())
+    }
+}
+
+/// The filter a writer writes stays within the bytes its estimates count when
+/// its extractor emits a token again after a gap: 1000 keys alternating
+/// between two sets of three tokens leave 4000 hashes buffered, of which the
+/// filter is built over the 1006 distinct ones.
+#[test]
+fn a_token_emitted_again_after_a_gap_stays_within_the_estimate() -> crate::Result<()> {
+    use super::FilterWriter;
+    let mut writer: Box<dyn FilterWriter<W>> =
+        Box::new(FullFilterWriter::new(BloomConstructionPolicy::default()));
+    writer = writer
+        .use_table_id(7)
+        .set_prefix_extractor(Some(Arc::new(AlternatingTokens) as Arc<dyn PrefixExtractor>));
+    let mut last_key = None;
+    for i in 0..1_000 {
+        let key: crate::UserKey = format!("{i:04}").into_bytes().into();
+        writer.register_key(&key, crate::hash::hash64(&key))?;
+        last_key = Some(key);
+    }
+    let estimate = writer.finish_output_bytes();
+    let mut file = crate::sfa::Writer::from_writer(crate::checksum::ChecksummedWriter::new(
+        std::io::Cursor::new(Vec::new()),
+    ));
+    file.start("data")?;
+    let output = writer.finish(&mut file, last_key.as_ref())?;
+    assert_eq!(output.hashes, 1_006, "1000 keys and six tokens");
+    let written = file.get_mut().get_ref().get_ref().len() as u64;
+    assert!(
+        written <= estimate,
+        "{written} filter bytes written against an estimate of {estimate}"
+    );
+    Ok(())
+}

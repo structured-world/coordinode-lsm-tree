@@ -689,6 +689,7 @@ fn build_partition(
     range: &PartitionRange,
     out: &mut Vec<u8>,
 ) -> crate::Result<BuiltPartition> {
+    let hashes = super::distinct_hashes(hashes);
     let hash_count = hashes.len();
     let sizing = settings.sizing.as_deref().map(|sizing| {
         let (lower, upper) = range;

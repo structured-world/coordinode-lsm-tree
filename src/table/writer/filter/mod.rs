@@ -151,6 +151,16 @@ type SizedFilter<'a> = (
     (core::ops::Bound<&'a [u8]>, core::ops::Bound<&'a [u8]>),
 );
 
+/// `hashes` with each value once. A token the extractor emits again after a
+/// gap reaches the buffer twice, and a filter over repeats outgrows the bound
+/// its estimates take for that many distinct hashes, so a build takes them
+/// once.
+fn distinct_hashes(mut hashes: Vec<u64>) -> Vec<u64> {
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
 /// Builds the filter over `hashes`, those of `keys` keys and their prefixes:
 /// at `policy`, or, when the tree sizes its filters, at the first candidate
 /// width over the keys in `bounds` whose encoded block the filter budget
