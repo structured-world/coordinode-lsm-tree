@@ -178,6 +178,34 @@ struct LevelTable<'a> {
     /// then, and opening it again is a cold open per stage. It is let go once
     /// the table's stages are over.
     file: Option<Arc<dyn crate::fs::FsFile>>,
+    /// Its reads and its open still in flight.
+    waiting: usize,
+    /// Whether it holds a place under the level's cap on open files.
+    staged: bool,
+    /// The bytes it holds for the stage its file is being opened for:
+    /// counted against the budget as in flight, so the tables after it see
+    /// the level as they would with that stage's reads out.
+    opening: u64,
+    /// Its filter and index bytes, counted against the level's budget.
+    meta: MetaHeld,
+}
+
+impl<'a> LevelTable<'a> {
+    /// The table at `at` in the version, covering `keys` of the level's
+    /// batch, not yet begun.
+    fn new(table: &'a Table, at: read_job::TableAt, keys: core::ops::Range<usize>) -> Self {
+        Self {
+            table,
+            at,
+            keys,
+            read: LevelRead::Pending,
+            file: None,
+            waiting: 0,
+            staged: false,
+            opening: 0,
+            meta: MetaHeld::default(),
+        }
+    }
 }
 
 /// How a table of a level is read for its keys.
@@ -290,34 +318,24 @@ impl<'a> read_job::ReadSink<'a> for DriveSink<'a> {
     }
 }
 
-/// The filter and index bytes each table of a staged level read holds, and
-/// their sum: the buffers of its blocks in flight, at the size they are read
-/// as, and the blocks its read holds, at their decoded size.
+/// The filter and index bytes a table of a staged level read holds: the
+/// buffers of its blocks in flight, at the size they are read as, and the
+/// blocks its read holds, at their decoded size.
+#[derive(Default)]
 struct MetaHeld {
-    in_flight: Vec<u64>,
-    held: Vec<u64>,
-    total: u64,
+    in_flight: u64,
+    held: u64,
 }
 
 impl MetaHeld {
-    fn new(tables: usize) -> Self {
-        Self {
-            in_flight: vec![0; tables],
-            held: vec![0; tables],
-            total: 0,
-        }
-    }
-
-    /// Counts the table at `at` anew, its read holding `read_held` bytes.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`at` indexes the level's tables, which both vectors are sized to"
-    )]
-    fn settle(&mut self, at: usize, read_held: u64) {
-        let now = self.in_flight[at] + read_held;
-        // `total` sums `held`, so it is at least the share replaced here.
-        self.total = self.total - self.held[at] + now;
-        self.held[at] = now;
+    /// Counts the table anew in `total`, the level's sum, its read holding
+    /// `read_held` bytes.
+    fn settle(&mut self, total: &mut u64, read_held: u64) {
+        let now = self.in_flight + read_held;
+        // `total` sums every table's `held`, so it is at least the share
+        // replaced here.
+        *total = *total - self.held + now;
+        self.held = now;
     }
 }
 

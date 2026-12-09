@@ -8,7 +8,7 @@
 //! reads out and hands each result back.
 
 use super::read_job::{BlockRequest, Job, ReadSink, TableAt};
-use super::{BlockTask, LevelRead, LevelTable, LevelTasks, MetaHeld, TaskKeys, Tree};
+use super::{BlockTask, LevelRead, LevelTable, LevelTasks, TaskKeys, Tree};
 use crate::table::planned::PlannedBlocks;
 use crate::table::probe_stats::PlanCounts;
 use crate::table::staged::{StagedRead, StagedStart};
@@ -33,8 +33,6 @@ pub(super) struct LevelStages<'a> {
     metadata_budget: u64,
     /// What each read asked for is for: its tag is its position here.
     asked: Vec<(usize, BlockHandle)>,
-    /// Each table's reads still in flight.
-    waiting: Vec<usize>,
     /// At most as many tables hold a file open for their stages as the
     /// descriptor cache keeps open: a level wider than that, read stage by
     /// stage all at once, would otherwise open a file per table and run the
@@ -42,13 +40,10 @@ pub(super) struct LevelStages<'a> {
     /// file go and its place with it, so the tables waiting for a place
     /// always get one.
     open_cap: usize,
-    staged: Vec<bool>,
+    /// How many tables hold a place under the cap.
     in_stage: usize,
-    meta: MetaHeld,
-    /// The bytes a table whose file is being opened holds for the stage it
-    /// opens it for: counted against the budget as in flight, so the tables
-    /// after it see the level as they would with that stage's reads out.
-    opening: Vec<u64>,
+    /// The filter and index bytes every table holds together.
+    meta_total: u64,
     /// Whether the last pass left a table waiting for a place under the cap,
     /// or for room under the budget.
     deferred: bool,
@@ -95,41 +90,35 @@ impl<'a> LevelStages<'a> {
                 {
                     i += 1;
                 }
-                tables.push(LevelTable {
-                    table: &run[pos],
-                    at: TableAt {
+                tables.push(LevelTable::new(
+                    &run[pos],
+                    TableAt {
                         level: level_idx,
                         run: run_idx,
                         pos,
                     },
-                    keys: start..i,
-                    read: LevelRead::Pending,
-                    file: None,
-                });
+                    start..i,
+                ));
             }
         }
 
         let open_cap = Tree::open_cap(tables.iter().map(|entry| entry.table));
-        let count = tables.len();
         Self {
             tables,
             batch,
             seqno,
             metadata_budget,
             asked: Vec::new(),
-            waiting: alloc::vec![0; count],
             open_cap,
-            staged: alloc::vec![false; count],
             in_stage: 0,
-            meta: MetaHeld::new(count),
-            opening: alloc::vec![0; count],
+            meta_total: 0,
             deferred: false,
         }
     }
 
     /// Whether none of the level's tables waits on a read or an open.
     pub(super) fn idle(&self) -> bool {
-        self.waiting.iter().all(|&waiting| waiting == 0)
+        self.tables.iter().all(|entry| entry.waiting == 0)
     }
 
     /// Whether the last pass left a table waiting: one that will move once a
@@ -145,7 +134,7 @@ impl<'a> LevelStages<'a> {
     /// reads asked for are appended to `out`.
     #[expect(
         clippy::indexing_slicing,
-        reason = "`at` indexes the level's tables, which every per-table vector is sized to; a table's span lies in `batch`"
+        reason = "`at` indexes the level's tables; a table's span lies in `batch`"
     )]
     pub(super) fn pump<S: ReadSink<'a>>(&mut self, out: &mut S) {
         self.deferred = false;
@@ -154,11 +143,11 @@ impl<'a> LevelStages<'a> {
         let mut held_before = false;
         for at in 0..self.tables.len() {
             let first_holder = !held_before;
-            if self.waiting[at] > 0 {
+            let entry = &mut self.tables[at];
+            if entry.waiting > 0 {
                 held_before = true;
                 continue;
             }
-            let entry = &mut self.tables[at];
             let keys = &self.batch[entry.keys.clone()];
             if matches!(entry.read, LevelRead::Pending) {
                 if self.in_stage >= self.open_cap {
@@ -182,10 +171,10 @@ impl<'a> LevelStages<'a> {
                 if need.is_empty() {
                     // A stage passed lets go of the blocks it alone read.
                     if read.advance(keys).is_ok() {
-                        self.meta.settle(at, read.held_bytes());
+                        entry.meta.settle(&mut self.meta_total, read.held_bytes());
                     } else {
                         entry.read = LevelRead::Serial;
-                        self.meta.settle(at, 0);
+                        entry.meta.settle(&mut self.meta_total, 0);
                     }
                     continue;
                 }
@@ -206,7 +195,7 @@ impl<'a> LevelStages<'a> {
                 // table before this one holds blocks: then it goes on even
                 // alone above the budget, or the level would stop.
                 let asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
-                if !first_holder && self.meta.total + asked_bytes > self.metadata_budget {
+                if !first_holder && self.meta_total + asked_bytes > self.metadata_budget {
                     self.deferred = true;
                     break;
                 }
@@ -218,7 +207,7 @@ impl<'a> LevelStages<'a> {
                     .any(|handle| table.check_block_size(handle).is_err())
                 {
                     entry.read = LevelRead::Serial;
-                    self.meta.settle(at, 0);
+                    entry.meta.settle(&mut self.meta_total, 0);
                     break;
                 }
                 // A table's file is opened before its first stage is read, and
@@ -241,12 +230,12 @@ impl<'a> LevelStages<'a> {
                         tag: at,
                         table: entry.at,
                     });
-                    self.staged[at] = true;
+                    entry.staged = true;
                     self.in_stage += 1;
-                    self.opening[at] = asked_bytes;
-                    self.meta.in_flight[at] += asked_bytes;
-                    self.meta.settle(at, read.held_bytes());
-                    self.waiting[at] += 1;
+                    entry.opening = asked_bytes;
+                    entry.meta.in_flight += asked_bytes;
+                    entry.meta.settle(&mut self.meta_total, read.held_bytes());
+                    entry.waiting += 1;
                     break;
                 }
                 ask = true;
@@ -261,40 +250,38 @@ impl<'a> LevelStages<'a> {
             // through the file their chunk opens, and holding it would keep a
             // descriptor per table of the level open until the whole level is
             // read.
-            if self.waiting[at] == 0 && entry.read.is_over() {
+            if entry.waiting == 0 && entry.read.is_over() {
                 entry.file = None;
-                if self.staged[at] {
-                    self.staged[at] = false;
+                if entry.staged {
+                    entry.staged = false;
                     self.in_stage -= 1;
                 }
                 // Planned, or left to the serial planner: the blocks its
                 // stages held are its read's no more.
-                self.meta.settle(at, 0);
+                entry.meta.settle(&mut self.meta_total, 0);
             }
-            held_before |= self.meta.held[at] > 0;
+            held_before |= entry.meta.held > 0;
         }
     }
 
     /// Asks `out` for the reads of the stage the table at `at` lacks, through
     /// the file it holds; the pass that reached the stage admitted it under
     /// the cap and the budget.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`at` indexes the level's tables, which every per-table vector is sized to"
-    )]
+    #[expect(clippy::indexing_slicing, reason = "`at` indexes the level's tables")]
     fn ask_stage<S: ReadSink<'a>>(&mut self, at: usize, out: &mut S) {
-        let entry = &self.tables[at];
+        let entry = &mut self.tables[at];
         let (LevelRead::Staged(read), Some(file)) = (&entry.read, &entry.file) else {
             // Only a staged read with its file asks for a stage.
-            self.meta.settle(at, 0);
+            entry.meta.settle(&mut self.meta_total, 0);
             return;
         };
         let table: &'a Table = entry.table;
         let (block_type, need) = read.need();
         let asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
         table.record_batched_read(block_type, need);
-        self.meta.in_flight[at] += asked_bytes;
-        self.meta.settle(at, read.held_bytes());
+        entry.meta.in_flight += asked_bytes;
+        entry.meta.settle(&mut self.meta_total, read.held_bytes());
+        entry.waiting += need.len();
         for handle in need {
             out.read(BlockRequest {
                 tag: self.asked.len(),
@@ -305,7 +292,6 @@ impl<'a> LevelStages<'a> {
                 buf: crate::fs::QueuedBuf::new(handle.size() as usize),
             });
             self.asked.push((at, *handle));
-            self.waiting[at] += 1;
         }
     }
 
@@ -322,10 +308,9 @@ impl<'a> LevelStages<'a> {
         file: crate::Result<Arc<dyn crate::fs::FsFile>>,
         out: &mut S,
     ) {
-        self.waiting[at] -= 1;
-        self.meta.in_flight[at] -= self.opening[at];
-        self.opening[at] = 0;
         let entry = &mut self.tables[at];
+        entry.waiting -= 1;
+        entry.meta.in_flight -= core::mem::take(&mut entry.opening);
         match file {
             Ok(file) => {
                 entry.file = Some(file);
@@ -336,7 +321,7 @@ impl<'a> LevelStages<'a> {
                     "a staged level read could not open a table, it is planned serially: {error}"
                 );
                 entry.read = LevelRead::Serial;
-                self.meta.settle(at, 0);
+                entry.meta.settle(&mut self.meta_total, 0);
             }
         }
     }
@@ -346,7 +331,7 @@ impl<'a> LevelStages<'a> {
     /// dropped, and its table planned serially.
     #[expect(
         clippy::indexing_slicing,
-        reason = "a tag indexes `asked`, whose entries index the level's tables and `waiting`, all by construction"
+        reason = "a tag indexes `asked`, whose entries index the level's tables, by construction"
     )]
     pub(super) fn complete(
         &mut self,
@@ -355,11 +340,12 @@ impl<'a> LevelStages<'a> {
         buf: crate::fs::QueuedBuf,
     ) {
         let (at, handle) = self.asked[tag];
-        self.waiting[at] -= 1;
+        let entry = &mut self.tables[at];
+        entry.waiting -= 1;
         // Back from flight: held from here on decoded, if at all.
-        self.meta.in_flight[at] -= u64::from(handle.size());
-        let LevelRead::Staged(read) = &mut self.tables[at].read else {
-            self.meta.settle(at, 0);
+        entry.meta.in_flight -= u64::from(handle.size());
+        let LevelRead::Staged(read) = &mut entry.read else {
+            entry.meta.settle(&mut self.meta_total, 0);
             return;
         };
         let supplied = match result {
@@ -375,10 +361,11 @@ impl<'a> LevelStages<'a> {
             }
         };
         if supplied {
-            self.meta.settle(at, read.held_bytes());
+            let held = read.held_bytes();
+            entry.meta.settle(&mut self.meta_total, held);
         } else {
-            self.tables[at].read = LevelRead::Serial;
-            self.meta.settle(at, 0);
+            entry.read = LevelRead::Serial;
+            entry.meta.settle(&mut self.meta_total, 0);
         }
     }
 

@@ -95,6 +95,10 @@ struct Current<'a, K> {
     failed: bool,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per level read, its phases replacing each other in place: a box is an allocation per level"
+)]
 enum Phase<'a, K> {
     Stages(LevelStages<'a>),
     Plans {
