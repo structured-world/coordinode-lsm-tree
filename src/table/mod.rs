@@ -11900,6 +11900,9 @@ impl Table {
         // keys and reads their partitions, and owns neither.
         let bytes: &[u8] = filter_idx.as_slice();
         let cmp = self.comparator.as_ref();
+        // One descriptor for the walk: the first partition read from the file
+        // resolves it, and the ones after it reuse it.
+        let fd = LookupFd::default();
         let mut previous: Option<crate::table::index_block::IndexBlockParsedItem> = None;
         for item in iter {
             if let (Some(previous), Bound::Included(upper) | Bound::Excluded(upper)) =
@@ -11914,7 +11917,7 @@ impl Table {
                 CompressionType::None,
                 #[cfg(zstd_any)]
                 None,
-                &LookupFd::default(),
+                &fd,
             )?;
             if FilterBlock::new(block).maybe_contains_hash(prefix_hash)? {
                 return Ok(KeyFilterAnswer::MayContain);

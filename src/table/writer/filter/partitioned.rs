@@ -403,6 +403,7 @@ impl PartitionedFilterWriter {
             table_id: self.table_id,
             encryption: self.encryption.clone(),
             ecc: self.ecc,
+            prefixes: self.prefix_extractor.is_some(),
         }
     }
 
@@ -663,6 +664,9 @@ struct PartitionSettings {
     table_id: crate::TableId,
     encryption: Option<Arc<dyn EncryptionProvider>>,
     ecc: Option<crate::table::block::EccParams>,
+    /// Whether its hashes hold prefix tokens, which may repeat; key hashes
+    /// alone are one per distinct key.
+    prefixes: bool,
 }
 
 /// A partition's key range: from its lower bound through its last key.
@@ -689,7 +693,11 @@ fn build_partition(
     range: &PartitionRange,
     out: &mut Vec<u8>,
 ) -> crate::Result<BuiltPartition> {
-    let hashes = super::distinct_hashes(hashes);
+    let hashes = if settings.prefixes {
+        super::distinct_hashes(hashes)
+    } else {
+        hashes
+    };
     let hash_count = hashes.len();
     let sizing = settings.sizing.as_deref().map(|sizing| {
         let (lower, upper) = range;
@@ -1187,6 +1195,7 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                 self.bloom_policy,
                 core::mem::take(&mut self.bloom_hash_buffer),
                 self.open_keys,
+                self.prefix_extractor.is_some(),
                 self.sizing.take(),
                 hold.key_range,
             ));

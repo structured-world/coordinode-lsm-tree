@@ -23,6 +23,10 @@ pub(crate) struct FullFilterWriter {
     /// the keys sharing a prefix are adjacent and its repeats are dropped here.
     previous_prefixes: Vec<u64>,
 
+    /// Whether hashes registered elsewhere and handed over hold prefix
+    /// tokens, as the extractor's own would.
+    carried_prefixes: bool,
+
     encryption: Option<Arc<dyn EncryptionProvider>>,
 
     /// Owning SST's table id. Set by the outer Writer via
@@ -56,6 +60,7 @@ impl FullFilterWriter {
             bloom_policy,
             prefix_extractor: None,
             previous_prefixes: Vec::new(),
+            carried_prefixes: false,
             encryption: None,
             table_id: 0,
             ecc: None,
@@ -66,18 +71,20 @@ impl FullFilterWriter {
         }
     }
 
-    /// A writer holding `hashes`, those of `keys` keys and their prefixes,
-    /// already registered elsewhere.
+    /// A writer holding `hashes`, those of `keys` keys and, when `prefixes`,
+    /// their prefixes, already registered elsewhere.
     pub(crate) fn over_hashes(
         bloom_policy: BloomConstructionPolicy,
         hashes: Vec<u64>,
         keys: usize,
+        prefixes: bool,
         sizing: Option<crate::filter_budget::FilterPlan>,
         key_range: Option<(UserKey, UserKey)>,
     ) -> Self {
         Self {
             keys,
             bloom_hash_buffer: hashes,
+            carried_prefixes: prefixes,
             sizing,
             key_range,
             ..Self::new(bloom_policy)
@@ -348,7 +355,14 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
 
         // A prefix's adjacent repeats were dropped as its keys arrived (see
         // `push_prefix_hashes`); one emitted again after a gap is dropped here.
-        let hashes = super::distinct_hashes(core::mem::take(&mut self.bloom_hash_buffer));
+        // Key hashes alone are one per distinct key, and go to the build as
+        // they are.
+        let hashes = core::mem::take(&mut self.bloom_hash_buffer);
+        let hashes = if self.prefix_extractor.is_some() || self.carried_prefixes {
+            super::distinct_hashes(hashes)
+        } else {
+            hashes
+        };
         let n = hashes.len();
 
         log::trace!("Constructing BuRR filter with {n} entries");
