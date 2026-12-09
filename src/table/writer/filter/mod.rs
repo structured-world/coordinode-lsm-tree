@@ -154,7 +154,8 @@ type SizedFilter<'a> = (
 /// `hashes` with each value once. A token the extractor emits again after a
 /// gap reaches the buffer twice, and a filter over repeats outgrows the bound
 /// its estimates take for that many distinct hashes, so a build takes them
-/// once.
+/// once. Only a buffer holding prefix tokens is passed here: key hashes alone
+/// are one per distinct key, and a sort of them would remove nothing.
 fn distinct_hashes(mut hashes: Vec<u64>) -> Vec<u64> {
     hashes.sort_unstable();
     hashes.dedup();
