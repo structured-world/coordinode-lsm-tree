@@ -334,6 +334,9 @@ pub struct FaultInjector {
     /// about how MUCH a path reads (a verification walking each block once
     /// rather than once per gate) has nothing to assert on.
     reads: core::sync::atomic::AtomicUsize,
+    /// Descriptors shown by a lent handle: the page cache is asked about a
+    /// file by its descriptor, so a path that never asks shows none.
+    descriptor_asks: core::sync::atomic::AtomicUsize,
     /// Bumped by [`Self::clear`], under the rules' lock: what screening spent
     /// before a clear is never given back into the state after it.
     generation: core::sync::atomic::AtomicU64,
@@ -753,6 +756,14 @@ impl FaultInjector {
         self.reads.load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Descriptors lent handles showed since the injector was created (or
+    /// since the last [`Self::clear`]).
+    #[must_use]
+    pub fn descriptor_ask_count(&self) -> usize {
+        self.descriptor_asks
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Records one file open. Called on every `open`, matched or not.
     pub(crate) fn count_open(&self) {
         self.opens
@@ -781,6 +792,8 @@ impl FaultInjector {
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             self.reads.store(0, core::sync::atomic::Ordering::Relaxed);
         }
+        self.descriptor_asks
+            .store(0, core::sync::atomic::Ordering::Relaxed);
         self.sync_log.lock().clear();
         self.directory_sync_log.lock().clear();
         self.syncs.lock().clear();
@@ -1678,7 +1691,13 @@ impl FsFile for FaultFile {
     // through `read_at`.
     fn backing_fd(&self) -> Option<i32> {
         if descriptors_lent(&self.injector) {
-            pass_through(|| self.inner.backing_fd())
+            let fd = pass_through(|| self.inner.backing_fd());
+            if fd.is_some() {
+                self.injector
+                    .descriptor_asks
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            fd
         } else {
             None
         }

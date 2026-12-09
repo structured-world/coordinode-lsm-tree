@@ -410,6 +410,12 @@ pub(crate) const SPLIT_MIN: usize = 1 << 20;
 #[cfg(feature = "std")]
 const SPLIT_PARTS: usize = 4;
 
+/// The least time a read of a block under 256 KiB takes when it waited on the
+/// device: out of the page cache such a block is copied in a few
+/// microseconds, while a random read of a solid device takes tens of them.
+#[cfg(feature = "std")]
+pub(crate) const DEVICE_READ: core::time::Duration = core::time::Duration::from_micros(20);
+
 /// Whether the page cache holds nothing of `file` at `offset`, where the
 /// backend can tell: a read of it waits for the device.
 #[cfg(all(feature = "std", target_os = "linux"))]
@@ -573,21 +579,57 @@ pub(crate) fn read_exact_paced(
     let mut target = slice.target();
     read_at_paced(file, &mut target, offset, pace)?;
     let bytes_read = target.filled();
-
     if bytes_read != size {
-        return Err(crate::io::Error::new(
-            crate::io::ErrorKind::UnexpectedEof,
-            format!(
-                "read_exact({bytes_read}) at {offset} did not read enough bytes {size}; file has length {}",
-                file.metadata()?.len
-            ),
-        ));
+        return Err(short_read(file, offset, size, bytes_read));
     }
 
     // SAFETY: `ReadBuf` counts every byte filled, which safe code can only
     // claim of bytes it was given initialized.
     #[expect(unsafe_code, reason = "see safety")]
     Ok(unsafe { slice.assume_filled() })
+}
+
+/// [`read_exact`], setting `waited` when the request, timed apart from the
+/// allocation of its buffer, took [`DEVICE_READ`] or longer.
+#[cfg(feature = "std")]
+pub(crate) fn read_exact_timed(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    waited: &core::cell::Cell<bool>,
+) -> crate::io::Result<Slice> {
+    let mut slice = UnfilledSlice::new(size);
+    let mut target = slice.target();
+    // no-std: caller-provided clock
+    let started = std::time::Instant::now();
+    file.read_at_buf(&mut target, offset)?;
+    if started.elapsed() >= DEVICE_READ {
+        waited.set(true);
+    }
+    let bytes_read = target.filled();
+    if bytes_read != size {
+        return Err(short_read(file, offset, size, bytes_read));
+    }
+
+    // SAFETY: `ReadBuf` counts every byte filled, which safe code can only
+    // claim of bytes it was given initialized.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
+}
+
+/// The error of a read of `size` bytes at `offset` that got `bytes_read`.
+#[cold]
+fn short_read(file: &dyn FsFile, offset: u64, size: usize, bytes_read: usize) -> crate::io::Error {
+    let len = match file.metadata() {
+        Ok(meta) => meta.len,
+        Err(error) => return error,
+    };
+    crate::io::Error::new(
+        crate::io::ErrorKind::UnexpectedEof,
+        format!(
+            "read_exact({bytes_read}) at {offset} did not read enough bytes {size}; file has length {len}"
+        ),
+    )
 }
 
 /// Reads `buf` from `file` at `offset`, filling it, less only at the file's
