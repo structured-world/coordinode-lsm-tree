@@ -11896,17 +11896,20 @@ impl Table {
             // Partitions are written with seqno 0; MAX_SEQNO as for a key.
             iter.seek(lower, crate::seqno::MAX_SEQNO);
         }
-        let mut previous: Option<KeyedBlockHandle> = None;
-        for handle in iter {
+        // The parsed entries are read in place: the walk compares their end
+        // keys and reads their partitions, and owns neither.
+        let bytes: &[u8] = filter_idx.as_slice();
+        let cmp = self.comparator.as_ref();
+        let mut previous: Option<crate::table::index_block::IndexBlockParsedItem> = None;
+        for item in iter {
             if let (Some(previous), Bound::Included(upper) | Bound::Excluded(upper)) =
                 (&previous, bounds.1)
-                && self.comparator.compare(previous.end_key(), upper) != core::cmp::Ordering::Less
+                && previous.compare_key(upper, bytes, cmp) != core::cmp::Ordering::Less
             {
                 break;
             }
-            let handle = handle.materialize(filter_idx.as_slice());
             let block = self.load_block(
-                handle.as_ref(),
+                &BlockHandle::new(item.offset, item.size),
                 BlockType::Filter,
                 CompressionType::None,
                 #[cfg(zstd_any)]
@@ -11916,7 +11919,7 @@ impl Table {
             if FilterBlock::new(block).maybe_contains_hash(prefix_hash)? {
                 return Ok(KeyFilterAnswer::MayContain);
             }
-            previous = Some(handle);
+            previous = Some(item);
         }
         Ok(if previous.is_some() {
             KeyFilterAnswer::Absent
