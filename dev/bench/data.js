@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796737502638,
+  "lastUpdate": 1796775897020,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105658,6 +105658,90 @@ window.BENCHMARK_DATA = {
             "value": 231216.34216944387,
             "unit": "ops/sec",
             "extra": "P50: 2.5us | P99: 18.7us | P99.9: 193.8us\nthreads: 1 | elapsed: 0.86s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "573274e6c819b6efd90532ce97ddb3dfcdb20e22",
+          "message": "ci(deps): bump release-plz/action from 0.5.148 to 0.5.149 (#1133)\n\nBumps [release-plz/action](https://github.com/release-plz/action) from\n0.5.148 to 0.5.149.\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/release-plz/action/releases\">release-plz/action's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v0.5.149</h2>\n<h2>What's Changed</h2>\n<ul>\n<li>chore(deps): update dependency taiki-e/install-action to v2.89.1 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/595\">release-plz/action#595</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.0 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/596\">release-plz/action#596</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.1 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/597\">release-plz/action#597</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.2 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/598\">release-plz/action#598</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.3 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/599\">release-plz/action#599</a></li>\n<li>chore(deps): lock file maintenance by <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/600\">release-plz/action#600</a></li>\n<li>chore(deps): update dependency cargo-bins/cargo-binstall to v1.27.0\nby <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/601\">release-plz/action#601</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.4 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/602\">release-plz/action#602</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.5 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/603\">release-plz/action#603</a></li>\n<li>chore(deps): lock file maintenance by <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/604\">release-plz/action#604</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.6 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/605\">release-plz/action#605</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.7 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/606\">release-plz/action#606</a></li>\n<li>chore(deps): update dependency cargo-bins/cargo-binstall to v1.28.0\nby <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/608\">release-plz/action#608</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.8 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/607\">release-plz/action#607</a></li>\n<li>chore(deps): lock file maintenance by <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/609\">release-plz/action#609</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.9 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/610\">release-plz/action#610</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.10 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/611\">release-plz/action#611</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.11 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/612\">release-plz/action#612</a></li>\n<li>chore(deps): update dependency cargo-bins/cargo-binstall to v1.29.0\nby <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/613\">release-plz/action#613</a></li>\n<li>chore(deps): lock file maintenance by <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/614\">release-plz/action#614</a></li>\n<li>chore(deps): update dependency taiki-e/install-action to v2.90.12 by\n<a href=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/release-plz/action/pull/615\">release-plz/action#615</a></li>\n<li>chore(deps): update dependency obi1kenobi/cargo-semver-checks to\nv0.52 by <a\nhref=\"https://github.com/renovate\"><code>@​renovate</code></a>[bot] in\n<a\nhref=\"https://redirect.github.com/release-plz/action/pull/616\">release-plz/action#616</a></li>\n<li>Update to 0.5.0 by <a\nhref=\"https://github.com/marcoieni\"><code>@​marcoieni</code></a> in <a\nhref=\"https://redirect.github.com/release-plz/action/pull/617\">release-plz/action#617</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/release-plz/action/compare/v0.5.148...v0.5.149\">https://github.com/release-plz/action/compare/v0.5.148...v0.5.149</a></p>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/9e6a522cd311cdbedafbbb111a9aa82d2f97f90b\"><code>9e6a522</code></a>\nUpdate to 0.5.0 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/617\">#617</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/59fa4a6020e7e9dbbcbb1ed81fad2d694376ae3b\"><code>59fa4a6</code></a>\nchore(deps): update dependency obi1kenobi/cargo-semver-checks to v0.52\n(<a\nhref=\"https://redirect.github.com/release-plz/action/issues/616\">#616</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/9bd187ab9573ae4246d835b16a7210e762d870e4\"><code>9bd187a</code></a>\nchore(deps): update dependency taiki-e/install-action to v2.90.12 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/615\">#615</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/c90109f53ad55b8da0c782bc022c81dbebe7781e\"><code>c90109f</code></a>\nchore(deps): lock file maintenance (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/614\">#614</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/a0a9fb24aee4dd5150dbfe8e93bbba070cff1e06\"><code>a0a9fb2</code></a>\nchore(deps): update dependency cargo-bins/cargo-binstall to v1.29.0 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/613\">#613</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/87926eacd136869e59212c2e337220a382837e1d\"><code>87926ea</code></a>\nchore(deps): update dependency taiki-e/install-action to v2.90.11 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/612\">#612</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/361f2d124aa3885115aa2cf2c525a20debc9a9ad\"><code>361f2d1</code></a>\nchore(deps): update dependency taiki-e/install-action to v2.90.10 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/611\">#611</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/15cac8ea533cd17cd58b62fb78d06e57fc60f37b\"><code>15cac8e</code></a>\nchore(deps): update dependency taiki-e/install-action to v2.90.9 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/610\">#610</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/3ca9ce8fb2e4a0a4c790cc07ee20053e32fc3f4c\"><code>3ca9ce8</code></a>\nchore(deps): lock file maintenance (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/609\">#609</a>)</li>\n<li><a\nhref=\"https://github.com/release-plz/action/commit/e314aa8ca3f61afbde111e827362339aa12750b6\"><code>e314aa8</code></a>\nchore(deps): update dependency taiki-e/install-action to v2.90.8 (<a\nhref=\"https://redirect.github.com/release-plz/action/issues/607\">#607</a>)</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/release-plz/action/compare/66b324fd6c72d05d2a08568492ecdd62bfb8a62b...9e6a522cd311cdbedafbbb111a9aa82d2f97f90b\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\n\n[![Dependabot compatibility\nscore](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=release-plz/action&package-manager=github_actions&previous-version=0.5.148&new-version=0.5.149)](https://docs.github.com/en/github/managing-security-vulnerabilities/about-dependabot-security-updates#about-compatibility-scores)\n\nDependabot will resolve any conflicts with this PR as long as you don't\nalter it yourself. You can also trigger a rebase manually by commenting\n`@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits\nthat have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all\nof the ignore conditions of the specified dependency\n- `@dependabot ignore this major version` will close this PR and stop\nDependabot creating any more for this major version (unless you reopen\nthe PR or upgrade to it yourself)\n- `@dependabot ignore this minor version` will close this PR and stop\nDependabot creating any more for this minor version (unless you reopen\nthe PR or upgrade to it yourself)\n- `@dependabot ignore this dependency` will close this PR and stop\nDependabot creating any more for this dependency (unless you reopen the\nPR or upgrade to it yourself)\n\n\n</details>\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-09T00:34:31+02:00",
+          "tree_id": "757b7ca3192f59e4b69b35f96ac80bf1aa1366af",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/573274e6c819b6efd90532ce97ddb3dfcdb20e22"
+        },
+        "date": 1796775895828,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 150147.3630697994,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 17.4us | P99.9: 30.2us\nthreads: 1 | elapsed: 3.56s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3138700.919937546,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 961971.5522309478,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 12.1us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 434240.1973771076,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 8.7us | P99.9: 23.9us\nthreads: 1 | elapsed: 0.46s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3567823.349644887,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 329976.108013904,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.4us | P99.9: 14.7us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 196375.98315010016,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.6us | P99.9: 20.0us\nthreads: 1 | elapsed: 1.02s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 1005528.046291334,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 11.2us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1046724.3679405932,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 413149.28237911453,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 8.8us | P99.9: 28.7us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
           }
         ]
       }
