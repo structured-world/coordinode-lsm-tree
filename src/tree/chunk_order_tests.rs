@@ -21,13 +21,14 @@ pub(super) fn ctx_for<K>(tree: &Tree, keys: Vec<K>) -> crate::Result<ReadCtx<K>>
 }
 
 /// The data block tasks of every table of level 0 that holds `key`, in level
-/// order, each reading `key` as key index 0.
+/// order, each reading `key` as key index 0, with the keys they read.
 pub(super) fn tasks_for<'a>(
     level: &'a crate::version::Level,
     key: &[u8],
-) -> crate::Result<Vec<BlockTask<'a>>> {
+) -> crate::Result<(Vec<BlockTask<'a>>, super::TaskKeys)> {
     let batch = [(key, crate::hash::hash64(key))];
     let mut tasks = Vec::new();
+    let mut task_keys = Vec::new();
     for (run_idx, run) in level.iter().enumerate() {
         for (pos, table) in run.iter().enumerate() {
             let mut tally = crate::table::probe_stats::PlanCounts::default();
@@ -36,7 +37,9 @@ pub(super) fn tasks_for<'a>(
             else {
                 continue;
             };
-            for (handle, positions) in blocks {
+            for (handle, positions) in blocks.iter() {
+                let start = task_keys.len();
+                task_keys.extend(positions.iter().map(|_| (0, 0)));
                 tasks.push(BlockTask {
                     table,
                     at: TableAt {
@@ -47,12 +50,12 @@ pub(super) fn tasks_for<'a>(
                     handle,
                     table_seqno,
                     special: table.is_chunk_special(),
-                    keys: positions.iter().map(|_| (0, 0)).collect(),
+                    keys: start..task_keys.len(),
                 });
             }
         }
     }
-    Ok(tasks)
+    Ok((tasks, task_keys))
 }
 
 /// Two level-0 tables holding one key at one seqno: the chunked resolve keeps
@@ -82,14 +85,15 @@ fn a_chunked_resolve_breaks_an_equal_seqno_tie_by_plan_order() -> crate::Result<
     };
     assert_eq!(level.len(), 2, "one run per flush");
     let keys = ["key"];
-    let tasks = tasks_for(level, b"key")?;
+    let (tasks, task_keys) = tasks_for(level, b"key")?;
     assert_eq!(tasks.len(), 2, "one block per table");
 
     // Both blocks read, so the driver decides the order they are back in.
     let uncached = [TaskBlock::Read, TaskBlock::Read];
     let ctx = ctx_for(tree, keys.to_vec())?;
     let mut work = ReadWork::new();
-    let (mut chunk, asked) = ChunkRead::start(&tasks, &uncached, &keys, &mut None, &mut work)?;
+    let (mut chunk, asked) =
+        ChunkRead::start(&tasks, &task_keys, &uncached, &keys, &mut None, &mut work)?;
     assert_eq!(asked, work.jobs.len(), "every job asked for is counted");
     for job in core::mem::take(&mut work.jobs) {
         let Job::Open { .. } = &job else {
@@ -112,7 +116,7 @@ fn a_chunked_resolve_breaks_an_equal_seqno_tie_by_plan_order() -> crate::Result<
         let Some(frame) = read.buf.into_slice() else {
             panic!("the whole block is read");
         };
-        chunk.read(&tasks, read.tag, frame, &mut keep_room);
+        chunk.read(&tasks, &task_keys, read.tag, frame, &mut keep_room);
     }
     let mut results: Vec<Option<InternalValue>> = alloc::vec![None];
     chunk.finish(&tasks, &mut results, None)?;

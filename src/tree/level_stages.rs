@@ -8,7 +8,8 @@
 //! reads out and hands each result back.
 
 use super::read_job::{BlockRequest, Job, ReadSink, TableAt};
-use super::{BlockTask, LevelRead, LevelTable, LevelTasks, MetaHeld, Tree};
+use super::{BlockTask, LevelRead, LevelTable, LevelTasks, MetaHeld, TaskKeys, Tree};
+use crate::table::planned::PlannedBlocks;
 use crate::table::probe_stats::PlanCounts;
 use crate::table::staged::{StagedRead, StagedStart};
 use crate::{SeqNo, Table, table::BlockHandle};
@@ -410,8 +411,10 @@ impl<'a> LevelStages<'a> {
         tally: PlanCounts,
     ) {
         if let Some(entry) = self.tables.get_mut(at) {
-            let (table_seqno, blocks) =
-                plan.map_or((0, Vec::new()), |(_, seqno, _, blocks)| (seqno, blocks));
+            let (table_seqno, blocks) = plan.map_or_else(
+                || (0, PlannedBlocks::default()),
+                |(_, seqno, _, blocks)| (seqno, blocks),
+            );
             entry.read = LevelRead::Planned(table_seqno, blocks, tally);
         }
     }
@@ -426,6 +429,7 @@ impl<'a> LevelStages<'a> {
     )]
     pub(super) fn into_tasks(self, remaining: &[(usize, u64)]) -> LevelTasks<'a> {
         let mut tasks: Vec<BlockTask<'a>> = Vec::new();
+        let mut task_keys: TaskKeys = Vec::new();
         let mut probes: Vec<(&'a Table, PlanCounts)> = Vec::new();
         for LevelTable {
             table,
@@ -462,21 +466,21 @@ impl<'a> LevelStages<'a> {
                 continue;
             }
             let special = table.is_chunk_special();
-            for (handle, positions) in blocks {
-                let task_keys: Vec<(usize, u64)> = positions
-                    .iter()
-                    .map(|&pos| remaining[keys.start + pos])
-                    .collect();
+            tasks.reserve(blocks.len());
+            task_keys.reserve(blocks.key_count());
+            for (handle, positions) in blocks.iter() {
+                let start = task_keys.len();
+                task_keys.extend(positions.iter().map(|&pos| remaining[keys.start + pos]));
                 tasks.push(BlockTask {
                     table,
                     at,
                     handle,
                     table_seqno,
                     special,
-                    keys: task_keys,
+                    keys: start..task_keys.len(),
                 });
             }
         }
-        (tasks, probes)
+        (tasks, task_keys, probes)
     }
 }

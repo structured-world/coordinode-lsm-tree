@@ -65,6 +65,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     /// that fails has asked for nothing.
     pub(super) fn start<'s>(
         chunk: &[BlockTask<'k>],
+        task_keys: &[(usize, u64)],
         cached: &[TaskBlock],
         keys: &'k [K],
         carried: &mut Option<ChunkFile>,
@@ -85,7 +86,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         for (index, (task, block)) in chunk.iter().zip(cached).enumerate() {
             match block {
                 TaskBlock::Held(block) => {
-                    Tree::read_task_keys(task, index, block, keys, &mut read.hits)?;
+                    Tree::read_task_keys(task, task_keys, index, block, keys, &mut read.hits)?;
                 }
                 TaskBlock::Read => {
                     task.table.check_block_size(&task.handle)?;
@@ -102,24 +103,31 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         }
         // A Page-ECC or columnar block is read as bytes with the others where
         // its table can rebuild it from them, and loaded in a job where not.
-        let special: Vec<Option<(u64, usize)>> = chunk
-            .iter()
-            .zip(cached)
-            .map(|(task, block)| match block {
-                TaskBlock::Load => match task.table.batched_special_read(&task.handle) {
-                    SpecialRead::Bytes { offset, len } => Some((offset, len)),
-                    SpecialRead::Load => None,
-                },
-                TaskBlock::Held(_) | TaskBlock::Read => None,
-            })
-            .collect();
+        // A chunk with no such block, the common one, allocates nothing here.
+        let special: Vec<Option<(u64, usize)>> =
+            if cached.iter().any(|block| matches!(block, TaskBlock::Load)) {
+                chunk
+                    .iter()
+                    .zip(cached)
+                    .map(|(task, block)| match block {
+                        TaskBlock::Load => match task.table.batched_special_read(&task.handle) {
+                            SpecialRead::Bytes { offset, len } => Some((offset, len)),
+                            SpecialRead::Load => None,
+                        },
+                        TaskBlock::Held(_) | TaskBlock::Read => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let special_of = |index: usize| special.get(index).copied().flatten();
         let mut jobs = 0usize;
-        for (index, ((task, block), bytes)) in chunk.iter().zip(cached).zip(&special).enumerate() {
-            if matches!(block, TaskBlock::Load) && bytes.is_none() {
+        for (index, (task, block)) in chunk.iter().zip(cached).enumerate() {
+            if matches!(block, TaskBlock::Load) && special_of(index).is_none() {
                 // A columnar group is not rebuilt for the batch's keys: the
                 // job reads them through the group's pages.
                 let keys = if task.table.reads_keys_through_pages() {
-                    task.keys.iter().map(|&(idx, _)| idx).collect()
+                    task.keys(task_keys).iter().map(|&(idx, _)| idx).collect()
                 } else {
                     Vec::new()
                 };
@@ -134,11 +142,11 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
             }
         }
         let mut carry = carried.take();
-        for (index, ((task, block), bytes)) in chunk.iter().zip(cached).zip(&special).enumerate() {
-            let (offset, len) = match (block, bytes) {
+        for (index, (task, block)) in chunk.iter().zip(cached).enumerate() {
+            let (offset, len) = match (block, special_of(index)) {
                 // Its size is checked above.
                 (TaskBlock::Read, _) => (*task.handle.offset(), task.handle.size() as usize),
-                (TaskBlock::Load, Some(read)) => *read,
+                (TaskBlock::Load, Some(read)) => read,
                 _ => continue,
             };
             let buf = crate::fs::QueuedBuf::new(len);
@@ -249,6 +257,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     pub(super) fn loaded(
         &mut self,
         chunk: &[BlockTask<'_>],
+        task_keys: &[(usize, u64)],
         index: usize,
         loaded: super::read_job::Loaded,
     ) -> crate::Result<()> {
@@ -262,7 +271,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                 let (Some(block), Some(task)) = (block, chunk.get(index)) else {
                     return Ok(());
                 };
-                Tree::read_task_keys(task, index, &block, self.keys, &mut self.hits)
+                Tree::read_task_keys(task, task_keys, index, &block, self.keys, &mut self.hits)
             }
         }
     }
@@ -274,6 +283,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     pub(super) fn read(
         &mut self,
         chunk: &[BlockTask<'_>],
+        task_keys: &[(usize, u64)],
         index: usize,
         frame: crate::Slice,
         keep_room: &mut u64,
@@ -282,7 +292,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
             return;
         };
         let resolved = if task.special {
-            self.read_special(task, index, &frame, keep_room)
+            self.read_special(task, task_keys, index, &frame, keep_room)
         } else {
             let lead = self
                 .leads
@@ -291,6 +301,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                 .map(|at| self.leads.swap_remove(at).1);
             Tree::resolve_block_task(
                 task,
+                task_keys,
                 index,
                 frame,
                 keep_room,
@@ -316,6 +327,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     fn read_special(
         &mut self,
         task: &BlockTask<'_>,
+        task_keys: &[(usize, u64)],
         index: usize,
         frame: &crate::Slice,
         keep_room: &mut u64,
@@ -323,19 +335,19 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         #[cfg(feature = "columnar")]
         if task.table.reads_keys_through_pages() {
             let (keys, hits) = (self.keys, &mut self.hits);
+            let own = task.keys(task_keys);
             return task.table.columnar_frame_entries(
                 &task.handle,
                 frame,
-                task.keys.len(),
+                own.len(),
                 |n| {
-                    task.keys
-                        .get(n)
+                    own.get(n)
                         .and_then(|&(idx, _)| keys.get(idx))
                         .map_or(&[][..], AsRef::as_ref)
                 },
                 task.table_seqno,
                 |n, item| {
-                    if let Some(&(idx, _)) = task.keys.get(n) {
+                    if let Some(&(idx, _)) = own.get(n) {
                         hits.push((index, idx, item));
                     }
                 },
@@ -345,7 +357,9 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
             .table
             .decode_special_block(&task.handle, frame, keep_room)?
         {
-            Some(block) => Tree::read_task_keys(task, index, &block, self.keys, &mut self.hits),
+            Some(block) => {
+                Tree::read_task_keys(task, task_keys, index, &block, self.keys, &mut self.hits)
+            }
             None => Ok(()),
         }
     }

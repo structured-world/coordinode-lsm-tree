@@ -18,11 +18,16 @@ use alloc::vec::Vec;
 
 use super::block_index::{BlockIndexImpl, iter::OwnedIndexBlockIter};
 use super::filter::block::FilterBlock;
+use super::planned::PlannedBlocks;
 use super::probe_stats::PlanCounts;
 use super::{Block, BlockHandle, BlockType, FilterSource, IndexBlock, KeyedBlockHandle, Table};
 use crate::SeqNo;
 
 /// How a table enters a staged read of a key batch.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "moved once per table into the level's read, which holds it unboxed: a box is an allocation per table"
+)]
 pub(crate) enum StagedStart<'t> {
     /// The table holds nothing any key of the batch can read: the batch is
     /// empty, or the table lies above the snapshot.
@@ -68,7 +73,7 @@ pub(crate) struct StagedRead<'t> {
     /// What the filters answered, counted once the plan is.
     tally: PlanCounts,
     /// Once planned: each data block and the positions of the keys in it.
-    blocks: Vec<(BlockHandle, Vec<usize>)>,
+    blocks: PlannedBlocks,
 }
 
 impl<'t> StagedRead<'t> {
@@ -96,12 +101,14 @@ impl<'t> StagedRead<'t> {
         // A key below a tight-space restriction is read nowhere here, as a
         // point read reads it nowhere: its rows live in the table that
         // superseded the punched-out prefix.
-        let passing: Vec<usize> = sorted_keys
-            .iter()
-            .enumerate()
-            .filter(|(_, (key, _))| !table.is_below_restriction(key))
-            .map(|(pos, _)| pos)
-            .collect();
+        // Sized for the whole batch, which a filter of the collect would not
+        // hint: it is grown key by key otherwise.
+        let mut passing = Vec::with_capacity(sorted_keys.len());
+        for (pos, (key, _)) in sorted_keys.iter().enumerate() {
+            if !table.is_below_restriction(key) {
+                passing.push(pos);
+            }
+        }
         if passing.is_empty() {
             return StagedStart::Nothing;
         }
@@ -115,14 +122,12 @@ impl<'t> StagedRead<'t> {
             leads: Vec::new(),
             lead_loads,
             tally: PlanCounts::default(),
-            blocks: Vec::new(),
+            blocks: PlannedBlocks::default(),
         };
-        let passing_keys: Vec<&[u8]> = read
-            .passing
-            .iter()
-            .filter_map(|&pos| sorted_keys.get(pos).map(|(key, _)| *key))
-            .collect();
-        for key in passing_keys {
+        for at in 0..read.passing.len() {
+            let Some(&(key, _)) = read.passing.get(at).and_then(|&pos| sorted_keys.get(pos)) else {
+                continue;
+            };
             match table.filter_source(key) {
                 FilterSource::Block(handle) => read.want(handle, BlockType::Filter),
                 FilterSource::None | FilterSource::Pinned(_) | FilterSource::PastPartitions => {}
@@ -225,7 +230,7 @@ impl<'t> StagedRead<'t> {
 
     /// The planned data blocks, each with the positions of the keys in it,
     /// and what the filters answered.
-    pub(crate) fn into_plan(self) -> (SeqNo, Vec<(BlockHandle, Vec<usize>)>, PlanCounts) {
+    pub(crate) fn into_plan(self) -> (SeqNo, PlannedBlocks, PlanCounts) {
         (self.table_seqno, self.blocks, self.tally)
     }
 
@@ -305,10 +310,14 @@ impl<'t> StagedRead<'t> {
             .map(|(_, block)| block)
     }
 
-    /// Checks every key against its filter, keeping the ones that pass.
+    /// Checks every key against its filter, keeping the ones that pass, in
+    /// place: the keys kept are moved down over the ones skipped.
     fn check_filters(&mut self, sorted_keys: &[(&[u8], u64)]) -> crate::Result<()> {
-        let mut passing = Vec::with_capacity(self.passing.len());
-        for &pos in &self.passing {
+        let mut kept = 0;
+        for at in 0..self.passing.len() {
+            let Some(&pos) = self.passing.get(at) else {
+                continue;
+            };
             let Some(&(key, hash)) = sorted_keys.get(pos) else {
                 continue;
             };
@@ -323,27 +332,32 @@ impl<'t> StagedRead<'t> {
             };
             Table::tally_bloom(&mut self.tally, &answer);
             if !answer.should_skip() {
-                passing.push(pos);
+                // `kept <= at`: the slot is one already checked.
+                if let Some(slot) = self.passing.get_mut(kept) {
+                    *slot = pos;
+                }
+                kept += 1;
             }
         }
-        self.passing = passing;
+        self.passing.truncate(kept);
         Ok(())
     }
 
     /// Asks for the index blocks that locate the passing keys.
     fn want_index(&mut self, sorted_keys: &[(&[u8], u64)]) {
-        match &*self.table.block_index {
+        let table = self.table;
+        match &*table.block_index {
             BlockIndexImpl::VolatileFull(index) => {
                 self.want(index.handle, BlockType::Index);
             }
             BlockIndexImpl::TwoLevel(index) => {
-                let comparator = self.table.comparator.clone();
-                let keys: Vec<&[u8]> = self
-                    .passing
-                    .iter()
-                    .filter_map(|&pos| sorted_keys.get(pos).map(|(key, _)| *key))
-                    .collect();
-                for key in keys {
+                let comparator = table.comparator.clone();
+                for at in 0..self.passing.len() {
+                    let Some(&(key, _)) =
+                        self.passing.get(at).and_then(|&pos| sorted_keys.get(pos))
+                    else {
+                        continue;
+                    };
                     let partition = OwnedIndexBlockIter::from_block_with_bounds(
                         index.top_level_index.clone(),
                         comparator.clone(),
@@ -541,7 +555,7 @@ struct DataPlan<'p> {
     passing: &'p [usize],
     /// The next passing key to place.
     p: usize,
-    blocks: Vec<(BlockHandle, Vec<usize>)>,
+    blocks: PlannedBlocks,
 }
 
 impl<'p> DataPlan<'p> {
@@ -549,7 +563,7 @@ impl<'p> DataPlan<'p> {
         Self {
             passing,
             p: 0,
-            blocks: Vec::new(),
+            blocks: PlannedBlocks::default(),
         }
     }
 
@@ -587,7 +601,6 @@ impl<'p> DataPlan<'p> {
         if table.comparator.compare(first_key, end_key) == core::cmp::Ordering::Greater {
             return true;
         }
-        let mut block_keys = Vec::new();
         while let Some(&pos) = self.passing.get(self.p) {
             let Some(&(key, _)) = sorted_keys.get(pos) else {
                 break;
@@ -595,23 +608,23 @@ impl<'p> DataPlan<'p> {
             match table.comparator.compare(key, end_key) {
                 core::cmp::Ordering::Greater => break,
                 core::cmp::Ordering::Less => {
-                    block_keys.push(pos);
+                    self.blocks.push_key(pos);
                     self.p += 1;
                 }
                 core::cmp::Ordering::Equal => {
-                    block_keys.push(pos);
+                    self.blocks.push_key(pos);
                     break;
                 }
             }
         }
-        self.blocks.push((*handle.as_ref(), block_keys));
+        self.blocks.end_block(*handle.as_ref());
         self.p < self.passing.len()
     }
 
     /// The passing keys past the last block, none of which a block holds; a
     /// key equal to the last block's end key is listed in it and not counted.
     fn blockless(&self) -> usize {
-        let listed = self.blocks.last().map(|(_, keys)| keys.as_slice());
+        let listed = self.blocks.last_keys();
         self.passing
             .iter()
             .skip(self.p)

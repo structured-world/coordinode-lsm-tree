@@ -33,6 +33,7 @@ pub(crate) mod lazy_block;
 pub(crate) mod locator;
 pub(crate) mod meta;
 pub(crate) mod multi_writer;
+pub(crate) mod planned;
 pub(crate) mod probe_stats;
 pub(crate) mod regions;
 #[cfg(feature = "std")]
@@ -117,7 +118,7 @@ pub(crate) type BlockTaskPlan = (
     Arc<dyn crate::fs::FsFile>,
     SeqNo,
     bool,
-    Vec<(BlockHandle, Vec<usize>)>,
+    planned::PlannedBlocks,
 );
 
 /// How [`Table::recover_inner`] treats degraded sidecars and the metadata id
@@ -8601,7 +8602,7 @@ impl Table {
             return Ok(None);
         };
 
-        let mut blocks: Vec<(BlockHandle, Vec<usize>)> = Vec::new();
+        let mut blocks = planned::PlannedBlocks::default();
         let mut p = 0_usize;
         while p < passing.len() {
             // None ends the index; an Err (index-read / decode failure) is
@@ -8625,28 +8626,27 @@ impl Table {
                 continue;
             }
             let handle = *block_handle.as_ref();
-            let mut block_keys: Vec<usize> = Vec::new();
             while p < passing.len() {
                 let pos = passing[p];
                 match self.comparator.compare(sorted_keys[pos].0, end_key) {
                     core::cmp::Ordering::Greater => break,
                     core::cmp::Ordering::Less => {
-                        block_keys.push(pos);
+                        blocks.push_key(pos);
                         p += 1;
                     }
                     // Equal: list in THIS block and (by not advancing p) the next,
                     // since a version of this key may continue across the boundary.
                     core::cmp::Ordering::Equal => {
-                        block_keys.push(pos);
+                        blocks.push_key(pos);
                         break;
                     }
                 }
             }
-            blocks.push((handle, block_keys));
+            blocks.end_block(handle);
         }
         // The passed keys past the last block. A key equal to that block's
         // end key is listed in it and left for a next block there is not.
-        let listed = blocks.last().map(|(_, keys)| keys.as_slice());
+        let listed = blocks.last_keys();
         let blockless = passing
             .iter()
             .skip(p)

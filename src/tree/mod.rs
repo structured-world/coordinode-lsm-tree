@@ -142,12 +142,26 @@ struct BlockTask<'a> {
     handle: crate::table::BlockHandle,
     table_seqno: SeqNo,
     special: bool,
-    keys: Vec<(usize, u64)>,
+    /// Its keys: a run of the level's [`TaskKeys`], which every task of the
+    /// level shares, so a task allocates nothing for them.
+    keys: core::ops::Range<usize>,
 }
 
-/// A level's block tasks, and per table the filter probes planning them took,
-/// not yet counted.
-type LevelTasks<'a> = (Vec<BlockTask<'a>>, Vec<(&'a Table, PlanCounts)>);
+/// The `(key index, hash)` of the keys a level's block tasks read, each task
+/// naming its run.
+type TaskKeys = Vec<(usize, u64)>;
+
+impl BlockTask<'_> {
+    /// The task's keys out of the level's `keys`.
+    fn keys<'k>(&self, keys: &'k [(usize, u64)]) -> &'k [(usize, u64)] {
+        // A task's run is cut from the list it is read from.
+        keys.get(self.keys.clone()).unwrap_or_default()
+    }
+}
+
+/// A level's block tasks with the keys they read, and per table the filter
+/// probes planning them took, not yet counted.
+type LevelTasks<'a> = (Vec<BlockTask<'a>>, TaskKeys, Vec<(&'a Table, PlanCounts)>);
 
 /// One table of a level being planned for a key batch: the keys it covers,
 /// and how it is read.
@@ -180,11 +194,7 @@ enum LevelRead<'a> {
     /// Planned serially: its read seqno, the blocks it reads with the
     /// positions of their keys in its span, and the filter probes planning
     /// took.
-    Planned(
-        SeqNo,
-        Vec<(crate::table::BlockHandle, Vec<usize>)>,
-        PlanCounts,
-    ),
+    Planned(SeqNo, crate::table::planned::PlannedBlocks, PlanCounts),
     /// No key of the batch reads anything in it.
     Nothing,
 }
@@ -4787,6 +4797,7 @@ impl Tree {
     )]
     fn count_chunked_false_positives(
         tasks: &[BlockTask<'_>],
+        level_keys: &[(usize, u64)],
         mut found: Vec<(crate::TableId, usize)>,
     ) {
         found.sort_unstable();
@@ -4796,7 +4807,7 @@ impl Tree {
             .enumerate()
             .filter(|(_, task)| task.table.counts_filter_misses())
             .flat_map(|(at, task)| {
-                task.keys
+                task.keys(level_keys)
                     .iter()
                     .map(move |&(key, _)| (task.table.id(), key, at))
             })
@@ -4814,8 +4825,13 @@ impl Tree {
     /// when it fits in `keep_room` and handing it to the reads waiting on
     /// `lead`, and point-reads its keys, adding each hit to `hits` as
     /// `(task index, key index, entry)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a block task's read takes its level's keys beside the task"
+    )]
     fn resolve_block_task<K: AsRef<[u8]>>(
         task: &BlockTask<'_>,
+        level_keys: &[(usize, u64)],
         index: usize,
         frame: crate::Slice,
         keep_room: &mut u64,
@@ -4826,23 +4842,25 @@ impl Tree {
         let block = task
             .table
             .decode_data_block_keeping(frame, &task.handle, keep_room, lead)?;
-        Self::read_task_keys(task, index, &block, keys, hits)
+        Self::read_task_keys(task, level_keys, index, &block, keys, hits)
     }
 
-    /// Point-reads the keys of task `index` in its data `block`, adding each
-    /// hit to `hits` as `(task index, key index, entry)`.
+    /// Point-reads the keys of task `index`, out of its level's
+    /// `level_keys`, in its data `block`, adding each hit to `hits` as
+    /// `(task index, key index, entry)`.
     #[expect(
         clippy::indexing_slicing,
         reason = "the task's key indices are valid (caller's keys aligned)"
     )]
     fn read_task_keys<K: AsRef<[u8]>>(
         task: &BlockTask<'_>,
+        level_keys: &[(usize, u64)],
         index: usize,
         block: &crate::table::DataBlock,
         keys: &[K],
         hits: &mut Vec<(usize, usize, InternalValue)>,
     ) -> crate::Result<()> {
-        for &(kidx, key_hash) in &task.keys {
+        for &(kidx, key_hash) in task.keys(level_keys) {
             if let Some(item) = task.table.point_read_translated(
                 block,
                 keys[kidx].as_ref(),

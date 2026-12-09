@@ -12,7 +12,7 @@
 use super::data_stage::{ChunkFile, ChunkRead};
 use super::level_stages::LevelStages;
 use super::read_job::{Job, JobDone, ReadSink};
-use super::{BlockTask, TaskBlock, Tree};
+use super::{BlockTask, TaskBlock, TaskKeys, Tree};
 use crate::table::probe_stats::PlanCounts;
 use crate::{InternalValue, SeqNo, Table, TableId};
 use alloc::vec::Vec;
@@ -32,6 +32,8 @@ pub(super) enum LevelStep {
 /// The data block phase: the level's tasks read chunk by chunk.
 struct Chunks<'a, K> {
     tasks: Vec<BlockTask<'a>>,
+    /// The keys the tasks read, each task naming its run.
+    task_keys: TaskKeys,
     probes: Vec<(&'a Table, PlanCounts)>,
     cached: Vec<TaskBlock>,
     /// What the blocks read may still add to the shared cache: half of it,
@@ -215,8 +217,8 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
                     else {
                         unreachable!("matched above");
                     };
-                    let (tasks, probes) = stages.into_tasks(&self.remaining);
-                    let Some(chunks) = Chunks::new(tasks, probes) else {
+                    let (tasks, task_keys, probes) = stages.into_tasks(&self.remaining);
+                    let Some(chunks) = Chunks::new(tasks, task_keys, probes) else {
                         // No key of the batch reaches a block of this level:
                         // the filter probes that found so are its answer.
                         return LevelStep::Resolved;
@@ -312,7 +314,11 @@ enum ChunkStep {
 
 impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
     /// The data block phase of `tasks`, or `None` when there are none.
-    fn new(tasks: Vec<BlockTask<'a>>, probes: Vec<(&'a Table, PlanCounts)>) -> Option<Self> {
+    fn new(
+        tasks: Vec<BlockTask<'a>>,
+        task_keys: TaskKeys,
+        probes: Vec<(&'a Table, PlanCounts)>,
+    ) -> Option<Self> {
         let Some(first) = tasks.first() else {
             for (table, counts) in probes {
                 table.count_plan(counts);
@@ -345,6 +351,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
         let open_cap = Tree::open_cap(tasks.iter().map(|task| task.table));
         Some(Self {
             tasks,
+            task_keys,
             probes,
             cached,
             keep_room: capacity / 2,
@@ -410,6 +417,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
                 let chunk = &self.tasks[self.start..end];
                 let (read, count) = match ChunkRead::start(
                     chunk,
+                    &self.task_keys,
                     &self.cached[self.start..end],
                     keys,
                     &mut self.carried,
@@ -475,7 +483,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
         let failure = match done {
             JobDone::Opened { tag, file } => file.map(|file| current.read.opened(tag, file)),
             JobDone::Loaded { index, loaded } => {
-                loaded.and_then(|loaded| current.read.loaded(chunk, index, loaded))
+                loaded.and_then(|loaded| current.read.loaded(chunk, &self.task_keys, index, loaded))
             }
             JobDone::Planned { .. }
             | JobDone::Serial { .. }
@@ -505,6 +513,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
         match done.result.map(|()| done.buf.into_slice()) {
             Ok(Some(frame)) => current.read.read(
                 &self.tasks[self.start..current.end],
+                &self.task_keys,
                 done.tag,
                 frame,
                 &mut self.keep_room,
@@ -529,7 +538,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
             table.count_plan(counts);
         }
         if let Some(found) = self.found {
-            Tree::count_chunked_false_positives(&self.tasks, found);
+            Tree::count_chunked_false_positives(&self.tasks, &self.task_keys, found);
         }
     }
 }
