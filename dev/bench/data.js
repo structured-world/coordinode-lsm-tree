@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796848486394,
+  "lastUpdate": 1796848491303,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -141306,6 +141306,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.404331987,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6fd1e1db3414bdbdbee8692ffc1ab488a3fecfbd",
+          "message": "perf(table): tell a cold small block by its read time (#1135)\n\n## Summary\n\n- A lookup that misses the block cache no longer asks the kernel about\nits small data block before reading it: the read tells by its own time\nwhether it waited on the device.\n- Warm point reads over data larger than the block cache are back at\n8.0.0's speed (1M keys, 16 MiB cache: 1.005 of RocksDB's time against\n1.21 on main), and cold point reads keep the gain of the neighbours'\nprefetch.\n\n## Changes\n\n- `FrameRead::Timed` reads a frame in one request\n(`file::read_exact_timed`) and flags it when the request took at least\n`file::DEVICE_READ` (20 µs), timing the request alone: not the\nallocation of its buffer, not the decode.\n- On Linux, `missed_block` reads a lookup's data block under 256 KiB\ntimed and asks for the 128 KiB after it only when the read waited on the\ndevice; elsewhere the neighbours' prefetch does nothing and the read is\nnot timed. `cachestat` is left to blocks of 4 MiB or more read in order,\nwhose read depends on the answer.\n- `FaultInjector::descriptor_ask_count` counts the descriptors lent\nhandles show, the only way a read asks the page cache about a file.\n\n## Testing\n\n- `a_warm_small_lookup_asks_the_page_cache_nothing` fails on main (one\nresidency ask per warm miss) and passes with the fix.\n- `a_cold_small_lookup_asks_for_the_blocks_after_it` holds the device\nwait itself inside the block's read, so it does not depend on the disk\nor on scheduling.\n- Head-to-head A/B against 8.0.0 over every `point_read*` group on the\nbenchmark host: no group slower than 8.0.0; cold groups at 0.22-0.59 of\nRocksDB's time against 0.79-0.89.\n- Formatting, Clippy and docs pass locally; the full suite runs in CI.\n\nCloses #1134\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Small lookups now prefetch neighboring data blocks only when the\ninitial read is slow, reducing unnecessary data reads.\n  * Scans do not request this lookup prefetch.\n* Warm lookups continue reading without requesting additional file\ndescriptors.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-09T20:46:35+02:00",
+          "tree_id": "a11d0ddcedc07d1088958cf004d20ff1edba6969",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/6fd1e1db3414bdbdbee8692ffc1ab488a3fecfbd"
+        },
+        "date": 1796848490074,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 680.219,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 177.836793ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 242.826,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 187.470841ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1520.292,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 259.317148ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 7094.022999999999,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 23216.95,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 27.503,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 57.343999,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.417189802,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 27.343,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 58.327039,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.414952358,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
