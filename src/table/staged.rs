@@ -316,11 +316,7 @@ impl<'t> StagedRead<'t> {
                 FilterSource::None => Table::answer_bloom(None, hash)?,
                 FilterSource::Pinned(block) => Table::answer_bloom(Some(block), hash)?,
                 FilterSource::Block(handle) => {
-                    #[expect(
-                        clippy::unnecessary_lazy_evaluations,
-                        reason = "an error built eagerly is dropped on every key that finds its block"
-                    )]
-                    let block = self.held(*handle.offset()).ok_or_else(|| NOT_HELD)?;
+                    let block = self.held(*handle.offset()).ok_or_else(not_held)?;
                     Table::answer_bloom(Some(&FilterBlock::new(block.clone())), hash)?
                 }
                 FilterSource::PastPartitions => super::BloomResult::PastPartitions,
@@ -413,13 +409,9 @@ impl<'t> StagedRead<'t> {
                 }
             }
             BlockIndexImpl::VolatileFull(index) => {
-                #[expect(
-                    clippy::unnecessary_lazy_evaluations,
-                    reason = "an error built eagerly is dropped on every walk that holds its block"
-                )]
                 let block = IndexBlock::new(
                     self.held(*index.handle.offset())
-                        .ok_or_else(|| NOT_HELD)?
+                        .ok_or_else(not_held)?
                         .clone(),
                 );
                 let open = |key: &[u8]| {
@@ -540,9 +532,13 @@ enum Walk {
     Again,
 }
 
-/// A block the stage needs was not supplied before it advanced.
-const NOT_HELD: crate::Error =
-    crate::Error::InvalidHeader("staged read: a stage advanced without a block it needs");
+/// The error of a stage that advanced without a block it needs, built only
+/// when it is returned: one built eagerly would be dropped on every key that
+/// finds its block.
+#[cold]
+fn not_held() -> crate::Error {
+    crate::Error::InvalidHeader("staged read: a stage advanced without a block it needs")
+}
 
 /// The data blocks a walk of the index plans for the passing keys, with the
 /// same boundary rule as the serial planner: a key equal to a block's end key

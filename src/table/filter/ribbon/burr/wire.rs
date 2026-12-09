@@ -358,13 +358,14 @@ pub(crate) fn decode_as(bytes: &[u8], expected_type: u8) -> crate::Result<Decode
     for layer_idx in 0..num_layers {
         // On 32-bit targets `pos + LAYER_HEADER_LEN` can wrap if pos was
         // advanced past a corrupted layer; compute the endpoint with
-        // checked_add so the bounds guard cannot succeed by wraparound.
-        let header_end = pos
+        // checked_add so the bounds guard cannot succeed by wraparound. A
+        // wrapped end fails as a short one does.
+        let Some(header_end) = pos
             .checked_add(LAYER_HEADER_LEN)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer header"))?;
-        if bytes.len() < header_end {
+            .filter(|&end| end <= bytes.len())
+        else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer header"));
-        }
+        };
         #[expect(
             clippy::expect_used,
             reason = "programmer invariant: layer header slice is exactly \
@@ -388,9 +389,9 @@ pub(crate) fn decode_as(bytes: &[u8], expected_type: u8) -> crate::Result<Decode
             return Err(crate::Error::InvalidHeader("BurrFilter layer m"));
         }
         let expected_blocks = m.div_ceil(usize::from(b));
-        let expected_z_len = super::packed::z_byte_len(m, r)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
-        if num_blocks != expected_blocks || z_byte_len != expected_z_len {
+        // A length too large to count matches no stored one.
+        let expected_z_len = super::packed::z_byte_len(m, r);
+        if num_blocks != expected_blocks || expected_z_len != Some(z_byte_len) {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }
 
@@ -404,17 +405,18 @@ pub(crate) fn decode_as(bytes: &[u8], expected_type: u8) -> crate::Result<Decode
         // num_blocks/z_byte_len could overflow `pos + num_blocks + z_byte_len`
         // and let the original `bytes.len() < pos + …` guard succeed by
         // wraparound, then panic on the slice indexing below. Compute the
-        // endpoints with `checked_add` and bail to InvalidHeader on any
-        // overflow.
-        let thresholds_end = pos
-            .checked_add(num_blocks)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
-        let z_end = thresholds_end
-            .checked_add(z_byte_len)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
-        if bytes.len() < z_end {
+        // endpoints with `checked_add`; an overflow fails as a short
+        // payload does.
+        let Some((thresholds_end, z_end)) =
+            pos.checked_add(num_blocks).and_then(|thresholds_end| {
+                thresholds_end
+                    .checked_add(z_byte_len)
+                    .filter(|&z_end| z_end <= bytes.len())
+                    .map(|z_end| (thresholds_end, z_end))
+            })
+        else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
-        }
+        };
         let thresholds = &bytes[pos..thresholds_end];
         let z_bytes = &bytes[thresholds_end..z_end];
         pos = z_end;
@@ -531,12 +533,12 @@ fn walk_first_layer<const EARLY_OUT: bool>(
         // Same checked-add guard as `decode`; on 32-bit a corrupted pos
         // could let unchecked `pos + LAYER_HEADER_LEN` wrap past
         // `bytes.len()` and panic at the slice indexing below.
-        let header_end = pos
+        let Some(header_end) = pos
             .checked_add(LAYER_HEADER_LEN)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer header"))?;
-        if bytes.len() < header_end {
+            .filter(|&end| end <= bytes.len())
+        else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer header"));
-        }
+        };
         let m_bytes: [u8; 4] = bytes[pos..pos + 4]
             .try_into()
             .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
@@ -555,9 +557,9 @@ fn walk_first_layer<const EARLY_OUT: bool>(
             return Err(crate::Error::InvalidHeader("BurrFilter layer m"));
         }
         let expected_blocks = m.div_ceil(usize::from(b));
-        let expected_z_len = super::packed::z_byte_len(m, r)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
-        if num_blocks != expected_blocks || z_byte_len != expected_z_len {
+        // A length too large to count matches no stored one.
+        let expected_z_len = super::packed::z_byte_len(m, r);
+        if num_blocks != expected_blocks || expected_z_len != Some(z_byte_len) {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }
         // Validate per-layer Ribbon params (m vs w etc.) at parse time
@@ -566,16 +568,17 @@ fn walk_first_layer<const EARLY_OUT: bool>(
             .map_err(|_| crate::Error::InvalidHeader("BurrFilter layer params"))?;
         // Checked endpoints — see the same pattern in `decode`. Avoids
         // wraparound on 32-bit when `pos + num_blocks + z_byte_len`
-        // overflows usize.
-        let thresholds_end = pos
-            .checked_add(num_blocks)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
-        let z_end = thresholds_end
-            .checked_add(z_byte_len)
-            .ok_or_else(|| crate::Error::InvalidHeader("BurrFilter layer payload"))?;
-        if bytes.len() < z_end {
+        // overflows usize; an overflow fails as a short payload does.
+        let Some((thresholds_end, z_end)) =
+            pos.checked_add(num_blocks).and_then(|thresholds_end| {
+                thresholds_end
+                    .checked_add(z_byte_len)
+                    .filter(|&z_end| z_end <= bytes.len())
+                    .map(|z_end| (thresholds_end, z_end))
+            })
+        else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
-        }
+        };
         let thresholds = &bytes[pos..thresholds_end];
         let z = &bytes[thresholds_end..z_end];
         pos = z_end;

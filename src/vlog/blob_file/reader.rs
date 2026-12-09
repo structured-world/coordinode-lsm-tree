@@ -8,6 +8,13 @@ use crate::{BlobFile, Slice, UserValue, fs::FsFile, vlog::ValueHandle};
 use alloc::vec::Vec;
 use core::ops::Range;
 
+/// The error of a blob frame the file does not hold as asked, built only when
+/// it is returned.
+#[cold]
+pub(crate) fn invalid_blob() -> crate::Error {
+    crate::Error::InvalidHeader("Blob")
+}
+
 /// Reads frames, and the values in them, out of one blob file.
 pub(crate) struct Reader<'a> {
     blob_file: &'a BlobFile,
@@ -26,9 +33,7 @@ impl<'a> Reader<'a> {
     /// [`crate::Error::InvalidHeader`] for a frame the file does not have, or
     /// one longer than any frame can be.
     pub(crate) fn frame_span(blob_file: &BlobFile, frame: u32) -> crate::Result<(u64, usize)> {
-        let (start, end) = blob_file
-            .frame_span(frame)
-            .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
+        let (start, end) = blob_file.frame_span(frame).ok_or_else(invalid_blob)?;
         let len = usize::try_from(end - start).map_err(|_| crate::Error::InvalidHeader("Blob"))?;
         Ok((start, len))
     }
@@ -294,13 +299,11 @@ pub(crate) fn chunk_frames(
     frames: usize,
 ) -> crate::Result<Range<u32>> {
     let (_, chunks) = head.chunk_table()?;
-    let first = frame
-        .checked_add(1)
-        .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
+    let first = frame.checked_add(1).ok_or_else(invalid_blob)?;
     let end = first
         .checked_add(chunks)
         .filter(|&end| end as usize <= frames)
-        .ok_or_else(|| crate::Error::InvalidHeader("Blob"))?;
+        .ok_or_else(invalid_blob)?;
     Ok(first..end)
 }
 

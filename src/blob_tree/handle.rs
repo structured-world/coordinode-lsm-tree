@@ -75,6 +75,13 @@ impl Encode for BlobIndirection {
     }
 }
 
+/// The error of a value that holds no indirection, built only when it is
+/// returned.
+#[cold]
+fn invalid_indirection() -> crate::Error {
+    crate::Error::InvalidHeader("BlobIndirection")
+}
+
 impl BlobIndirection {
     /// The most bytes an encoded indirection takes: the varints of its file id
     /// (10), frame (5), index (3), size (5) and stored word (a `u32` shifted by
@@ -153,7 +160,7 @@ impl BlobIndirection {
     #[inline]
     pub(crate) fn decode_slice(value: &[u8]) -> Result<Self, crate::Error> {
         let mut bytes = value;
-        Self::take_from(&mut bytes).ok_or_else(|| crate::Error::InvalidHeader("BlobIndirection"))
+        Self::take_from(&mut bytes).ok_or_else(invalid_indirection)
     }
 
     /// The indirection off the front of `bytes`; `None` for one that does not
