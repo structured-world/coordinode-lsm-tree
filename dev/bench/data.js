@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796909706824,
+  "lastUpdate": 1796909712248,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -143346,6 +143346,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.417548368,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "87801bb4d33d112821ce044da3ac708c4e5e8e44",
+          "message": "perf(multi_get): plan data blocks without per-block allocations (#1140)\n\n## Summary\n\n- A batched point read (`multi_get`) plans its data blocks and builds\nits block tasks without a vector per block, per task or per table: 2-10%\nfaster on our arms of every `multi_get*` group against `main`.\n\n## Changes\n\n- A plan keeps every block's key positions in one list per table\n(`PlannedBlocks`), each block ending its run.\n- A level's block tasks name a run of one shared key list instead of\neach owning a copy.\n- The staged read filters its passing keys in place and walks them by\nindex.\n- A chunk with no Page-ECC or columnar block allocates nothing for them.\n- Each table of a staged level carries its own counts; the level keeps\nonly their sum.\n- The load job serves only a columnar group; a Page-ECC block's size is\nchecked before the batch asks for it.\n\n## Measurements\n\nAlternating A/B on one benchmark host (runner1), 2 rounds each side,\neach tree with its own RocksDB arm; one run against `main`, one against\nv8.0.0. Ratio of our median time to RocksDB's, and the change of our own\ntime against each base:\n\n| Group | Arm | n | This branch | `main` | v8.0.0 | Time vs `main` |\nTime vs v8.0.0 |\n|---|---|---|---|---|---|---|---|\n| `multi_get` | ours | 1k | 0.66-0.68 | 0.68-0.70 | 0.70-0.74 | -2.6% |\n-8.2% |\n| `multi_get` | ours | 10k | 0.60-0.62 | 0.63 | 0.65-0.66 | -2.2% |\n-6.6% |\n| `multi_get` | ours | 70k | 0.51-0.52 | 0.54 | 0.56 | -6.4% | -7.9% |\n| `multi_get_zstd22` | ours | 1k | 0.68-0.69 | 0.70-0.71 | 0.73-0.74 |\n-4.3% | -7.7% |\n| `multi_get_zstd22` | ours | 10k | 0.62-0.63 | 0.64 | 0.66-0.69 | -1.0%\n| -7.1% |\n| `multi_get_zstd22` | ours | 70k | 0.55-0.58 | 0.57-0.59 | 0.60-0.62 |\n-4.3% | -8.2% |\n| `multi_get_blobs_1mib` | ours | 64 | 0.89-0.90 | 0.97-1.01 | 1.01-1.04\n| -9.6% | -13.6% |\n| `multi_get_blobs_4mib` | ours | 16 | 1.01-1.05 | 1.05-1.14 | 1.15-1.16\n| -4.6% | -9.9% |\n| `multi_get` | blob_tree | 1k-70k | 0.62-0.84 | 0.62-0.83 | 0.63-0.84 |\nwithin noise | within noise |\n\n`multi_get_blobs_4mib` stays above RocksDB on our arm; that loss is\ntracked in #1141.\n\nSingle point reads (`point_read*`): the same method, against `main` on\nrunner2 (one round on the `main` side, the second ran out of the time\nlimit) and against v8.0.0 on runner1 (two rounds). Cold reads depend on\nthe host disk, so their branch ratio is given per host (runner2 /\nrunner1):\n\n| Group | Arm | n | This branch | `main` | v8.0.0 | Time vs `main` |\nTime vs v8.0.0 |\n|---|---|---|---|---|---|---|---|\n| `point_read` | ours | 70k | 0.83-0.85 | 0.83 | 0.86-0.89 | +0.6% |\n+0.1% |\n| `point_read_zstd22` | ours | 70k | 0.84-0.85 | 0.83 | 0.86-0.89 |\n+2.9% | -0.4% |\n| `point_read_uniform` | ours | 70k | 0.86-0.90 | 0.90 | 0.91-0.93 |\n-2.5% | -2.4% |\n| `point_read_uniform` | row cache on | 70k | 1.06-1.12 | 1.10 |\n1.12-1.14 | 0.0% | -1.4% |\n| `point_read_zipf` | ours | 70k | 0.59-0.60 | 0.60 | 0.63 | +1.5% |\n-1.6% |\n| `point_read_hot` | ours | 70k | 0.25-0.26 | 0.24 | 0.26-0.28 | +1.7% |\n+1.8% |\n| `point_read_phase` | ours | 70k | 0.81-0.87 | 0.85 | 0.88-0.90 | -1.6%\n| -4.5% |\n| `point_read_cold` | ours | 70k | 0.29-0.30 / 0.41-0.44 | 0.30 | 0.86 |\n-1.4% | -50% |\n| `point_read_cold_zstd22` | ours | 70k | 0.42 / 0.58-0.61 | 0.40 |\n0.86-0.89 | -2.1% | -33% |\n| `point_read_uniform` | ours | 1M | 0.95-1.00 | 0.99 | 0.98 | +1.1% |\n+0.9% |\n| `point_read_uniform` | row cache on | 1M | 1.01-1.06 | 1.06 |\n1.05-1.06 | +0.1% | +0.1% |\n| `point_read_zipf` | ours | 1M | 0.73-0.76 | 0.74 | 0.74-0.75 | +0.2% |\n+1.0% |\n| `point_read_hot` | ours | 1M | 0.24-0.25 | 0.24 | 0.25-0.26 | +1.7% |\n-2.1% |\n| `point_read_phase` | ours | 1M | 0.80-0.85 | 0.80 | 0.84 | +0.7% |\n+1.1% |\n| `point_read*` | blob_tree arms | 70k | 0.88-0.94 | 0.94 | 0.91-0.93 |\nwithin noise | within noise |\n\nThis branch does not touch the single-read path: against `main` its own\ntime stays within ±3%, the spread between rounds. `point_read_zstd22` is\n+2.9% against the single `main` round and -0.4% against v8.0.0;\n`point_read_hot` is +1.7% to +1.8% (about 8 ns) on both hosts at 70k but\n-2.1% against v8.0.0 at 1M. The cold gains against v8.0.0 come from\n`main`. `point_read_uniform` at 1M is at parity with RocksDB and above\nit with the row cache on, as on `main` and v8.0.0; that loss is tracked\nin #1141.\n\n## Testing\n\nFormat, clippy (default, all features, `zstd,lz4` without defaults) and\nthe touched tests pass locally on macOS; CI runs the full matrix.\n\nCloses #1138\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Batch lookups now handle keys that fall on block boundaries\nconsistently with individual reads.\n* When table data or index/filter information is damaged, batch lookups\nreport errors consistent with individual reads.\n* Batch lookups across columnar and standard tables now return results\nconsistent with per-key reads.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-10T13:46:21+02:00",
+          "tree_id": "4966f2b836df3ea44e8d4f564003608537be3901",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/87801bb4d33d112821ce044da3ac708c4e5e8e44"
+        },
+        "date": 1796909711048,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 742.8820000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 175.872942ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 228.501,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 194.489077ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1564.05,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 244.940445ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 7107.984,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 23785.243000000002,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 25.535,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.558719,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.414426084,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 26.143,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 55.836671,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.404528273,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
