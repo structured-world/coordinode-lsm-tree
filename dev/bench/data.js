@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796874480313,
+  "lastUpdate": 1796874486108,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -142326,6 +142326,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.414952358,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b7e7a97cd55888e50f7e8e1120b8ced2559771cc",
+          "message": "perf(read): build read-path errors only when they are returned (#1137)\n\n## Summary\n\n- The read path builds its error values only when it returns them:\n`ok_or(Error::..)` built one on every call and dropped it whenever the\nvalue was there, a call to `Error`'s drop glue per probed filter layer,\nper decoded block and per blob value.\n- Batched point reads get 2-5.5% faster in the head-to-head; no group is\nslower.\n\n## Changes\n\n- `ok_or` → `ok_or_else` on the read path: the filter probe and filter\ndecode (`burr/wire.rs`), the block decoder, block frame and header\nchecks, the staged multi-get plan, and the blob value reads (blob file\nreader, accessor, indirection handle, blob tree value resolve).\n- Each error is built by one `#[cold]` constructor per message\n(`invalid_block`, `invalid_blob`, the blob tree's missing-file errors,\nthe staged read's missing block, the indirection decode), passed to\n`ok_or_else` as is.\n- The BuRR filter's wraparound guards, unreachable on 64-bit targets,\nfail in the same check as the short frame next to them.\n\n## Testing\n\n- Head-to-head A/B against main over every `multi_get*` group on the\nbenchmark host, two alternating pairs: plain tree 2-5.5% faster\n(`multi_get` 1k: 889-898 ns against 942-951), blob tree groups unchanged\nwithin noise.\n- No behaviour change; formatting, Clippy (default and all features),\nthe `sst-dump` build and the filter, block, blob and staged tests pass\nlocally; the full suite runs in CI.\n\nCloses #1136\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Blob-tree reads with invalid references now report an error that more\naccurately identifies the problem.\n* Malformed, truncated, or out-of-range data continues to be rejected\nwith relevant errors.\n* Error behavior is otherwise unchanged, and valid data is handled as\nbefore.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-10T03:58:26+02:00",
+          "tree_id": "0ff84f33164ef72f401a9557aa462ee5db7a78d0",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/b7e7a97cd55888e50f7e8e1120b8ced2559771cc"
+        },
+        "date": 1796874484421,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 664.548,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 163.779251ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 223.149,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 201.429159ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1352.15,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 262.762733ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6187.233,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21427.189,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 25.551,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.657023,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.408484441,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 24.655,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.409535,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.417548368,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
