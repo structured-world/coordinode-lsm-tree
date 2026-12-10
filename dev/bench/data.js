@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796848491303,
+  "lastUpdate": 1796874474420,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105826,6 +105826,90 @@ window.BENCHMARK_DATA = {
             "value": 397373.4891907129,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.7us | P99.9: 37.8us\nthreads: 1 | elapsed: 0.50s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b7e7a97cd55888e50f7e8e1120b8ced2559771cc",
+          "message": "perf(read): build read-path errors only when they are returned (#1137)\n\n## Summary\n\n- The read path builds its error values only when it returns them:\n`ok_or(Error::..)` built one on every call and dropped it whenever the\nvalue was there, a call to `Error`'s drop glue per probed filter layer,\nper decoded block and per blob value.\n- Batched point reads get 2-5.5% faster in the head-to-head; no group is\nslower.\n\n## Changes\n\n- `ok_or` → `ok_or_else` on the read path: the filter probe and filter\ndecode (`burr/wire.rs`), the block decoder, block frame and header\nchecks, the staged multi-get plan, and the blob value reads (blob file\nreader, accessor, indirection handle, blob tree value resolve).\n- Each error is built by one `#[cold]` constructor per message\n(`invalid_block`, `invalid_blob`, the blob tree's missing-file errors,\nthe staged read's missing block, the indirection decode), passed to\n`ok_or_else` as is.\n- The BuRR filter's wraparound guards, unreachable on 64-bit targets,\nfail in the same check as the short frame next to them.\n\n## Testing\n\n- Head-to-head A/B against main over every `multi_get*` group on the\nbenchmark host, two alternating pairs: plain tree 2-5.5% faster\n(`multi_get` 1k: 889-898 ns against 942-951), blob tree groups unchanged\nwithin noise.\n- No behaviour change; formatting, Clippy (default and all features),\nthe `sst-dump` build and the filter, block, blob and staged tests pass\nlocally; the full suite runs in CI.\n\nCloses #1136\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Blob-tree reads with invalid references now report an error that more\naccurately identifies the problem.\n* Malformed, truncated, or out-of-range data continues to be rejected\nwith relevant errors.\n* Error behavior is otherwise unchanged, and valid data is handled as\nbefore.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-10T03:58:26+02:00",
+          "tree_id": "0ff84f33164ef72f401a9557aa462ee5db7a78d0",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/b7e7a97cd55888e50f7e8e1120b8ced2559771cc"
+        },
+        "date": 1796874472666,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 147874.40023198366,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.4us | P99.9: 29.3us\nthreads: 1 | elapsed: 3.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3072539.319631334,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.07s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 912587.9502644496,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 437764.3932773748,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.1us | P99.9: 26.4us\nthreads: 1 | elapsed: 0.46s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3647432.9986619023,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.0us\nthreads: 1 | elapsed: 0.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 333308.1563462301,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.2us | P99.9: 14.7us\nthreads: 1 | elapsed: 0.60s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 197708.38817022613,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.8us | P99.9: 20.8us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 988378.893012576,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 10.9us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1061488.431710657,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 408729.7430422784,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.8us | P99.9: 31.3us\nthreads: 1 | elapsed: 0.49s | num: 200000 | iterations: 3"
           }
         ]
       }
