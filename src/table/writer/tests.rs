@@ -1206,11 +1206,10 @@ fn a_prefix_shared_by_every_key_is_built_once() -> crate::Result<()> {
 
 /// The table names its extractor as the one that indexed every key, so one
 /// set after a key is written would vouch for keys it never saw: a prefix
-/// scan would trust a negative for their prefix and skip their rows.
+/// scan would trust a negative for their prefix and skip their rows. It is
+/// not taken, and the table names no extractor.
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "the prefix extractor is set before the first key is written")]
-fn a_prefix_extractor_set_after_the_first_key_is_refused() {
+fn a_prefix_extractor_set_after_the_first_key_is_not_taken() -> crate::Result<()> {
     struct FirstByte;
     impl crate::prefix::PrefixExtractor for FirstByte {
         fn name(&self) -> &'static str {
@@ -1221,16 +1220,32 @@ fn a_prefix_extractor_set_after_the_first_key_is_refused() {
             Box::new(key.get(..1).into_iter())
         }
     }
-    // A setup that fails returns without the panic, which fails the test.
-    let Ok(dir) = tempfile::tempdir() else { return };
-    let Ok(mut writer) = Writer::new(dir.path().join("1"), 1, 0, Arc::new(StdFs)) else {
-        return;
+    let row = |key: &[u8]| {
+        InternalValue::from_components(key.to_vec(), b"v".to_vec(), 0, ValueType::Value)
     };
-    let row = InternalValue::from_components(b"a1".to_vec(), b"v".to_vec(), 0, ValueType::Value);
-    if writer.write(row).is_err() {
-        return;
-    }
-    let _ = writer.use_prefix_extractor(Some(Arc::new(FirstByte)));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("1");
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?;
+    writer.write(row(b"a1"))?;
+    writer.write(row(b"a2"))?;
+    let mut writer = writer.use_prefix_extractor(Some(Arc::new(FirstByte)));
+    writer.write(row(b"b1"))?;
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        path,
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    assert_eq!(
+        table.metadata.prefix_extractor, None,
+        "a table whose first keys no extractor indexed names none"
+    );
+    Ok(())
 }
 
 /// Every table ends with sections `finish` always writes: two copies of the
