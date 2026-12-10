@@ -427,7 +427,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         decoder.cached_entries_end = Some(
             decoder
                 .compute_entries_end()
-                .ok_or(crate::Error::InvalidTrailer)?,
+                .ok_or_else(|| crate::Error::InvalidTrailer)?,
         );
         Ok(decoder)
     }

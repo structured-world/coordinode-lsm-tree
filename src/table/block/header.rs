@@ -260,7 +260,7 @@ impl Header {
         header.encode_into(&mut encoded)?;
         frame
             .get_mut(..encoded.len())
-            .ok_or(crate::Error::InvalidHeader("Block"))?
+            .ok_or_else(super::invalid_block)?
             .copy_from_slice(&encoded);
         Ok(())
     }
@@ -287,7 +287,7 @@ impl Header {
             .ok()
             .and_then(|len| start.checked_add(len))
             .and_then(|end| frame.get(start..end))
-            .ok_or(crate::Error::InvalidHeader("Block"))?;
+            .ok_or_else(super::invalid_block)?;
         Checksum::from_raw(crate::hash::hash128(payload)).check(header.payload_checksum(from))?;
         Self::rebind_frame(frame, from, to)
     }

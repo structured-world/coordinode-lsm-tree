@@ -313,9 +313,7 @@ fn change_event(
                             indirection.stored,
                             cache,
                         )?
-                        .ok_or(crate::Error::InvalidHeader(
-                            "field row: a reference names a blob file the version does not hold",
-                        ))?;
+                        .ok_or_else(missing_field_row_blob)?;
                     if object.len() != indirection.size as usize {
                         return Err(crate::Error::InvalidHeader(
                             "field row: referenced object differs from its recorded size",
@@ -348,6 +346,24 @@ fn change_event(
         entry,
     )?;
     Ok(ScanSinceEvent::Insert { key, value, seqno })
+}
+
+/// The error of a field row's reference into a blob file the version does
+/// not hold, built only when it is returned.
+#[cold]
+fn missing_field_row_blob() -> crate::Error {
+    crate::Error::InvalidHeader(
+        "field row: a reference names a blob file the version does not hold",
+    )
+}
+
+/// The error of an indirection into a blob file the version does not hold,
+/// built only when it is returned.
+#[cold]
+fn missing_indirection_blob() -> crate::Error {
+    crate::Error::InvalidHeader(
+        "blob tree: an indirection names a blob file the version does not hold",
+    )
 }
 
 /// The key and value `item` stands for in `version`: a value in a blob file
@@ -392,9 +408,7 @@ pub(crate) fn resolve_value_handle(
                     vptr.stored,
                     cache,
                 )?
-                .ok_or(crate::Error::InvalidHeader(
-                    "field row: a reference names a blob file the version does not hold",
-                ))
+                .ok_or_else(missing_field_row_blob)
         })?;
         return Ok((item.key.user_key, UserValue::from(value)));
     }
@@ -426,9 +440,7 @@ pub(crate) fn resolve_value_handle(
                 vptr.stored,
                 cache,
             )?
-            .ok_or(crate::Error::InvalidHeader(
-                "blob tree: an indirection names a blob file the version does not hold",
-            ))?;
+            .ok_or_else(missing_indirection_blob)?;
         Ok((item.key.user_key, value))
     } else {
         let k = item.key.user_key;
@@ -546,9 +558,7 @@ impl BlobSource {
             range,
             &self.cache,
         )?
-        .ok_or(crate::Error::InvalidHeader(
-            "blob tree: an indirection names a blob file the version does not hold",
-        ))
+        .ok_or_else(missing_indirection_blob)
     }
 
     /// How a batched read gets the value the indirection `item` stands for in
@@ -849,9 +859,7 @@ impl BlobSource {
             indirection.stored,
             &self.cache,
         )?
-        .ok_or(crate::Error::InvalidHeader(
-            "field row: a reference names a blob file the version does not hold",
-        ))
+        .ok_or_else(missing_field_row_blob)
     }
 
     /// [`Self::object`] for a scan, taken from `local` when [`Self::prefetch`]
