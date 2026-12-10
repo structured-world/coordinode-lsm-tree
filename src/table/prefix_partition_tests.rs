@@ -337,6 +337,56 @@ fn a_prefix_scan_past_the_last_partition_skips_the_table_unprobed() -> crate::Re
     Ok(())
 }
 
+/// A partition index whose block reads clean but holds an entry that does not
+/// decode fails the table's open. Its walk would end at that entry as at the
+/// last partition, and a scan or a point read would take the end for no
+/// partition left to hold its prefix or key, skipping rows the table holds.
+#[test]
+fn a_partition_index_entry_that_does_not_decode_fails_the_open() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("0");
+    let mut writer = crate::table::Writer::new(path.clone(), 0, 0, Arc::new(crate::fs::StdFs))?
+        .use_partitioned_filter()
+        .use_filter_partition_size(256)
+        .use_prefix_extractor(Some(Arc::new(UpToColon)));
+    let mut seqno = 0;
+    for group in 0..GROUPS {
+        for i in 0..PER_GROUP {
+            writer.write(crate::InternalValue::from_components(
+                key(group, i).into_bytes(),
+                b"value".to_vec(),
+                seqno,
+                crate::ValueType::Value,
+            ))?;
+            seqno += 1;
+        }
+    }
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let recover = || {
+        Table::recover(crate::table::RecoverParams::new(
+            path.clone(),
+            checksum,
+            0,
+            Arc::new(crate::fs::StdFs),
+            crate::comparator::default_comparator(),
+            Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+        ))
+    };
+    assert!(
+        recover()?.pinned_filter_index.is_some(),
+        "the case under test: a partitioned filter, its index read at open"
+    );
+
+    crate::test_forge::forge_filter_index_first_entry_undecodable(&path, 0)?;
+    assert!(
+        matches!(recover(), Err(crate::Error::InvalidTrailer)),
+        "an undecodable partition index entry fails the open",
+    );
+    Ok(())
+}
+
 /// A filter's partitions whose read ahead the file refuses are read as each
 /// is probed: the table opens, and prefix scans answer as they would.
 #[test]

@@ -10089,6 +10089,13 @@ impl Table {
                 // Validate filter index trailer eagerly (same as FullBlockIndex::new)
                 // so later iter() calls cannot panic on malformed blocks.
                 idx.try_iter(comparator.clone())?;
+                // Every entry decodes too: the iterator ends at an entry it
+                // cannot decode as it ends past the last one, and a walk of the
+                // partitions reads its end as no partition left to hold a key
+                // or prefix, ruling the table out.
+                if idx.iter(comparator.clone()).count() != idx.len() {
+                    return Err(crate::Error::InvalidTrailer);
+                }
                 Ok(idx)
             };
             match load() {
