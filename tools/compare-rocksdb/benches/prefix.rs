@@ -15,7 +15,9 @@
 //! filter decides whether a table is read for it. A get reads the first key
 //! of a group, or a key under an absent prefix. Warm groups run on an engine
 //! opened once; cold groups open a fresh copy with its files dropped from the
-//! page cache for every pass.
+//! page cache for every pass. As for the other cold groups, the page cache is
+//! dropped on Linux only: on another OS the copy stays cached and only the
+//! engines' own caches start empty.
 
 use super::{
     CACHE_BYTES, COMPRESSION_THREADS, ColdSample, Compression, Engine, IndexStrategy, Rows, Run,

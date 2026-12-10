@@ -606,6 +606,11 @@ impl Writer {
     /// holds when that filter indexes this writer's extractor; otherwise a
     /// hash per entry and one per key byte, a prefix being at least a byte
     /// longer than the one before it.
+    ///
+    /// The recorded hashes count a prefix once a filter (a partition, or the
+    /// table's whole filter), and a rewrite cut finer repeats it in each of
+    /// its own; the bound holds over those repeats with room to spare, as
+    /// `the_rewrite_bound_holds_for_a_partitioned_filter_cut_finer` checks.
     pub(crate) fn filter_hashes_of(&self, meta: &crate::table::meta::ParsedMeta) -> u64 {
         let entries = meta.item_count;
         let Some(extractor) = &self.prefix_extractor else {

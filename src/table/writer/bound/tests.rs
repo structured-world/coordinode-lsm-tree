@@ -234,6 +234,61 @@ fn a_row_taken_past_known_columns_takes_only_what_widens_them() -> crate::Result
     Ok(())
 }
 
+/// A table's partitioned filter records the distinct hashes of each partition,
+/// a prefix shared by its keys once. A rewrite into smaller partitions buffers
+/// that prefix once a key and cuts on it, so its partitions number more than
+/// the recorded count gives; its bound holds over them still.
+#[test]
+fn the_rewrite_bound_holds_for_a_partitioned_filter_cut_finer() -> crate::Result<()> {
+    struct Leading;
+    impl crate::prefix::PrefixExtractor for Leading {
+        fn name(&self) -> &'static str {
+            "leading-four"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            Box::new((1..=4).filter_map(move |len| key.get(..len)))
+        }
+    }
+    let rows = entries(3_000, 16, 100);
+    let dir = tempfile::tempdir()?;
+    let mut source = Writer::new(dir.path().join("source"), 1, 0, Arc::new(StdFs))?
+        .use_partitioned_filter()
+        .use_filter_partition_size(1 << 20)
+        .use_prefix_extractor(Some(Arc::new(Leading)));
+    for row in &rows {
+        source.write(row.clone())?;
+    }
+    let Some((_, checksum)) = source.finish()? else {
+        panic!("the source table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        dir.path().join("source"),
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    let configure = |w: Writer| {
+        w.use_partitioned_filter()
+            .use_filter_partition_size(256)
+            .use_prefix_extractor(Some(Arc::new(Leading)))
+    };
+    let probe = configure(Writer::new(
+        dir.path().join("hashes"),
+        3,
+        0,
+        Arc::new(StdFs),
+    )?);
+    let load = RewriteLoad {
+        filter_hashes: probe.filter_hashes_of(&table.metadata),
+        ..load_of(&rows)
+    };
+    drop(probe);
+    assert_bound_holds_for("finer partitions", &rows, &load, configure, dir.path()).map(drop)
+}
+
 /// The bound holds for each setting that changes what a table takes: the
 /// codecs, encryption, parity, per-KV checksums, hash index, sections and a
 /// partitioned index and filter, alone and together, over values no codec
