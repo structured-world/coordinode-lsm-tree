@@ -37,7 +37,7 @@ fn a_chunk_on_another_table_closes_the_carried_file_before_asking_for_its_own() 
         panic!("level 0 exists");
     };
     let keys = ["b"];
-    let tasks = tasks_for(level, b"b")?;
+    let (tasks, task_keys) = tasks_for(level, b"b")?;
     let [task] = tasks.as_slice() else {
         panic!("one block, in the table holding the key");
     };
@@ -52,8 +52,14 @@ fn a_chunk_on_another_table_closes_the_carried_file_before_asking_for_its_own() 
     let mut carried = Some((task.table.id() + 1, carried_file));
 
     let mut work = ReadWork::new();
-    let (mut chunk, asked) =
-        ChunkRead::start(&tasks, &[TaskBlock::Read], &keys, &mut carried, &mut work)?;
+    let (mut chunk, asked) = ChunkRead::start(
+        &tasks,
+        &task_keys,
+        &[TaskBlock::Read],
+        &keys,
+        &mut carried,
+        &mut work,
+    )?;
     assert!(
         watched.upgrade().is_none(),
         "the carried file is closed before the chunk asks for its own"
@@ -76,7 +82,7 @@ fn a_chunk_on_another_table_closes_the_carried_file_before_asking_for_its_own() 
         let Some(frame) = read.buf.into_slice() else {
             panic!("the whole block is read");
         };
-        chunk.read(&tasks, read.tag, frame, &mut keep_room);
+        chunk.read(&tasks, &task_keys, read.tag, frame, &mut keep_room);
     }
     let mut results: Vec<Option<InternalValue>> = alloc::vec![None];
     chunk.finish(&tasks, &mut results, None)?;

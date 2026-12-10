@@ -13,7 +13,7 @@ type Asked = Vec<(BlockType, u64)>;
 
 /// A staged read's plan (snapshot, data blocks with their keys, filter
 /// answers) and what it asked for.
-type Driven = (SeqNo, Vec<(BlockHandle, Vec<usize>)>, PlanCounts, Asked);
+type Driven = (SeqNo, PlannedBlocks, PlanCounts, Asked);
 
 /// A table shape: its name, how the writer is set up, and whether the filter
 /// and the index are pinned.
@@ -292,10 +292,10 @@ fn drive(table: &Table, keys: &[(&[u8], u64)]) -> Option<Driven> {
 }
 
 /// A plan as comparable values: each block's offset and size with its keys.
-fn plan_of(blocks: &[(BlockHandle, Vec<usize>)]) -> Vec<(u64, u32, Vec<usize>)> {
+fn plan_of(blocks: &PlannedBlocks) -> Vec<(u64, u32, Vec<usize>)> {
     blocks
         .iter()
-        .map(|(handle, keys)| (*handle.offset(), handle.size(), keys.clone()))
+        .map(|(handle, keys)| (*handle.offset(), handle.size(), keys.to_vec()))
         .collect()
 }
 
@@ -665,7 +665,7 @@ fn a_key_below_a_restriction_is_read_nowhere() -> crate::Result<()> {
     let below = b"key000100".as_slice();
     let above = b"key000600".as_slice();
     let keys = [(below, hash64(below)), (above, hash64(above))];
-    let planned = |blocks: &[(BlockHandle, Vec<usize>)]| -> Vec<usize> {
+    let planned = |blocks: &PlannedBlocks| -> Vec<usize> {
         blocks
             .iter()
             .flat_map(|(_, keys)| keys.iter().copied())

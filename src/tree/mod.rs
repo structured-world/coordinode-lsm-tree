@@ -142,12 +142,26 @@ struct BlockTask<'a> {
     handle: crate::table::BlockHandle,
     table_seqno: SeqNo,
     special: bool,
-    keys: Vec<(usize, u64)>,
+    /// Its keys: a run of the level's [`TaskKeys`], which every task of the
+    /// level shares, so a task allocates nothing for them.
+    keys: core::ops::Range<usize>,
 }
 
-/// A level's block tasks, and per table the filter probes planning them took,
-/// not yet counted.
-type LevelTasks<'a> = (Vec<BlockTask<'a>>, Vec<(&'a Table, PlanCounts)>);
+/// The `(key index, hash)` of the keys a level's block tasks read, each task
+/// naming its run.
+type TaskKeys = Vec<(usize, u64)>;
+
+impl BlockTask<'_> {
+    /// The task's keys out of the level's `keys`.
+    fn keys<'k>(&self, keys: &'k [(usize, u64)]) -> &'k [(usize, u64)] {
+        // A task's run is cut from the list it is read from.
+        keys.get(self.keys.clone()).unwrap_or_default()
+    }
+}
+
+/// A level's block tasks with the keys they read, and per table the filter
+/// probes planning them took, not yet counted.
+type LevelTasks<'a> = (Vec<BlockTask<'a>>, TaskKeys, Vec<(&'a Table, PlanCounts)>);
 
 /// One table of a level being planned for a key batch: the keys it covers,
 /// and how it is read.
@@ -164,6 +178,34 @@ struct LevelTable<'a> {
     /// then, and opening it again is a cold open per stage. It is let go once
     /// the table's stages are over.
     file: Option<Arc<dyn crate::fs::FsFile>>,
+    /// Its reads and its open still in flight.
+    waiting: usize,
+    /// Whether it holds a place under the level's cap on open files.
+    staged: bool,
+    /// The bytes it holds for the stage its file is being opened for:
+    /// counted against the budget as in flight, so the tables after it see
+    /// the level as they would with that stage's reads out.
+    opening: u64,
+    /// Its filter and index bytes, counted against the level's budget.
+    meta: MetaHeld,
+}
+
+impl<'a> LevelTable<'a> {
+    /// The table at `at` in the version, covering `keys` of the level's
+    /// batch, not yet begun.
+    fn new(table: &'a Table, at: read_job::TableAt, keys: core::ops::Range<usize>) -> Self {
+        Self {
+            table,
+            at,
+            keys,
+            read: LevelRead::Pending,
+            file: None,
+            waiting: 0,
+            staged: false,
+            opening: 0,
+            meta: MetaHeld::default(),
+        }
+    }
 }
 
 /// How a table of a level is read for its keys.
@@ -180,11 +222,7 @@ enum LevelRead<'a> {
     /// Planned serially: its read seqno, the blocks it reads with the
     /// positions of their keys in its span, and the filter probes planning
     /// took.
-    Planned(
-        SeqNo,
-        Vec<(crate::table::BlockHandle, Vec<usize>)>,
-        PlanCounts,
-    ),
+    Planned(SeqNo, crate::table::planned::PlannedBlocks, PlanCounts),
     /// No key of the batch reads anything in it.
     Nothing,
 }
@@ -280,34 +318,24 @@ impl<'a> read_job::ReadSink<'a> for DriveSink<'a> {
     }
 }
 
-/// The filter and index bytes each table of a staged level read holds, and
-/// their sum: the buffers of its blocks in flight, at the size they are read
-/// as, and the blocks its read holds, at their decoded size.
+/// The filter and index bytes a table of a staged level read holds: the
+/// buffers of its blocks in flight, at the size they are read as, and the
+/// blocks its read holds, at their decoded size.
+#[derive(Default)]
 struct MetaHeld {
-    in_flight: Vec<u64>,
-    held: Vec<u64>,
-    total: u64,
+    in_flight: u64,
+    held: u64,
 }
 
 impl MetaHeld {
-    fn new(tables: usize) -> Self {
-        Self {
-            in_flight: vec![0; tables],
-            held: vec![0; tables],
-            total: 0,
-        }
-    }
-
-    /// Counts the table at `at` anew, its read holding `read_held` bytes.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`at` indexes the level's tables, which both vectors are sized to"
-    )]
-    fn settle(&mut self, at: usize, read_held: u64) {
-        let now = self.in_flight[at] + read_held;
-        // `total` sums `held`, so it is at least the share replaced here.
-        self.total = self.total - self.held[at] + now;
-        self.held[at] = now;
+    /// Counts the table anew in `total`, the level's sum, its read holding
+    /// `read_held` bytes.
+    fn settle(&mut self, total: &mut u64, read_held: u64) {
+        let now = self.in_flight + read_held;
+        // `total` sums every table's `held`, so it is at least the share
+        // replaced here.
+        *total = *total - self.held + now;
+        self.held = now;
     }
 }
 
@@ -4787,6 +4815,7 @@ impl Tree {
     )]
     fn count_chunked_false_positives(
         tasks: &[BlockTask<'_>],
+        level_keys: &[(usize, u64)],
         mut found: Vec<(crate::TableId, usize)>,
     ) {
         found.sort_unstable();
@@ -4796,7 +4825,7 @@ impl Tree {
             .enumerate()
             .filter(|(_, task)| task.table.counts_filter_misses())
             .flat_map(|(at, task)| {
-                task.keys
+                task.keys(level_keys)
                     .iter()
                     .map(move |&(key, _)| (task.table.id(), key, at))
             })
@@ -4814,8 +4843,13 @@ impl Tree {
     /// when it fits in `keep_room` and handing it to the reads waiting on
     /// `lead`, and point-reads its keys, adding each hit to `hits` as
     /// `(task index, key index, entry)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a block task's read takes its level's keys beside the task"
+    )]
     fn resolve_block_task<K: AsRef<[u8]>>(
         task: &BlockTask<'_>,
+        level_keys: &[(usize, u64)],
         index: usize,
         frame: crate::Slice,
         keep_room: &mut u64,
@@ -4826,23 +4860,25 @@ impl Tree {
         let block = task
             .table
             .decode_data_block_keeping(frame, &task.handle, keep_room, lead)?;
-        Self::read_task_keys(task, index, &block, keys, hits)
+        Self::read_task_keys(task, level_keys, index, &block, keys, hits)
     }
 
-    /// Point-reads the keys of task `index` in its data `block`, adding each
-    /// hit to `hits` as `(task index, key index, entry)`.
+    /// Point-reads the keys of task `index`, out of its level's
+    /// `level_keys`, in its data `block`, adding each hit to `hits` as
+    /// `(task index, key index, entry)`.
     #[expect(
         clippy::indexing_slicing,
         reason = "the task's key indices are valid (caller's keys aligned)"
     )]
     fn read_task_keys<K: AsRef<[u8]>>(
         task: &BlockTask<'_>,
+        level_keys: &[(usize, u64)],
         index: usize,
         block: &crate::table::DataBlock,
         keys: &[K],
         hits: &mut Vec<(usize, usize, InternalValue)>,
     ) -> crate::Result<()> {
-        for &(kidx, key_hash) in &task.keys {
+        for &(kidx, key_hash) in task.keys(level_keys) {
             if let Some(item) = task.table.point_read_translated(
                 block,
                 keys[kidx].as_ref(),
@@ -8873,6 +8909,10 @@ mod filter_advisor_tests;
 
 #[cfg(all(test, feature = "std"))]
 mod open_batch_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[expect(clippy::expect_used, reason = "test code")]
+mod staged_fault_tests;
 
 #[cfg(all(test, feature = "std"))]
 #[expect(clippy::expect_used, reason = "test code")]
