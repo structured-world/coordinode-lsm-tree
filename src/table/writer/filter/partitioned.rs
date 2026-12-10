@@ -132,9 +132,6 @@ struct WholeHold {
     /// Where each partition would end, cut as an unheld writer spills: past
     /// `spill_hashes` hashes since the previous end, at the end of a key.
     ends: Vec<HeldEnd>,
-    /// Set from the last end until the key after it, which fills that end's
-    /// [`HeldEnd::next_prefixes`].
-    carry_pending: bool,
     /// The table's key range, for a sized full filter.
     key_range: Option<(UserKey, UserKey)>,
 }
@@ -154,6 +151,9 @@ struct HeldEnd {
     /// How many of the next key's prefix hashes the held buffer has, after
     /// that key's hash.
     next_pushed: usize,
+    /// Set, under an extractor, until the key after this end arrives and
+    /// fills [`Self::next_prefixes`].
+    awaits_next: bool,
 }
 
 impl PartitionedFilterWriter {
@@ -206,7 +206,6 @@ impl PartitionedFilterWriter {
             limit,
             hashes: 0,
             ends: Vec::new(),
-            carry_pending: false,
             key_range: None,
         });
         self
@@ -323,9 +322,6 @@ impl PartitionedFilterWriter {
         }
     }
 
-    /// Partitions a filter that has outgrown its hold. Each of `ends` closes
-    /// a partition: what follows the last one stays open, as it would had the
-    /// writer never held.
     /// Partitions a filter that has outgrown its hold. Each of `ends` closes
     /// a partition: what follows the last one stays open, as it would had the
     /// writer never held. A partition after an end indexes again the prefixes
@@ -987,24 +983,22 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
             self.settle_thresholds();
         }
         if let Some(hold) = self.hold.as_mut() {
-            if hold.carry_pending {
+            if let Some(end) = hold.ends.last_mut().filter(|end| end.awaits_next) {
                 // The first key past an end: what the partition after the end
-                // would index for it, should the hold be released.
-                hold.carry_pending = false;
-                if let Some(end) = hold.ends.last_mut() {
-                    // Pushed as a writer that just spilled pushes them: each
-                    // once, and none equal to the key's own hash.
-                    for (at, &hash) in self.previous_prefixes.iter().enumerate() {
-                        let repeat = self
-                            .previous_prefixes
-                            .get(..at)
-                            .is_some_and(|earlier| earlier.contains(&hash));
-                        if hash != key_hash && !repeat {
-                            end.next_prefixes.push(hash);
-                        }
+                // would index for it, should the hold be released. Pushed as a
+                // writer that just spilled pushes them: each once, and none
+                // equal to the key's own hash.
+                end.awaits_next = false;
+                for (at, &hash) in self.previous_prefixes.iter().enumerate() {
+                    let repeat = self
+                        .previous_prefixes
+                        .get(..at)
+                        .is_some_and(|earlier| earlier.contains(&hash));
+                    if hash != key_hash && !repeat {
+                        end.next_prefixes.push(hash);
                     }
-                    end.next_pushed = added - 1;
                 }
+                end.next_pushed = added - 1;
             }
             let held = self.bloom_hash_buffer.len();
             // Counted as an unheld writer counts the open partition, which
@@ -1019,12 +1013,12 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                     keys: self.open_keys,
                     next_prefixes: Vec::new(),
                     next_pushed: 0,
+                    awaits_next: self.prefix_extractor.is_some(),
                 });
-                hold.carry_pending = self.prefix_extractor.is_some();
             }
             if held >= hold.hashes {
                 let ends = core::mem::take(&mut hold.ends);
-                let carry_pending = hold.carry_pending;
+                let carry_pending = ends.last().is_some_and(|end| end.awaits_next);
                 self.hold = None;
                 self.release_hold(ends, carry_pending)?;
             }

@@ -639,10 +639,8 @@ pub(crate) struct FilterProbe<'a> {
     file: &'a dyn crate::fs::FsFile,
     /// Codec / encryption / ECC context every filter block decodes under.
     transform: crate::table::block::BlockTransform<'a>,
-    /// The partition index, when the filter is partitioned.
-    index: Option<IndexBlock>,
-    /// The single filter block, when it is not.
-    full: Option<crate::table::filter::block::FilterBlock>,
+    /// The filter the keys are asked of.
+    filter: ProbedFilter,
     /// Partitions already read, keyed by file offset: one read each.
     partitions: alloc::collections::BTreeMap<u64, crate::table::filter::block::FilterBlock>,
     /// The last key probed, so a key's older versions are not re-probed
@@ -650,6 +648,15 @@ pub(crate) struct FilterProbe<'a> {
     prev_key: Option<UserKey>,
     /// The extractor whose prefixes a full filter must also report present.
     prefix_extractor: Option<alloc::sync::Arc<dyn crate::prefix::PrefixExtractor>>,
+}
+
+/// The filter a [`FilterProbe`] asks: a table with a filter has one of the two.
+#[cfg(feature = "std")]
+enum ProbedFilter {
+    /// The partition index of a partitioned filter.
+    Partitioned(IndexBlock),
+    /// The single block of a full filter.
+    Full(crate::table::filter::block::FilterBlock),
 }
 
 #[cfg(feature = "std")]
@@ -6511,23 +6518,20 @@ impl Table {
         // would be invisible to `check_bloom`. An unreadable filter is an
         // error here (the caller is deciding whether to trust the bytes),
         // unlike the read path's permissive empty-payload sentinel.
-        if regions.filter.is_none() && regions.filter_tli.is_none() {
-            return Ok(None);
-        }
         let filter_transform = self.section_transform();
         // Partitioned mode: the partition index maps a key to its filter
         // block. Loaded from disk for the same reason as the filter itself.
-        let filter_index = regions
-            .filter_tli
-            .map(|idx_handle| self.load_filter_index(file, idx_handle))
-            .transpose()?;
-        let full_filter = if filter_index.is_none() {
-            regions
-                .filter
-                .map(|h| Self::load_filter_block(file, &filter_transform, self.metadata.id, h))
-                .transpose()?
-        } else {
-            None
+        let filter = match (regions.filter_tli, regions.filter) {
+            (Some(idx_handle), _) => {
+                ProbedFilter::Partitioned(self.load_filter_index(file, idx_handle)?)
+            }
+            (None, Some(handle)) => ProbedFilter::Full(Self::load_filter_block(
+                file,
+                &filter_transform,
+                self.metadata.id,
+                handle,
+            )?),
+            (None, None) => return Ok(None),
         };
         // A present full filter whose payload decodes to the empty "no filter"
         // sentinel is a forgery on a table with data blocks: the writer omits
@@ -6537,8 +6541,8 @@ impl Table {
         // so a delete_bitmap renamed and re-roled to an empty filter passes the
         // whole check, the SST is kept, and reopening resurrects the rows the
         // hidden bitmap deleted.
-        if let Some(filter) = &full_filter
-            && filter.is_empty()
+        if let ProbedFilter::Full(full) = &filter
+            && full.is_empty()
             && self.untraced_index_walk().next().is_some()
         {
             return Err(crate::Error::InvalidHeader(
@@ -6553,8 +6557,7 @@ impl Table {
             table: self,
             file,
             transform: filter_transform,
-            index: filter_index,
-            full: full_filter,
+            filter,
             // Partition blocks are shared by many keys; memoized by file offset
             // so the probe reads each partition once.
             partitions: alloc::collections::BTreeMap::new(),
@@ -6595,47 +6598,44 @@ impl Table {
                     continue;
                 }
                 let user_key: &[u8] = &entry.key.user_key;
-                let filter: Option<&FilterBlock> = if let Some(idx) = &probe.index {
-                    let mut iter = idx.iter(table.comparator.clone());
-                    iter.seek(user_key, crate::seqno::MAX_SEQNO);
-                    let Some(part_handle) = iter.next() else {
-                        // A key past the last partition is a definite miss on
-                        // the read path — a false negative by construction.
-                        return Err(crate::Error::InvalidHeader(
-                            "filter partition index does not cover an existing key",
-                        ));
-                    };
-                    let part_handle = part_handle.materialize(idx.as_slice()).into_inner();
-                    let filter = match probe.partitions.entry(part_handle.offset().0) {
-                        alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                        alloc::collections::btree_map::Entry::Vacant(e) => {
-                            e.insert(Self::load_filter_block(
-                                probe.file,
-                                &probe.transform,
-                                table.metadata.id,
-                                part_handle,
-                            )?)
+                let filter: &FilterBlock = match &probe.filter {
+                    ProbedFilter::Partitioned(idx) => {
+                        let mut iter = idx.iter(table.comparator.clone());
+                        iter.seek(user_key, crate::seqno::MAX_SEQNO);
+                        let Some(part_handle) = iter.next() else {
+                            // A key past the last partition is a definite miss on
+                            // the read path — a false negative by construction.
+                            return Err(crate::Error::InvalidHeader(
+                                "filter partition index does not cover an existing key",
+                            ));
+                        };
+                        let part_handle = part_handle.materialize(idx.as_slice()).into_inner();
+                        let filter = match probe.partitions.entry(part_handle.offset().0) {
+                            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                            alloc::collections::btree_map::Entry::Vacant(e) => {
+                                e.insert(Self::load_filter_block(
+                                    probe.file,
+                                    &probe.transform,
+                                    table.metadata.id,
+                                    part_handle,
+                                )?)
+                            }
+                        };
+                        // The partition index only addresses partitions the writer
+                        // filled with keys, so a partition that decodes to the empty
+                        // "no filter" sentinel yet is sought for an existing key is a
+                        // forgery (a delete_bitmap relabeled to an empty filter
+                        // partition under a re-stamped filter_tli). Left unrejected,
+                        // the probe below reports Ok(true) permissively for every
+                        // key and the relabel passes as a filter-less table.
+                        if filter.is_empty() {
+                            return Err(crate::Error::InvalidHeader(
+                                "filter partition is present but empty for an existing key",
+                            ));
                         }
-                    };
-                    // The partition index only addresses partitions the writer
-                    // filled with keys, so a partition that decodes to the empty
-                    // "no filter" sentinel yet is sought for an existing key is a
-                    // forgery (a delete_bitmap relabeled to an empty filter
-                    // partition under a re-stamped filter_tli). Left unrejected,
-                    // the probe below reports Ok(true) permissively for every
-                    // key and the relabel passes as a filter-less table.
-                    if filter.is_empty() {
-                        return Err(crate::Error::InvalidHeader(
-                            "filter partition is present but empty for an existing key",
-                        ));
+                        filter
                     }
-                    Some(filter)
-                } else {
-                    probe.full.as_ref()
-                };
-                let Some(filter) = filter else {
-                    probe.prev_key = Some(entry.key.user_key.clone());
-                    continue;
+                    ProbedFilter::Full(filter) => filter,
                 };
                 if !filter.maybe_contains_hash(key_hash)? {
                     return Err(crate::Error::InvalidHeader(
@@ -10129,10 +10129,8 @@ impl Table {
             && let Err(refused) =
                 file_handle.prefetch(partitions.offset().0, u64::from(partitions.size()))
         {
-            log::debug!(
-                "prefetch of the filter partitions of {:?} refused: {refused}",
-                metadata.id
-            );
+            let id = metadata.id;
+            log::debug!("read ahead of the filter partitions of {id:?} refused: {refused}");
         }
 
         // TODO: FilterBlock newtype
@@ -10725,9 +10723,12 @@ impl Table {
         let l0_recency = recency.unwrap_or(metadata.recency);
         // Decided once, here: the tree's extractor is fixed for the life of
         // an open tree, and a filter indexes only the prefixes of the one it
-        // was built under.
+        // was built under. A table names one only with a filter, which a scan
+        // asks unless a salvage open could not read a partitioned filter's
+        // index.
         let prefix_filter = prefix_extractor.filter(|current| {
             metadata.prefix_extractor.as_deref() == Some(current.name().as_bytes())
+                && (pinned_filter_index.is_some() || regions.filter_tli.is_none())
         });
 
         Ok(Self(
@@ -11866,11 +11867,8 @@ impl Table {
                 .partitioned_prefix_answer(filter_idx, prefix_hash, bounds)
                 .map(Some);
         }
-        if !self.key_check_consults_filter(false) {
-            // No filter, or a partitioned one whose index a salvage open
-            // could not read.
-            return Ok(None);
-        }
+        // Otherwise a full filter: a table with a prefix filter has one of
+        // the two.
         Ok(Some(if self.bloom_may_contain_hash(prefix_hash)? {
             KeyFilterAnswer::MayContain
         } else {
@@ -11933,9 +11931,10 @@ impl Table {
         })
     }
 
-    /// Whether [`Self::maybe_contains_prefix`] asks the filter at all: the
+    /// Whether [`Self::prefix_filter_answer`] asks the filter at all: the
     /// filter indexes the prefixes of the extractor the table was opened
-    /// under.
+    /// under, and can be asked.
+    #[cfg(test)]
     pub(crate) fn has_prefix_filter(&self) -> bool {
         self.prefix_filter.is_some()
     }

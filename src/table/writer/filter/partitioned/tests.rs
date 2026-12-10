@@ -337,6 +337,58 @@ mod parallel {
         Ok(())
     }
 
+    /// A hold released by the very key that ends a partition writes what
+    /// partitioning from the start writes, byte for byte: no key past that end
+    /// has arrived, so the next one indexes its own prefixes in the open
+    /// partition, as after an unheld spill.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test code")]
+    fn a_hold_released_by_the_key_ending_a_partition_writes_what_partitioning_from_the_start_writes()
+    -> crate::Result<()> {
+        let setup = Setup::new(5_000).with_prefixes();
+        let (from_the_start, _) = setup.write(None, &|| {})?;
+        let key = |i: u32| -> crate::UserKey { format!("key{i:08}").into_bytes().into() };
+        let held_writer = || {
+            let mut writer =
+                PartitionedFilterWriter::new(setup.policy).holding_whole_up_to(u64::MAX);
+            writer.prefix_extractor = setup.extractor.clone();
+            writer.partition_size = setup.partition_size;
+            writer.table_id = 7;
+            writer
+        };
+
+        // Where a writer that never lets go ends its first partition.
+        let mut probe = held_writer();
+        let mut first_end = None;
+        for i in 0..setup.keys {
+            FilterWriter::<W>::register_key(&mut probe, &key(i), crate::hash::hash64(&key(i)))?;
+            if let Some(end) = probe.hold.as_ref().and_then(|hold| hold.ends.first()) {
+                first_end = Some((i, end.hashes));
+                break;
+            }
+        }
+        let (end_at, end_hashes) = first_end.expect("the keys run past a partition's end");
+
+        // A hold that lets go once it has that end's hashes: at that key.
+        let mut writer = held_writer();
+        for i in 0..setup.keys {
+            FilterWriter::<W>::register_key(&mut writer, &key(i), crate::hash::hash64(&key(i)))?;
+            if i == 0 {
+                writer.hold.as_mut().expect("held").hashes = end_hashes;
+            }
+            assert_eq!(writer.hold.is_none(), i >= end_at, "key {i}");
+        }
+        let writer: Box<dyn FilterWriter<W>> = Box::new(writer);
+        let mut file = crate::sfa::Writer::from_writer(crate::checksum::ChecksummedWriter::new(
+            std::io::Cursor::new(Vec::new()),
+        ));
+        file.start("data")?;
+        file.write_all(&[0; 64])?;
+        writer.finish(&mut file, Some(&key(setup.keys - 1)))?;
+        assert!(*file.get_mut().get_ref().get_ref() == from_the_start);
+        Ok(())
+    }
+
     /// A filter with prefixes that stays under its limit writes what a full
     /// filter writer under the same extractor writes, byte for byte.
     #[test]

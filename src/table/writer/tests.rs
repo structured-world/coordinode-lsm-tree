@@ -2022,6 +2022,26 @@ fn the_estimates_follow_a_filter_growing_by_many_hashes_a_key() -> crate::Result
     Ok(())
 }
 
+/// An entry registers its key's hash in the filter, and one for each prefix
+/// the extractor yields of the key: the bound a compaction prices an entry by
+/// counts all of them, and only the key's without an extractor.
+#[test]
+fn the_filter_hashes_of_an_entry_count_each_prefix_of_its_key() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plain = Writer::new(dir.path().join("1"), 1, 0, Arc::new(StdFs))?;
+    let prefixed = Writer::new(dir.path().join("2"), 2, 0, Arc::new(StdFs))?
+        .use_prefix_extractor(Some(Arc::new(AllPrefixes)));
+    for key in [&b"k"[..], b"key", b"a-longer-key"] {
+        assert_eq!(plain.filter_hashes_bound(key), 1, "{key:?}");
+        assert_eq!(
+            prefixed.filter_hashes_bound(key),
+            1 + key.len() as u64,
+            "{key:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A block that outgrows explicit slot widths drops the locator only when it
 /// is cut; until then its triples stay allocated and are held.
 #[test]

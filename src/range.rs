@@ -382,9 +382,7 @@ fn bloom_passes(state: &IterState, table: &crate::table::Table, bounds: ScanBoun
 fn filter_answer(query: FilterQuery<'_>, table: &crate::table::Table) -> FilterAnswer {
     let mut answer = FilterAnswer::Unanswered;
     // A filter indexing another extractor's prefixes, or none, is not asked.
-    if let Some(prefix) = query.prefix
-        && table.has_prefix_filter()
-    {
+    if let Some(prefix) = query.prefix {
         // A prefix answer counts as a key's does: the filter holds the
         // prefix's hash beside the keys'.
         use crate::table::{KeyFilterAnswer, probe_stats::ProbeCounts};

@@ -129,7 +129,7 @@ fn a_prefix_scan_skips_a_partitioned_table_holding_no_key_under_it() -> crate::R
         Some(&b"up-to-colon"[..]),
         "the table names the extractor its partitions index"
     );
-    assert!(table.has_prefix_filter());
+    assert!(table.prefix_filter.is_some());
 
     let metrics = Arc::clone(&table.metrics);
     let (loads, skips) = (
@@ -243,7 +243,7 @@ fn a_partitioned_filter_without_prefixes_is_not_asked_of_one() -> crate::Result<
     let tree = tree(dir.path(), true)?;
     let table = the_table(&tree);
     assert_eq!(table.metadata.prefix_extractor, None);
-    assert!(!table.has_prefix_filter());
+    assert!(table.prefix_filter.is_none());
     assert_eq!(prefix_answer(&table, b"g007:")?, None);
     assert_eq!(prefix_answer(&table, b"g007x:")?, None);
     assert_eq!(
@@ -266,6 +266,116 @@ fn a_prefix_past_the_last_partition_is_ruled_out_by_the_index() -> crate::Result
         prefix_answer(&table, b"h:")?,
         Some(KeyFilterAnswer::PastPartitions)
     );
+    Ok(())
+}
+
+/// A range open below starts at the first partition: a prefix in it is found
+/// there, and one no partition the range reaches holds is ruled out.
+#[test]
+fn a_range_open_below_asks_from_the_first_partition() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = tree(dir.path(), true)?;
+    fill(&tree)?;
+    let table = the_table(&tree);
+    let answer = |prefix: &[u8], upper: &[u8]| {
+        table.prefix_filter_answer(
+            crate::hash::hash64(prefix),
+            (
+                core::ops::Bound::Unbounded,
+                core::ops::Bound::Excluded(upper),
+            ),
+        )
+    };
+    assert_eq!(
+        answer(b"g000:", b"g001")?,
+        Some(KeyFilterAnswer::MayContain)
+    );
+    assert_eq!(answer(b"g000x:", b"g000y")?, Some(KeyFilterAnswer::Absent));
+    Ok(())
+}
+
+/// A prefix scan whose range a table's key range reaches only by a range
+/// tombstone's end lies past the table's last partition: the scan skips the
+/// table by the partition index alone, reading none of its data blocks and
+/// probing none of its filter's partitions.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_prefix_scan_past_the_last_partition_skips_the_table_unprobed() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = tree(dir.path(), true)?;
+    let mut seqno = 0;
+    for group in 0..GROUPS {
+        for i in 0..PER_GROUP {
+            tree.insert(key(group, i), "value", seqno);
+            seqno += 1;
+        }
+    }
+    // Past every key: the table's key range runs on to its end.
+    tree.remove_range("h", "j", seqno);
+    tree.flush_active_memtable(0)?;
+    let table = the_table(&tree);
+    assert_eq!(
+        prefix_answer(&table, b"h:")?,
+        Some(KeyFilterAnswer::PastPartitions),
+        "the case under test: a range past the last partition"
+    );
+
+    let metrics = Arc::clone(&table.metrics);
+    let (loads, skips, queries) = (
+        metrics.data_block_load_count(),
+        metrics.prefix_bloom_skips(),
+        metrics.filter_queries(),
+    );
+    assert_eq!(tree.prefix("h:", SeqNo::MAX, None).count(), 0);
+    assert_eq!(metrics.data_block_load_count(), loads, "data blocks read");
+    assert_eq!(metrics.prefix_bloom_skips() - skips, 1, "the table skipped");
+    assert_eq!(
+        metrics.filter_queries(),
+        queries,
+        "filter partitions probed"
+    );
+    Ok(())
+}
+
+/// A filter's partitions whose read ahead the file refuses are read as each
+/// is probed: the table opens, and prefix scans answer as they would.
+#[test]
+fn a_refused_read_ahead_of_the_filter_partitions_still_opens_the_table() -> crate::Result<()> {
+    use crate::fs::{Fault, FaultOp, FaultRule};
+    let fault = crate::fs::FaultFs::new(crate::fs::MemFs::new());
+    let injector = fault.injector();
+    injector.arm(FaultRule::new(
+        FaultOp::Prefetch,
+        Fault::Error(crate::io::ErrorKind::Unsupported),
+    ));
+    let tree = Config::new(
+        "/refused",
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_fs(fault)
+    .data_block_size_policy(BlockSizePolicy::all(512))
+    .filter_block_partitioning_policy(PinningPolicy::all(true))
+    .filter_block_partition_size_policy(BlockSizePolicy::all(256))
+    .prefix_extractor(Arc::new(UpToColon))
+    .open()?;
+    fill(&tree)?;
+    let table = the_table(&tree);
+    let name = table
+        .path
+        .file_name()
+        .expect("a table file")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !injector.prefetches_for(&name).is_empty(),
+        "the case under test: the read ahead was asked for, and refused"
+    );
+    assert_eq!(
+        tree.prefix("g007:", SeqNo::MAX, None).count(),
+        PER_GROUP as usize
+    );
+    assert_eq!(tree.prefix("g007x:", SeqNo::MAX, None).count(), 0);
     Ok(())
 }
 

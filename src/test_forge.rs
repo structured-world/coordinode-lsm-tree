@@ -2275,6 +2275,22 @@ fn tli_forge_frame(
     crate::table::block::BlockTransform<'static>,
     crate::table::IndexBlock,
 )> {
+    index_section_frame(path, table_id, ecc, b"tli_tail")
+}
+
+/// The Index identity, the uncompressed (optionally ECC) transform, and the
+/// DECODED index block of `section`. The SST must be unencrypted and its
+/// index uncompressed.
+fn index_section_frame(
+    path: &std::path::Path,
+    table_id: crate::TableId,
+    ecc: Option<crate::table::block::EccParams>,
+    section: &[u8],
+) -> crate::Result<(
+    crate::table::block::BlockIdentity,
+    crate::table::block::BlockTransform<'static>,
+    crate::table::IndexBlock,
+)> {
     use crate::table::block::{Block, BlockIdentity, BlockType};
     use crate::table::{BlockHandle, BlockOffset, IndexBlock};
 
@@ -2304,8 +2320,8 @@ fn tli_forge_frame(
             Ok(r) => r,
             Err(e) => panic!("reading the SFA trailer failed: {e:?}"),
         };
-        let Some(entry) = reader.toc().iter().find(|e| e.name() == b"tli_tail") else {
-            panic!("the SST must carry a tli_tail mirror");
+        let Some(entry) = reader.toc().iter().find(|e| e.name() == section) else {
+            panic!("the SST must carry the {section:?} section");
         };
         (
             usize::try_from(entry.pos()).expect("pos fits usize"),
@@ -2321,7 +2337,7 @@ fn tli_forge_frame(
         &*file,
         BlockHandle::new(
             BlockOffset(u64::try_from(tail_pos).expect("pos fits u64")),
-            u32::try_from(tail_len).expect("tail section fits u32"),
+            u32::try_from(tail_len).expect("the section fits u32"),
         ),
         identity,
         &transform,
@@ -2459,6 +2475,42 @@ pub(crate) fn forge_tli_mirrors_swap_first_two(
     })?;
     replace_section_frame(path, b"tli", &forged, (table_id, ecc))?;
     replace_section_frame(path, b"tli_tail", &forged, (table_id, ecc))
+}
+
+/// Re-encodes the `filter_tli` section without its LAST partition: the
+/// partitions stay intact, but the keys past the new last one fall past every
+/// partition the index addresses, which no writer produces. The SST must be
+/// unencrypted, its index uncompressed, and carry >= 2 filter partitions.
+pub(crate) fn forge_filter_tli_drop_last(
+    path: &std::path::Path,
+    table_id: crate::TableId,
+) -> crate::Result<()> {
+    use crate::table::block::Block;
+    use crate::table::{IndexBlock, KeyedBlockHandle};
+
+    let (identity, transform, index) = index_section_frame(path, table_id, None, b"filter_tli")?;
+    let mut handles: Vec<KeyedBlockHandle> = {
+        use crate::table::block::ParsedItem as _;
+        index
+            .iter(crate::comparator::default_comparator())
+            .map(|item| item.materialize(index.as_slice()))
+            .collect()
+    };
+    assert!(
+        handles.len() >= 2,
+        "a partition stays after the last is dropped"
+    );
+    handles.pop();
+    let payload = IndexBlock::encode_into_vec(&handles)?;
+    let mut forged = Vec::new();
+    Block::write_into(
+        &mut forged,
+        &payload,
+        identity,
+        &transform,
+        crate::table::block::ChecksumAt::Unbound,
+    )?;
+    replace_section_frame(path, b"filter_tli", &forged, (table_id, None))
 }
 
 /// Decodes the `tli_tail` mirror's handle list, drops the LAST handle, and

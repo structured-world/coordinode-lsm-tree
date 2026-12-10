@@ -4145,6 +4145,65 @@ fn verify_filter_rejects_an_empty_partition_for_an_existing_key() -> crate::Resu
     Ok(())
 }
 
+/// A table written without a filter has none to check: the filter gate passes
+/// it, rather than reading a section it does not have.
+#[test]
+fn verify_filter_passes_a_table_without_a_filter() -> crate::Result<()> {
+    use crate::config::BloomConstructionPolicy;
+
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+
+    let mut writer = Writer::new(source.clone(), 0, 0, Arc::clone(&fs))?
+        .use_bloom_policy(BloomConstructionPolicy::BitsPerKey(0.0));
+    for i in 0u32..64 {
+        writer.write(iv(i))?;
+    }
+    assert!(writer.finish()?.is_some(), "source SST is non-empty");
+
+    let table = open(source, &fs)?;
+    assert!(!table.has_filter(), "the case under test: no filter");
+    table
+        .verify_reconcile_gates(None, false)
+        .map_err(|(_, e)| e)?;
+    Ok(())
+}
+
+/// `verify_filter` must reject a partition index that stops short of a key the
+/// table holds: a point read seeks no partition for that key and rules it out,
+/// a false negative by construction.
+#[test]
+fn verify_filter_rejects_a_partition_index_short_of_an_existing_key() -> crate::Result<()> {
+    use crate::config::BloomConstructionPolicy;
+
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+
+    let mut writer = Writer::new(source.clone(), 0, 0, Arc::clone(&fs))?
+        .use_partitioned_filter()
+        .use_meta_partition_size(3)
+        .use_bloom_policy(BloomConstructionPolicy::BitsPerKey(10.0));
+    for i in 0u32..64 {
+        writer.write(iv(i))?;
+    }
+    assert!(writer.finish()?.is_some(), "source SST is non-empty");
+
+    crate::test_forge::forge_filter_tli_drop_last(&source, 0)?;
+
+    let table = open(source, &fs)?;
+    let err = reconcile_error(&table, crate::table::ReconcileGate::Filter, None);
+    assert!(
+        matches!(
+            err,
+            crate::Error::InvalidHeader("filter partition index does not cover an existing key")
+        ),
+        "the rejection names the uncovered key, got {err:?}",
+    );
+    Ok(())
+}
+
 /// `verify_zone_map` must reject a PRESENT `zone_map` section that decodes to an
 /// EMPTY map on a table with data blocks: the writer emits one entry per data
 /// block whenever the section exists, so an empty map (a `delete_bitmap`
