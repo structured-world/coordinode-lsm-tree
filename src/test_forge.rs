@@ -2316,13 +2316,9 @@ fn index_section_frame(
 
     let (tail_pos, tail_len) = {
         let mut f = std::fs::File::open(path)?;
-        let reader = match crate::sfa::Reader::from_reader(&mut f) {
-            Ok(r) => r,
-            Err(e) => panic!("reading the SFA trailer failed: {e:?}"),
-        };
-        let Some(entry) = reader.toc().iter().find(|e| e.name() == section) else {
-            panic!("the SST must carry the {section:?} section");
-        };
+        let reader = crate::sfa::Reader::from_reader(&mut f).expect("the SFA trailer reads");
+        let entry = reader.toc().iter().find(|e| e.name() == section);
+        let entry = entry.expect("the SST carries the targeted section");
         (
             usize::try_from(entry.pos()).expect("pos fits usize"),
             usize::try_from(entry.len()).expect("len fits usize"),
