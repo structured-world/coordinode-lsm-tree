@@ -18,6 +18,10 @@
 //! page cache for every pass. As for the other cold groups, the page cache is
 //! dropped on Linux only: on another OS the copy stays cached and only the
 //! engines' own caches start empty.
+//!
+//! A failed open, write or read panics, as in every group of this harness: a
+//! benchmark run's failure boundary is the process, and a run that stops
+//! publishes no measurement rather than a wrong one.
 
 use super::{
     CACHE_BYTES, COMPRESSION_THREADS, ColdSample, Compression, Engine, IndexStrategy, Rows, Run,
