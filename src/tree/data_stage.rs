@@ -9,7 +9,6 @@
 
 use super::read_job::{BlockRequest, Job, ReadSink};
 use super::{BlockTask, TaskBlock, Tree};
-use crate::table::SpecialRead;
 use crate::{InternalValue, TableId, fs::FsFile};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -110,11 +109,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                     .iter()
                     .zip(cached)
                     .map(|(task, block)| match block {
-                        TaskBlock::Load => match task.table.batched_special_read(&task.handle) {
-                            SpecialRead::Bytes { offset, len } => Some((offset, len)),
-                            #[cfg(feature = "columnar")]
-                            SpecialRead::Load => None,
-                        },
+                        TaskBlock::Load => task.table.batched_special_read(&task.handle),
                         TaskBlock::Held(_) | TaskBlock::Read => None,
                     })
                     .collect()

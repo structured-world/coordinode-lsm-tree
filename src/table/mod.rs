@@ -349,18 +349,6 @@ pub(crate) enum SeqnoVisibility {
     Partial,
 }
 
-/// How a batched read gets a Page-ECC or columnar table's data block, as
-/// [`Table::batched_special_read`] decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpecialRead {
-    /// `len` bytes of the table's file from `offset`, read with the batch's
-    /// other blocks and handed to [`Table::decode_special_block`].
-    Bytes { offset: u64, len: usize },
-    /// A columnar group's keys read through its pages, in a job.
-    #[cfg(feature = "columnar")]
-    Load,
-}
-
 /// Which data blocks a key range boundary takes in [`Table::data_span`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpanEdge {
@@ -8697,10 +8685,11 @@ impl Table {
         self.data_block_of(block)
     }
 
-    /// How a batched read gets the data block at `handle` of this Page-ECC or
-    /// columnar table: as bytes it reads with its other blocks, then
-    /// [`Self::decode_special_block`], or a columnar group's keys through its
-    /// pages in a job. The caller has checked the block's size.
+    /// The `(offset, len)` bytes a batched read takes with its other blocks
+    /// for the data block at `handle` of this Page-ECC or columnar table, then
+    /// hands to [`Self::decode_special_block`]; `None` for a columnar group
+    /// whose keys are read through its pages in a job. The caller has checked
+    /// the block's size.
     ///
     /// A columnar group whose directory is not cached is taken in one
     /// request however few of the batch's keys fall in it: reading its
@@ -8715,10 +8704,11 @@ impl Table {
         not(feature = "columnar"),
         expect(
             clippy::unused_self,
+            clippy::unnecessary_wraps,
             reason = "only a columnar table reads a block's keys in a job"
         )
     )]
-    pub(crate) fn batched_special_read(&self, handle: &BlockHandle) -> SpecialRead {
+    pub(crate) fn batched_special_read(&self, handle: &BlockHandle) -> Option<(u64, usize)> {
         #[cfg(feature = "columnar")]
         if self.metadata.columnar
             && (self.metadata.ecc_params.is_some()
@@ -8728,12 +8718,9 @@ impl Table {
                     .get_directory(self.global_id(), handle.offset(), false)
                     .is_some())
         {
-            return SpecialRead::Load;
+            return None;
         }
-        SpecialRead::Bytes {
-            offset: *handle.offset(),
-            len: handle.size() as usize,
-        }
+        Some((*handle.offset(), handle.size() as usize))
     }
 
     /// The data block at `handle` of this Page-ECC table, when the cache
