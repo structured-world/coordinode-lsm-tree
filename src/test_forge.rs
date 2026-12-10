@@ -863,7 +863,7 @@ pub(crate) fn forge_fill_section_payload(
     let bytes = std::fs::read(path)?;
     let pos = {
         let mut f = std::fs::File::open(path)?;
-        let reader = crate::sfa::Reader::from_reader(&mut f).expect("the SFA trailer reads");
+        let reader = crate::sfa::Reader::from_reader(&mut f)?;
         let entry = reader.toc().iter().find(|e| e.name() == section);
         let entry = entry.expect("the SST carries the targeted section");
         usize::try_from(entry.pos()).expect("section offset fits usize")
