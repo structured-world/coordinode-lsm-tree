@@ -18,6 +18,7 @@ pub mod data_block;
 pub mod delete_bitmap;
 pub(crate) mod file_pool;
 pub mod filter;
+pub(crate) mod filter_partitions;
 pub(crate) mod group_carry;
 mod id;
 mod index_block;
@@ -990,12 +991,9 @@ impl Table {
                 0
             }
         };
-        if let Some(filter_idx) = &self.pinned_filter_index {
+        if let Some(partitions) = &self.pinned_filter_index {
             // A partitioned filter's partitions, each cached on its own.
-            filter_idx
-                .iter(self.comparator.clone())
-                .map(|handle| resident(handle.materialize(filter_idx.as_slice()).as_ref()))
-                .sum()
+            partitions.handles().iter().map(resident).sum()
         } else {
             self.regions.filter.as_ref().map_or(0, resident)
         }
@@ -7530,16 +7528,9 @@ impl Table {
     pub(crate) fn filter_source(&self, key: &[u8]) -> FilterSource<'_> {
         if let Some(block) = &self.pinned_filter_block {
             FilterSource::Pinned(block)
-        } else if let Some(filter_idx) = &self.pinned_filter_index {
-            let mut iter = filter_idx.iter(self.comparator.clone());
-            // Filter partitions are written with seqno=0, making the seqno
-            // parameter irrelevant to partition selection. Use MAX_SEQNO
-            // consistently to match the index-block seek in Table::range().
-            iter.seek(key, crate::seqno::MAX_SEQNO);
-            match iter.next() {
-                Some(handle) => {
-                    FilterSource::Block(handle.materialize(filter_idx.as_slice()).into_inner())
-                }
+        } else if let Some(partitions) = &self.pinned_filter_index {
+            match partitions.handle(partitions.seek(key, self.comparator.as_ref())) {
+                Some(handle) => FilterSource::Block(handle),
                 // Key sorts past the last filter partition: a definite miss.
                 None => FilterSource::PastPartitions,
             }
@@ -10053,7 +10044,7 @@ impl Table {
         let mut rebuildable_section_degraded = false;
 
         let pinned_filter_index = if let Some(filter_tli_handle) = regions.filter_tli {
-            let load = || -> crate::Result<IndexBlock> {
+            let load = || -> crate::Result<filter_partitions::FilterPartitions> {
                 let block = Block::from_file(
                     &reading,
                     filter_tli_handle,
@@ -10089,14 +10080,11 @@ impl Table {
                 // Validate filter index trailer eagerly (same as FullBlockIndex::new)
                 // so later iter() calls cannot panic on malformed blocks.
                 idx.try_iter(comparator.clone())?;
-                // Every entry decodes too: the iterator ends at an entry it
-                // cannot decode as it ends past the last one, and a walk of the
-                // partitions reads its end as no partition left to hold a key
-                // or prefix, ruling the table out.
-                if idx.iter(comparator.clone()).count() != idx.len() {
-                    return Err(crate::Error::InvalidTrailer);
-                }
-                Ok(idx)
+                // Decoded whole, every entry with it: a reader finds its
+                // partition without parsing the block again, and an entry
+                // that does not decode fails the open rather than reading as
+                // the end of the partitions.
+                filter_partitions::FilterPartitions::decode(&idx, comparator.clone())
             };
             match load() {
                 Ok(idx) => Some(idx),
@@ -11869,9 +11857,9 @@ impl Table {
         if self.prefix_filter.is_none() {
             return Ok(None);
         }
-        if let Some(filter_idx) = &self.pinned_filter_index {
+        if let Some(partitions) = &self.pinned_filter_index {
             return self
-                .partitioned_prefix_answer(filter_idx, prefix_hash, bounds)
+                .partitioned_prefix_answer(partitions, prefix_hash, bounds)
                 .map(Some);
         }
         // Otherwise a full filter: a table with a prefix filter has one of
@@ -11883,41 +11871,42 @@ impl Table {
         }))
     }
 
-    /// [`Self::prefix_filter_answer`] of a partitioned filter under
-    /// `filter_idx`: each partition holds the keys past the previous one's
-    /// last key through its own, so the partitions `bounds` reach are those
-    /// from the first ending at or past the lower bound on, while the
-    /// previous one ended below the upper bound. The first passing the prefix
-    /// ends the walk; a well-behaved extractor's absent prefix reaches at
-    /// most two, any partition wholly inside the range holding it.
+    /// [`Self::prefix_filter_answer`] of a partitioned filter of `partitions`:
+    /// each partition holds the keys past the previous one's last key through
+    /// its own, so the partitions `bounds` reach are those from the first
+    /// ending at or past the lower bound on, while the previous one ended
+    /// below the upper bound. The first passing the prefix ends the walk; a
+    /// well-behaved extractor's absent prefix reaches at most two, any
+    /// partition wholly inside the range holding it.
     fn partitioned_prefix_answer(
         &self,
-        filter_idx: &IndexBlock,
+        partitions: &filter_partitions::FilterPartitions,
         prefix_hash: u64,
         bounds: (Bound<&[u8]>, Bound<&[u8]>),
     ) -> crate::Result<KeyFilterAnswer> {
-        let mut iter = filter_idx.iter(self.comparator.clone());
-        if let Bound::Included(lower) | Bound::Excluded(lower) = bounds.0 {
-            // Partitions are written with seqno 0; MAX_SEQNO as for a key.
-            iter.seek(lower, crate::seqno::MAX_SEQNO);
-        }
-        // The parsed entries are read in place: the walk compares their end
-        // keys and reads their partitions, and owns neither.
-        let bytes: &[u8] = filter_idx.as_slice();
         let cmp = self.comparator.as_ref();
+        let first = match bounds.0 {
+            Bound::Included(lower) | Bound::Excluded(lower) => partitions.seek(lower, cmp),
+            Bound::Unbounded => 0,
+        };
         // One descriptor for the walk: the first partition read from the file
         // resolves it, and the ones after it reuse it.
         let fd = LookupFd::default();
-        let mut previous: Option<crate::table::index_block::IndexBlockParsedItem> = None;
-        for item in iter {
-            if let (Some(previous), Bound::Included(upper) | Bound::Excluded(upper)) =
-                (&previous, bounds.1)
-                && previous.compare_key(upper, bytes, cmp) != core::cmp::Ordering::Less
+        let mut walked = false;
+        for at in first..partitions.len() {
+            if walked
+                && let Bound::Included(upper) | Bound::Excluded(upper) = bounds.1
+                && partitions
+                    .end_key(at - 1)
+                    .is_some_and(|end| cmp.compare(end, upper) != core::cmp::Ordering::Less)
             {
                 break;
             }
+            let Some(handle) = partitions.handle(at) else {
+                break;
+            };
             let block = self.load_block(
-                &BlockHandle::new(item.offset, item.size),
+                &handle,
                 BlockType::Filter,
                 CompressionType::None,
                 #[cfg(zstd_any)]
@@ -11927,9 +11916,9 @@ impl Table {
             if FilterBlock::new(block).maybe_contains_hash(prefix_hash)? {
                 return Ok(KeyFilterAnswer::MayContain);
             }
-            previous = Some(item);
+            walked = true;
         }
-        Ok(if previous.is_some() {
+        Ok(if walked {
             KeyFilterAnswer::Absent
         } else {
             // The range lies past the last partition: the index alone rules
@@ -12001,15 +11990,12 @@ impl Table {
         }
 
         // Partitioned filter with pinned TLI — seek to the matching partition
-        if let Some(filter_idx) = &self.pinned_filter_index {
-            let mut iter = filter_idx.iter(self.comparator.clone());
-            iter.seek(key, crate::seqno::MAX_SEQNO);
-
-            if let Some(filter_block_handle) = iter.next() {
-                let filter_block_handle = filter_block_handle.materialize(filter_idx.as_slice());
-
+        if let Some(partitions) = &self.pinned_filter_index {
+            if let Some(filter_block_handle) =
+                partitions.handle(partitions.seek(key, self.comparator.as_ref()))
+            {
                 let block = self.load_block(
-                    &filter_block_handle.into_inner(),
+                    &filter_block_handle,
                     BlockType::Filter,
                     CompressionType::None,
                     #[cfg(zstd_any)]
@@ -12020,10 +12006,9 @@ impl Table {
                 return block.maybe_contains_hash(key_hash).map(by_hash);
             }
 
-            // iter.next() == None means the key is beyond all partition
-            // boundaries (seek found no ceiling entry in the TLI, which is
-            // ordered by each partition's last user key). The key cannot
-            // exist in this table, as in `check_bloom`.
+            // No partition ends at or past the key: it sorts beyond all of
+            // them (the index is ordered by each partition's last user key)
+            // and cannot exist in this table, as in `check_bloom`.
             return Ok(KeyFilterAnswer::PastPartitions);
         }
 

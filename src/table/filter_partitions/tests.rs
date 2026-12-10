@@ -1,0 +1,59 @@
+use super::FilterPartitions;
+use crate::comparator::default_comparator;
+use crate::table::block::{Block, BlockType, Header};
+use crate::table::{BlockHandle, BlockOffset, IndexBlock, KeyedBlockHandle};
+
+/// An index of partitions ending at `ends`, each 100 bytes long.
+fn partitions(ends: &[&[u8]]) -> crate::Result<FilterPartitions> {
+    let handles: Vec<KeyedBlockHandle> = ends
+        .iter()
+        .zip(0u64..)
+        .map(|(end, i)| {
+            KeyedBlockHandle::new(
+                (*end).into(),
+                0,
+                BlockHandle::new(BlockOffset(i * 100), 100),
+            )
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    IndexBlock::encode_into(&mut bytes, &handles)?;
+    let index = IndexBlock::new(Block {
+        data: bytes.into(),
+        header: Header::test_dummy(BlockType::Index),
+    });
+    FilterPartitions::decode(&index, default_comparator())
+}
+
+/// Every entry decodes to its last key and handle, in order.
+#[test]
+fn decoding_keeps_each_partitions_last_key_and_handle() -> crate::Result<()> {
+    let decoded = partitions(&[b"b", b"dd", b"f"])?;
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded.end_key(0), Some(&b"b"[..]));
+    assert_eq!(decoded.end_key(1), Some(&b"dd"[..]));
+    assert_eq!(decoded.end_key(2), Some(&b"f"[..]));
+    assert_eq!(decoded.end_key(3), None);
+    let second = decoded.handle(1).map(|h| (*h.offset(), h.size()));
+    assert_eq!(second, Some((100, 100)));
+    assert!(decoded.handle(3).is_none());
+    assert_eq!(decoded.handles().len(), 3);
+    Ok(())
+}
+
+/// A key finds the first partition whose last key is at or past it: the one
+/// holding it, or the count when it sorts past every partition.
+#[test]
+fn a_key_seeks_the_first_partition_ending_at_or_past_it() -> crate::Result<()> {
+    let decoded = partitions(&[b"b", b"dd", b"f"])?;
+    let cmp = default_comparator();
+    let cmp = cmp.as_ref();
+    assert_eq!(decoded.seek(b"a", cmp), 0);
+    assert_eq!(decoded.seek(b"b", cmp), 0, "a partition's own last key");
+    assert_eq!(decoded.seek(b"c", cmp), 1);
+    assert_eq!(decoded.seek(b"dd", cmp), 1);
+    assert_eq!(decoded.seek(b"de", cmp), 2);
+    assert_eq!(decoded.seek(b"f", cmp), 2);
+    assert_eq!(decoded.seek(b"g", cmp), 3, "past the last partition");
+    Ok(())
+}

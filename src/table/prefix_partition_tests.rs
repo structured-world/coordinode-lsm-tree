@@ -3,7 +3,6 @@
 
 use super::{BlockType, CompressionType, FilterBlock, KeyFilterAnswer, LookupFd, Table};
 use crate::config::{BlockSizePolicy, PinningPolicy};
-use crate::table::block::decoder::ParsedItem as _;
 use crate::{AbstractTree, AnyTree, Config, SeqNo, SequenceNumberCounter, UserKey};
 use alloc::sync::Arc;
 use test_log::test;
@@ -97,17 +96,18 @@ fn partitions(table: &Table) -> crate::Result<Vec<(UserKey, FilterBlock)>> {
         .as_ref()
         .expect("a partitioned filter");
     let mut partitions = Vec::new();
-    for handle in index.iter(table.comparator.clone()) {
-        let handle = handle.materialize(index.as_slice());
+    for at in 0..index.len() {
+        let handle = index.handle(at).expect("a partition below the count");
+        let end = index.end_key(at).expect("a partition below the count");
         let block = table.load_block(
-            handle.as_ref(),
+            &handle,
             BlockType::Filter,
             CompressionType::None,
             #[cfg(zstd_any)]
             None,
             &LookupFd::default(),
         )?;
-        partitions.push((handle.end_key().clone(), FilterBlock::new(block)));
+        partitions.push((UserKey::from(end), FilterBlock::new(block)));
     }
     Ok(partitions)
 }

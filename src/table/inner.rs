@@ -20,7 +20,7 @@ use crate::{
     file_accessor::FileAccessor,
     fs::Fs,
     range_tombstone::RangeTombstone,
-    table::{IndexBlock, filter::block::FilterBlock, writer::LinkedFile},
+    table::{filter::block::FilterBlock, writer::LinkedFile},
     tree::inner::TreeId,
 };
 use alloc::boxed::Box;
@@ -73,8 +73,8 @@ pub struct Inner {
     #[doc(hidden)]
     pub cache: Arc<Cache>,
 
-    /// Pinned filter index (in case of partitioned filters)
-    pub(super) pinned_filter_index: Option<IndexBlock>,
+    /// A partitioned filter's partition index, decoded when the table opens.
+    pub(super) pinned_filter_index: Option<super::filter_partitions::FilterPartitions>,
 
     /// Pinned AMQ filter
     pub pinned_filter_block: Option<FilterBlock>,
