@@ -969,11 +969,11 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                 key_hash,
                 &mut self.previous_prefixes,
                 &mut self.bloom_hash_buffer,
+                before,
             );
         }
         // Counted once the extractor has run: one that panics leaves the
-        // count as it was, and the hashes it pushed are dropped as repeats
-        // when the partition is built.
+        // buffer, the prefix history and this count as they were.
         self.open_keys += 1;
         let added = self.bloom_hash_buffer.len() - before;
 

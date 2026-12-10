@@ -166,25 +166,52 @@ pub trait PrefixExtractor:
 /// distinct. A token emitted again after a gap (one that is not a prefix of
 /// the key, or an extractor skipping it for some keys) is pushed again, and
 /// the build drops it.
+///
+/// An extractor that panics leaves `previous` as it was and `hashes` cut back
+/// to `unwind_to`, which a caller that pushed `key`'s own hash first sets to
+/// the length before it: a key whose extraction fails leaves nothing behind.
 pub(crate) fn push_prefix_hashes(
     extractor: &dyn PrefixExtractor,
     key: &[u8],
     key_hash: u64,
     previous: &mut alloc::vec::Vec<u64>,
     hashes: &mut alloc::vec::Vec<u64>,
+    unwind_to: usize,
 ) {
+    /// Restores both lists when the extractor unwinds; forgotten once it
+    /// returns.
+    struct Restore<'a> {
+        previous: &'a mut alloc::vec::Vec<u64>,
+        hashes: &'a mut alloc::vec::Vec<u64>,
+        seen: usize,
+        hashes_len: usize,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.previous.truncate(self.seen);
+            self.hashes.truncate(self.hashes_len);
+        }
+    }
+
     // The previous key's hashes come first; `key`'s follow them as they are
     // emitted, and replace them at the end. An extractor emits a handful per
     // key, so the scan and the shift stay within a cache line or two.
     let seen = previous.len();
+    let state = Restore {
+        previous,
+        hashes,
+        seen,
+        hashes_len: unwind_to,
+    };
     extractor.for_each_prefix(key, &mut |prefix| {
         let hash = crate::hash::hash64(prefix);
-        if hash != key_hash && !previous.contains(&hash) {
-            hashes.push(hash);
+        if hash != key_hash && !state.previous.contains(&hash) {
+            state.hashes.push(hash);
         }
-        previous.push(hash);
+        state.previous.push(hash);
     });
-    previous.drain(..seen);
+    state.previous.drain(..seen);
+    core::mem::forget(state);
 }
 
 /// Computes the prefix hash for bloom-filter-based table skipping.
