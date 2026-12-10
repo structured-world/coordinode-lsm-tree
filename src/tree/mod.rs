@@ -8912,6 +8912,10 @@ mod open_batch_tests;
 
 #[cfg(all(test, feature = "std"))]
 #[expect(clippy::expect_used, reason = "test code")]
+mod staged_fault_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[expect(clippy::expect_used, reason = "test code")]
 mod clear_race_tests;
 
 #[cfg(all(test, feature = "std"))]

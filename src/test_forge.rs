@@ -849,6 +849,37 @@ pub(crate) fn forge_flip_section_last_payload_byte(
     Ok(())
 }
 
+/// Fills the PAYLOAD of a named section's first block with `byte`, its length
+/// kept, and re-stamps the block checksum: the block reads clean and decodes
+/// to whatever those bytes say. The SST must be parity-less.
+pub(crate) fn forge_fill_section_payload(
+    path: &std::path::Path,
+    section: &[u8],
+    byte: u8,
+) -> crate::Result<()> {
+    use crate::coding::Decode;
+    use crate::table::block::Header;
+
+    let bytes = std::fs::read(path)?;
+    let pos = {
+        let mut f = std::fs::File::open(path)?;
+        let reader = match crate::sfa::Reader::from_reader(&mut f) {
+            Ok(r) => r,
+            Err(e) => panic!("reading the SFA trailer failed: {e:?}"),
+        };
+        let Some(entry) = reader.toc().iter().find(|e| e.name() == section) else {
+            panic!("the SST must carry the targeted section");
+        };
+        usize::try_from(entry.pos()).expect("section offset fits usize")
+    };
+    let Some(mut cursor) = bytes.get(pos..) else {
+        panic!("section block within the file");
+    };
+    let header = Header::decode_from(&mut cursor)?;
+    let payload = alloc::vec![byte; header.data_length as usize];
+    forge_replace_section_payload(path, section, &payload, None)
+}
+
 /// Overwrites a named block-format section's PAYLOAD with `new_payload` (which
 /// MUST be the same length as the existing payload, so the frame geometry is
 /// unchanged) and re-stamps the block checksum plus, for a parity-bearing SST,
@@ -2359,6 +2390,28 @@ pub(crate) fn forge_tli_mirrors_span_single_handle(
             BlockHandle::new(first.as_ref().offset(), total),
         );
         *handles = vec![spanning];
+    })?;
+    replace_section_frame(path, b"tli", &forged, (table_id, None))?;
+    replace_section_frame(path, b"tli_tail", &forged, (table_id, None))
+}
+
+/// Re-encodes BOTH TLI mirrors with every handle's size raised to one no
+/// block can have, its offset and key kept: a read must refuse the size
+/// before it allocates for it. The SST must be unencrypted and its index
+/// uncompressed, and carry >= 2 handles.
+pub(crate) fn forge_tli_mirrors_oversized_handles(
+    path: &std::path::Path,
+    table_id: crate::TableId,
+) -> crate::Result<()> {
+    let forged = rebuilt_tli_frame(path, table_id, None, |handles| {
+        use crate::table::{BlockHandle, KeyedBlockHandle};
+        for handle in handles.iter_mut() {
+            *handle = KeyedBlockHandle::new(
+                handle.end_key().clone(),
+                handle.seqno(),
+                BlockHandle::new(handle.as_ref().offset(), u32::MAX),
+            );
+        }
     })?;
     replace_section_frame(path, b"tli", &forged, (table_id, None))?;
     replace_section_frame(path, b"tli_tail", &forged, (table_id, None))

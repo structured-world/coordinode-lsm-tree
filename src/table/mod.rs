@@ -356,7 +356,8 @@ pub(crate) enum SpecialRead {
     /// `len` bytes of the table's file from `offset`, read with the batch's
     /// other blocks and handed to [`Table::decode_special_block`].
     Bytes { offset: u64, len: usize },
-    /// Through the table's own load path, in a job.
+    /// A columnar group's keys read through its pages, in a job.
+    #[cfg(feature = "columnar")]
     Load,
 }
 
@@ -8698,8 +8699,8 @@ impl Table {
 
     /// How a batched read gets the data block at `handle` of this Page-ECC or
     /// columnar table: as bytes it reads with its other blocks, then
-    /// [`Self::decode_special_block`], or through the table's own load path in
-    /// a job.
+    /// [`Self::decode_special_block`], or a columnar group's keys through its
+    /// pages in a job. The caller has checked the block's size.
     ///
     /// A columnar group whose directory is not cached is taken in one
     /// request however few of the batch's keys fall in it: reading its
@@ -8710,10 +8711,14 @@ impl Table {
     /// cached (its pages may be too, which that path takes from the cache),
     /// when it is wider than one request, or when it carries Page-ECC, whose
     /// recovery re-reads a page to confirm a heal.
+    #[cfg_attr(
+        not(feature = "columnar"),
+        expect(
+            clippy::unused_self,
+            reason = "only a columnar table reads a block's keys in a job"
+        )
+    )]
     pub(crate) fn batched_special_read(&self, handle: &BlockHandle) -> SpecialRead {
-        if self.check_block_size(handle).is_err() {
-            return SpecialRead::Load;
-        }
         #[cfg(feature = "columnar")]
         if self.metadata.columnar
             && (self.metadata.ecc_params.is_some()
@@ -9007,8 +9012,9 @@ impl Table {
     /// table's, whose group would have to be rebuilt into a row block. The
     /// pages the keys share are prepared once, so the read costs less than
     /// the rebuild however many of the batch's keys fall in the group.
+    #[cfg(feature = "columnar")]
     pub(crate) fn reads_keys_through_pages(&self) -> bool {
-        cfg!(feature = "columnar") && self.metadata.columnar
+        self.metadata.columnar
     }
 
     /// Whether the table has a filter to probe.

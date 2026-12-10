@@ -486,8 +486,9 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
         let chunk = &self.tasks[self.start..current.end];
         let failure = match done {
             JobDone::Opened { tag, file } => file.map(|file| current.read.opened(tag, file)),
-            JobDone::Loaded { index, loaded } => {
-                loaded.and_then(|loaded| current.read.loaded(chunk, &self.task_keys, index, loaded))
+            #[cfg(feature = "columnar")]
+            JobDone::Loaded { index, entries } => {
+                entries.map(|entries| current.read.loaded(index, entries))
             }
             JobDone::Planned { .. }
             | JobDone::Serial { .. }
