@@ -784,6 +784,65 @@ fn a_dangling_indirection_resolves_to_an_error() -> crate::Result<()> {
     Ok(())
 }
 
+/// A cell row whose reference names a blob file the version does not hold is
+/// damage too: resolving the row is an error, never an empty field.
+#[test]
+fn a_cell_row_with_a_dangling_reference_resolves_to_an_error() -> crate::Result<()> {
+    use crate::blob_tree::field_row::{FIRST_FIELD_COLUMN, RowCell, RowField, encode_row};
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    let dangling = BlobIndirection {
+        vhandle: ValueHandle {
+            blob_file_id: 999,
+            frame: 0,
+            index: 0,
+        },
+        size: 10,
+        stored: crate::blob_tree::handle::Stored::Frames(10),
+    };
+    let row = encode_row(&[RowField::bytes(
+        FIRST_FIELD_COLUMN,
+        RowCell::Ref {
+            indirection: dangling,
+            owner: true,
+        },
+    )])?;
+    let item = InternalValue::from_components("k", row, 0, crate::ValueType::CellRow);
+    let version = tree.current_version();
+    let result = resolve_value_handle(
+        tree.id(),
+        &tree.index.config.cache,
+        crate::config::BlobCacheFill::Always,
+        crate::vlog::ValueRead::Lookup {
+            cold: crate::table::util::ColdReads::default(),
+        },
+        &[],
+        &version,
+        #[cfg(feature = "metrics")]
+        tree.metrics(),
+        item,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(crate::Error::InvalidHeader(
+                "field row: a reference names a blob file the version does not hold"
+            ))
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
 /// The entry for key `k` pointing at `indirection`.
 fn item_of(indirection: &BlobIndirection) -> InternalValue {
     InternalValue::from_components(
