@@ -70,6 +70,7 @@ pub(crate) fn filter_count(
                 &mut previous_prefixes,
                 &mut prefix_hashes,
                 before,
+                |_| {},
             );
             hashes += (prefix_hashes.len() - before) as u64;
             prefix_hashes.clear();

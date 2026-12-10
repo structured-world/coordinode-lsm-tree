@@ -959,6 +959,17 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
         let before = self.bloom_hash_buffer.len();
         self.bloom_hash_buffer.push(key_hash);
 
+        // The first key past a held end: what the partition after the end
+        // would index for it, should the hold be released. Captured as a
+        // writer that just spilled pushes them, each once and none equal to
+        // the key's own hash, under the extraction's guard: a capture that
+        // fails, as an allocation failing does, leaves the key unregistered.
+        let capturing = self
+            .hold
+            .as_ref()
+            .is_some_and(|hold| hold.ends.last().is_some_and(|end| end.awaits_next));
+        let mut captured = Vec::new();
+
         // Each partition indexes the prefixes of its own keys, so a prefix
         // whose keys cross a partition's end is in every partition they fall
         // in: a prefix scan asks the partitions its range reaches.
@@ -970,6 +981,19 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                 &mut self.previous_prefixes,
                 &mut self.bloom_hash_buffer,
                 before,
+                |emitted| {
+                    if !capturing {
+                        return;
+                    }
+                    for (at, &hash) in emitted.iter().enumerate() {
+                        let repeat = emitted
+                            .get(..at)
+                            .is_some_and(|earlier| earlier.contains(&hash));
+                        if hash != key_hash && !repeat {
+                            captured.push(hash);
+                        }
+                    }
+                },
             );
         }
         // Counted once the extractor has run: one that panics leaves the
@@ -987,21 +1011,10 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
         }
         if let Some(hold) = self.hold.as_mut() {
             if let Some(end) = hold.ends.last_mut().filter(|end| end.awaits_next) {
-                // The first key past an end: what the partition after the end
-                // would index for it, should the hold be released. Pushed as a
-                // writer that just spilled pushes them: each once, and none
-                // equal to the key's own hash.
-                end.awaits_next = false;
-                for (at, &hash) in self.previous_prefixes.iter().enumerate() {
-                    let repeat = self
-                        .previous_prefixes
-                        .get(..at)
-                        .is_some_and(|earlier| earlier.contains(&hash));
-                    if hash != key_hash && !repeat {
-                        end.next_prefixes.push(hash);
-                    }
-                }
+                // Moved in whole: nothing past the guard allocates.
+                end.next_prefixes = captured;
                 end.next_pushed = added - 1;
+                end.awaits_next = false;
             }
             let held = self.bloom_hash_buffer.len();
             // Counted as an unheld writer counts the open partition, which

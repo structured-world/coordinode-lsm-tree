@@ -276,6 +276,7 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
                 &mut self.previous_prefixes,
                 &mut self.bloom_hash_buffer,
                 before,
+                |_| {},
             );
         }
         // Counted once the extractor has run: one that panics leaves the

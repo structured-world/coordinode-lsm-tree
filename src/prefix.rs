@@ -167,9 +167,14 @@ pub trait PrefixExtractor:
 /// the key, or an extractor skipping it for some keys) is pushed again, and
 /// the build drops it.
 ///
-/// An extractor that panics leaves `previous` as it was and `hashes` cut back
-/// to `unwind_to`, which a caller that pushed `key`'s own hash first sets to
-/// the length before it: a key whose extraction fails leaves nothing behind.
+/// `then` is handed every hash `key` emitted, in order, before `previous`
+/// lets go of the previous key's: a caller that derives more state from
+/// them does it inside the same guard.
+///
+/// An extractor, or `then`, that panics leaves `previous` as it was and
+/// `hashes` cut back to `unwind_to`, which a caller that pushed `key`'s own
+/// hash first sets to the length before it: a key whose extraction fails
+/// leaves nothing behind.
 pub(crate) fn push_prefix_hashes(
     extractor: &dyn PrefixExtractor,
     key: &[u8],
@@ -177,9 +182,10 @@ pub(crate) fn push_prefix_hashes(
     previous: &mut alloc::vec::Vec<u64>,
     hashes: &mut alloc::vec::Vec<u64>,
     unwind_to: usize,
+    then: impl FnOnce(&[u64]),
 ) {
-    /// Restores both lists when the extractor unwinds; forgotten once it
-    /// returns.
+    /// Restores both lists when the extractor or `then` unwinds; forgotten
+    /// once both return.
     struct Restore<'a> {
         previous: &'a mut alloc::vec::Vec<u64>,
         hashes: &'a mut alloc::vec::Vec<u64>,
@@ -210,6 +216,7 @@ pub(crate) fn push_prefix_hashes(
         }
         state.previous.push(hash);
     });
+    then(state.previous.get(seen..).unwrap_or_default());
     state.previous.drain(..seen);
     core::mem::forget(state);
 }
