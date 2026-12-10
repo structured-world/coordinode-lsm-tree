@@ -863,18 +863,12 @@ pub(crate) fn forge_fill_section_payload(
     let bytes = std::fs::read(path)?;
     let pos = {
         let mut f = std::fs::File::open(path)?;
-        let reader = match crate::sfa::Reader::from_reader(&mut f) {
-            Ok(r) => r,
-            Err(e) => panic!("reading the SFA trailer failed: {e:?}"),
-        };
-        let Some(entry) = reader.toc().iter().find(|e| e.name() == section) else {
-            panic!("the SST must carry the targeted section");
-        };
+        let reader = crate::sfa::Reader::from_reader(&mut f).expect("the SFA trailer reads");
+        let entry = reader.toc().iter().find(|e| e.name() == section);
+        let entry = entry.expect("the SST carries the targeted section");
         usize::try_from(entry.pos()).expect("section offset fits usize")
     };
-    let Some(mut cursor) = bytes.get(pos..) else {
-        panic!("section block within the file");
-    };
+    let mut cursor = bytes.get(pos..).expect("section block within the file");
     let header = Header::decode_from(&mut cursor)?;
     let payload = alloc::vec![byte; header.data_length as usize];
     forge_replace_section_payload(path, section, &payload, None)

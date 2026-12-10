@@ -8778,7 +8778,7 @@ impl Table {
         handle: &BlockHandle,
         frame: &crate::Slice,
         room: &mut u64,
-    ) -> crate::Result<Option<DataBlock>> {
+    ) -> crate::Result<DataBlock> {
         let compression = self.metadata.data_block_compression;
         let transform = crate::table::util::build_block_transform(
             compression,
@@ -8832,7 +8832,7 @@ impl Table {
             self.cache
                 .insert_block(self.global_id(), handle.offset(), block.clone());
         }
-        self.data_block_of(block).map(Some)
+        self.data_block_of(block)
     }
 
     /// `block`, a data block of this table, as the point reads take it.

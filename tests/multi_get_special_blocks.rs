@@ -268,6 +268,56 @@ fn a_warm_columnar_level_answers_from_its_cached_groups() -> lsm_tree::Result<()
     Ok(())
 }
 
+/// A columnar group with Page-ECC is loaded in a job; one whose bytes Page-ECC
+/// cannot correct fails the batch as a read of each key alone fails.
+#[cfg(all(feature = "columnar", feature = "page_ecc"))]
+#[test]
+fn a_columnar_group_page_ecc_cannot_correct_fails_the_batch_as_single_reads() -> lsm_tree::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let fs = BatchCountFs::default();
+    let open = || {
+        let tree = Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::new(fs.clone()))
+        .use_cache(Arc::new(Cache::with_capacity_bytes(CACHE)))
+        .columnar_row_group_size_policy(lsm_tree::config::BlockSizePolicy::all(4 * 1_024))
+        .columnar_page_size_policy(lsm_tree::config::BlockSizePolicy::all(4 * 1_024))
+        .page_ecc(true)
+        .ecc_scheme(lsm_tree::runtime_config::EccScheme::Secded)
+        .open()?;
+        if let AnyTree::Standard(standard) = &tree {
+            standard.update_runtime_config(|cfg| cfg.columnar = true)?;
+        }
+        Ok::<_, lsm_tree::Error>(tree)
+    };
+    fill(&open()?)?;
+    let tables = common::sorted_sst_paths(dir.path());
+    let table = tables.first().expect("a table");
+    common::corrupt_data_region_with(table, 0xFF)?;
+
+    let single = {
+        let tree = open()?;
+        keys()
+            .iter()
+            .map(|key| tree.get(key, SeqNo::MAX))
+            .collect::<lsm_tree::Result<Vec<_>>>()
+    };
+    let batched = open()?.multi_get(keys(), SeqNo::MAX);
+
+    let single = single.expect_err("the case under test: a read of the damaged group fails");
+    let batched = batched.expect_err("the batch fails as the single reads do");
+    assert_eq!(
+        std::mem::discriminant(&batched),
+        std::mem::discriminant(&single),
+        "batched {batched:?}, single {single:?}"
+    );
+    Ok(())
+}
+
 /// A batch over a columnar table and a plain one beside it reads the plain
 /// table's blocks with the batch and loads the groups whose directory the
 /// cache holds in jobs, and answers what key-by-key reads answer.

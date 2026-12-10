@@ -17,6 +17,12 @@ fn key(i: u32) -> String {
 /// many, and read on demand rather than pinned: a batch reads them in its
 /// stages.
 fn tree(dir: &std::path::Path) -> crate::Result<AnyTree> {
+    tree_with_filters(dir, true)
+}
+
+/// A tree as [`tree`]'s, whose filters are partitioned when
+/// `partitioned_filters` holds and whole otherwise.
+fn tree_with_filters(dir: &std::path::Path, partitioned_filters: bool) -> crate::Result<AnyTree> {
     let runtime = crate::runtime_config::RuntimeConfig {
         index_partition_spill_threshold: 0,
         ..Default::default()
@@ -30,16 +36,20 @@ fn tree(dir: &std::path::Path) -> crate::Result<AnyTree> {
     .filter_block_pinning_policy(PinningPolicy::all(false))
     .index_block_pinning_policy(PinningPolicy::all(false))
     .data_block_size_policy(BlockSizePolicy::all(512))
-    .filter_block_partitioning_policy(PinningPolicy::all(true))
+    .filter_block_partitioning_policy(PinningPolicy::all(partitioned_filters))
     .filter_block_partition_size_policy(BlockSizePolicy::all(256))
     .index_block_partitioning_policy(PinningPolicy::all(true))
     .index_block_partition_size_policy(BlockSizePolicy::all(256))
     .open()
 }
 
-/// Writes the keys into one table and returns its path and id.
-fn write_table(dir: &std::path::Path) -> crate::Result<(std::path::PathBuf, crate::TableId)> {
-    let tree = tree(dir)?;
+/// Writes the keys into one table of the tree `open` opens in `dir`, and
+/// returns its path and id.
+fn write_table(
+    dir: &std::path::Path,
+    open: fn(&std::path::Path) -> crate::Result<AnyTree>,
+) -> crate::Result<(std::path::PathBuf, crate::TableId)> {
+    let tree = open(dir)?;
     for i in 0..KEYS {
         tree.insert(key(i), "value", u64::from(i));
     }
@@ -49,17 +59,20 @@ fn write_table(dir: &std::path::Path) -> crate::Result<(std::path::PathBuf, crat
     Ok((table.path.to_path_buf(), table.id()))
 }
 
-/// The batch's answer, and each key's alone, on the tree reopened in `dir`:
-/// both fail, the batch as the single reads do.
-fn assert_batch_fails_as_single_reads(dir: &std::path::Path) -> crate::Result<()> {
+/// The batch's answer, and each key's alone, on the tree `open` reopens in
+/// `dir`: both fail, the batch as the single reads do.
+fn assert_batch_fails_as_single_reads(
+    dir: &std::path::Path,
+    open: fn(&std::path::Path) -> crate::Result<AnyTree>,
+) -> crate::Result<()> {
     let keys: Vec<String> = (0..KEYS).step_by(40).map(key).collect();
     let single = {
-        let tree = tree(dir)?;
+        let tree = open(dir)?;
         keys.iter()
             .map(|key| tree.get(key, SeqNo::MAX))
             .collect::<crate::Result<Vec<_>>>()
     };
-    let batched = tree(dir)?.multi_get(&keys, SeqNo::MAX);
+    let batched = open(dir)?.multi_get(&keys, SeqNo::MAX);
     let single = single.expect_err("the case under test: a read of the damaged table fails");
     let batched = batched.expect_err("the batch fails as the single reads do");
     assert_eq!(
@@ -76,9 +89,14 @@ fn assert_batch_fails_as_single_reads(dir: &std::path::Path) -> crate::Result<()
 #[test]
 fn a_filter_partition_that_does_not_decode_fails_the_batch_as_single_reads() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
-    let (path, _) = write_table(dir.path())?;
+    let (path, _) = write_table(dir.path(), tree)?;
     crate::test_forge::forge_fill_section_payload(&path, b"filter", 0xFF)?;
-    assert_batch_fails_as_single_reads(dir.path())
+    assert_batch_fails_as_single_reads(dir.path(), tree)
+}
+
+/// A whole filter, so the index partitions are the first stage a batch reads.
+fn tree_with_whole_filters(dir: &std::path::Path) -> crate::Result<AnyTree> {
+    tree_with_filters(dir, false)
 }
 
 /// A table whose index addresses blocks past any block size fails the batch
@@ -86,7 +104,7 @@ fn a_filter_partition_that_does_not_decode_fails_the_batch_as_single_reads() -> 
 #[test]
 fn an_index_handle_past_any_block_size_fails_the_batch_as_single_reads() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
-    let (path, id) = write_table(dir.path())?;
+    let (path, id) = write_table(dir.path(), tree_with_whole_filters)?;
     crate::test_forge::forge_tli_mirrors_oversized_handles(&path, id)?;
-    assert_batch_fails_as_single_reads(dir.path())
+    assert_batch_fails_as_single_reads(dir.path(), tree_with_whole_filters)
 }

@@ -323,22 +323,13 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                         .map_or(&[][..], AsRef::as_ref)
                 },
                 task.table_seqno,
-                |n, item| {
-                    if let Some(&(idx, _)) = own.get(n) {
-                        hits.push((index, idx, item));
-                    }
-                },
+                |n, item| hits.extend(own.get(n).map(|&(idx, _)| (index, idx, item))),
             );
         }
-        match task
+        let block = task
             .table
-            .decode_special_block(&task.handle, frame, keep_room)?
-        {
-            Some(block) => {
-                Tree::read_task_keys(task, task_keys, index, &block, self.keys, &mut self.hits)
-            }
-            None => Ok(()),
-        }
+            .decode_special_block(&task.handle, frame, keep_room)?;
+        Tree::read_task_keys(task, task_keys, index, &block, self.keys, &mut self.hits)
     }
 
     /// Applies what `chunk` found once every block is back, keeping the

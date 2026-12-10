@@ -249,11 +249,7 @@ impl Job {
                             |n| keys.get(n).map_or(&[][..], |&idx| ctx.key(idx)),
                             seqno,
                             &fd,
-                            |n, item| {
-                                if let Some(&idx) = keys.get(n) {
-                                    entries.push((idx, item));
-                                }
-                            },
+                            |n, item| entries.extend(keys.get(n).map(|&idx| (idx, item))),
                         )?;
                         Ok(entries)
                     }),
