@@ -3187,6 +3187,24 @@ impl Writer {
             self.spill_block()?;
         }
 
+        // A new key enters the filter before anything is counted: the prefix
+        // extractor, the caller's code, runs here, and one that panics leaves
+        // the table's counts as they were, so a write retried after it counts
+        // the key once. The key count must stay exact: a table whose count of
+        // keys equals its count of entries is read without deduplication.
+        // IMPORTANT: only a new key, not each of its versions.
+        let key_hash = if new_key && self.hashes_keys {
+            // The filter, the locator and the hash index key the same bytes:
+            // one hash.
+            let key_hash = crate::hash::hash64(user_key);
+            if self.filtered {
+                self.filter_hashes += self.filter_writer.register_key(user_key, key_hash)? as u64;
+            }
+            Some(key_hash)
+        } else {
+            None
+        };
+
         // Per-entry shape accounting (pairs with item_count: counts every
         // version). usize -> u64 is a widening cast on every supported target.
         self.meta.sum_user_key_bytes += user_key_len as u64;
@@ -3210,7 +3228,7 @@ impl Writer {
         }
 
         // NOTE: Check if we visit a new key. Identity is the engine's one
-        // relation — see `same_user_key`; the filter registered just below hashes
+        // relation — see `same_user_key`; the filter registered above hashes
         // these same raw bytes, which is why it can be nothing else.
         if new_key {
             self.meta.key_count += 1;
@@ -3222,19 +3240,8 @@ impl Writer {
                 self.meta_base_len = Some(self.meta_payload_len_without_keys()?);
             }
 
-            // IMPORTANT: Do not buffer *every* item's key
-            // because there may be multiple versions
-            // of the same key
-
-            if self.hashes_keys {
-                // The filter, the locator and the hash index key the same
-                // bytes: one hash.
-                let key_hash = crate::hash::hash64(user_key);
+            if let Some(key_hash) = key_hash {
                 self.current_key_hash = key_hash;
-                if self.filtered {
-                    self.filter_hashes +=
-                        self.filter_writer.register_key(user_key, key_hash)? as u64;
-                }
 
                 // Retrieval-ribbon locator: record this key's newest version
                 // (its first occurrence in scan order) at its position in the

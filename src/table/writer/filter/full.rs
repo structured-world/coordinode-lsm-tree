@@ -263,7 +263,6 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
     fn register_key(&mut self, key: &UserKey, key_hash: u64) -> crate::Result<usize> {
         debug_assert_eq!(key_hash, crate::hash::hash64(key), "the hash of this key");
         let before = self.bloom_hash_buffer.len();
-        self.keys += 1;
         self.bloom_hash_buffer.push(key_hash);
 
         // A prefix the previous key had is a repeat and is dropped here, so
@@ -278,6 +277,10 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
                 &mut self.bloom_hash_buffer,
             );
         }
+        // Counted once the extractor has run: one that panics leaves the
+        // count as it was, and the hashes it pushed are dropped as repeats
+        // when the filter is built.
+        self.keys += 1;
 
         Ok(self.bloom_hash_buffer.len() - before)
     }

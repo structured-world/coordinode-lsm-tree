@@ -1248,6 +1248,69 @@ fn a_prefix_extractor_set_after_the_first_key_is_not_taken() -> crate::Result<()
     Ok(())
 }
 
+/// A write whose prefix extractor panics, caught and retried, counts its key
+/// once: a table whose count of keys equals its count of entries is read
+/// without deduplication, so one key counted twice beside a key of two
+/// versions would hand both versions to a scan.
+#[test]
+fn a_write_retried_after_its_extractor_panics_counts_the_key_once() -> crate::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct PanicsOnceOnB {
+        panicked: AtomicBool,
+    }
+    impl crate::prefix::PrefixExtractor for PanicsOnceOnB {
+        fn name(&self) -> &'static str {
+            "panics-once-on-b"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            assert!(
+                key.first() != Some(&b'b') || self.panicked.swap(true, Ordering::Relaxed),
+                "the extractor's one panic"
+            );
+            Box::new(key.get(..1).into_iter())
+        }
+    }
+    let row = |key: &[u8], seqno| {
+        InternalValue::from_components(key.to_vec(), b"v".to_vec(), seqno, ValueType::Value)
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("1");
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?.use_prefix_extractor(Some(
+        Arc::new(PanicsOnceOnB {
+            panicked: AtomicBool::new(false),
+        }),
+    ));
+    writer.write(row(b"a1", 2))?;
+    writer.write(row(b"a1", 1))?;
+    let caught =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer.write(row(b"b1", 3))));
+    assert!(
+        caught.is_err(),
+        "the case under test: the extractor panicked"
+    );
+    writer.write(row(b"b1", 3))?;
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        path,
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    assert_eq!(table.metadata.item_count, 3);
+    assert_eq!(
+        table.metadata.key_count,
+        Some(2),
+        "two keys, a1 of two versions"
+    );
+    Ok(())
+}
+
 /// Every table ends with sections `finish` always writes: two copies of the
 /// meta block, the version byte, the 4 KiB separator between them, the table
 /// of contents and the trailer. A table of a few keys is mostly these. The

@@ -958,7 +958,6 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
         debug_assert_eq!(key_hash, crate::hash::hash64(key), "the hash of this key");
         let before = self.bloom_hash_buffer.len();
         self.bloom_hash_buffer.push(key_hash);
-        self.open_keys += 1;
 
         // Each partition indexes the prefixes of its own keys, so a prefix
         // whose keys cross a partition's end is in every partition they fall
@@ -972,6 +971,10 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for PartitionedFilte
                 &mut self.bloom_hash_buffer,
             );
         }
+        // Counted once the extractor has run: one that panics leaves the
+        // count as it was, and the hashes it pushed are dropped as repeats
+        // when the partition is built.
+        self.open_keys += 1;
         let added = self.bloom_hash_buffer.len() - before;
 
         if self.sizing.is_some() && self.first_key.is_none() {
