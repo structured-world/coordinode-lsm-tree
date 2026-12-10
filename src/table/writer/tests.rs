@@ -1204,6 +1204,35 @@ fn a_prefix_shared_by_every_key_is_built_once() -> crate::Result<()> {
     Ok(())
 }
 
+/// The table names its extractor as the one that indexed every key, so one
+/// set after a key is written would vouch for keys it never saw: a prefix
+/// scan would trust a negative for their prefix and skip their rows.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "the prefix extractor is set before the first key is written")]
+fn a_prefix_extractor_set_after_the_first_key_is_refused() {
+    struct FirstByte;
+    impl crate::prefix::PrefixExtractor for FirstByte {
+        fn name(&self) -> &'static str {
+            "first-byte"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            Box::new(key.get(..1).into_iter())
+        }
+    }
+    // A setup that fails returns without the panic, which fails the test.
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let Ok(mut writer) = Writer::new(dir.path().join("1"), 1, 0, Arc::new(StdFs)) else {
+        return;
+    };
+    let row = InternalValue::from_components(b"a1".to_vec(), b"v".to_vec(), 0, ValueType::Value);
+    if writer.write(row).is_err() {
+        return;
+    }
+    let _ = writer.use_prefix_extractor(Some(Arc::new(FirstByte)));
+}
+
 /// Every table ends with sections `finish` always writes: two copies of the
 /// meta block, the version byte, the 4 KiB separator between them, the table
 /// of contents and the trailer. A table of a few keys is mostly these. The

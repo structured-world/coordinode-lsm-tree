@@ -3038,8 +3038,15 @@ impl Writer {
         self
     }
 
+    /// Sets the extractor whose prefixes the filter indexes beside the keys.
+    /// Set before the first key: the table names this extractor as the one
+    /// that indexed every key, and a prefix scan trusts a negative from it.
     #[must_use]
     pub fn use_prefix_extractor(mut self, extractor: Option<Arc<dyn PrefixExtractor>>) -> Self {
+        debug_assert_eq!(
+            self.meta.key_count, 0,
+            "the prefix extractor is set before the first key is written",
+        );
         self.prefix_extractor.clone_from(&extractor);
         self.filter_writer = self.filter_writer.set_prefix_extractor(extractor);
         self
