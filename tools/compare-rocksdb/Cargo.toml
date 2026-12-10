@@ -76,6 +76,12 @@ rocksdb = { version = "0.25", default-features = false, features = ["zstd", "io-
 # published numbers are taken without it.
 metrics = ["lsm-tree/metrics"]
 
+# `compare_base`: set when this harness is built against an older engine, for
+# an A/B against a base that predates an API a group uses; the group then falls
+# back to what that engine offers.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(compare_base)"] }
+
 [[bench]]
 name = "compare"
 harness = false

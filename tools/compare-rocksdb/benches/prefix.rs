@@ -57,6 +57,9 @@ impl PrefixExtractor for FixedPrefix {
         Box::new(key.get(..PREFIX_LEN).into_iter())
     }
 
+    // An engine built before this method existed takes the prefixes from
+    // `prefixes`, as it does for every extractor.
+    #[cfg(not(compare_base))]
     fn for_each_prefix(&self, key: &[u8], emit: &mut dyn FnMut(&[u8])) {
         if let Some(prefix) = key.get(..PREFIX_LEN) {
             emit(prefix);
