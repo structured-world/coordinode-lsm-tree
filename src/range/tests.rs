@@ -293,9 +293,12 @@ fn an_unreadable_prefix_filter_still_lets_the_scan_read_the_table() -> crate::Re
         SequenceNumberCounter::default(),
     )
     .prefix_extractor(alloc::sync::Arc::new(UpToColon))
-    // The filter is read from the file at every scan: not pinned, not cached.
+    // The filter is read from the file: not pinned, and read into a cache
+    // that could keep it but never gets a copy that fails its check. A cache
+    // too small for it would have the table pin it at open, before the bytes
+    // below are flipped.
     .filter_block_pinning_policy(PinningPolicy::all(false))
-    .use_cache(alloc::sync::Arc::new(Cache::with_capacity_bytes(0)))
+    .use_cache(alloc::sync::Arc::new(Cache::with_capacity_bytes(1 << 20)))
     .open()?;
     for i in 0..50u64 {
         tree.insert(format!("a:{i:03}"), "v", i + 1);

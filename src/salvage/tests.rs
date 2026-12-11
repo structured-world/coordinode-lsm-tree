@@ -543,6 +543,68 @@ fn salvage_drops_indexed_blocks_after_a_break_when_the_index_is_untrusted() -> c
     Ok(())
 }
 
+/// A whole index heavier than the salvage source's cache admits stays lazy
+/// in salvage: with both of its copies rotted, the open must not read it, so
+/// the walk of the physical data section still recovers every block. Pinning
+/// it at open, as a live open does, failed the whole salvage on the rot.
+#[test]
+fn salvage_recovers_every_block_behind_a_rotted_whole_index_the_cache_refuses() -> crate::Result<()>
+{
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let dest = dir.path().join("salvaged");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+
+    // One key per data block, all sharing a 60 KB prefix: every index entry
+    // carries the prefix, so the whole index outweighs the 4 MiB the salvage
+    // source's 8 MiB cache admits.
+    let prefix = vec![b'k'; 60_000];
+    let mut writer = Writer::new(source.clone(), 0, 0, Arc::clone(&fs))?.use_data_block_size(128);
+    for i in 0u64..80 {
+        let mut key = prefix.clone();
+        key.extend_from_slice(format!("{i:03}").as_bytes());
+        writer.write(InternalValue::from_components(
+            key,
+            b"v".to_vec(),
+            i + 1,
+            ValueType::Value,
+        ))?;
+    }
+    assert!(writer.finish()?.is_some(), "source SST is non-empty");
+
+    // Rot the last byte of both index copies without re-stamping their
+    // checksums: neither copy reads.
+    let mut bytes = std::fs::read(&source)?;
+    {
+        let reader = crate::sfa::Reader::new(&source)?;
+        for name in [&b"tli"[..], b"tli_tail"] {
+            let Some(section) = reader.toc().section(name) else {
+                panic!("a whole-index table carries both index copies");
+            };
+            assert!(
+                section.len() > 4 * 1024 * 1024,
+                "the index must outweigh the salvage cache's largest entry, is {} bytes",
+                section.len(),
+            );
+            let Some(at) = usize::try_from(section.pos() + section.len() - 1)
+                .ok()
+                .and_then(|at| bytes.get_mut(at))
+            else {
+                panic!("the index copy lies within the file");
+            };
+            *at ^= 0xFF;
+        }
+    }
+    std::fs::write(&source, &bytes)?;
+
+    let report = salvage_sst(&source, dest, &fs)?;
+    assert_eq!(
+        report.entries_salvaged, 80,
+        "every data block is intact and must be recovered through the physical walk: {report:?}",
+    );
+    Ok(())
+}
+
 /// A PERSISTENT read failure on one block (a bad-sector `Other` / EIO, or a
 /// truncated final block) must drop just that block, not abort the whole salvage
 /// — otherwise one unreadable block sinks every intact sibling. Only a TRANSIENT

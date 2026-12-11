@@ -10,8 +10,10 @@ use tempfile::tempdir;
 use test_log::test;
 
 /// Writes keys `key000000..key000998` (even numbers) into one table shaped by
-/// `shape`, and opens it with nothing pinned and a block cache that keeps
-/// nothing, so every block a lookup needs is read from the file.
+/// `shape`, and opens it with nothing pinned by policy and a block cache that
+/// keeps nothing, so every block a lookup needs is read from the file, but
+/// for a filter or index of one block: one the cache cannot keep is pinned at
+/// open (see [`pinned_blocks`]).
 fn cold_table(dir: &std::path::Path, shape: impl Fn(Writer) -> Writer) -> crate::Result<Table> {
     let file = dir.join("table");
     let fs: Arc<dyn crate::fs::Fs> = Arc::new(StdFs);
@@ -37,6 +39,16 @@ fn cold_table(dir: &std::path::Path, shape: impl Fn(Writer) -> Writer) -> crate:
     params.pin_filter = false;
     params.pin_index = false;
     Table::recover(params)
+}
+
+/// Whether the table pinned its filter and its index at open: a filter or
+/// index of one block that the block cache cannot keep is, so a lookup does
+/// not read it from the file.
+fn pinned_blocks(table: &Table) -> (bool, bool) {
+    (
+        table.pinned_filter_size() > 0,
+        table.pinned_block_index_size() > 0,
+    )
 }
 
 /// Descriptor-cache accesses the table has counted so far, through the
@@ -115,9 +127,11 @@ fn cold_point_reads_take_the_descriptor_once_per_lookup() -> crate::Result<()> {
         let before = descriptor_accesses(&table);
         let blocks = table.metrics.block_load_io_count();
         assert!(table.get(key, SeqNo::MAX, hash)?.is_some(), "{name}: get");
+        let (filter, index) = pinned_blocks(&table);
         assert!(
-            table.metrics.block_load_io_count() - blocks >= 3,
-            "{name}: the lookup did not read filter, index and data from the file"
+            table.metrics.block_load_io_count() - blocks
+                >= 3 - usize::from(filter) - usize::from(index),
+            "{name}: the lookup did not read its unpinned filter, index and data from the file"
         );
         assert_eq!(descriptor_accesses(&table) - before, 1, "{name}: get");
 
@@ -281,10 +295,11 @@ fn cold_block_task_plan_takes_the_descriptor_once() -> crate::Result<()> {
             &mut crate::table::probe_stats::PlanCounts::default(),
         )?;
         assert!(plan.is_some(), "{name}: the keys are planned");
+        let (filter, index) = pinned_blocks(&table);
         assert!(
-            table.metrics.filter_block_load_io.load(Relaxed) > filters
-                && table.metrics.index_block_load_io.load(Relaxed) > indexes,
-            "{name}: the plan did not read its filter and index blocks from the file"
+            (filter || table.metrics.filter_block_load_io.load(Relaxed) > filters)
+                && (index || table.metrics.index_block_load_io.load(Relaxed) > indexes),
+            "{name}: the plan did not read its unpinned filter and index blocks from the file"
         );
         assert_eq!(descriptor_accesses(&table) - before, 1, "{name}");
     }
