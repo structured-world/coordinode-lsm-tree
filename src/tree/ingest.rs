@@ -585,6 +585,18 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
+    /// [`Self::flush_pending_columnar`] as the ingestion finishes: a failure
+    /// ends it, so a table a batch tore goes with the error instead of being
+    /// left half written, as the writer's own finish would remove it.
+    #[cfg(feature = "columnar")]
+    fn flush_pending_columnar_to_finish(&mut self) -> crate::Result<()> {
+        let flushed = self.flush_pending_columnar();
+        if flushed.is_err() {
+            self.writer.discard_torn()?;
+        }
+        flushed
+    }
+
     /// Finishes the ingestion: adds what it wrote to the tree, or, for one
     /// created by [`new_replacing`](Self::new_replacing), replaces the tree's
     /// content with it.
@@ -612,7 +624,7 @@ impl<'a> Ingestion<'a> {
         // Emit the final accumulated columnar rowgroup (if any) before the
         // writer is finalized below.
         #[cfg(feature = "columnar")]
-        self.flush_pending_columnar()?;
+        self.flush_pending_columnar_to_finish()?;
 
         // CRITICAL SECTION: Atomic flush + seqno allocation + registration
         //
@@ -738,7 +750,7 @@ impl<'a> Ingestion<'a> {
         let write_pin = core::mem::take(&mut self.write_pin);
         #[cfg(feature = "columnar")]
         if self.last_key.is_some() {
-            self.flush_pending_columnar()?;
+            self.flush_pending_columnar_to_finish()?;
         }
         // Finished with nothing written too: the writer then gives up the
         // file it took, which would otherwise lie empty below later tables.

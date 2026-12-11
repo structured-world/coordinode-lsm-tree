@@ -1117,3 +1117,136 @@ fn an_ingestion_torn_by_an_extractor_panic_is_refused_at_finish() -> lsm_tree::R
     assert_eq!(any.len(SeqNo::MAX, None)?, 0);
     Ok(())
 }
+
+/// A columnar tree under [`PanicsOnK1`] in `folder`, its table writes going
+/// through `fs`, cutting tables at `target` bytes.
+fn torn_batch_tree(
+    folder: &std::path::Path,
+    fs: std::sync::Arc<dyn lsm_tree::fs::Fs>,
+    target: u64,
+) -> lsm_tree::Result<AnyTree> {
+    let any = Config::new(
+        folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(fs)
+    .table_target_size(target)
+    .prefix_extractor(std::sync::Arc::new(PanicsOnK1))
+    .open()?;
+    let AnyTree::Standard(tree) = &any else {
+        panic!("expected standard tree");
+    };
+    tree.update_runtime_config(|cfg| {
+        cfg.columnar = true;
+        cfg.zone_map = true;
+    })
+    .expect("enable columnar");
+    Ok(any)
+}
+
+/// A batch of keys `a` and `b` whose value is one bytes sub-column with field
+/// id `field`, each row `len` bytes.
+fn bytes_batch(a: &[u8], b: &[u8], field: u16, len: usize) -> ColumnBatch {
+    let mut batch = entries_to_column_batch(&[
+        InternalValue::from_components(a, b"ignored", 0, ValueType::Value),
+        InternalValue::from_components(b, b"ignored", 0, ValueType::Value),
+    ])
+    .expect("transpose");
+    batch.columns.pop();
+    let mut data = Vec::new();
+    for off in [0, len, 2 * len] {
+        data.extend_from_slice(&u32::try_from(off).expect("row fits").to_le_bytes());
+    }
+    data.extend((0..2 * len).map(|i| (i % 251) as u8));
+    batch.columns.push(Column {
+        column_id: field,
+        type_tag: TypeTag::Bytes,
+        validity: None,
+        data: data.into(),
+    });
+    batch
+}
+
+/// The table files in `folder` that hold bytes: the empty ones are the
+/// files the folder keeps ready for tables to come.
+fn written_table_files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(folder.join("tables"))
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .filter(|e| e.metadata().is_ok_and(|m| m.len() > 0))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A torn batch fails the whole ingestion, not only the table it tore:
+/// batches written after the panic that rotate to a new table must not let
+/// the ingestion finish without the batches the torn table held.
+#[test]
+fn batches_after_a_torn_batch_cannot_rotate_past_it() -> lsm_tree::Result<()> {
+    let folder = get_tmp_folder();
+    let any = torn_batch_tree(folder.path(), std::sync::Arc::new(lsm_tree::fs::StdFs), 1)?;
+
+    let mut ingest = any.ingestion()?;
+    ingest.write_columnar_batch(&bytes_batch(b"j0", b"j1", 3, 8))?;
+    // A change of layout writes out j0 and j1, and k0 and k1 are written at
+    // once, past the row group size. Each of their rows is a row group of its
+    // own, so k0 is in the table, which is now full, when the extractor
+    // panics on k1.
+    let torn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ingest.write_columnar_batch(&bytes_batch(b"k0", b"k1", 4, 1 << 20))
+    }));
+    assert!(torn.is_err(), "the extractor's panic reaches the caller");
+
+    // A caller that goes on past the panic, whatever each batch returns.
+    for i in 0..8u16 {
+        let (a, b) = (format!("n{i}a"), format!("n{i}b"));
+        let _went_on =
+            ingest.write_columnar_batch(&bytes_batch(a.as_bytes(), b.as_bytes(), 3 + i % 2, 8));
+    }
+    let finished = ingest.finish();
+    assert!(
+        matches!(finished, Err(lsm_tree::Error::IncompleteBatch)),
+        "an ingestion torn before a rotation must not finish, got {finished:?}",
+    );
+    assert_eq!(any.len(SeqNo::MAX, None)?, 0);
+    Ok(())
+}
+
+/// A batch torn by a failed write is kept for a retry, which the torn table
+/// refuses: the ingestion's finish fails then, and the table's file goes
+/// with it rather than being left half written.
+#[test]
+fn a_finish_refused_by_a_torn_batch_removes_its_table_file() -> lsm_tree::Result<()> {
+    use lsm_tree::fs::{Fault, FaultFs, FaultOp, FaultRule};
+    let folder = get_tmp_folder();
+    let fault = FaultFs::new(lsm_tree::fs::StdFs);
+    let injector = fault.injector();
+    let any = torn_batch_tree(folder.path(), std::sync::Arc::new(fault), 64 << 20)?;
+
+    let mut ingest = any.ingestion()?;
+    // Rows past the row group size and any write buffer, so the batch is
+    // written out as it is submitted: a0 reaches the file, and the write of
+    // a1 fails.
+    injector.arm(
+        FaultRule::new(FaultOp::Write, Fault::Error(lsm_tree::io::ErrorKind::Other))
+            .on_path("tables")
+            .skip(1),
+    );
+    let failed = ingest.write_columnar_batch(&bytes_batch(b"a0", b"a1", 3, 4 << 20));
+    injector.clear();
+    assert!(failed.is_err(), "the write of a0 and a1 fails");
+
+    let finished = ingest.finish();
+    assert!(
+        matches!(finished, Err(lsm_tree::Error::IncompleteBatch)),
+        "got {finished:?}",
+    );
+    assert_eq!(
+        written_table_files(folder.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+    Ok(())
+}

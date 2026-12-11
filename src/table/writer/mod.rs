@@ -4137,6 +4137,23 @@ impl Writer {
         written
     }
 
+    /// Whether a columnar batch went into this table part way, which leaves
+    /// it unable to finish.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn has_torn_batch(&self) -> bool {
+        self.torn_batch
+    }
+
+    /// Removes the file of a table a batch tore, which can never finish:
+    /// left where it lies, a repair would read it as a table that lost its
+    /// end.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn discard_torn(&self) -> crate::Result<()> {
+        debug_assert!(self.torn_batch, "only a torn table is discarded");
+        self.fs.remove_file(&self.path)?;
+        Ok(())
+    }
+
     /// Writes a checked columnar batch as the row groups `groups` cuts it into.
     #[cfg(feature = "columnar")]
     fn write_columnar_groups(
@@ -5152,7 +5169,7 @@ impl Writer {
         // read as a table that lost its end.
         #[cfg(feature = "columnar")]
         if self.torn_batch {
-            self.fs.remove_file(&self.path)?;
+            self.discard_torn()?;
             return Err(crate::Error::IncompleteBatch);
         }
 

@@ -1701,6 +1701,13 @@ impl MultiWriter {
     /// first key go to an output of tombstones alone, so no output holding
     /// keys reaches into another domain.
     fn rotate_at(&mut self, domain_end: Option<&UserKey>) -> crate::Result<()> {
+        // A table a batch tore cannot be closed, and a successor would let
+        // the writes after it finish without what it held: it stays, and
+        // refuses, until the whole write fails.
+        #[cfg(feature = "columnar")]
+        if self.writer.has_torn_batch() {
+            return Err(crate::Error::IncompleteBatch);
+        }
         log::debug!("Rotating table writer");
         self.output_base = None;
         self.value_layout = None;
@@ -2651,6 +2658,16 @@ impl MultiWriter {
         Ok(last)
     }
 
+    /// Removes the current table's file when a batch tore it, for a write
+    /// that fails without reaching [`Self::finish`].
+    #[cfg(feature = "columnar")]
+    pub(crate) fn discard_torn(&self) -> crate::Result<()> {
+        if self.writer.has_torn_batch() {
+            self.writer.discard_torn()?;
+        }
+        Ok(())
+    }
+
     /// [`Self::write_columnar_batch`] for a batch within one key domain.
     #[cfg(feature = "columnar")]
     fn write_columnar_part(
@@ -2899,6 +2916,11 @@ impl MultiWriter {
     /// durable: the outputs opened here, for tombstones past the last key,
     /// count as much as those opened before.
     pub(crate) fn finish(mut self) -> crate::Result<Written> {
+        #[cfg(feature = "columnar")]
+        if self.writer.has_torn_batch() {
+            self.writer.discard_torn()?;
+            return Err(crate::Error::IncompleteBatch);
+        }
         self.split_tombstones_past_the_last_key()?;
 
         // Same judgment as `rotate` for the LAST output's window — by the
