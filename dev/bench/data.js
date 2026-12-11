@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796991842577,
+  "lastUpdate": 1796991847535,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -144366,6 +144366,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.404528273,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70262108bf7c61c4da067eb45e00d0b8b20a79d0",
+          "message": "fix(table): pin a filter or index block the cache refuses (#1142)\n\n## Summary\n\n- A whole filter or a whole index heavier than the block cache's largest\nentry is pinned when its table opens for reading, whatever the pinning\npolicy says. Left to the cache it was read whole from the file by every\nlookup. Salvage keeps both lazy: it enumerates the index once and\nrecovers from the physical data section when the index does not read.\n- Fixes the reopen cliff of upstream fjall-rs/lsm-tree#343 here: a table\nflushed into L0 and trivially moved to the last level read its whole\nfilter on every get after a reopen, and none before it.\n\n## Changes\n\n- `Table::recover`: outside salvage, pin a whole (unpartitioned) filter\nor index when its block is heavier on disk than\n`Cache::max_entry_weight`. Blocks the cache can keep still follow the\npolicy.\n- Regression test `tests/moved_table_reopen_pinning.rs`: flush, trivial\nmove to L6, 500 gets before and after a reopen with a 256 KiB cache.\n- Regression test in `salvage/tests.rs`: a whole index over the salvage\ncache's limit with both copies rotted; salvage still recovers every row.\n- Tests that built a cold lookup from a zero-byte cache now account for\nthe pinned whole blocks; the oversized prefix filter test checks that\nthe filter is pinned instead of refused on every read.\n\n## Measurements\n\n`tests/moved_table_reopen_pinning.rs` (300k keys, one table moved from\nL0 to L6, 256 KiB cache), filter bytes read from the file over 500 gets:\n\n| | before reopen | after reopen |\n|---|---|---|\n| main | 0 | 220,693,500 (about 441 KB per get) |\n| this branch | 0 | 0 |\n\nThe index read nothing on either side: it is partitioned at every level\nby default.\n\n## Testing\n\nFormat, clippy (default and all features) and the nextest suite (default\nand all features) run in CI across its platform matrix.\n\nPart of #954\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Large table filters and indexes are now retained for reads when they\nexceed the cache’s capacity, helping reduce repeated file I/O after\nreopening tables.\n* Lookups using oversized prefix filters no longer incur cache refusals.\n\n* **Bug Fixes**\n* Salvage can recover entries when both copies of a large table index\nare corrupted.\n* Prefix scans continue to return all rows when filter data is\nunreadable.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-11T12:34:57+02:00",
+          "tree_id": "f3d2e5dce07e56fdce7a5e3b2e1cbf41f8445c84",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/70262108bf7c61c4da067eb45e00d0b8b20a79d0"
+        },
+        "date": 1796991846298,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 687.055,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 164.299627ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 232.513,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 200.900152ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1463.359,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 264.143158ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 5423.2339999999995,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 22247.670000000002,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 27.359,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.919167,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.417845753,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 30.159,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.180159,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.414206431,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
