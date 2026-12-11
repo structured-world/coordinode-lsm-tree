@@ -9983,7 +9983,10 @@ impl Table {
                 #[cfg(feature = "metrics")]
                 metrics: metrics.clone(),
             })
-        } else if pin_index {
+        } else if pin_index || u64::from(regions.tli.size()) > cache.max_entry_weight() {
+            // An index of one block the cache cannot admit is pinned whatever
+            // the policy says: left to the cache, every lookup would read it
+            // whole from the file.
             log::trace!(
                 "Creating pinned, full block index, with tli_ptr={:?}",
                 regions.tli,
@@ -10109,6 +10112,16 @@ impl Table {
         // rebuildable-section degradation, which the salvage guard turns into a
         // fail-closed refusal. A live open (pin_filter, not salvage) keeps
         // its exact prior behaviour.
+        // A filter of one block the cache cannot admit is pinned whatever the
+        // policy says: left to the cache, every probe would read it whole from
+        // the file. A table flushed with the L0 shape and moved to the last
+        // level without a rewrite is opened under that level's policy after a
+        // reopen, and read 441 KB of filter per get with a 256 KiB cache.
+        let pin_filter = pin_filter
+            || (regions.filter_tli.is_none()
+                && regions
+                    .filter
+                    .is_some_and(|handle| u64::from(handle.size()) > cache.max_entry_weight()));
         let pinned_filter_block = if pinned_filter_index.is_none() && (pin_filter || salvage) {
             let loaded = regions
                 .filter

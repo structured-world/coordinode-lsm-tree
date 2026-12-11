@@ -122,19 +122,24 @@ fn a_filter_a_shard_can_keep_stays_one_block() -> lsm_tree::Result<()> {
     Ok(())
 }
 
-/// Only a full filter answers prefix queries, so the extractor's filter stays
-/// whole even when no shard keeps it, and the refusal shows in the counter.
+/// The extractor's filter stays whole even when no shard keeps it, and the
+/// table pins it at open instead of handing it to a cache that refuses it:
+/// no read fetches it from the file. Guards against every lookup re-reading
+/// the whole filter, as one did while the refusals were counted instead.
 #[test]
-fn a_prefix_filter_stays_whole_and_its_refusals_are_counted() -> lsm_tree::Result<()> {
+fn a_whole_prefix_filter_no_shard_keeps_is_pinned() -> lsm_tree::Result<()> {
     let folder = get_tmp_folder();
     let tree = config(&folder, SMALL)
         .prefix_extractor(Arc::new(FirstFour))
         .open()?;
     fill(&tree)?;
 
-    read_all(&tree)?;
-    assert!(tree.metrics().block_cache_refused_count() >= READS as usize);
-    assert!(tree.metrics().block_cache_refused_bytes() >= READS * tree.filter_size());
+    assert_eq!(filter_bytes_read(&tree)?, 0, "the filter is pinned");
+    assert_eq!(
+        tree.metrics().block_cache_refused_count(),
+        0,
+        "never offered"
+    );
     Ok(())
 }
 
