@@ -1732,12 +1732,18 @@ fn a_restricted_index_lookup_is_charged_what_it_reads() -> crate::Result<()> {
         let dir = tempfile::tempdir()?;
         // A cache too small to keep any block: a block the cache serves is
         // not read, so not charged, and every walk here reads what it walks.
+        // The volatile shape's whole index would then be pinned at open, as
+        // a block the cache cannot keep is: it gets a cache that could keep
+        // it, which the untraced walks below never fill.
+        let cache_bytes = if shape == "volatile" { 1 << 20 } else { 1 };
         let config = crate::Config::new(
             dir.path(),
             crate::SequenceNumberCounter::default(),
             crate::SequenceNumberCounter::default(),
         )
-        .use_cache(std::sync::Arc::new(crate::Cache::with_capacity_bytes(1)));
+        .use_cache(std::sync::Arc::new(crate::Cache::with_capacity_bytes(
+            cache_bytes,
+        )));
         // The writer keeps a small table's index in one block until it outgrows
         // the spill threshold, so the partitioned shape spills at once, with
         // small blocks and partitions to give it several.
