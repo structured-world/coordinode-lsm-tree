@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796909712248,
+  "lastUpdate": 1796991837404,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -105994,6 +105994,90 @@ window.BENCHMARK_DATA = {
             "value": 353955.4647960257,
             "unit": "ops/sec",
             "extra": "P50: 2.5us | P99: 11.7us | P99.9: 34.3us\nthreads: 1 | elapsed: 0.57s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70262108bf7c61c4da067eb45e00d0b8b20a79d0",
+          "message": "fix(table): pin a filter or index block the cache refuses (#1142)\n\n## Summary\n\n- A whole filter or a whole index heavier than the block cache's largest\nentry is pinned when its table opens for reading, whatever the pinning\npolicy says. Left to the cache it was read whole from the file by every\nlookup. Salvage keeps both lazy: it enumerates the index once and\nrecovers from the physical data section when the index does not read.\n- Fixes the reopen cliff of upstream fjall-rs/lsm-tree#343 here: a table\nflushed into L0 and trivially moved to the last level read its whole\nfilter on every get after a reopen, and none before it.\n\n## Changes\n\n- `Table::recover`: outside salvage, pin a whole (unpartitioned) filter\nor index when its block is heavier on disk than\n`Cache::max_entry_weight`. Blocks the cache can keep still follow the\npolicy.\n- Regression test `tests/moved_table_reopen_pinning.rs`: flush, trivial\nmove to L6, 500 gets before and after a reopen with a 256 KiB cache.\n- Regression test in `salvage/tests.rs`: a whole index over the salvage\ncache's limit with both copies rotted; salvage still recovers every row.\n- Tests that built a cold lookup from a zero-byte cache now account for\nthe pinned whole blocks; the oversized prefix filter test checks that\nthe filter is pinned instead of refused on every read.\n\n## Measurements\n\n`tests/moved_table_reopen_pinning.rs` (300k keys, one table moved from\nL0 to L6, 256 KiB cache), filter bytes read from the file over 500 gets:\n\n| | before reopen | after reopen |\n|---|---|---|\n| main | 0 | 220,693,500 (about 441 KB per get) |\n| this branch | 0 | 0 |\n\nThe index read nothing on either side: it is partitioned at every level\nby default.\n\n## Testing\n\nFormat, clippy (default and all features) and the nextest suite (default\nand all features) run in CI across its platform matrix.\n\nPart of #954\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Large table filters and indexes are now retained for reads when they\nexceed the cache’s capacity, helping reduce repeated file I/O after\nreopening tables.\n* Lookups using oversized prefix filters no longer incur cache refusals.\n\n* **Bug Fixes**\n* Salvage can recover entries when both copies of a large table index\nare corrupted.\n* Prefix scans continue to return all rows when filter data is\nunreadable.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-11T12:34:57+02:00",
+          "tree_id": "f3d2e5dce07e56fdce7a5e3b2e1cbf41f8445c84",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/70262108bf7c61c4da067eb45e00d0b8b20a79d0"
+        },
+        "date": 1796991836200,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 149966.90214162893,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.8us | P99.9: 29.0us\nthreads: 1 | elapsed: 3.57s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3122948.0279613775,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.7us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 911449.886400304,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.0us | P99.9: 11.6us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 458308.5363590117,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 6.8us | P99.9: 24.3us\nthreads: 1 | elapsed: 0.44s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3639963.22909146,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.6us | P99.9: 10.5us\nthreads: 1 | elapsed: 0.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 327122.6347837463,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.3us | P99.9: 15.5us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 198874.62616417848,
+            "unit": "ops/sec",
+            "extra": "P50: 4.3us | P99: 9.4us | P99.9: 20.0us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 974660.4985796832,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 10.0us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1062233.792261529,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 1.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 404536.4245385501,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.5us | P99.9: 35.4us\nthreads: 1 | elapsed: 0.49s | num: 200000 | iterations: 3"
           }
         ]
       }
