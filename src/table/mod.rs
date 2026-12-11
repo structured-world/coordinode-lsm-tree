@@ -9983,10 +9983,21 @@ impl Table {
                 #[cfg(feature = "metrics")]
                 metrics: metrics.clone(),
             })
-        } else if pin_index || u64::from(regions.tli.size()) > cache.max_entry_weight() {
+        } else if pin_index
+            || (!salvage && u64::from(regions.tli.size()) > cache.max_entry_weight())
+        {
             // An index of one block the cache cannot admit is pinned whatever
             // the policy says: left to the cache, every lookup would read it
-            // whole from the file.
+            // whole from the file. Not in salvage, which enumerates the index
+            // once and recovers from the physical data section when it does not
+            // read: loading it here would fail the open on the same damage.
+            //
+            // The weight compared is the block's size on disk. A compressed
+            // index decodes heavier than that, so one just under the limit on
+            // disk may still be refused by the cache and stay volatile; that
+            // takes both index compression and an unpartitioned index, two
+            // opt-ins, and costs only re-reads, so the open does not read the
+            // block's header to weigh it exactly.
             log::trace!(
                 "Creating pinned, full block index, with tli_ptr={:?}",
                 regions.tli,
@@ -10116,9 +10127,11 @@ impl Table {
         // policy says: left to the cache, every probe would read it whole from
         // the file. A table flushed with the L0 shape and moved to the last
         // level without a rewrite is opened under that level's policy after a
-        // reopen, and read 441 KB of filter per get with a 256 KiB cache.
+        // reopen, and read 441 KB of filter per get with a 256 KiB cache. Not
+        // in salvage, which never pins the filter it probes.
         let pin_filter = pin_filter
-            || (regions.filter_tli.is_none()
+            || (!salvage
+                && regions.filter_tli.is_none()
                 && regions
                     .filter
                     .is_some_and(|handle| u64::from(handle.size()) > cache.max_entry_weight()));
