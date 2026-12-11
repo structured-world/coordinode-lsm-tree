@@ -70,6 +70,30 @@ fn an_inflated_entry_count_fails_without_reserving_for_it() -> crate::Result<()>
     Ok(())
 }
 
+/// An entry with a marker no build writes (2 and 3 were never released) fails
+/// the decode with an error in every build: bytes read from a table are never
+/// asserted on, so a checksum-valid but stale index cannot panic an open.
+#[test]
+fn a_stale_entry_marker_fails_the_decode_in_every_build() -> crate::Result<()> {
+    let handles = [KeyedBlockHandle::new(
+        (*b"b").into(),
+        0,
+        BlockHandle::new(BlockOffset(0), 100),
+    )];
+    let mut bytes = Vec::new();
+    IndexBlock::encode_into(&mut bytes, &handles)?;
+    *bytes.first_mut().ok_or(crate::Error::InvalidTrailer)? = 2;
+    let index = IndexBlock::new(Block {
+        data: bytes.into(),
+        header: Header::test_dummy(BlockType::Index),
+    });
+    assert!(matches!(
+        FilterPartitions::decode(&index, default_comparator()),
+        Err(crate::Error::InvalidTrailer)
+    ));
+    Ok(())
+}
+
 /// A key finds the first partition whose last key is at or past it: the one
 /// holding it, or the count when it sorts past every partition.
 #[test]

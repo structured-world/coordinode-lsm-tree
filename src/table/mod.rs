@@ -10117,7 +10117,15 @@ impl Table {
         // The partitions of a partitioned filter are asked for at open, the
         // whole section in one background read: a cold point read or prefix
         // scan of a key no table holds touches a partition per table, and
-        // reading each as it is probed waited on the device per table.
+        // reading each as it is probed waited on the device per table. The
+        // whole section is asked for, not the partitions a request selects:
+        // the request does not exist yet at open, and the section is about a
+        // filter's share of the data (some 1.25% at 10 bits a key). RocksDB
+        // does more at the same point: it reads every filter partition of a
+        // level-0 or prefetch-on-open table into its block cache, while this
+        // is an asynchronous hint the open does not wait on. A table that
+        // compaction has just written is still in the page cache, so the
+        // hint reads nothing from the device there.
         if !salvage
             && pinned_filter_index.is_some()
             && let Some(partitions) = regions.filter

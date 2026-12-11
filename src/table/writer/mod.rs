@@ -624,6 +624,14 @@ pub struct Writer {
     /// Read through [`Self::last_key_in`].
     spilled_key: Option<UserKey>,
 
+    /// A columnar batch began to change the table and did not finish: it
+    /// failed, or a prefix extractor panicked, between its first block or
+    /// counted row and its last. Part of it may be in the file and in the
+    /// counts, and none of it can be taken back, so the table cannot be
+    /// finished: later batches and [`Self::finish`] are refused.
+    #[cfg(feature = "columnar")]
+    torn_batch: bool,
+
     /// Seqno of the LAST entry written (any path — row `write()` or a direct
     /// block), tracked alongside the last key so a direct block that begins
     /// with the SAME user key can be validated against the internal order
@@ -1435,6 +1443,8 @@ impl Writer {
             chunk_size: 0,
 
             spilled_key: None,
+            #[cfg(feature = "columnar")]
+            torn_batch: false,
             current_key_seqno: None,
 
             bloom_policy: BloomConstructionPolicy::default(),
@@ -4044,6 +4054,9 @@ impl Writer {
         comparator: &crate::SharedComparator,
         require_zero_seqno: bool,
     ) -> crate::Result<Option<crate::UserKey>> {
+        if self.torn_batch {
+            return Err(crate::Error::IncompleteBatch);
+        }
         // A columnar batch only makes sense (and only reads back correctly) when
         // the table is marked columnar; reject a row-mode writer rather than
         // writing a columnar block under a row descriptor.
@@ -4112,8 +4125,28 @@ impl Writer {
         // taking a whole oversized batch would be refused. The whole batch was
         // checked above, so a bad batch writes nothing.
         let groups = batch.row_page_cuts(self.row_group_size)?;
+
+        // From here the batch changes the table, and a failure or a panic
+        // (a prefix extractor's) part way leaves some of it written and
+        // counted: the mark stays unless the whole batch went in.
+        self.torn_batch = true;
+        let written = self.write_columnar_groups(batch, &entries, groups);
+        if written.is_ok() {
+            self.torn_batch = false;
+        }
+        written
+    }
+
+    /// Writes a checked columnar batch as the row groups `groups` cuts it into.
+    #[cfg(feature = "columnar")]
+    fn write_columnar_groups(
+        &mut self,
+        batch: &crate::table::columnar::ColumnBatch,
+        entries: &[InternalValue],
+        groups: Vec<u32>,
+    ) -> crate::Result<Option<crate::UserKey>> {
         if groups.len() <= 1 {
-            return self.write_columnar_group(batch, &entries);
+            return self.write_columnar_group(batch, entries);
         }
         let mut last_key = None;
         let mut start = 0u32;
@@ -5113,6 +5146,15 @@ impl Writer {
         use crate::io::Write;
         #[cfg(feature = "std")]
         use std::io::Write;
+
+        // A batch that went in part way cannot be taken back: the table is not
+        // finished, and its file goes rather than being left for a repair to
+        // read as a table that lost its end.
+        #[cfg(feature = "columnar")]
+        if self.torn_batch {
+            self.fs.remove_file(&self.path)?;
+            return Err(crate::Error::IncompleteBatch);
+        }
 
         // Every block written before item_count is read or the index, filter
         // and metadata are written.

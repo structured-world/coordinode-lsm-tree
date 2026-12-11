@@ -203,24 +203,24 @@ fn parse_restart_key_rejects_truncated_entry_marker() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "stale inline seqno-bounds marker")]
-fn parse_full_asserts_on_stale_inline_marker() {
-    // Marker 2 was the pre-release inline seqno-bounds full entry. This
-    // build never writes it and has no on-disk compat obligation, so a 2
-    // must fire the debug assertion rather than silently ending iteration
-    // like the trailer (the silent-stop a stale-format SST would otherwise
-    // cause). Release builds compile the assert out and reject it as `None`;
-    // genuine corruption is caught upstream by the index block checksum.
-    let mut bytes = make_full_entry();
-    *bytes.get_mut(0).unwrap() = 2;
-    let entries_end = bytes.len();
-    let mut cursor = Cursor::new(bytes.as_slice());
-    let _ = <KeyedBlockHandle as Decodable<IndexBlockParsedItem>>::parse_full(
-        &mut cursor,
-        0,
-        entries_end,
-    );
+fn parse_full_refuses_a_stale_inline_marker_in_every_build() {
+    // Markers 2 and 3 were the pre-release inline seqno-bounds entries, which
+    // no build writes. Read from a table, either is refused as `None` in
+    // debug and release builds alike: a checksum-valid stale entry fails the
+    // read (an open that decodes the whole index reports it) and never
+    // panics.
+    for stale in [2, 3] {
+        let mut bytes = make_full_entry();
+        *bytes.get_mut(0).unwrap() = stale;
+        let entries_end = bytes.len();
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let parsed = <KeyedBlockHandle as Decodable<IndexBlockParsedItem>>::parse_full(
+            &mut cursor,
+            0,
+            entries_end,
+        );
+        assert!(parsed.is_none(), "marker {stale}");
+    }
 }
 
 #[test]

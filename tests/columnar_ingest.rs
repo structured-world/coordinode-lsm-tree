@@ -1049,3 +1049,71 @@ fn columnar_ingest_refuses_more_columns_than_a_group_can_list() -> lsm_tree::Res
     );
     Ok(())
 }
+
+/// A prefix extractor that panics on one key, as a consumer's extractor with
+/// a bug in it would.
+struct PanicsOnK1;
+
+impl lsm_tree::PrefixExtractor for PanicsOnK1 {
+    fn name(&self) -> &'static str {
+        "panics-on-k1"
+    }
+
+    fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+        assert_ne!(key, b"k1", "extractor bug");
+        Box::new(key.get(..1).into_iter())
+    }
+}
+
+/// A batch that went into the table part way, here because the extractor
+/// panicked on its second row after its first was counted, cannot be taken
+/// back. An ingestion that goes on after the caught panic must not finish as
+/// if it held the batch: its finish fails and the tree holds none of it.
+#[test]
+fn an_ingestion_torn_by_an_extractor_panic_is_refused_at_finish() -> lsm_tree::Result<()> {
+    let folder = get_tmp_folder();
+    let any = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .prefix_extractor(std::sync::Arc::new(PanicsOnK1))
+    .open()?;
+    let AnyTree::Standard(tree) = &any else {
+        panic!("expected standard tree");
+    };
+    tree.update_runtime_config(|cfg| {
+        cfg.columnar = true;
+        cfg.zone_map = true;
+    })
+    .expect("enable columnar");
+
+    // A second batch of another layout writes out the first, k0 and k1.
+    let mut later = entries_to_column_batch(&[
+        InternalValue::from_components(b"k2", b"ignored", 0, ValueType::Value),
+        InternalValue::from_components(b"k3", b"ignored", 0, ValueType::Value),
+    ])
+    .expect("transpose");
+    later.columns.pop();
+    later.columns.push(Column {
+        column_id: 5,
+        type_tag: TypeTag::Fixed(4),
+        validity: None,
+        data: vec![3, 0, 0, 0, 4, 0, 0, 0].into(),
+    });
+
+    let mut ingest = any.ingestion()?;
+    ingest.write_columnar_batch(&two_subcolumn_batch())?;
+    let torn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ingest.write_columnar_batch(&later)
+    }));
+    assert!(torn.is_err(), "the extractor's panic reaches the caller");
+
+    let finished = ingest.finish();
+    assert!(
+        matches!(finished, Err(lsm_tree::Error::IncompleteBatch)),
+        "a torn ingestion must not finish, got {finished:?}",
+    );
+    assert_eq!(any.len(SeqNo::MAX, None)?, 0);
+    Ok(())
+}

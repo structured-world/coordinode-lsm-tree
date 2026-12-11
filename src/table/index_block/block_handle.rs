@@ -340,23 +340,15 @@ impl Decodable<IndexBlockParsedItem> for KeyedBlockHandle {
     ) -> Option<IndexBlockParsedItem> {
         let marker = reader.read_u8().ok()?;
 
-        // Markers 2/3 were the pre-release inline seqno-bounds entries; this
-        // build never writes them and there is no on-disk compat obligation, so
-        // a 2/3 here means a stale-format SST or a reader/writer mismatch. Assert
-        // against them (debug-only, zero release cost) so that case surfaces
-        // instead of silently ending iteration like the trailer. Genuine
-        // corruption is still rejected gracefully as `None` below (and caught
-        // upstream by the index block's checksum).
-        debug_assert!(
-            marker != 2 && marker != 3,
-            "stale inline seqno-bounds marker {marker} in index full entry (pre-release format, unsupported)"
-        );
         if marker == TRAILER_START_MARKER {
             return None;
         }
         // Full entries are marker 0, or 4 when they name a row group. (Seqno
         // bounds are no longer inline; they live in the parallel
-        // `seqno_bounds` section.)
+        // `seqno_bounds` section.) Any other marker, the never-released 2 and
+        // 3 included, is refused as `None` in every build: these bytes come
+        // from a table, and a checksum-valid but stale one must fail the read,
+        // not panic a debug build.
         if marker != FULL && marker != TAGGED_FULL {
             return None;
         }
@@ -415,20 +407,12 @@ impl Decodable<IndexBlockParsedItem> for KeyedBlockHandle {
 
         let marker = *buf.get(pos)?;
         pos += 1;
-        // Markers 2/3 were the pre-release inline seqno-bounds entries (no
-        // on-disk compat); a 2/3 restart head means a stale-format SST or a
-        // reader/writer mismatch. Assert against them so that case surfaces
-        // instead of a silent miss. `debug_assert` is a no-op in release, so the
-        // point-read hot path pays nothing; genuine corruption is still rejected
-        // gracefully as `None` below (and caught upstream by the checksum).
-        debug_assert!(
-            marker != 2 && marker != 3,
-            "stale inline seqno-bounds marker {marker} in index restart head (pre-release format, unsupported)"
-        );
         if marker == TRAILER_START_MARKER {
             return None;
         }
         // Restart heads are full entries: marker 0, or 4 naming a row group.
+        // Any other marker, the never-released 2 and 3 included, fails the
+        // probe in every build, as `parse_full` refuses it.
         let tagged = marker == TAGGED_FULL;
         if marker != FULL && !tagged {
             return None;
@@ -497,17 +481,6 @@ impl Decodable<IndexBlockParsedItem> for KeyedBlockHandle {
     ) -> Option<IndexBlockParsedItem> {
         let marker = reader.read_u8().ok()?;
 
-        // Markers 2/3 were the pre-release inline seqno-bounds entries; this
-        // build never writes them and there is no on-disk compat obligation, so
-        // a 2/3 here means a stale-format SST or a reader/writer mismatch. Assert
-        // against them (debug-only, zero release cost) so that case surfaces
-        // instead of silently ending iteration like the trailer. Genuine
-        // corruption is still rejected gracefully as `None` below (and caught
-        // upstream by the index block's checksum).
-        debug_assert!(
-            marker != 2 && marker != 3,
-            "stale inline seqno-bounds marker {marker} in index truncated entry (pre-release format, unsupported)"
-        );
         if marker == TRAILER_START_MARKER {
             return None;
         }

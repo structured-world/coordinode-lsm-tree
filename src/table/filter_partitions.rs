@@ -9,7 +9,6 @@
 
 use super::{BlockHandle, IndexBlock};
 use crate::comparator::{SharedComparator, UserComparator};
-use crate::table::block::decoder::ParsedItem as _;
 use alloc::vec::Vec;
 
 /// A partitioned filter's partitions, each as its last key and its handle.
@@ -34,11 +33,22 @@ impl FilterPartitions {
         // check below sees that the block holds fewer entries.
         let mut ends = Vec::new();
         let mut handles = Vec::new();
+        let bytes: &[u8] = index.as_slice();
         for item in index.iter(comparator) {
-            let handle = item.materialize(index.as_slice());
-            keys.extend_from_slice(handle.end_key());
+            // The key's bytes are copied straight from the block, its shared
+            // prefix first: no owned key is built only to be copied and dropped.
+            if let Some(prefix) = &item.prefix {
+                let shared = bytes
+                    .get(prefix.0..prefix.1)
+                    .ok_or(crate::Error::InvalidTrailer)?;
+                keys.extend_from_slice(shared);
+            }
+            let rest = bytes
+                .get(item.end_key.0..item.end_key.1)
+                .ok_or(crate::Error::InvalidTrailer)?;
+            keys.extend_from_slice(rest);
             ends.push(u32::try_from(keys.len()).map_err(|_| crate::Error::InvalidTrailer)?);
-            handles.push(handle.into_inner());
+            handles.push(BlockHandle::new(item.offset, item.size).with_row_group(item.row_group));
         }
         if handles.len() != count {
             return Err(crate::Error::InvalidTrailer);

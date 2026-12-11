@@ -275,7 +275,15 @@ fn open(engine: Engine, dir: tempfile::TempDir) -> WarmEngine {
 }
 
 /// Reads `prefix` as `op` says on `engine`, returning what it found.
-fn read(engine: &WarmEngine, op: Op, prefix: &[u8; PREFIX_LEN]) -> usize {
+/// `get_opts` are RocksDB's point-read options, built once outside the
+/// timers as its own point-read bench does; a scan's iterator takes its
+/// options by value, so each scan builds its own.
+fn read(
+    engine: &WarmEngine,
+    op: Op,
+    prefix: &[u8; PREFIX_LEN],
+    get_opts: &rocksdb::ReadOptions,
+) -> usize {
     match (engine, op.is_scan()) {
         (WarmEngine::Ours { tree, .. }, true) => {
             let mut found = 0;
@@ -306,7 +314,7 @@ fn read(engine: &WarmEngine, op: Op, prefix: &[u8; PREFIX_LEN]) -> usize {
         }
         (WarmEngine::RocksDb { db, .. }, false) => {
             let got = db
-                .get_pinned_opt(key_of(*prefix, 0), &rocksdb_read_options())
+                .get_pinned_opt(key_of(*prefix, 0), get_opts)
                 .expect("rocksdb prefix: get");
             usize::from(std::hint::black_box(got).is_some())
         }
@@ -318,9 +326,10 @@ fn read(engine: &WarmEngine, op: Op, prefix: &[u8; PREFIX_LEN]) -> usize {
 /// any timing, so a setup that went wrong does not pass for a fast engine.
 fn verify(engine: &WarmEngine, op: Op, inputs: &Inputs, label: &str) {
     let (prefixes, expected) = op.reads(inputs);
+    let get_opts = rocksdb_read_options();
     for prefix in prefixes {
         assert_eq!(
-            read(engine, op, prefix),
+            read(engine, op, prefix, &get_opts),
             expected,
             "{label}: a read of {prefix:02x?} found the wrong count"
         );
@@ -355,11 +364,12 @@ fn warm(run: &mut Run, group: &str, op: Op, seeds: &mut Seeds) {
         let arms = warm
             .iter()
             .map(|(engine, warm)| {
+                let get_opts = rocksdb_read_options();
                 paired::Arm::new(engine.label(), move |iters| {
                     let start = Instant::now();
                     for _ in 0..iters {
                         for prefix in prefixes {
-                            std::hint::black_box(read(warm, op, prefix));
+                            std::hint::black_box(read(warm, op, prefix, &get_opts));
                         }
                     }
                     start.elapsed()
@@ -384,6 +394,7 @@ fn cold(run: &mut Run, group: &str, op: Op, seeds: &mut Seeds) {
                 let seed = seeds.seed(engine, &inputs).to_path_buf();
                 let last = std::rc::Rc::new(std::cell::Cell::new(ColdSample::default()));
                 let sample = std::rc::Rc::clone(&last);
+                let get_opts = rocksdb_read_options();
                 paired::Arm::new(engine.label(), move |iters| {
                     let mut total = Duration::ZERO;
                     for _ in 0..iters {
@@ -393,7 +404,7 @@ fn cold(run: &mut Run, group: &str, op: Op, seeds: &mut Seeds) {
                         let mut nanos = Vec::with_capacity(prefixes.len());
                         for prefix in prefixes {
                             let at = Instant::now();
-                            let got = std::hint::black_box(read(&opened, op, prefix));
+                            let got = std::hint::black_box(read(&opened, op, prefix, &get_opts));
                             nanos.push(u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX));
                             // Checked past the timing: a cold pass verifies its own
                             // handle, which no warm read may touch first.
