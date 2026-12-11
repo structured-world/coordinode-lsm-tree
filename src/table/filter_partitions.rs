@@ -29,8 +29,11 @@ impl FilterPartitions {
     pub(crate) fn decode(index: &IndexBlock, comparator: SharedComparator) -> crate::Result<Self> {
         let count = index.len();
         let mut keys = Vec::new();
-        let mut ends = Vec::with_capacity(count);
-        let mut handles = Vec::with_capacity(count);
+        // Grown from the entries decoded, never reserved from the trailer's
+        // count: a damaged count could ask for tens of gigabytes before the
+        // check below sees that the block holds fewer entries.
+        let mut ends = Vec::new();
+        let mut handles = Vec::new();
         for item in index.iter(comparator) {
             let handle = item.materialize(index.as_slice());
             keys.extend_from_slice(handle.end_key());

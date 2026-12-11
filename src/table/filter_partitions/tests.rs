@@ -41,6 +41,31 @@ fn decoding_keeps_each_partitions_last_key_and_handle() -> crate::Result<()> {
     Ok(())
 }
 
+/// A trailer that claims every entry a u32 can count fails the decode, and
+/// reserves nothing for the entries the block does not hold: reserving from
+/// the trailer would ask for some 80 GB before the count check.
+#[test]
+fn an_inflated_entry_count_fails_without_reserving_for_it() -> crate::Result<()> {
+    let handles = [KeyedBlockHandle::new(
+        (*b"b").into(),
+        0,
+        BlockHandle::new(BlockOffset(0), 100),
+    )];
+    let mut bytes = Vec::new();
+    IndexBlock::encode_into(&mut bytes, &handles)?;
+    let count_at = bytes.len() - core::mem::size_of::<u32>();
+    bytes[count_at..].copy_from_slice(&u32::MAX.to_le_bytes());
+    let index = IndexBlock::new(Block {
+        data: bytes.into(),
+        header: Header::test_dummy(BlockType::Index),
+    });
+    assert!(matches!(
+        FilterPartitions::decode(&index, default_comparator()),
+        Err(crate::Error::InvalidTrailer)
+    ));
+    Ok(())
+}
+
 /// A key finds the first partition whose last key is at or past it: the one
 /// holding it, or the count when it sorts past every partition.
 #[test]
