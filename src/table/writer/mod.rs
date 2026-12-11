@@ -640,7 +640,7 @@ pub struct Writer {
     /// Stored so `use_partitioned_filter()` can re-apply it to the new writer
     prefix_extractor: Option<Arc<dyn PrefixExtractor>>,
 
-    /// Whether the filter is partitioned, which indexes no prefix.
+    /// Whether the filter is partitioned.
     partitioned_filter: bool,
 
     /// Value type of the previously written item (merge-operand ordering
@@ -1186,8 +1186,8 @@ pub(crate) enum PrebuiltFilter {
     Full(Vec<u8>),
     /// Filters over key ranges, in key order: the last key each covers, its
     /// bytes, and the distinct keys of the table that fall in it, which the
-    /// writer counts as they arrive (a partition holds no prefix hashes, so
-    /// that is the hashes it holds).
+    /// writer counts as they arrive and records as the hashes it holds: what
+    /// prefixes its source added the writer cannot tell.
     Partitioned(Vec<(UserKey, Vec<u8>, u64)>),
 }
 
@@ -1852,18 +1852,15 @@ impl Writer {
         let mut params = self.meta_section_params(&[], &[], (0, 0), 0, (0, 0), 0);
         // From above: a filter this writer builds is not built yet, so its
         // entries are counted as if it were, under fixed-width counts. A
-        // partitioned one records its partitions and names no extractor, a
-        // full one the reverse; a writer that builds none writes none of them.
+        // partitioned one also records its partitions; a writer that builds
+        // none writes none of them.
         if self.filtered {
             params.filter_hashes = params.filter_hashes.max(1);
             if self.partitioned_filter {
                 params.filter_partition_hashes = params.filter_partition_hashes.max(1);
             }
-            params.prefix_extractor = indexed_extractor(
-                self.prefix_extractor.as_deref(),
-                self.carries_filter,
-                self.partitioned_filter,
-            );
+            params.prefix_extractor =
+                indexed_extractor(self.prefix_extractor.as_deref(), self.carries_filter);
         }
         let has_lineage = params.lineage.is_some();
         params.lineage_transformed |= has_lineage;
@@ -3041,8 +3038,16 @@ impl Writer {
         self
     }
 
+    /// Sets the extractor whose prefixes the filter indexes beside the keys,
+    /// before the first key is written. The table names this extractor as
+    /// the one that indexed every key, and a prefix scan trusts a negative
+    /// from it; one set later would vouch for keys it never saw, so it is not
+    /// taken: the filter indexes the keys alone and the table names none.
     #[must_use]
     pub fn use_prefix_extractor(mut self, extractor: Option<Arc<dyn PrefixExtractor>>) -> Self {
+        if self.meta.key_count > 0 {
+            return self;
+        }
         self.prefix_extractor.clone_from(&extractor);
         self.filter_writer = self.filter_writer.set_prefix_extractor(extractor);
         self
@@ -3182,6 +3187,24 @@ impl Writer {
             self.spill_block()?;
         }
 
+        // A new key enters the filter before anything is counted: the prefix
+        // extractor, the caller's code, runs here, and one that panics leaves
+        // the table's counts as they were, so a write retried after it counts
+        // the key once. The key count must stay exact: a table whose count of
+        // keys equals its count of entries is read without deduplication.
+        // IMPORTANT: only a new key, not each of its versions.
+        let key_hash = if new_key && self.hashes_keys {
+            // The filter, the locator and the hash index key the same bytes:
+            // one hash.
+            let key_hash = crate::hash::hash64(user_key);
+            if self.filtered {
+                self.filter_hashes += self.filter_writer.register_key(user_key, key_hash)? as u64;
+            }
+            Some(key_hash)
+        } else {
+            None
+        };
+
         // Per-entry shape accounting (pairs with item_count: counts every
         // version). usize -> u64 is a widening cast on every supported target.
         self.meta.sum_user_key_bytes += user_key_len as u64;
@@ -3205,7 +3228,7 @@ impl Writer {
         }
 
         // NOTE: Check if we visit a new key. Identity is the engine's one
-        // relation — see `same_user_key`; the filter registered just below hashes
+        // relation — see `same_user_key`; the filter registered above hashes
         // these same raw bytes, which is why it can be nothing else.
         if new_key {
             self.meta.key_count += 1;
@@ -3217,19 +3240,8 @@ impl Writer {
                 self.meta_base_len = Some(self.meta_payload_len_without_keys()?);
             }
 
-            // IMPORTANT: Do not buffer *every* item's key
-            // because there may be multiple versions
-            // of the same key
-
-            if self.hashes_keys {
-                // The filter, the locator and the hash index key the same
-                // bytes: one hash.
-                let key_hash = crate::hash::hash64(user_key);
+            if let Some(key_hash) = key_hash {
                 self.current_key_hash = key_hash;
-                if self.filtered {
-                    self.filter_hashes +=
-                        self.filter_writer.register_key(user_key, key_hash)? as u64;
-                }
 
                 // Retrieval-ribbon locator: record this key's newest version
                 // (its first occurrence in scan order) at its position in the
@@ -5614,11 +5626,8 @@ impl Writer {
             },
             created_at_nanos,
         );
-        meta_params.prefix_extractor = indexed_extractor(
-            self.prefix_extractor.as_deref(),
-            self.carries_filter,
-            self.partitioned_filter,
-        );
+        meta_params.prefix_extractor =
+            indexed_extractor(self.prefix_extractor.as_deref(), self.carries_filter);
 
         // MID meta copy — defends against torn-write at the file tail
         // (incomplete fsync). Written at the current writer cursor,
@@ -5863,17 +5872,16 @@ fn write_back_tail(
     Ok(())
 }
 
-/// The name of the extractor whose prefixes a table's filter indexes. Only a
-/// full filter built by the table's own writer does: a partitioned one never
-/// indexes prefixes, and a carried one indexes whatever its source's extractor
-/// emitted, which the writer cannot name.
+/// The name of the extractor whose prefixes a table's filter indexes, full or
+/// partitioned. Only a filter built by the table's own writer does: a carried
+/// one indexes whatever its source's extractor emitted, which the writer
+/// cannot name.
 fn indexed_extractor(
     extractor: Option<&dyn PrefixExtractor>,
     carries_filter: bool,
-    partitioned: bool,
 ) -> Option<&str> {
     extractor
-        .filter(|_| !carries_filter && !partitioned)
+        .filter(|_| !carries_filter)
         .map(PrefixExtractor::name)
 }
 

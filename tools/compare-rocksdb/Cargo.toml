@@ -25,6 +25,9 @@ name = "compare-rocksdb-bench"
 version = "0.1.0"
 edition = "2024"
 publish = false
+# The one bench target is listed below; the other files under `benches/` are
+# its modules, not targets of their own.
+autobenches = false
 
 [dependencies]
 # Local path dep on the main crate. The `zstd` feature is enabled so
@@ -72,6 +75,12 @@ rocksdb = { version = "0.25", default-features = false, features = ["zstd", "io-
 # scenario. The counters cost atomics on the read and write paths, so the
 # published numbers are taken without it.
 metrics = ["lsm-tree/metrics"]
+
+# `compare_base`: set when this harness is built against an older engine, for
+# an A/B against a base that predates an API a group uses; the group then falls
+# back to what that engine offers.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(compare_base)"] }
 
 [[bench]]
 name = "compare"

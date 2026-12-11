@@ -129,6 +129,9 @@ pub enum FaultOp {
     /// [`FsFile::start_writeback`] — the writeback hint a writer gives as it
     /// goes. Failing it models a backend or kernel that refuses the hint.
     StartWriteback,
+    /// [`FsFile::prefetch`]: the background read a reader asks for ahead of
+    /// its reads. Failing it models a backend or kernel that refuses the hint.
+    Prefetch,
     /// [`Fs::volume_id`] — the volume a path lies on. Any fault armed on it
     /// makes the probe answer `None`, as a backend that cannot tell the
     /// volume of that path does.
@@ -1724,6 +1727,9 @@ impl FsFile for FaultFile {
             .prefetches
             .lock()
             .push((self.path.clone(), offset, len));
+        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::Prefetch, Some(&self.path)) {
+            return Err(fault_error(kind, FaultOp::Prefetch));
+        }
         self.inner.prefetch(offset, len)
     }
 

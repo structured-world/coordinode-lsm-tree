@@ -35,6 +35,19 @@ fn colon_separated_prefixes() {
     );
 }
 
+/// An extractor that only implements `prefixes` hands the engine the same
+/// prefixes, in the same order, through `for_each_prefix`: the default the
+/// write path calls must not lose or reorder one, or a filter misses it.
+#[test]
+fn for_each_prefix_defaults_to_the_prefixes_in_order() {
+    let extractor = ColonSeparatedPrefix;
+    let key = b"adj:out:42:KNOWS";
+    let mut emitted: Vec<Vec<u8>> = Vec::new();
+    extractor.for_each_prefix(key, &mut |prefix| emitted.push(prefix.to_vec()));
+    let expected: Vec<Vec<u8>> = extractor.prefixes(key).map(<[u8]>::to_vec).collect();
+    assert_eq!(emitted, expected);
+}
+
 #[test]
 fn no_separator() {
     let extractor = ColonSeparatedPrefix;

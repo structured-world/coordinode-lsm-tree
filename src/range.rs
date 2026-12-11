@@ -256,11 +256,12 @@ impl IterState {
             })
     }
 
-    /// What this read asks each table's filters: a scan asks by its prefix,
-    /// never by one key, which a point read asks through its own path.
-    fn filter_query(&self) -> FilterQuery<'_> {
+    /// What this read, over `bounds`, asks each table's filters: a scan asks
+    /// by its prefix, never by one key, which a point read asks through its
+    /// own path.
+    fn filter_query<'a>(&'a self, bounds: ScanBounds<'a>) -> FilterQuery<'a> {
         FilterQuery {
-            prefix_hash: self.prefix_hash,
+            prefix: self.prefix_hash.map(|hash| PrefixQuery { hash, bounds }),
             key_hash: None,
             bloom_key: None,
             #[cfg(feature = "metrics")]
@@ -269,12 +270,25 @@ impl IterState {
     }
 }
 
+/// The user key bounds of a scan.
+pub(crate) type ScanBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+/// The prefix a scan reads.
+#[derive(Clone, Copy)]
+pub(crate) struct PrefixQuery<'a> {
+    /// Its hash, which a filter holds beside the keys'.
+    pub(crate) hash: u64,
+    /// The keys the scan reads, which select a partitioned filter's
+    /// partitions to ask.
+    pub(crate) bounds: ScanBounds<'a>,
+}
+
 /// What a read asks each table's filters: the prefix it scans, or the key it
 /// reads.
 #[derive(Clone, Copy)]
 pub(crate) struct FilterQuery<'a> {
-    /// The hash of the prefix a scan reads, for prefix filters.
-    pub(crate) prefix_hash: Option<u64>,
+    /// The prefix a scan reads, for prefix filters.
+    pub(crate) prefix: Option<PrefixQuery<'a>>,
     /// The hash of the key a point read resolves, for key filters.
     pub(crate) key_hash: Option<u64>,
     /// That key, for a partitioned filter to seek to its partition; set only
@@ -359,8 +373,8 @@ impl FilterAnswer {
 ///
 /// Returns `true` if the table should be included (bloom says "maybe" or no
 /// filter available), `false` if it can be safely skipped.
-fn bloom_passes(state: &IterState, table: &crate::table::Table) -> bool {
-    filter_answer(state.filter_query(), table) != FilterAnswer::Absent
+fn bloom_passes(state: &IterState, table: &crate::table::Table, bounds: ScanBounds<'_>) -> bool {
+    filter_answer(state.filter_query(bounds), table) != FilterAnswer::Absent
 }
 
 /// Asks a table's prefix and key filters about the read, counting the probes
@@ -368,18 +382,20 @@ fn bloom_passes(state: &IterState, table: &crate::table::Table) -> bool {
 fn filter_answer(query: FilterQuery<'_>, table: &crate::table::Table) -> FilterAnswer {
     let mut answer = FilterAnswer::Unanswered;
     // A filter indexing another extractor's prefixes, or none, is not asked.
-    if let Some(prefix_hash) = query.prefix_hash
-        && table.has_prefix_filter()
-    {
+    if let Some(prefix) = query.prefix {
         // A prefix answer counts as a key's does: the filter holds the
         // prefix's hash beside the keys'.
-        use crate::table::probe_stats::ProbeCounts;
-        match table.maybe_contains_prefix(prefix_hash) {
-            Ok(false) => {
-                table.count_probes(ProbeCounts {
-                    probes: 1,
-                    negatives: 1,
-                });
+        use crate::table::{KeyFilterAnswer, probe_stats::ProbeCounts};
+        match table.prefix_filter_answer(prefix.hash, prefix.bounds) {
+            Ok(Some(skip @ (KeyFilterAnswer::Absent | KeyFilterAnswer::PastPartitions))) => {
+                // A range past the last partition is ruled out by the
+                // partition index alone, no filter answering: no probe.
+                if skip == KeyFilterAnswer::Absent {
+                    table.count_probes(ProbeCounts {
+                        probes: 1,
+                        negatives: 1,
+                    });
+                }
                 #[cfg(feature = "metrics")]
                 if let Some(m) = query.metrics {
                     m.prefix_bloom_skips
@@ -387,7 +403,7 @@ fn filter_answer(query: FilterQuery<'_>, table: &crate::table::Table) -> FilterA
                 }
                 return FilterAnswer::Absent;
             }
-            Ok(true) if table.key_check_consults_filter(false) => {
+            Ok(Some(KeyFilterAnswer::MayContain)) => {
                 table.count_probes(ProbeCounts {
                     probes: 1,
                     negatives: 0,
@@ -397,7 +413,7 @@ fn filter_answer(query: FilterQuery<'_>, table: &crate::table::Table) -> FilterA
             Err(e) => {
                 log::debug!("prefix bloom check failed for table {:?}: {e}", table.id());
             }
-            Ok(true) => {}
+            Ok(None) => {}
         }
     }
 
@@ -774,12 +790,16 @@ impl TreeIter {
 
             // A scan, counted once, and on every table it reads.
             lock.version.version.read_mix().note_scan();
+            let scan_bounds = (
+                user_range.0.as_ref().map(core::convert::AsRef::as_ref),
+                user_range.1.as_ref().map(core::convert::AsRef::as_ref),
+            );
             for run in candidates {
                 let mut surviving: Vec<(crate::table::Table, FilterAnswer)> = run
                     .into_iter()
                     .filter(|table| !is_covered(table))
                     .filter_map(|table| {
-                        let answer = filter_answer(lock.filter_query(), &table);
+                        let answer = filter_answer(lock.filter_query(scan_bounds), &table);
                         (answer != FilterAnswer::Absent).then_some((table, answer))
                     })
                     .collect();
@@ -1150,7 +1170,7 @@ fn collect_sources(state: &IterState, union: UserBounds, seqno: SeqNo) -> Collec
                         .map(|rt| (rt.clone(), seqno)),
                 );
                 if table.check_key_range_overlap_cmp(&bounds_ref, state.comparator.as_ref())
-                    && bloom_passes(state, table)
+                    && bloom_passes(state, table, bounds_ref)
                 {
                     single_tables.push(table.clone());
                 }

@@ -204,11 +204,19 @@ impl PrefixExtractor for Colon {
                 .map(move |(i, _)| &key[..=i]),
         )
     }
+
+    fn for_each_prefix(&self, key: &[u8], emit: &mut dyn FnMut(&[u8])) {
+        for (i, b) in key.iter().enumerate() {
+            if *b == b':' {
+                emit(&key[..=i]);
+            }
+        }
+    }
 }
 
-fn flushes() -> lsm_tree::Result<()> {
+fn flushes(only: Option<&str>) -> lsm_tree::Result<()> {
     type Variant = (&'static str, fn(Config) -> Config);
-    let variants: [Variant; 4] = [
+    let variants: [Variant; 5] = [
         ("default", |c| c),
         ("no-locator", |c| {
             c.locator_policy(LocatorPolicy::disabled())
@@ -217,9 +225,16 @@ fn flushes() -> lsm_tree::Result<()> {
         ("partitioned", |c| {
             c.filter_block_partitioning_policy(PinningPolicy::all(true))
         }),
+        ("partitioned-prefixes", |c| {
+            c.filter_block_partitioning_policy(PinningPolicy::all(true))
+                .prefix_extractor(Arc::new(Colon))
+        }),
     ];
     for keys in [10_000_u64, 100_000] {
         for (name, variant) in variants {
+            if only.is_some_and(|o| o != name) {
+                continue;
+            }
             let fs = lsm_tree::fs::MemFs::new();
             let tree = variant(
                 Config::new(
@@ -232,6 +247,7 @@ fn flushes() -> lsm_tree::Result<()> {
             .open()?;
             let mut seqno = 0;
             let mut samples = Vec::new();
+            let mut filter_bytes = Vec::new();
             for round in 0..rounds(keys as usize).min(40) {
                 for i in 0..keys {
                     // Sixteen keys a group, so each group shares a prefix.
@@ -245,10 +261,25 @@ fn flushes() -> lsm_tree::Result<()> {
                 let (sample, flushed) = measure(|| tree.flush_active_memtable(0));
                 flushed?;
                 samples.push(sample);
+                // The flush's tables are level 0's: the tree is compacted
+                // down after every round.
+                filter_bytes.push(tree.current_version().level(0).map_or(0, |level| {
+                    level
+                        .iter()
+                        .flat_map(|run| run.iter())
+                        .map(|table| u64::from(table.filter_size()))
+                        .sum::<u64>()
+                }));
                 // Keep the tree from growing through the run.
                 tree.major_compact(u64::MAX, 0)?;
             }
-            report(&format!("flush/{name}/keys={keys}"), samples);
+            filter_bytes.sort_unstable();
+            let label = format!("flush/{name}/keys={keys}");
+            eprintln!(
+                "  [{label}] filter_bytes={}",
+                filter_bytes[filter_bytes.len() / 2]
+            );
+            report(&label, samples);
         }
     }
     Ok(())
@@ -308,15 +339,18 @@ fn main() -> lsm_tree::Result<()> {
     eprintln!(
         "filter_build: built with the mimalloc feature, allocation counts, bytes and peak heap read zero"
     );
-    // `cargo bench` passes `--bench`; a filter argument selects one part.
-    let only: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    // `cargo bench` passes `--bench`; a filter argument selects one part, and
+    // a second one a single flush variant (so a profile holds that one alone).
+    let mut args = std::env::args().skip(1).filter(|a| !a.starts_with('-'));
+    let only: Option<String> = args.next();
+    let variant: Option<String> = args.next();
     if only.as_deref().is_none_or(|o| "filters".contains(o)) {
         eprintln!("[filter_build/filters]");
         filter_builds();
     }
     if only.as_deref().is_none_or(|o| "flushes".contains(o)) {
         eprintln!("[filter_build/flushes]");
-        flushes()?;
+        flushes(variant.as_deref())?;
     }
     if only.as_deref().is_none_or(|o| "layouts".contains(o)) {
         eprintln!("[filter_build/layouts]");

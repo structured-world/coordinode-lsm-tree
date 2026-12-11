@@ -2744,7 +2744,11 @@ impl MultiWriter {
             self.range_tombstones
                 .iter()
                 .flat_map(|rt| [&rt.start, &rt.end])
-                .map(|bound| extractor.prefixes(bound).count())
+                .map(|bound| {
+                    let mut prefixes = 0;
+                    extractor.for_each_prefix(bound, &mut |_| prefixes += 1);
+                    prefixes
+                })
                 .max()
                 .unwrap_or(0)
         });
