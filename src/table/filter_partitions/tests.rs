@@ -53,8 +53,12 @@ fn an_inflated_entry_count_fails_without_reserving_for_it() -> crate::Result<()>
     )];
     let mut bytes = Vec::new();
     IndexBlock::encode_into(&mut bytes, &handles)?;
+    // The trailer ends with the entry count, a little-endian u32.
     let count_at = bytes.len() - core::mem::size_of::<u32>();
-    bytes[count_at..].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes
+        .get_mut(count_at..)
+        .ok_or(crate::Error::InvalidTrailer)?
+        .copy_from_slice(&u32::MAX.to_le_bytes());
     let index = IndexBlock::new(Block {
         data: bytes.into(),
         header: Header::test_dummy(BlockType::Index),
