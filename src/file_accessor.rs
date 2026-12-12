@@ -102,11 +102,12 @@ pub enum FileAccessor {
 }
 
 impl FileAccessor {
-    /// A pinned descriptor of a blob file: `file` held open for every lookup
-    /// of it, advised as `read_ahead` says.
+    /// A pinned descriptor of a blob file: `file` held open for every read of
+    /// it, advised random access as a lookup's descriptor is, whatever the
+    /// size of its values, since its lookups read through it.
     #[must_use]
-    pub(crate) fn pinned_blob_file(file: Arc<dyn FsFile>, read_ahead: ReadAhead) -> Self {
-        read_ahead.advise(file.as_ref());
+    pub(crate) fn pinned_blob_file(file: Arc<dyn FsFile>) -> Self {
+        ReadAhead::Off.advise(file.as_ref());
         Self::File(file)
     }
 
