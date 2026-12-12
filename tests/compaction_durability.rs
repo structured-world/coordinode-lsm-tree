@@ -709,6 +709,7 @@ fn a_deferred_move_writes_nothing_until_the_barrier() -> lsm_tree::Result<()> {
         .expect("one counter set");
     assert_eq!(moved.syncs(), 0, "the move synced: {moved:?}");
     assert_eq!(tree.held_bytes(), 0, "a move lets go of no file");
+    assert_eq!(tree.level_table_count(2), Some(1), "moved in memory");
 
     let before = fs.stats().snapshot();
     tree.persist_flushes()?;
@@ -722,6 +723,37 @@ fn a_deferred_move_writes_nothing_until_the_barrier() -> lsm_tree::Result<()> {
         "the barrier writes the move: {persisted:?}"
     );
     assert_eq!(value(&tree, "a").as_deref(), Some("v"));
+    Ok(())
+}
+
+/// A power loss after a deferred move and before the barrier reopens the
+/// table where the manifest left it, and after the barrier where it moved.
+/// Guards against a move that reaches the manifest without a barrier, and
+/// against a barrier that leaves it out.
+#[test]
+fn a_deferred_move_reaches_the_manifest_only_at_the_barrier() -> lsm_tree::Result<()> {
+    for barrier in [false, true] {
+        let disk = Disk::new();
+        let tree = open(deferred(disk.fs()));
+        tree.insert("a", "v", 0);
+        tree.flush_active_memtable(0)?;
+        tree.persist_flushes()?;
+        tree.compact(Arc::new(lsm_tree::compaction::MoveDown(0, 2)), 0)?;
+        if barrier {
+            tree.persist_flushes()?;
+        }
+
+        let crash = disk.power_loss(tree);
+        let tree = open(deferred(Arc::new(crash)));
+        let (level, other) = if barrier { (2, 0) } else { (0, 2) };
+        assert_eq!(
+            tree.level_table_count(level),
+            Some(1),
+            "barrier={barrier}: the table's level"
+        );
+        assert_eq!(tree.level_table_count(other), Some(0), "barrier={barrier}");
+        assert_eq!(value(&tree, "a").as_deref(), Some("v"), "barrier={barrier}");
+    }
     Ok(())
 }
 
@@ -800,10 +832,27 @@ fn a_synced_flush_reusing_a_relocated_reference_survives_a_power_loss() -> lsm_t
     tree.flush_active_memtable(0)?;
     tree.insert("junk", "small", 1);
     tree.flush_active_memtable(0)?;
+    // The blob file the body lies in, read through the row's reference.
+    let body_file = |tree: &lsm_tree::BlobTree| -> lsm_tree::Result<u64> {
+        let row = tree.get_cells("doc", u64::MAX)?.expect("the row");
+        let field = row
+            .fields()?
+            .into_iter()
+            .find(|field| field.column == body_column)
+            .expect("the body");
+        let Cell::Ref(reference) = field.cell else {
+            panic!("the body is a reference");
+        };
+        Ok(reference.blob_file_id())
+    };
+    let written = body_file(&tree)?;
     // The first records the stale value, the second relocates its file, and
     // the body with it, into a file no sync has made durable.
     tree.major_compact(64_000_000, 1_000)?;
     tree.major_compact(64_000_000, 1_000)?;
+    let relocated = body_file(&tree)?;
+    assert_ne!(relocated, written, "the body was relocated");
+    assert!(tree.held_bytes() > 0, "the relocation was deferred");
 
     let row = tree.get_cells("doc", u64::MAX)?.expect("the row");
     let body_ref = row
@@ -811,10 +860,6 @@ fn a_synced_flush_reusing_a_relocated_reference_survives_a_power_loss() -> lsm_t
         .into_iter()
         .find(|field| field.column == body_column)
         .expect("the body");
-    assert!(
-        matches!(body_ref.cell, Cell::Ref(_)),
-        "the body is a reference"
-    );
     tree.insert_cells("doc", &[Field::bytes(status, b"final"), body_ref], 2)?;
     drop(row);
     tree.flush_active_memtable(0)?;
@@ -826,6 +871,92 @@ fn a_synced_flush_reusing_a_relocated_reference_survives_a_power_loss() -> lsm_t
     let row = tree.get_cells("doc", u64::MAX)?.expect("the row survives");
     let fields = row.fields()?;
     assert!(matches!(fields[0].cell, Cell::Value(b"final")));
+    assert_eq!(
+        row.resolve(body_column)?.as_deref(),
+        Some(body.as_slice()),
+        "the body reads from the relocated file"
+    );
+    assert_eq!(body_file(&tree)?, relocated);
+    Ok(())
+}
+
+/// A synced flush that links no pending blob file does not depend on one: a
+/// blob file a deferred relocation wrote and a failed barrier could not sync
+/// fails only what names it. Guards against an inline-only flush refused, and
+/// refused again on every retry, over a file it never references.
+#[test]
+fn a_synced_flush_does_not_depend_on_a_blob_file_it_does_not_link() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let tree = open(
+        deferred(disk.fs())
+            .flush_durability(FlushDurability::Synced)
+            .with_kv_separation(Some(
+                KvSeparationOptions::default()
+                    .separation_threshold(1_024)
+                    .age_cutoff(1.0),
+            ))
+            .blob_compression(lsm_tree::CompressionType::None),
+    );
+    tree.insert("big", "b".repeat(64_000), 0);
+    tree.insert("big2", "b".repeat(64_000), 0);
+    tree.flush_active_memtable(0)?;
+    tree.insert("big", "small", 1);
+    tree.flush_active_memtable(0)?;
+    // The second compaction relocates the file into one no sync has made
+    // durable; a barrier then fails to sync it.
+    tree.major_compact(64_000_000, 1_000)?;
+    tree.major_compact(64_000_000, 1_000)?;
+    disk.fs.injector().arm(
+        FaultRule::new(
+            FaultOp::SyncData,
+            Fault::Error(lsm_tree::io::ErrorKind::Other),
+        )
+        .on_path("blobs")
+        .once(),
+    );
+    assert!(tree.persist_flushes().is_err(), "the barrier fails");
+
+    tree.insert("inline", "v", 2);
+    tree.flush_active_memtable(0)?;
+    assert_eq!(value(&tree, "inline").as_deref(), Some("v"));
+    Ok(())
+}
+
+/// A deferred compaction whose forced rotation fails leaves no trace of its
+/// outputs in what the next barrier syncs: the run removes them, and the
+/// barrier persists what is installed. Guards against a barrier that tries to
+/// sync an output the failed install never published and the run removed.
+#[test]
+fn a_failed_rotation_leaves_no_output_for_the_next_barrier() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let tree = open(deferred(disk.fs()));
+    for (seqno, key) in [(0, "a"), (1, "b")] {
+        tree.insert(key, "v", seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    // A failed append leaves a rotation pending.
+    disk.fs.injector().arm(
+        FaultRule::new(FaultOp::Write, Fault::Error(lsm_tree::io::ErrorKind::Other))
+            .on_path("edits-")
+            .once(),
+    );
+    assert!(tree.persist_flushes().is_err(), "the barrier fails");
+    // The compaction's forced rotation fails too.
+    disk.fs.injector().arm(
+        FaultRule::new(FaultOp::Open, Fault::Error(lsm_tree::io::ErrorKind::Other))
+            .on_path(".tmp")
+            .once(),
+    );
+    assert!(
+        tree.major_compact(u64::MAX, 0).is_err(),
+        "the rotation fails"
+    );
+    disk.fs.injector().clear();
+
+    tree.persist_flushes()?;
+    for key in ["a", "b"] {
+        assert_eq!(value(&tree, key).as_deref(), Some("v"), "{key}");
+    }
     Ok(())
 }
 

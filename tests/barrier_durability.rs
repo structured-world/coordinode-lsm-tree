@@ -440,6 +440,80 @@ fn a_persist_releasing_a_retained_blob_file_on_another_volume_is_synced_in_full(
     Ok(())
 }
 
+/// A synced flush whose tables lie on another volume than the blob files,
+/// reusing a reference into a blob file a deferred relocation wrote, flushes
+/// the blobs' volume before its tables can survive on their own: the tables
+/// are the next write that depends on the blob file, not the manifest.
+#[test]
+fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_tree::Result<()> {
+    use lsm_tree::blob_tree::field_row::{FIRST_FIELD_COLUMN, Field};
+
+    let fs = NestedFs::new(Arc::new(MemFs::new()), "hot");
+    let base = base();
+    let AnyTree::Blob(tree) = Config::new(
+        &base,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
+    .sync_mode(SyncMode::Barrier)
+    .compaction_durability(lsm_tree::config::CompactionDurability::Deferred)
+    .with_kv_separation(Some(
+        lsm_tree::KvSeparationOptions::default()
+            .separation_threshold(64)
+            .age_cutoff(1.0),
+    ))
+    .blob_compression(lsm_tree::CompressionType::None)
+    .level_routes(vec![LevelRoute {
+        levels: 0..1,
+        path: base.join("hot"),
+        fs: Arc::clone(&fs) as Arc<dyn Fs>,
+    }])
+    .open()?
+    else {
+        panic!("a blob tree");
+    };
+    let status = FIRST_FIELD_COLUMN;
+    let body_column = FIRST_FIELD_COLUMN + 1;
+    tree.insert_cells(
+        "doc",
+        &[
+            Field::bytes(status, b"draft"),
+            Field::bytes(body_column, &[b'b'; 64_000]),
+        ],
+        0,
+    )?;
+    tree.insert("junk", vec![b'j'; 64_000], 0);
+    tree.flush_active_memtable(0)?;
+    tree.insert("junk", "small", 1);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64_000_000, 1_000)?;
+    tree.major_compact(64_000_000, 1_000)?;
+
+    let row = tree.get_cells("doc", u64::MAX)?.expect("the row");
+    let body = row
+        .fields()?
+        .into_iter()
+        .find(|field| field.column == body_column)
+        .expect("the body");
+    tree.insert_cells("doc", &[Field::bytes(status, b"final"), body], 2)?;
+    drop(row);
+    fs.flushed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    tree.flush_active_memtable(0)?;
+
+    let flushed = fs.flushed();
+    assert!(
+        flushed
+            .iter()
+            .any(|path| !path.ancestors().any(|folder| folder.ends_with("hot"))),
+        "the blobs' volume was not flushed before the tables: {flushed:?}"
+    );
+    Ok(())
+}
+
 /// The tables a compaction of unknown install outcome kept, on another volume
 /// than the manifest, go with the rotation that supersedes that install, here
 /// a persist's that drops and narrows nothing, so the kept tables alone call

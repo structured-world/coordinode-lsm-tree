@@ -1590,29 +1590,44 @@ impl AbstractTree for Tree {
                             .iter()
                             .any(|blob| blob.meta().total_compressed_bytes >= wb));
                 let backend_serial = self.serial_syncs.get(&*self.config.fs, &self.config.path);
+                let schedule = runtime.io.sync_schedule(started_writeback, backend_serial);
+                let self_described =
+                    !tables.is_empty() && tables.iter().all(|table| table.metadata.flush.is_some());
+                // What depends on these files next: the flush's own tables,
+                // which a later flush names as returned, or else the manifest.
+                let step: (&dyn crate::fs::Fs, &Path) = match tables.first() {
+                    Some(table) if self_described => {
+                        (&*table.fs, crate::file::entry_directory(&table.path))
+                    }
+                    _ => (&*self.config.fs, &self.config.path),
+                };
                 // A row this flush writes may reuse a reference into a blob
                 // file a deferred compaction relocated and no sync has made
-                // durable: the flush returns durable, so those files are
-                // synced before its own are. A file written after the row
-                // took its reference is not one it can name.
-                pending_blobs = self
-                    .version_history
-                    .read()
-                    .unsynced_files()
-                    .into_iter()
-                    .filter(|file| matches!(file, crate::version::UnsyncedFile::Blob(..)))
-                    .collect();
+                // durable: the flush returns durable, so the pending files its
+                // tables link are synced before its own are, ordered against
+                // the same next step. A file written after the row took its
+                // reference is not one it can name, and a flush that links no
+                // blob file asks for nothing; while no deferred install left a
+                // blob file unsynced (every tree without blob files, every
+                // tree between barriers that relocated none), the tables'
+                // links are not even read.
+                if self.version_history.read().has_unsynced_blobs() {
+                    let mut linked = crate::HashSet::<crate::vlog::BlobFileId>::default();
+                    for table in tables {
+                        linked.extend(table.blob_links()?.iter().map(|link| link.blob_file_id));
+                    }
+                    if !linked.is_empty() {
+                        pending_blobs = self.version_history.read().unsynced_blobs_in(&linked);
+                    }
+                }
                 if !pending_blobs.is_empty() {
                     crate::version::SuperVersions::sync_unsynced(
                         &pending_blobs,
                         self.config.sync_mode,
                         runtime.io.sync_schedule(false, backend_serial),
-                        (&*self.config.fs, &self.config.path),
+                        step,
                     )?;
                 }
-                let schedule = runtime.io.sync_schedule(started_writeback, backend_serial);
-                let self_described =
-                    !tables.is_empty() && tables.iter().all(|table| table.metadata.flush.is_some());
                 // A self-described flush owes no later persist: its tables'
                 // names are made durable here too, each folder on the backend
                 // holding it (a routed level lies on another one than the
@@ -1625,14 +1640,6 @@ impl AbstractTree for Tree {
                         .collect()
                 } else {
                     Vec::new()
-                };
-                // What depends on these files next: the flush's own tables,
-                // which a later flush names as returned, or else the manifest.
-                let step: (&dyn crate::fs::Fs, &Path) = match tables.first() {
-                    Some(table) if self_described => {
-                        (&*table.fs, crate::file::entry_directory(&table.path))
-                    }
-                    _ => (&*self.config.fs, &self.config.path),
                 };
                 // Each file through the handle it was written through, when
                 // its writer kept it open for this sync.

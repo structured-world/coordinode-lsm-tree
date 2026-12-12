@@ -1014,8 +1014,17 @@ impl SuperVersions {
             NewFiles::Deferred(files) | NewFiles::DeferredReplacing(files)
                 if self.rotation_pending =>
             {
+                // The files are this install's to sync; an install that fails
+                // publishes nothing, and its writer removes them, so they come
+                // off the list again rather than reach a later persist.
+                let before = self.unsynced.len();
                 self.unsynced.extend(files);
-                self.persist_version(tree_path, &next_version.version, fs, runtime, encryption)?;
+                if let Err(e) =
+                    self.persist_version(tree_path, &next_version.version, fs, runtime, encryption)
+                {
+                    self.unsynced.truncate(before);
+                    return Err(e);
+                }
             }
             // The floor rides in the version too: lost with it in a crash,
             // together with the flush or compaction whose collection raised
@@ -1172,36 +1181,50 @@ impl SuperVersions {
                 UnsyncedFile::Blob(blob_file, _) => unsynced_blobs.insert(blob_file.id()),
             };
         }
-        // Only a table that describes its flush is one an open finds without
-        // the manifest: a deferred flush's table a failed barrier synced and
-        // took off the unsynced list is durable data no open installs.
+        // What this install starts to hold, the files `prior` names and `next`
+        // does not: those the persisted version names stay with it, and only
+        // a table that describes its flush is one an open finds without the
+        // manifest (a deferred flush's table a failed barrier synced and took
+        // off the unsynced list is durable data no open installs). A file an
+        // earlier install already held is not in `prior`, so each is counted
+        // once, and none changes size while held.
+        let mut newly_held_tables: Vec<crate::Table> = Vec::new();
+        let mut newly_retained_tables: Vec<crate::Table> = Vec::new();
+        for table in prior
+            .iter_tables()
+            .filter(|table| !named.contains(&table.id()))
+        {
+            if persisted.contains(&table.id()) {
+                newly_held_tables.push(table.clone());
+            } else if table.metadata.flush.is_some() && !unsynced_tables.contains(&table.id()) {
+                newly_retained_tables.push(table.clone());
+            }
+        }
+        let mut newly_held_blobs: Vec<crate::vlog::BlobFile> = Vec::new();
+        let mut newly_retained_blobs: Vec<crate::vlog::BlobFile> = Vec::new();
+        for blob_file in prior
+            .blob_files
+            .iter()
+            .filter(|blob_file| next.blob_files.get(blob_file.id()).is_none())
+        {
+            if self.persisted.blob_files.get(blob_file.id()).is_some() {
+                newly_held_blobs.push(blob_file.clone());
+            } else if !unsynced_blobs.contains(&blob_file.id()) {
+                newly_retained_blobs.push(blob_file.clone());
+            }
+        }
+        // Measured before anything changes: a stat that fails refuses the
+        // install. Bounded by the disk, so the sum cannot overflow.
+        let held = self.held.load(core::sync::atomic::Ordering::Acquire)
+            + crate::storage_stats::files_on_disk_bytes(&newly_held_tables, &newly_held_blobs)?
+            + crate::storage_stats::files_on_disk_bytes(
+                &newly_retained_tables,
+                &newly_retained_blobs,
+            )?;
         let mut retained_tables = self.retained_tables.clone();
-        retained_tables.extend(
-            prior
-                .iter_tables()
-                .filter(|table| {
-                    table.metadata.flush.is_some()
-                        && !named.contains(&table.id())
-                        && !persisted.contains(&table.id())
-                        && !unsynced_tables.contains(&table.id())
-                })
-                .cloned(),
-        );
+        retained_tables.extend(newly_retained_tables);
         let mut retained_blobs = self.retained_blobs.clone();
-        retained_blobs.extend(
-            prior
-                .blob_files
-                .iter()
-                .filter(|blob_file| {
-                    next.blob_files.get(blob_file.id()).is_none()
-                        && self.persisted.blob_files.get(blob_file.id()).is_none()
-                        && !unsynced_blobs.contains(&blob_file.id())
-                })
-                .cloned(),
-        );
-        // Both are bounded by the disk, so their sum cannot overflow.
-        let held = crate::storage_stats::held_bytes(&self.persisted, next)?
-            + crate::storage_stats::files_on_disk_bytes(&retained_tables, &retained_blobs)?;
+        retained_blobs.extend(newly_retained_blobs);
         let unsynced: Vec<UnsyncedFile> = self
             .unsynced
             .iter()
@@ -1462,7 +1485,7 @@ impl SuperVersions {
             .collect();
         if held.iter().any(|(_, failed)| **failed) {
             return Err(crate::Error::Io(crate::io::Error::other(
-                "a file a deferred flush wrote failed to sync, so no persist can name it",
+                "a file a deferred install wrote failed to sync, so no persist can name it",
             )));
         }
         // Worked out before the latch: a panic while asking the backends about
@@ -1514,6 +1537,26 @@ impl SuperVersions {
     /// it takes the write lock to persist (see [`Self::forget_synced`]).
     pub(crate) fn unsynced_files(&self) -> Vec<UnsyncedFile> {
         self.unsynced.clone()
+    }
+
+    /// Whether a deferred install left any blob file unsynced.
+    pub(crate) fn has_unsynced_blobs(&self) -> bool {
+        self.unsynced
+            .iter()
+            .any(|file| matches!(file, UnsyncedFile::Blob(..)))
+    }
+
+    /// The unsynced blob files among `ids`, cloned once filtered: a synced
+    /// flush's tables link them (see `Tree::register_tables`).
+    pub(crate) fn unsynced_blobs_in(
+        &self,
+        ids: &crate::HashSet<crate::vlog::BlobFileId>,
+    ) -> Vec<UnsyncedFile> {
+        self.unsynced
+            .iter()
+            .filter(|file| matches!(file, UnsyncedFile::Blob(blob_file, _) if ids.contains(&blob_file.id())))
+            .cloned()
+            .collect()
     }
 
     /// The files deferred flushes left unsynced that `version` names.
