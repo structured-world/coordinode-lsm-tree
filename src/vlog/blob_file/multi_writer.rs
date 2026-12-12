@@ -1086,9 +1086,15 @@ impl MultiWriter {
                     read_ahead,
                 }
             } else {
-                FileAccessor::pinned_blob_file(file.clone(), read_ahead)
+                FileAccessor::pinned_blob_file(file.clone())
             };
-            file_accessor.insert_for_blob_file((tree_id, blob_file_id).into(), file, read_ahead);
+            // The descriptor just opened goes where the lookups take theirs,
+            // advised as theirs are: a scan opens its own on its first read.
+            file_accessor.insert_for_blob_file(
+                (tree_id, blob_file_id).into(),
+                file,
+                crate::file_accessor::ReadAhead::Off,
+            );
 
             let blob_file = BlobFile(Arc::new(BlobFileInner {
                 checksum,

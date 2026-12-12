@@ -161,14 +161,6 @@ pub(crate) enum FrameRead<'a> {
     /// encrypted frame is read in one request.
     #[cfg(feature = "std")]
     PartsIfCold,
-    /// In requests one after another ([`crate::file::read_exact_in_order`]).
-    #[cfg(feature = "std")]
-    InOrder,
-    /// In one request, setting the flag when the request waited on the
-    /// device ([`crate::file::DEVICE_READ`]): told by the read itself, so a
-    /// block the page cache holds costs no question about it first.
-    #[cfg(feature = "std")]
-    Timed(&'a core::cell::Cell<bool>),
 }
 
 impl<'a> FrameRead<'a> {
@@ -182,24 +174,6 @@ impl<'a> FrameRead<'a> {
         match self {
             Self::Paced(pace) => Some(pace),
             _ => None,
-        }
-    }
-
-    /// When a timed read is issued.
-    // no-std: caller-provided clock
-    #[cfg(feature = "std")]
-    fn started(self) -> Option<std::time::Instant> {
-        matches!(self, Self::Timed(_)).then(std::time::Instant::now)
-    }
-
-    /// Sets a timed read's flag when the request issued at `started` waited
-    /// on the device.
-    #[cfg(feature = "std")]
-    fn finished(self, started: Option<std::time::Instant>) {
-        if let (Self::Timed(waited), Some(started)) = (self, started)
-            && started.elapsed() >= crate::file::DEVICE_READ
-        {
-            waited.set(true);
         }
     }
 }
@@ -1764,11 +1738,7 @@ impl Block {
             // lies the next block.
             let (spare, _) = buf.spare_capacity_mut().split_at_mut(block_size);
             let mut target = crate::fs::ReadBuf::uninit(spare);
-            #[cfg(feature = "std")]
-            let started = read.started();
             crate::file::read_at_paced(file, &mut target, *handle.offset(), pace)?;
-            #[cfg(feature = "std")]
-            read.finished(started);
             let n = target.filled();
             if n != block_size {
                 return Err(crate::Error::Io(crate::io::Error::new(
@@ -1793,12 +1763,8 @@ impl Block {
             let (offset, size) = (*handle.offset(), handle.size() as usize);
             #[cfg(feature = "std")]
             let buf = match read {
-                FrameRead::InOrder => crate::file::read_exact_in_order(file, offset, size)?,
                 FrameRead::PartsIfCold if crate::file::is_cold(file, offset) => {
                     crate::file::read_exact_split(file, offset, size)?
-                }
-                FrameRead::Timed(waited) => {
-                    crate::file::read_exact_timed(file, offset, size, waited)?
                 }
                 _ => crate::file::read_exact_paced(file, offset, size, pace)?,
             };

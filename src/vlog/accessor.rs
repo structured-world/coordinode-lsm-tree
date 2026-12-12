@@ -186,10 +186,6 @@ pub(crate) struct Accessor<'a> {
     /// in parts, as the device under the tree rewards
     /// ([`crate::io_policy::IoStrategy::splits_cold_reads`]).
     split: bool,
-    /// Whether a cold read of a value of [`crate::file::IN_ORDER_MIN`] or more
-    /// with frames of its own is issued in order through the file's scan
-    /// descriptor ([`crate::io_policy::IoStrategy::reads_cold_in_order`]).
-    in_order: bool,
     /// Where this accessor's reads are counted. A blob read is a read of the
     /// filesystem like any other, so it lands in the same `bytes_read` /
     /// `bytes_decoded` pair the block path reports through. `None` for a
@@ -263,7 +259,6 @@ impl<'a> Accessor<'a> {
             fill,
             scan: false,
             split: false,
-            in_order: false,
             #[cfg(feature = "metrics")]
             metrics,
         }
@@ -271,12 +266,9 @@ impl<'a> Accessor<'a> {
 
     /// This accessor reading as `read` says.
     #[must_use]
-    pub(crate) const fn reading(mut self, read: ValueRead) -> Self {
+    pub(crate) const fn reading(self, read: ValueRead) -> Self {
         match read {
-            ValueRead::Lookup { cold } => {
-                self.in_order = cold.in_order;
-                self.splitting(cold.splits)
-            }
+            ValueRead::Lookup { cold } => self.splitting(cold.splits),
             ValueRead::Scan => self.scanning(true),
         }
     }
@@ -289,49 +281,19 @@ impl<'a> Accessor<'a> {
         self
     }
 
-    /// `size` bytes of `file` at `offset`, a value with frames of its own in
-    /// `blob_file`. Cold, it is read in order through the file's descriptor on
-    /// the kernel's readahead when this accessor reads so and the value is
-    /// [`crate::file::IN_ORDER_MIN`] or more, or else in parts when it splits
-    /// cold reads and the value is large enough; warm, in one request.
+    /// `size` bytes of `file` at `offset`, a value with frames of its own:
+    /// cold, in parts when this accessor splits cold reads and the value is
+    /// large enough; otherwise in one request. Only its own bytes either way.
     fn read_value(
         &self,
-        tree_id: TreeId,
-        blob_file: &BlobFile,
         file: &dyn crate::fs::FsFile,
         offset: u64,
         size: usize,
     ) -> crate::io::Result<crate::Slice> {
         #[cfg(feature = "std")]
-        {
-            let in_order = self.in_order && size >= crate::file::IN_ORDER_MIN;
-            let split = self.split && size >= crate::file::SPLIT_MIN;
-            if (in_order || split) && crate::file::is_cold(file, offset) {
-                if in_order {
-                    let id = GlobalTableId::from((tree_id, blob_file.id()));
-                    // A descriptor that fails to open, or the one pinned
-                    // descriptor of the file, leaves the read to the lookup's.
-                    let kernel = blob_file
-                        .file_accessor()
-                        .get_or_open_blob_file(
-                            &id,
-                            &blob_file.0.path,
-                            crate::file_accessor::ReadAhead::Kernel,
-                        )
-                        .ok()
-                        .map(|(kernel, _)| kernel)
-                        .filter(|kernel| !core::ptr::addr_eq(Arc::as_ptr(kernel), file));
-                    if let Some(kernel) = kernel {
-                        return crate::file::read_exact_in_order(kernel.as_ref(), offset, size);
-                    }
-                }
-                if split {
-                    return crate::file::read_exact_split(file, offset, size);
-                }
-            }
+        if self.split && size >= crate::file::SPLIT_MIN && crate::file::is_cold(file, offset) {
+            return crate::file::read_exact_split(file, offset, size);
         }
-        #[cfg(not(feature = "std"))]
-        let _ = (tree_id, blob_file);
         crate::file::read_exact(file, offset, size)
     }
 
@@ -722,7 +684,7 @@ impl<'a> Accessor<'a> {
         }
         let file = self.file(tree_id, blob_file)?;
         self.count_request(stored_len);
-        let bytes = self.read_value(tree_id, blob_file, file.as_ref(), offset, stored_len)?;
+        let bytes = self.read_value(file.as_ref(), offset, stored_len)?;
         let mut decoded = 0;
         let head = Reader::decode(blob_file, &bytes.slice(..head_len), &mut decoded);
         self.count_decoded(decoded);

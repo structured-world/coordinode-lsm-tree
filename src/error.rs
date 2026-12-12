@@ -97,6 +97,13 @@ pub enum Error {
     /// [`RecoveryProgress::request_cancel`]: crate::RecoveryProgress::request_cancel
     Cancelled,
 
+    /// A columnar batch went into a table part way and could not be taken
+    /// back: a write of it failed, or a prefix extractor panicked, after some
+    /// of its rows were written. The table writer and the ingestion that owns
+    /// it refuse everything after that, and the ingestion adds nothing to the
+    /// tree; the data is ingested again from the start.
+    IncompleteBatch,
+
     /// The read resolved into an extent that was physically EXCISED — a
     /// hole-punched region that reads back as zeros.
     ///

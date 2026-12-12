@@ -1204,6 +1204,184 @@ fn a_prefix_shared_by_every_key_is_built_once() -> crate::Result<()> {
     Ok(())
 }
 
+/// The table names its extractor as the one that indexed every key, so one
+/// set after a key is written would vouch for keys it never saw: a prefix
+/// scan would trust a negative for their prefix and skip their rows. It is
+/// not taken, and the table names no extractor.
+#[test]
+fn a_prefix_extractor_set_after_the_first_key_is_not_taken() -> crate::Result<()> {
+    struct FirstByte;
+    impl crate::prefix::PrefixExtractor for FirstByte {
+        fn name(&self) -> &'static str {
+            "first-byte"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            Box::new(key.get(..1).into_iter())
+        }
+    }
+    let row = |key: &[u8]| {
+        InternalValue::from_components(key.to_vec(), b"v".to_vec(), 0, ValueType::Value)
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("1");
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?;
+    writer.write(row(b"a1"))?;
+    writer.write(row(b"a2"))?;
+    let mut writer = writer.use_prefix_extractor(Some(Arc::new(FirstByte)));
+    writer.write(row(b"b1"))?;
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        path,
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    assert_eq!(
+        table.metadata.prefix_extractor, None,
+        "a table whose first keys no extractor indexed names none"
+    );
+    Ok(())
+}
+
+/// A write whose prefix extractor panics, caught and retried, counts its key
+/// once: a table whose count of keys equals its count of entries is read
+/// without deduplication, so one key counted twice beside a key of two
+/// versions would hand both versions to a scan.
+#[test]
+fn a_write_retried_after_its_extractor_panics_counts_the_key_once() -> crate::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct PanicsOnceOnB {
+        panicked: AtomicBool,
+    }
+    impl crate::prefix::PrefixExtractor for PanicsOnceOnB {
+        fn name(&self) -> &'static str {
+            "panics-once-on-b"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            assert!(
+                key.first() != Some(&b'b') || self.panicked.swap(true, Ordering::Relaxed),
+                "the extractor's one panic"
+            );
+            Box::new(key.get(..1).into_iter())
+        }
+    }
+    let row = |key: &[u8], seqno| {
+        InternalValue::from_components(key.to_vec(), b"v".to_vec(), seqno, ValueType::Value)
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("1");
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?.use_prefix_extractor(Some(
+        Arc::new(PanicsOnceOnB {
+            panicked: AtomicBool::new(false),
+        }),
+    ));
+    writer.write(row(b"a1", 2))?;
+    writer.write(row(b"a1", 1))?;
+    let caught =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer.write(row(b"b1", 3))));
+    assert!(
+        caught.is_err(),
+        "the case under test: the extractor panicked"
+    );
+    writer.write(row(b"b1", 3))?;
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        path,
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    assert_eq!(table.metadata.item_count, 3);
+    assert_eq!(
+        table.metadata.key_count,
+        Some(2),
+        "two keys, a1 of two versions"
+    );
+    Ok(())
+}
+
+/// A key whose prefix extractor panics, caught and the key left out, leaves
+/// nothing in a held partitioned filter: the next key, written in full, is
+/// still found. A hash left behind by the failed key would be taken for the
+/// next key's own when the held partitions are rebuilt, and that key dropped.
+#[test]
+fn a_key_left_out_after_its_extractor_panics_leaves_the_next_key_found() -> crate::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct FirstBytePanicsOnceOnB {
+        panicked: AtomicBool,
+    }
+    impl crate::prefix::PrefixExtractor for FirstBytePanicsOnceOnB {
+        fn name(&self) -> &'static str {
+            "first-byte-panics-once-on-b"
+        }
+
+        fn prefixes<'a>(&self, key: &'a [u8]) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+            assert!(
+                key.first() != Some(&b'b') || self.panicked.swap(true, Ordering::Relaxed),
+                "the extractor's one panic"
+            );
+            Box::new(key.get(..1).into_iter())
+        }
+    }
+    let row = |key: &[u8]| {
+        InternalValue::from_components(key.to_vec(), b"v".to_vec(), 0, ValueType::Value)
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("1");
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?
+        .use_whole_filter_up_to(1_000)
+        .use_filter_partition_size(0)
+        .use_prefix_extractor(Some(Arc::new(FirstBytePanicsOnceOnB {
+            panicked: AtomicBool::new(false),
+        })));
+    writer.write(row(b"a1"))?;
+    let caught =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer.write(row(b"b1"))));
+    assert!(
+        caught.is_err(),
+        "the case under test: the extractor panicked"
+    );
+    writer.write(row(b"c1"))?;
+    let later: Vec<Vec<u8>> = (0..3_000u32)
+        .map(|i| format!("d{i:05}").into_bytes())
+        .collect();
+    for key in &later {
+        writer.write(row(key))?;
+    }
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        path,
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    assert!(
+        table.pinned_filter_index.is_some(),
+        "the case under test: the held filter was partitioned"
+    );
+    for key in [&b"a1"[..], b"c1", b"d00000", b"d02999"] {
+        let got = table.get(key, crate::SeqNo::MAX, crate::hash::hash64(key))?;
+        assert!(got.is_some(), "{:?} is found", String::from_utf8_lossy(key));
+    }
+    Ok(())
+}
+
 /// Every table ends with sections `finish` always writes: two copies of the
 /// meta block, the version byte, the 4 KiB separator between them, the table
 /// of contents and the trailer. A table of a few keys is mostly these. The
@@ -1271,9 +1449,9 @@ fn the_size_hint_counts_the_extractor_name_the_meta_records() -> crate::Result<(
         "hint {hint} for a {size}-byte table without a filter",
     );
 
-    // A partitioned filter indexes no prefix and names no extractor either.
+    // A partitioned filter indexes the prefixes and names the extractor too.
     // Its other estimates run above a table this small, so what is checked is
-    // that the hint does not carry the name.
+    // that the hint counts the name and does not count it twice over.
     let path = dir.path().join("3");
     let mut writer = Writer::new(path.clone(), 3, 0, Arc::new(StdFs))?
         .use_partitioned_filter()
@@ -2019,6 +2197,26 @@ fn the_estimates_follow_a_filter_growing_by_many_hashes_a_key() -> crate::Result
         "held {} for {hashes} bytes of prefix hashes",
         writer.held_state_bytes(),
     );
+    Ok(())
+}
+
+/// An entry registers its key's hash in the filter, and one for each prefix
+/// the extractor yields of the key: the bound a compaction prices an entry by
+/// counts all of them, and only the key's without an extractor.
+#[test]
+fn the_filter_hashes_of_an_entry_count_each_prefix_of_its_key() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plain = Writer::new(dir.path().join("1"), 1, 0, Arc::new(StdFs))?;
+    let prefixed = Writer::new(dir.path().join("2"), 2, 0, Arc::new(StdFs))?
+        .use_prefix_extractor(Some(Arc::new(AllPrefixes)));
+    for key in [&b"k"[..], b"key", b"a-longer-key"] {
+        assert_eq!(plain.filter_hashes_bound(key), 1, "{key:?}");
+        assert_eq!(
+            prefixed.filter_hashes_bound(key),
+            1 + key.len() as u64,
+            "{key:?}"
+        );
+    }
     Ok(())
 }
 

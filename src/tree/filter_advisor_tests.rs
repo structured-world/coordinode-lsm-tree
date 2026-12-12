@@ -836,9 +836,10 @@ fn an_ingestion_told_its_entries_keeps_room_for_the_later_prefix_hashes() -> cra
     Ok(())
 }
 
-/// The hashes a flush counts for its filters are the distinct ones, as the
-/// writer deduplicates them before building: an extractor whose token is the
-/// key itself, or repeats a token out of position, adds none.
+/// The hashes a flush counts for its filters are those the writer buffers,
+/// which drops repeats as keys arrive: an extractor whose token is the key
+/// itself, or that repeats a token within a key or after the key before,
+/// adds none.
 #[test]
 fn a_flush_counts_its_filter_hashes_as_the_writer_deduplicates_them() {
     /// The whole key, then its first byte twice at two positions.
@@ -1593,8 +1594,6 @@ fn a_prefix_spanning_several_tables_counts_no_negative() -> crate::Result<()> {
         SequenceNumberCounter::default(),
     )
     .data_block_size_policy(BlockSizePolicy::all(512))
-    // Full filters hold the prefixes; partitioned ones answer no prefix.
-    .filter_block_partitioning_policy(crate::config::PinningPolicy::all(false))
     .prefix_extractor(Arc::new(UpToColon))
     .filter_advisor(Some(FilterAdvisor::new(u64::MAX)))
     .open()?;
@@ -1659,7 +1658,8 @@ fn a_prefix_reaching_a_table_by_a_range_tombstone_counts_its_miss() -> crate::Re
     // Uncompressed, so the tables the compaction cuts are the same whatever
     // codecs are built in.
     .data_block_compression_policy(crate::config::CompressionPolicy::disabled())
-    // Full filters hold the prefixes; partitioned ones answer no prefix.
+    // Full filters: the prefix reaches the w table past its last key, which
+    // a partitioned filter's index rules out before any filter is asked.
     .filter_block_partitioning_policy(crate::config::PinningPolicy::all(false))
     .prefix_extractor(Arc::new(WithDecoy))
     .filter_advisor(Some(FilterAdvisor::new(u64::MAX)))

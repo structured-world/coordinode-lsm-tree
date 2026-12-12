@@ -12,11 +12,12 @@ use crate::path::Path;
 /// Who reads ahead of a read of a table or blob file: what its descriptor
 /// is advised.
 ///
-/// A lookup reads a file of large values (or of large data blocks) with the
-/// kernel's readahead off, as `RocksDB` reads every file; a scan of a blob
-/// file reads it with readahead on. A file of small values or blocks keeps
-/// the kernel's policy, which reads a lone small read at a random offset as
-/// it is and reads ahead only of one that follows the reads before it.
+/// A lookup, single or batched, reads every table and blob file through a
+/// descriptor advised random access and asks for only its own bytes, as
+/// `RocksDB` reads every file; the advice is a hint the kernel may weigh, not
+/// a bound on what it reads. With a descriptor cache a scan reads through a
+/// descriptor of its own on the kernel's readahead; a pinned descriptor is
+/// the only one its file has, and scans read through it as lookups do.
 ///
 /// A scan reads a file's values in the order they lie, so the kernel's window
 /// brings in what it reads next, in folios that grow as the window does; a
@@ -102,11 +103,12 @@ pub enum FileAccessor {
 }
 
 impl FileAccessor {
-    /// A pinned descriptor of a blob file: `file` held open for every lookup
-    /// of it, advised as `read_ahead` says.
+    /// A pinned descriptor of a blob file: `file` held open for every read of
+    /// it, advised random access as a lookup's descriptor is, whatever the
+    /// size of its values, since its lookups read through it.
     #[must_use]
-    pub(crate) fn pinned_blob_file(file: Arc<dyn FsFile>, read_ahead: ReadAhead) -> Self {
-        read_ahead.advise(file.as_ref());
+    pub(crate) fn pinned_blob_file(file: Arc<dyn FsFile>) -> Self {
+        ReadAhead::Off.advise(file.as_ref());
         Self::File(file)
     }
 

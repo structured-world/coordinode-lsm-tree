@@ -327,16 +327,14 @@ fn the_cold_reads_word_follows_the_published_strategy() {
     assert_eq!(handle.cold_reads(), splitting.cold_reads());
 }
 
-/// Both answers survive the byte a lookup loads them from.
+/// The answer survives the byte a lookup loads it from.
 #[test]
 fn cold_reads_round_trip_their_bits() {
     use crate::table::util::ColdReads;
 
     for splits in [false, true] {
-        for in_order in [false, true] {
-            let cold = ColdReads { splits, in_order };
-            assert_eq!(ColdReads::from_bits(cold.to_bits()), cold);
-        }
+        let cold = ColdReads { splits };
+        assert_eq!(ColdReads::from_bits(cold.to_bits()), cold);
     }
 }
 

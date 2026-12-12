@@ -232,17 +232,14 @@ fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()>
     Ok(())
 }
 
-/// A lookup reads a cold value of 4 MiB or more in order, through the blob
-/// file's descriptor on the kernel's readahead, where its tree's I/O strategy
-/// says the device does not rotate, and through the lookup's descriptor alone
-/// where it rotates. Guards both ways: read in one request under random advice
-/// a 4 MiB value read warm after it at 0.71-0.72 of `RocksDB`'s time against
-/// 0.66-0.67 on main, and in order on rotating disks a 4 MiB block's p99 rose
-/// to 1.02-1.05.
+/// A lookup reads a cold value of 4 MiB or more through its own random-access
+/// descriptor on any device, and never opens the blob file's descriptor on
+/// the kernel's readahead: a point read takes its own bytes, as `RocksDB`
+/// reads. Guards the p99 of cold lookups against readahead past the value.
 #[cfg(target_os = "linux")]
 #[test]
 #[expect(clippy::expect_used, reason = "test code")]
-fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> {
+fn a_cold_large_value_is_read_through_the_lookup_descriptor() -> crate::Result<()> {
     use crate::{AbstractTree, file_accessor::ReadAhead, fs::FsFile as _};
 
     // On the disk under the build's own folder: a memory file system keeps
@@ -307,13 +304,13 @@ fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> 
             .is_some())
     };
 
-    let rotating = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(true));
-    assert!(!read_cold(rotating)?, "in one request on rotating disks");
-    let solid = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
-    assert!(
-        read_cold(solid)?,
-        "in order on a device that does not rotate"
-    );
+    for rotates in [Some(true), Some(false), None] {
+        let strategy = crate::io_policy::IoStrategy::for_scheduler(false).on_device(rotates);
+        assert!(
+            !read_cold(strategy)?,
+            "no readahead descriptor, device rotates: {rotates:?}"
+        );
+    }
     Ok(())
 }
 
@@ -361,6 +358,130 @@ fn a_lookup_of_small_values_reads_with_readahead_off() -> crate::Result<()> {
             .is_some(),
         "a lookup reads through the descriptor advised random access"
     );
+    Ok(())
+}
+
+/// A batched lookup of small values opens the blob file as a single lookup
+/// does, advised random access in the lookups' slot, not on the kernel's
+/// readahead in the scans' slot: it reads the values it was asked for and
+/// nothing past them.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_batched_lookup_of_small_values_reads_with_readahead_off() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead};
+
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .use_cache(alloc::sync::Arc::new(crate::Cache::with_capacity_bytes(0)))
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in 0..64u32 {
+        tree.insert(key.to_be_bytes(), vec![b'v'; 1_024], u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("a blob file");
+    assert_eq!(
+        blob_file.0.meta.read_ahead(),
+        ReadAhead::Kernel,
+        "the case under test: small values"
+    );
+    let id = crate::GlobalTableId::from((tree.id(), blob_file.id()));
+    let descriptors = tree
+        .index
+        .config
+        .descriptor_table
+        .as_ref()
+        .expect("the default config has a descriptor table");
+    descriptors.remove_for_blob_file(&id);
+
+    let keys = [3u32, 7, 40].map(u32::to_be_bytes);
+    let got = tree.multi_get(keys, crate::SeqNo::MAX)?;
+    assert!(got.iter().all(Option::is_some), "every value found");
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Off)
+            .is_some(),
+        "the batch read through the descriptor advised random access"
+    );
+    assert!(
+        descriptors
+            .access_for_blob_file(&id, ReadAhead::Kernel)
+            .is_none(),
+        "the batch opened no descriptor on the kernel's readahead"
+    );
+    Ok(())
+}
+
+/// Without a descriptor cache a blob file's one pinned descriptor serves its
+/// lookups, so it is advised random access whatever the size of its values,
+/// when the flush writes it and again when the tree reopens: left on the
+/// kernel's policy, a lookup of a small value read ahead past it.
+#[test]
+fn a_pinned_blob_file_of_small_values_is_advised_random_access() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead, fs::FileHint};
+
+    let folder = crate::get_tmp_folder();
+    let injector = alloc::sync::Arc::new(crate::fs::FaultInjector::new());
+    let open = || {
+        crate::Config::new(
+            folder.path(),
+            crate::SequenceNumberCounter::default(),
+            crate::SequenceNumberCounter::default(),
+        )
+        .with_fs(crate::fs::FaultFs::with_injector(
+            crate::fs::StdFs,
+            alloc::sync::Arc::clone(&injector),
+        ))
+        .use_descriptor_table(None)
+        .with_kv_separation(Some(
+            crate::KvSeparationOptions::default().separation_threshold(1),
+        ))
+        .open()
+    };
+    let crate::AnyTree::Blob(tree) = open()? else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in 0..64u32 {
+        tree.insert(key.to_be_bytes(), vec![b'v'; 1_024], u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+    let version = tree.current_version();
+    let Some(blob_file) = version.blob_files.iter().next() else {
+        panic!("the flush wrote a blob file");
+    };
+    assert_eq!(
+        blob_file.0.meta.read_ahead(),
+        ReadAhead::Kernel,
+        "the case under test: small values"
+    );
+    let path = blob_file.0.path.to_string_lossy().into_owned();
+    drop(version);
+    assert!(
+        injector.hints_for(&path).contains(&FileHint::Random),
+        "the descriptor pinned by the flush of {path}"
+    );
+    drop(tree);
+
+    injector.clear();
+    let crate::AnyTree::Blob(tree) = open()? else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    assert!(
+        injector.hints_for(&path).contains(&FileHint::Random),
+        "the descriptor pinned by the reopen of {path}"
+    );
+    assert!(tree.get(7u32.to_be_bytes(), crate::SeqNo::MAX)?.is_some());
     Ok(())
 }
 

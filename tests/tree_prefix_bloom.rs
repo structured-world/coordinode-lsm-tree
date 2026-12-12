@@ -253,7 +253,7 @@ fn prefix_bloom_unpinned_filter() -> lsm_tree::Result<()> {
     let folder = tempfile::tempdir()?;
 
     // Create tree with unpinned filters to exercise the fallback load path
-    // in Table::maybe_contains_prefix
+    // of a table's prefix probe
     let tree = Config::new(
         &folder,
         SequenceNumberCounter::default(),
@@ -278,7 +278,7 @@ fn prefix_bloom_unpinned_filter() -> lsm_tree::Result<()> {
     tree.flush_active_memtable(0)?;
 
     // Compact to L1 — prefix bloom check only applies to single-table runs.
-    // With unpinned filters, maybe_contains_prefix hits the regions.filter path.
+    // With unpinned filters, the prefix probe loads the full filter block.
     tree.major_compact(u64::MAX, 0)?;
 
     // Prefix scan on unpinned filters exercises the load_block fallback

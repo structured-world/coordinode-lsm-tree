@@ -64,26 +64,6 @@ pub(crate) struct IoStrategy {
     /// 1.8 times one request, and under BFQ on rotating disks 1.4 to 1.7
     /// times. So does a device nothing is known about read in one request.
     cold_read: ColdRead,
-    /// A cold table block of 4 MiB or more is read as requests one after
-    /// another through a descriptor on the kernel's readahead.
-    ///
-    /// On a device that does not rotate the kernel reads ahead of each
-    /// request while the next is asked and leaves the block in large folios:
-    /// against `RocksDB` a cold 4 MiB value read at 0.54-0.56 of its time
-    /// against 0.82, p99 0.78-0.79 against 0.81, and warm reads of it after
-    /// at 0.67 against 0.78. On rotating disks the window it reads past the
-    /// block held the p99 at 1.02-1.05 against 0.98-1.01.
-    large_cold_read: LargeColdRead,
-}
-
-/// How a cold table block of 4 MiB or more is read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum LargeColdRead {
-    /// As the smaller ones are ([`ColdRead`]).
-    #[default]
-    AsOthers,
-    /// As requests one after another on the kernel's readahead.
-    InOrder,
 }
 
 /// How a cold read of a large value with frames of its own is issued.
@@ -115,7 +95,6 @@ impl IoStrategy {
         refill_after_install: false,
         batch_syncs: false,
         cold_read: ColdRead::Whole,
-        large_cold_read: LargeColdRead::AsOthers,
     };
 
     /// The strategy for a device whose I/O scheduler idles between queues
@@ -126,15 +105,13 @@ impl IoStrategy {
             refill_after_install: idles,
             batch_syncs: idles,
             cold_read: ColdRead::Whole,
-            large_cold_read: LargeColdRead::AsOthers,
         }
     }
 
     /// This strategy on a device that rotates (`Some(true)`), does not, or
     /// does not say: a cold read is issued in parts only under a scheduler
     /// that idles between queues on a device known not to rotate, the one
-    /// pairing it measured faster on, and a cold large table block is read
-    /// in order only on a device known not to rotate.
+    /// pairing it measured faster on.
     #[must_use]
     pub(crate) const fn on_device(mut self, rotates: Option<bool>) -> Self {
         let solid = matches!(rotates, Some(false));
@@ -142,11 +119,6 @@ impl IoStrategy {
             ColdRead::InParts
         } else {
             ColdRead::Whole
-        };
-        self.large_cold_read = if solid {
-            LargeColdRead::InOrder
-        } else {
-            LargeColdRead::AsOthers
         };
         self
     }
@@ -162,17 +134,10 @@ impl IoStrategy {
         matches!(self.cold_read, ColdRead::InParts)
     }
 
-    /// Whether a cold table block of 4 MiB or more is read in order on the
-    /// kernel's readahead.
-    pub(crate) const fn reads_cold_in_order(self) -> bool {
-        matches!(self.large_cold_read, LargeColdRead::InOrder)
-    }
-
     /// How a lookup takes a cold large block or value under this strategy.
     pub(crate) const fn cold_reads(self) -> crate::table::util::ColdReads {
         crate::table::util::ColdReads {
             splits: self.splits_cold_reads(),
-            in_order: self.reads_cold_in_order(),
         }
     }
 

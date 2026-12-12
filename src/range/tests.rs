@@ -315,9 +315,16 @@ fn an_unreadable_prefix_filter_still_lets_the_scan_read_the_table() -> crate::Re
     *bytes.get_mut(at).expect("a byte of the filter block") ^= 0xFF;
     std::fs::write(&*table.path, &bytes)?;
 
+    let (lower, upper) = super::prefix_to_range(b"a:");
     assert!(
         table
-            .maybe_contains_prefix(crate::hash::hash64(b"a:"))
+            .prefix_filter_answer(
+                crate::hash::hash64(b"a:"),
+                (
+                    lower.as_ref().map(AsRef::as_ref),
+                    upper.as_ref().map(AsRef::as_ref)
+                ),
+            )
             .is_err(),
         "the case under test: the filter cannot be read"
     );

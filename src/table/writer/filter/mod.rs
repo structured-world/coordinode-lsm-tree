@@ -128,6 +128,8 @@ pub(crate) trait FilterWriter<W: crate::io::Write + crate::io::Seek> {
     fn set_key_range(&mut self, first: &UserKey, last: &UserKey);
 }
 
+use crate::prefix::push_prefix_hashes;
+
 /// The on-disk bytes of an uncompressed filter block of `len` payload bytes.
 fn framed_filter_len(
     len: u64,
@@ -148,6 +150,17 @@ type SizedFilter<'a> = (
     &'a crate::filter_budget::FilterSizing,
     (core::ops::Bound<&'a [u8]>, core::ops::Bound<&'a [u8]>),
 );
+
+/// `hashes` with each value once. A token the extractor emits again after a
+/// gap reaches the buffer twice, and a filter over repeats outgrows the bound
+/// its estimates take for that many distinct hashes, so a build takes them
+/// once. Only a buffer holding prefix tokens is passed here: key hashes alone
+/// are one per distinct key, and a sort of them would remove nothing.
+fn distinct_hashes(mut hashes: Vec<u64>) -> Vec<u64> {
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
 
 /// Builds the filter over `hashes`, those of `keys` keys and their prefixes:
 /// at `policy`, or, when the tree sizes its filters, at the first candidate

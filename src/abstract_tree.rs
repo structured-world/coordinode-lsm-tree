@@ -918,12 +918,9 @@ pub trait AbstractTree: sealed::Sealed {
         // plans them, over the merge the flush writes, so a key in several
         // memtables counts once.
         let flushed = if self.tree_config().filter_advisor.is_some() {
-            // A partitioned filter holds no prefix hashes.
-            let prefixes = if self.tree_config().filter_block_partitioning_policy.get(0) {
-                None
-            } else {
-                self.tree_config().prefix_extractor.as_deref()
-            };
+            // Full and partitioned filters alike hold the prefixes; a prefix
+            // a partition's end splits counts once, as a full filter's would.
+            let prefixes = self.tree_config().prefix_extractor.as_deref();
             let merged = Merger::new(
                 latest
                     .sealed_memtables

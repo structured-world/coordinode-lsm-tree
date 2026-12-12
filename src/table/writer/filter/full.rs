@@ -23,6 +23,10 @@ pub(crate) struct FullFilterWriter {
     /// the keys sharing a prefix are adjacent and its repeats are dropped here.
     previous_prefixes: Vec<u64>,
 
+    /// Whether hashes registered elsewhere and handed over hold prefix
+    /// tokens, as the extractor's own would.
+    carried_prefixes: bool,
+
     encryption: Option<Arc<dyn EncryptionProvider>>,
 
     /// Owning SST's table id. Set by the outer Writer via
@@ -56,6 +60,7 @@ impl FullFilterWriter {
             bloom_policy,
             prefix_extractor: None,
             previous_prefixes: Vec::new(),
+            carried_prefixes: false,
             encryption: None,
             table_id: 0,
             ecc: None,
@@ -66,16 +71,20 @@ impl FullFilterWriter {
         }
     }
 
-    /// A writer holding `hashes`, one per key, already registered elsewhere.
+    /// A writer holding `hashes`, those of `keys` keys and, when `prefixes`,
+    /// their prefixes, already registered elsewhere.
     pub(crate) fn over_hashes(
         bloom_policy: BloomConstructionPolicy,
         hashes: Vec<u64>,
+        keys: usize,
+        prefixes: bool,
         sizing: Option<crate::filter_budget::FilterPlan>,
         key_range: Option<(UserKey, UserKey)>,
     ) -> Self {
         Self {
-            keys: hashes.len(),
+            keys,
             bloom_hash_buffer: hashes,
+            carried_prefixes: prefixes,
             sizing,
             key_range,
             ..Self::new(bloom_policy)
@@ -254,29 +263,25 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
     fn register_key(&mut self, key: &UserKey, key_hash: u64) -> crate::Result<usize> {
         debug_assert_eq!(key_hash, crate::hash::hash64(key), "the hash of this key");
         let before = self.bloom_hash_buffer.len();
-        self.keys += 1;
         self.bloom_hash_buffer.push(key_hash);
 
-        // A prefix the previous key had at the same position is a repeat and
-        // is dropped here, so the buffer, and the estimates taken from it, hold
-        // about one hash per distinct token. `finish` still sorts and dedups,
-        // for an extractor whose tokens are not prefixes of the key.
+        // A prefix the previous key had is a repeat and is dropped here, so
+        // the buffer, and the estimates taken from it, hold one hash per
+        // distinct token of a run of keys.
         if let Some(extractor) = &self.prefix_extractor {
-            for (position, prefix) in extractor.prefixes(key.as_ref()).enumerate() {
-                let hash = crate::hash::hash64(prefix);
-                match self.previous_prefixes.get_mut(position) {
-                    Some(previous) if *previous == hash => {}
-                    Some(previous) => {
-                        *previous = hash;
-                        self.bloom_hash_buffer.push(hash);
-                    }
-                    None => {
-                        self.previous_prefixes.push(hash);
-                        self.bloom_hash_buffer.push(hash);
-                    }
-                }
-            }
+            super::push_prefix_hashes(
+                extractor.as_ref(),
+                key,
+                key_hash,
+                &mut self.previous_prefixes,
+                &mut self.bloom_hash_buffer,
+                before,
+                |_| {},
+            );
         }
+        // Counted once the extractor has run: one that panics leaves the
+        // buffer, the prefix history and this count as they were.
+        self.keys += 1;
 
         Ok(self.bloom_hash_buffer.len() - before)
     }
@@ -352,27 +357,19 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
             return Ok(super::FilterOutput::default());
         }
 
-        // A prefix extractor emits one token per prefix per key, and prefixes
-        // repeat across neighbouring keys by construction — that is what a
-        // prefix is. Duplicates add no members, so deduplicating costs a sort
-        // and removes real tokens: fewer slots to solve, a smaller payload,
-        // and a faster build. Under the row-major layout the saving was in
-        // slots only; now every removed token would also have cost `r` bits.
-        //
-        // Gated on the extractor being configured. Without one, `register_key`
-        // pushes exactly one hash per key over a key set that is already
-        // unique, so a duplicate needs a 64-bit hash collision — the sort
-        // would be pure cost on the write path.
-        let has_prefix_tokens = self.prefix_extractor.is_some();
-        let mut hashes = core::mem::take(&mut self.bloom_hash_buffer);
-        let raw = hashes.len();
-        if has_prefix_tokens {
-            hashes.sort_unstable();
-            hashes.dedup();
-        }
+        // A prefix's adjacent repeats were dropped as its keys arrived (see
+        // `push_prefix_hashes`); one emitted again after a gap is dropped here.
+        // Key hashes alone are one per distinct key, and go to the build as
+        // they are.
+        let hashes = core::mem::take(&mut self.bloom_hash_buffer);
+        let hashes = if self.prefix_extractor.is_some() || self.carried_prefixes {
+            super::distinct_hashes(hashes)
+        } else {
+            hashes
+        };
         let n = hashes.len();
 
-        log::trace!("Constructing BuRR filter with {n} entries ({raw} before dedup)");
+        log::trace!("Constructing BuRR filter with {n} entries");
 
         // no-std: caller-provided Clock trait (timing is trace-only here)
         #[cfg(feature = "std")]
