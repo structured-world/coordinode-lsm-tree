@@ -8934,6 +8934,10 @@ mod overlapping_runs_tests;
 #[cfg_attr(zstd_any, expect(clippy::expect_used, reason = "test code"))]
 mod adoption_tests;
 
+#[cfg(all(test, feature = "std", feature = "columnar"))]
+#[expect(clippy::expect_used, reason = "test code")]
+mod torn_batch_tests;
+
 /// Whether a failure to read a table of a synced flush fails the open rather
 /// than tell that the flush does not read whole: a failure that says nothing
 /// about the bytes. A feature this build lacks says nothing about them

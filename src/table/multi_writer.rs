@@ -2659,9 +2659,9 @@ impl MultiWriter {
     }
 
     /// Removes the current table's file when a batch tore it, for a write
-    /// that fails without reaching [`Self::finish`].
+    /// that fails without reaching [`Self::finish`]; the writer goes with it.
     #[cfg(feature = "columnar")]
-    pub(crate) fn discard_torn(&self) -> crate::Result<()> {
+    pub(crate) fn discard_torn(self) -> crate::Result<()> {
         if self.writer.has_torn_batch() {
             self.writer.discard_torn()?;
         }
