@@ -41,11 +41,15 @@ fn bytes_batch(a: &[u8], b: &[u8], len: usize) -> ColumnBatch {
 }
 
 /// The table files in `folder` that hold bytes.
+///
+/// The length is read from the file itself: on Windows a directory entry's
+/// metadata is the listing's snapshot, which still says 0 for a file another
+/// handle is writing.
 fn written_table_files(folder: &std::path::Path) -> alloc::vec::Vec<std::path::PathBuf> {
     std::fs::read_dir(folder.join("tables")).map_or_default(|dir| {
         dir.filter_map(Result::ok)
-            .filter(|e| e.metadata().is_ok_and(|m| m.len() > 0))
             .map(|e| e.path())
+            .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
             .collect()
     })
 }
