@@ -7,7 +7,7 @@
 
 use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, StdFs};
 use crate::table::columnar::{Column, ColumnBatch, TypeTag, entries_to_column_batch};
-use crate::{AnyTree, Config, InternalValue, SequenceNumberCounter, ValueType};
+use crate::{AbstractTree, AnyTree, Config, InternalValue, SequenceNumberCounter, ValueType};
 use alloc::sync::Arc;
 
 /// A batch of keys `a` and `b` whose value is one bytes sub-column of rows
@@ -41,13 +41,26 @@ fn bytes_batch(a: &[u8], b: &[u8], len: usize) -> ColumnBatch {
 }
 
 /// The table files in `folder` that hold bytes.
+///
+/// The length is read from the file itself: on Windows a directory entry's
+/// metadata is the listing's snapshot, which still says 0 for a file another
+/// handle is writing.
 fn written_table_files(folder: &std::path::Path) -> alloc::vec::Vec<std::path::PathBuf> {
     std::fs::read_dir(folder.join("tables")).map_or_default(|dir| {
         dir.filter_map(Result::ok)
-            .filter(|e| e.metadata().is_ok_and(|m| m.len() > 0))
             .map(|e| e.path())
+            .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
             .collect()
     })
+}
+
+/// Asserts that every path in `tables` is gone. A table truncated rather than
+/// removed would still be found here; the empty files the table file pool
+/// makes ahead of its claims are not tables and are not looked at.
+fn assert_removed(tables: &[std::path::PathBuf]) {
+    let left: alloc::vec::Vec<&std::path::PathBuf> =
+        tables.iter().filter(|path| path.exists()).collect();
+    assert!(left.is_empty(), "tables left on disk: {left:?}");
 }
 
 /// A write fails part way through a batch, and the ingestion's finish refuses
@@ -86,15 +99,76 @@ fn a_torn_table_is_removed_where_open_files_cannot_be_unlinked() -> crate::Resul
     let failed = ingest.write_columnar_batch(&bytes_batch(b"a0", b"a1", 4 << 20));
     injector.clear();
     assert!(failed.is_err(), "the write of a0 and a1 fails");
+    let torn = written_table_files(folder.path());
+    assert!(
+        !torn.is_empty(),
+        "the torn table must hold bytes before the finish"
+    );
 
     let finished = ingest.finish();
     assert!(
         matches!(finished, Err(crate::Error::IncompleteBatch)),
         "got {finished:?}",
     );
-    assert_eq!(
-        written_table_files(folder.path()),
-        alloc::vec::Vec::<std::path::PathBuf>::new()
+    assert_removed(&torn);
+    Ok(())
+}
+
+/// A columnar batch buffered after a row starts the next table when the
+/// ingestion finishes. Should opening that table fail, the batch fails
+/// before it tears anything, and the table holding the row, which will now
+/// never finish, goes with the error rather than staying on disk without its
+/// end.
+#[test]
+fn a_finish_that_fails_before_a_batch_tears_removes_the_table_it_was_writing() -> crate::Result<()>
+{
+    let folder = crate::get_tmp_folder();
+    let fault = FaultFs::new(StdFs);
+    let injector = fault.injector();
+    let any = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::new(fault))
+    .table_target_size(64 << 20)
+    .open()?;
+    let AnyTree::Standard(tree) = &any else {
+        panic!("expected standard tree");
+    };
+    tree.update_runtime_config(|cfg| {
+        cfg.columnar = true;
+        cfg.zone_map = true;
+    })
+    .expect("enable columnar");
+
+    let mut ingest = any.ingestion()?;
+    // A row no codec shrinks, so its table holds bytes on disk.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let row: alloc::vec::Vec<u8> = (0..1 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    ingest.write(b"a".to_vec(), row)?;
+    // A small batch stays buffered until the finish writes it out.
+    ingest.write_columnar_batch(&bytes_batch(b"b0", b"b1", 8))?;
+    let rows = written_table_files(folder.path());
+    assert!(
+        !rows.is_empty(),
+        "the row's table must hold bytes before the finish"
     );
+
+    injector.arm(
+        FaultRule::new(FaultOp::Open, Fault::Error(crate::io::ErrorKind::Other)).on_path("tables"),
+    );
+    let finished = ingest.finish();
+    injector.clear();
+    assert!(finished.is_err(), "opening the batch's table fails");
+    assert_removed(&rows);
+    assert_eq!(any.len(crate::SeqNo::MAX, None)?, 0);
     Ok(())
 }

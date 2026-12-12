@@ -41,6 +41,38 @@ fn decoding_keeps_each_partitions_last_key_and_handle() -> crate::Result<()> {
     Ok(())
 }
 
+/// An index written with restart points apart stores the keys between them as
+/// a prefix shared with the restart key and their own rest: the decode joins
+/// the two into each partition's whole last key.
+#[test]
+fn keys_stored_with_a_shared_prefix_decode_whole() -> crate::Result<()> {
+    let ends: [&[u8]; 4] = [b"user:0001", b"user:0002", b"user:0010", b"user:0100"];
+    let handles: Vec<KeyedBlockHandle> = ends
+        .iter()
+        .zip(0u64..)
+        .map(|(end, i)| {
+            KeyedBlockHandle::new(
+                (*end).into(),
+                0,
+                BlockHandle::new(BlockOffset(i * 100), 100),
+            )
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    IndexBlock::encode_into_with_restart_interval(&mut bytes, &handles, 4)?;
+    let index = IndexBlock::new(Block {
+        data: bytes.into(),
+        header: Header::test_dummy(BlockType::Index),
+    });
+    let decoded = FilterPartitions::decode(&index, default_comparator())?;
+    assert_eq!(decoded.len(), ends.len());
+    for (at, end) in ends.iter().enumerate() {
+        assert_eq!(decoded.end_key(at), Some(*end), "partition {at}");
+    }
+    assert_eq!(decoded.seek(b"user:0003", default_comparator().as_ref()), 2);
+    Ok(())
+}
+
 /// A trailer that claims every entry a u32 can count fails the decode, and
 /// reserves nothing for the entries the block does not hold: reserving from
 /// the trailer would ask for some 80 GB before the count check.

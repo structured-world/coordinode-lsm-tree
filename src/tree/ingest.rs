@@ -586,12 +586,12 @@ impl<'a> Ingestion<'a> {
     }
 
     /// [`Self::flush_pending_columnar`] as the ingestion finishes: a failure
-    /// ends it, so a table a batch tore goes with the error instead of being
-    /// left half written, as the writer's own finish would remove it.
+    /// ends it, so the table being written goes with the error instead of
+    /// being left half written, torn by the batch or not.
     #[cfg(feature = "columnar")]
     fn flush_pending_columnar_to_finish(mut self) -> crate::Result<Self> {
         if let Err(failed) = self.flush_pending_columnar() {
-            self.writer.discard_torn()?;
+            self.writer.discard_current()?;
             return Err(failed);
         }
         Ok(self)
