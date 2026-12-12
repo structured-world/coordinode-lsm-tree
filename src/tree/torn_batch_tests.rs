@@ -54,6 +54,15 @@ fn written_table_files(folder: &std::path::Path) -> alloc::vec::Vec<std::path::P
     })
 }
 
+/// Asserts that every path in `tables` is gone. A table truncated rather than
+/// removed would still be found here; the empty files the table file pool
+/// makes ahead of its claims are not tables and are not looked at.
+fn assert_removed(tables: &[std::path::PathBuf]) {
+    let left: alloc::vec::Vec<&std::path::PathBuf> =
+        tables.iter().filter(|path| path.exists()).collect();
+    assert!(left.is_empty(), "tables left on disk: {left:?}");
+}
+
 /// A write fails part way through a batch, and the ingestion's finish refuses
 /// the torn table: its file goes even where the backend will not unlink a
 /// file the table writer still holds open, as Windows does.
@@ -90,16 +99,18 @@ fn a_torn_table_is_removed_where_open_files_cannot_be_unlinked() -> crate::Resul
     let failed = ingest.write_columnar_batch(&bytes_batch(b"a0", b"a1", 4 << 20));
     injector.clear();
     assert!(failed.is_err(), "the write of a0 and a1 fails");
+    let torn = written_table_files(folder.path());
+    assert!(
+        !torn.is_empty(),
+        "the torn table must hold bytes before the finish"
+    );
 
     let finished = ingest.finish();
     assert!(
         matches!(finished, Err(crate::Error::IncompleteBatch)),
         "got {finished:?}",
     );
-    assert_eq!(
-        written_table_files(folder.path()),
-        alloc::vec::Vec::<std::path::PathBuf>::new()
-    );
+    assert_removed(&torn);
     Ok(())
 }
 
@@ -145,9 +156,10 @@ fn a_finish_that_fails_before_a_batch_tears_removes_the_table_it_was_writing() -
     ingest.write(b"a".to_vec(), row)?;
     // A small batch stays buffered until the finish writes it out.
     ingest.write_columnar_batch(&bytes_batch(b"b0", b"b1", 8))?;
+    let rows = written_table_files(folder.path());
     assert!(
-        !written_table_files(folder.path()).is_empty(),
-        "the row's table must hold bytes before the finish",
+        !rows.is_empty(),
+        "the row's table must hold bytes before the finish"
     );
 
     injector.arm(
@@ -156,10 +168,7 @@ fn a_finish_that_fails_before_a_batch_tears_removes_the_table_it_was_writing() -
     let finished = ingest.finish();
     injector.clear();
     assert!(finished.is_err(), "opening the batch's table fails");
-    assert_eq!(
-        written_table_files(folder.path()),
-        alloc::vec::Vec::<std::path::PathBuf>::new()
-    );
+    assert_removed(&rows);
     assert_eq!(any.len(crate::SeqNo::MAX, None)?, 0);
     Ok(())
 }
