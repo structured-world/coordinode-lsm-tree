@@ -417,6 +417,67 @@ fn the_persisted_seqno_keeps_synced_flushes_a_deferred_compaction_consumed() -> 
     Ok(())
 }
 
+/// A barrier that synced a deferred flush's table and then failed leaves it
+/// unacknowledged; a deferred compaction consuming it must not take it for a
+/// durable flush an open would find. Guards against the persisted watermark
+/// naming a write a power loss takes, which would let a caller trim records
+/// its log still has to replay.
+#[test]
+fn a_flush_a_failed_barrier_synced_is_not_counted_as_durable() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let tree = open(deferred(disk.fs()));
+    for (seqno, key) in [(0, "a"), (1, "b")] {
+        tree.insert(key, "v", seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    // The tables' syncs pass; the sync of their folder fails.
+    disk.fs.injector().arm(
+        FaultRule::new(
+            FaultOp::SyncDirectory,
+            Fault::Error(lsm_tree::io::ErrorKind::Other),
+        )
+        .on_path("tables")
+        .once(),
+    );
+    assert!(tree.persist_flushes().is_err(), "the barrier fails");
+    tree.major_compact(u64::MAX, 0)?;
+    assert_eq!(
+        tree.get_highest_persisted_seqno(),
+        None,
+        "nothing the barrier failed to persist is durable"
+    );
+    Ok(())
+}
+
+/// A tree whose close-time persist fails keeps on disk every file the
+/// manifest it falls back to names: the inputs of a deferred compaction, let
+/// go of in memory, stay for the next open. Guards against a failed close
+/// unlinking files the persisted manifest still names, which would leave a
+/// tree that does not open.
+#[test]
+fn a_failed_close_keeps_the_inputs_the_manifest_names() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let tree = open(deferred(disk.fs()));
+    three_persisted_tables(&tree)?;
+    let inputs = named_tables(&tree);
+    tree.major_compact(u64::MAX, 0)?;
+
+    // The close-time persist cannot open the manifest log to write it.
+    disk.fs.injector().arm(
+        FaultRule::new(FaultOp::Open, Fault::Error(lsm_tree::io::ErrorKind::Other))
+            .on_path("edits-"),
+    );
+    drop(tree);
+    disk.fs.injector().clear();
+
+    let tree = open(deferred(disk.fs()));
+    assert_eq!(named_tables(&tree), inputs, "the persisted state");
+    for key in ["a", "b", "c"] {
+        assert_eq!(value(&tree, key).as_deref(), Some("v"), "{key}");
+    }
+    Ok(())
+}
+
 /// What the barrier persisted survives a power loss, with no input left.
 /// Guards against a barrier that writes the manifest without syncing the
 /// compaction's output.
@@ -697,6 +758,74 @@ fn a_deferred_compaction_after_a_failed_write_rotates_the_manifest() -> lsm_tree
         assert_eq!(value(&tree, key).as_deref(), Some("v"), "{key}");
     }
     assert_eq!(tree.table_count(), 1, "the compaction is durable");
+    Ok(())
+}
+
+/// A row reusing a reference into a blob file a deferred relocation wrote,
+/// flushed by a synced flush: the flush's acknowledgement covers the object
+/// its table names, so a power loss before the barrier keeps the row. Guards
+/// against a synced flush whose table points into a blob file no sync has
+/// made durable, which an open would then have to take for a torn flush.
+#[test]
+fn a_synced_flush_reusing_a_relocated_reference_survives_a_power_loss() -> lsm_tree::Result<()> {
+    use lsm_tree::blob_tree::field_row::{Cell, FIRST_FIELD_COLUMN, Field};
+
+    let status = FIRST_FIELD_COLUMN;
+    let body_column = FIRST_FIELD_COLUMN + 1;
+    let body = vec![b'b'; 64_000];
+    let junk = vec![b'j'; 64_000];
+    let disk = Disk::new();
+    let config = |fs: Arc<dyn Fs>| {
+        deferred(fs)
+            .flush_durability(FlushDurability::Synced)
+            .with_kv_separation(Some(
+                KvSeparationOptions::default()
+                    .separation_threshold(64)
+                    .age_cutoff(1.0),
+            ))
+            .blob_compression(lsm_tree::CompressionType::None)
+    };
+    let AnyTree::Blob(tree) = open(config(disk.fs())) else {
+        panic!("a blob tree");
+    };
+    tree.insert_cells(
+        "doc",
+        &[
+            Field::bytes(status, b"draft"),
+            Field::bytes(body_column, &body),
+        ],
+        0,
+    )?;
+    tree.insert("junk", junk.as_slice(), 0);
+    tree.flush_active_memtable(0)?;
+    tree.insert("junk", "small", 1);
+    tree.flush_active_memtable(0)?;
+    // The first records the stale value, the second relocates its file, and
+    // the body with it, into a file no sync has made durable.
+    tree.major_compact(64_000_000, 1_000)?;
+    tree.major_compact(64_000_000, 1_000)?;
+
+    let row = tree.get_cells("doc", u64::MAX)?.expect("the row");
+    let body_ref = row
+        .fields()?
+        .into_iter()
+        .find(|field| field.column == body_column)
+        .expect("the body");
+    assert!(
+        matches!(body_ref.cell, Cell::Ref(_)),
+        "the body is a reference"
+    );
+    tree.insert_cells("doc", &[Field::bytes(status, b"final"), body_ref], 2)?;
+    drop(row);
+    tree.flush_active_memtable(0)?;
+
+    let crash = disk.power_loss(AnyTree::Blob(tree));
+    let AnyTree::Blob(tree) = open(config(Arc::new(crash))) else {
+        panic!("a blob tree");
+    };
+    let row = tree.get_cells("doc", u64::MAX)?.expect("the row survives");
+    let fields = row.fields()?;
+    assert!(matches!(fields[0].cell, Cell::Value(b"final")));
     Ok(())
 }
 

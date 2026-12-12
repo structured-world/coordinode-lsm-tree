@@ -570,7 +570,13 @@ impl Drop for TreeInner {
                     log::warn!("closing tree: could not record the clean close: {e}");
                 }
             }
-            Err(e) => log::warn!("closing tree: could not persist its flushes: {e}"),
+            Err(e) => {
+                log::warn!("closing tree: could not persist its flushes: {e}");
+                // The manifest on disk stays the one an open reads: the files
+                // it names, which deferred compactions let go of in memory,
+                // and the retained flushes stay with it.
+                self.version_history.read().keep_what_an_open_needs();
+            }
         }
 
         // A pool shared by trees that come and go would keep every one's

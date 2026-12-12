@@ -1556,6 +1556,9 @@ impl AbstractTree for Tree {
         // The snapshot the install below takes, loaded once: it carries the
         // flush strategy for the device under the tree too.
         let runtime = self.0.runtime_config.load_full();
+        // The blob files of deferred compactions a synced flush syncs before
+        // it returns, taken off the unsynced list at its install.
+        let mut pending_blobs: Vec<crate::version::UnsyncedFile> = Vec::new();
         let files = match self.config.flush_durability {
             // Kept, each with a handle of its own, until the persist that
             // syncs them.
@@ -1587,6 +1590,26 @@ impl AbstractTree for Tree {
                             .iter()
                             .any(|blob| blob.meta().total_compressed_bytes >= wb));
                 let backend_serial = self.serial_syncs.get(&*self.config.fs, &self.config.path);
+                // A row this flush writes may reuse a reference into a blob
+                // file a deferred compaction relocated and no sync has made
+                // durable: the flush returns durable, so those files are
+                // synced before its own are. A file written after the row
+                // took its reference is not one it can name.
+                pending_blobs = self
+                    .version_history
+                    .read()
+                    .unsynced_files()
+                    .into_iter()
+                    .filter(|file| matches!(file, crate::version::UnsyncedFile::Blob(..)))
+                    .collect();
+                if !pending_blobs.is_empty() {
+                    crate::version::SuperVersions::sync_unsynced(
+                        &pending_blobs,
+                        self.config.sync_mode,
+                        runtime.io.sync_schedule(false, backend_serial),
+                        (&*self.config.fs, &self.config.path),
+                    )?;
+                }
                 let schedule = runtime.io.sync_schedule(started_writeback, backend_serial);
                 let self_described =
                     !tables.is_empty() && tables.iter().all(|table| table.metadata.flush.is_some());
@@ -1658,6 +1681,7 @@ impl AbstractTree for Tree {
 
         let mut _compaction_state = self.compaction_state.lock();
         let mut version_lock = self.version_history.write();
+        version_lock.forget_synced(&pending_blobs);
 
         // A sealed memtable that left the version while it was flushed was
         // removed with its data (a `clear`): the tables written from it hold

@@ -1172,12 +1172,16 @@ impl SuperVersions {
                 UnsyncedFile::Blob(blob_file, _) => unsynced_blobs.insert(blob_file.id()),
             };
         }
+        // Only a table that describes its flush is one an open finds without
+        // the manifest: a deferred flush's table a failed barrier synced and
+        // took off the unsynced list is durable data no open installs.
         let mut retained_tables = self.retained_tables.clone();
         retained_tables.extend(
             prior
                 .iter_tables()
                 .filter(|table| {
-                    !named.contains(&table.id())
+                    table.metadata.flush.is_some()
+                        && !named.contains(&table.id())
                         && !persisted.contains(&table.id())
                         && !unsynced_tables.contains(&table.id())
                 })
@@ -1211,6 +1215,19 @@ impl SuperVersions {
         self.retained_blobs = retained_blobs;
         self.held.store(held, core::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    /// Keeps on disk, past this history, every file the manifest on disk names
+    /// and every retained one: a close whose persist failed leaves the
+    /// manifest it falls back to, which an open reads with those files, while
+    /// the files no manifest names are its to remove as orphaned.
+    pub(crate) fn keep_what_an_open_needs(&self) {
+        for table in self.persisted.iter_tables().chain(&self.retained_tables) {
+            table.keep_on_drop();
+        }
+        for blob_file in self.persisted.blob_files.iter().chain(&self.retained_blobs) {
+            blob_file.keep_on_drop();
+        }
     }
 
     /// The bytes on disk the next persist lets go of (see `held`).
