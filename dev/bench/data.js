@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797095224121,
+  "lastUpdate": 1797113300388,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106162,6 +106162,90 @@ window.BENCHMARK_DATA = {
             "value": 416714.36136163434,
             "unit": "ops/sec",
             "extra": "P50: 2.2us | P99: 7.1us | P99.9: 29.0us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "91d5c64c48559509a64a9a5fb43464f0dfe11c34",
+          "message": "test(filter): reach the paths the partitioned prefix filter change left untested (#1147)\n\n## Summary\n\n- Reaches with tests the paths the partitioned prefix filter and point\nread change (#1143) left untested.\n- An ingestion that fails as it finishes now removes the table it was\nwriting whether or not the batch tore it.\n\n## Changes\n\n- `src/table/filter_partitions/tests.rs`: an index written with restart\npoints apart stores keys as a shared prefix and a rest; the test decodes\nit whole and seeks through it.\n- `src/table/writer/tests.rs`: a table writer used on its own refuses to\nfinish after a torn columnar batch and removes its file.\n- `src/table/mod.rs`: the prefix probe of a partitioned filter walks the\npartition handles directly, without a branch for a partition past the\ncount that no walk reaches.\n- `src/table/writer/mod.rs`, `src/table/multi_writer.rs`,\n`src/tree/ingest.rs`: `Writer::discard` and\n`MultiWriter::discard_current` remove the table being written; an\ningestion whose last batch fails as it finishes calls the latter whether\nor not the batch tore the table, since the table never finishes either\nway and left on disk a repair would read it as one that lost its end.\n- `src/tree/torn_batch_tests.rs`: an ingestion whose finish fails before\nthe batch tears anything (the batch's table cannot be opened) leaves no\ntable file and an empty tree.\n\n## Measurements\n\nThe prefix probe walk, head against main, compare harness on a Linux SSD\nhost, 3 rounds, both sides running their own harness. Median ns/op of\nour engine; the probe runs in every prefix group, the absent ones are\nwhere it decides the answer.\n\n| group | 70k head | 70k main | change | 1M head | 1M main | change |\n|---|---|---|---|---|---|---|\n| prefix_scan | 10968 | 11437 | -4.1% | 16682 | 16723 | -0.2% |\n| prefix_scan_cold | 68951 | 67197 | +2.6% | 399421 | 402697 | -0.8% |\n| prefix_scan_absent | 970 | 973 | -0.3% | 1179 | 1191 | -1.0% |\n| prefix_scan_absent_cold | 1204 | 1288 | -6.5% | 1970 | 1967 | +0.2% |\n| prefix_get | 2606 | 2720 | -4.2% | 3532 | 3700 | -4.5% |\n| prefix_get_cold | 155839 | 156832 | -0.6% | 205771 | 206447 | -0.3% |\n| prefix_get_absent | 376 | 381 | -1.3% | 484 | 494 | -2.0% |\n| prefix_get_absent_cold | 562 | 571 | -1.6% | 1023 | 1065 | -3.9% |\n\nThe one positive cell, prefix_scan_cold at 70k, sits inside main's own\nround spread (64558-72640 ns).\n\n## Testing\n\nFormat, clippy (default and all features) and the ingestion, prefix and\npartition tests pass locally; the full suite runs in CI.\n\nCloses #1146\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Failed or incomplete columnar batch writes no longer leave behind\npartial table files. Errors during batch completion are reported while\nkeeping the tree free of incomplete entries.\n* Improved cleanup of abandoned table writes after ingestion failures,\nincluding failures while opening a table.\n* **Tests**\n* Added coverage for partition-filter seeking between partition\nboundaries and restoring full keys.\n* Added regression coverage for cleanup after failures during columnar\nbatch writing and ingestion.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-12T20:19:07Z",
+          "tree_id": "b25139e50d84cf54990af6244612a4fb4c51cf5f",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/91d5c64c48559509a64a9a5fb43464f0dfe11c34"
+        },
+        "date": 1797113299068,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 152230.0684982037,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.3us | P99.9: 29.1us\nthreads: 1 | elapsed: 3.52s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3039567.6324467277,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.07s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 981100.9012682304,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 455434.2023038408,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 6.7us | P99.9: 22.8us\nthreads: 1 | elapsed: 0.44s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3628175.898829331,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.6us | P99.9: 10.9us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 317530.5516902341,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.4us | P99.9: 16.1us\nthreads: 1 | elapsed: 0.63s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 196236.22549863785,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.8us | P99.9: 21.0us\nthreads: 1 | elapsed: 1.02s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 918762.2220354378,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.1us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1071428.7474490085,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 425601.4817196418,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.2us | P99.9: 29.7us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
           }
         ]
       }
