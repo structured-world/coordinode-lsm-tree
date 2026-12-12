@@ -1158,7 +1158,16 @@ fn bytes_batch(a: &[u8], b: &[u8], field: u16, len: usize) -> ColumnBatch {
     for off in [0, len, 2 * len] {
         data.extend_from_slice(&u32::try_from(off).expect("row fits").to_le_bytes());
     }
-    data.extend((0..2 * len).map(|i| (i % 251) as u8));
+    // Bytes no codec shrinks, so a row takes its full size on disk on every
+    // platform: a pattern that compressed to a few kilobytes stayed in the
+    // writer's buffer on some platforms until the ingestion finished.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    data.extend((0..2 * len).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()[0]
+    }));
     batch.columns.push(Column {
         column_id: field,
         type_tag: TypeTag::Bytes,
