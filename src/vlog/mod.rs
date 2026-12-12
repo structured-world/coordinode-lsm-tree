@@ -262,7 +262,7 @@ pub(crate) fn recover_blob_files(
                     read_ahead: meta.read_ahead(),
                 }
             } else {
-                FileAccessor::pinned_blob_file(Arc::from(file), meta.read_ahead())
+                FileAccessor::pinned_blob_file(Arc::from(file))
             };
 
             blob_files.push(BlobFile(Arc::new(BlobFileInner {
@@ -449,15 +449,17 @@ pub(crate) fn recover_blob_file_cached(
     let file: Arc<dyn crate::fs::FsFile> = Arc::from(file);
     let file_accessor = match descriptors {
         Some(table) => {
-            meta.read_ahead().advise(file.as_ref());
-            table.insert_for_blob_file((tree_id, id).into(), file, meta.read_ahead());
+            // Where the lookups take theirs, advised as theirs are.
+            let lookup = crate::file_accessor::ReadAhead::Off;
+            lookup.advise(file.as_ref());
+            table.insert_for_blob_file((tree_id, id).into(), file, lookup);
             FileAccessor::DescriptorTable {
                 table: Arc::clone(table),
                 fs: fs.clone(),
                 read_ahead: meta.read_ahead(),
             }
         }
-        None => FileAccessor::pinned_blob_file(file, meta.read_ahead()),
+        None => FileAccessor::pinned_blob_file(file),
     };
     Ok(BlobFile(Arc::new(BlobFileInner {
         id,

@@ -361,6 +361,68 @@ fn a_lookup_of_small_values_reads_with_readahead_off() -> crate::Result<()> {
     Ok(())
 }
 
+/// Without a descriptor cache a blob file's one pinned descriptor serves its
+/// lookups, so it is advised random access whatever the size of its values,
+/// when the flush writes it and again when the tree reopens: left on the
+/// kernel's policy, a lookup of a small value read ahead past it.
+#[test]
+fn a_pinned_blob_file_of_small_values_is_advised_random_access() -> crate::Result<()> {
+    use crate::{AbstractTree, file_accessor::ReadAhead, fs::FileHint};
+
+    let folder = crate::get_tmp_folder();
+    let injector = alloc::sync::Arc::new(crate::fs::FaultInjector::new());
+    let open = || {
+        crate::Config::new(
+            folder.path(),
+            crate::SequenceNumberCounter::default(),
+            crate::SequenceNumberCounter::default(),
+        )
+        .with_fs(crate::fs::FaultFs::with_injector(
+            crate::fs::StdFs,
+            alloc::sync::Arc::clone(&injector),
+        ))
+        .use_descriptor_table(None)
+        .with_kv_separation(Some(
+            crate::KvSeparationOptions::default().separation_threshold(1),
+        ))
+        .open()
+    };
+    let crate::AnyTree::Blob(tree) = open()? else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in 0..64u32 {
+        tree.insert(key.to_be_bytes(), vec![b'v'; 1_024], u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+    let version = tree.current_version();
+    let Some(blob_file) = version.blob_files.iter().next() else {
+        panic!("the flush wrote a blob file");
+    };
+    assert_eq!(
+        blob_file.0.meta.read_ahead(),
+        ReadAhead::Kernel,
+        "the case under test: small values"
+    );
+    let path = blob_file.0.path.to_string_lossy().into_owned();
+    drop(version);
+    assert!(
+        injector.hints_for(&path).contains(&FileHint::Random),
+        "the descriptor pinned by the flush of {path}"
+    );
+    drop(tree);
+
+    injector.clear();
+    let crate::AnyTree::Blob(tree) = open()? else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    assert!(
+        injector.hints_for(&path).contains(&FileHint::Random),
+        "the descriptor pinned by the reopen of {path}"
+    );
+    assert!(tree.get(7u32.to_be_bytes(), crate::SeqNo::MAX)?.is_some());
+    Ok(())
+}
+
 /// The policy changes on a live tree: values read after it is set never to
 /// cache stay out, and values read after it is set back go in.
 #[test]

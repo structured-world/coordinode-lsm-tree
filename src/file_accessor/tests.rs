@@ -137,27 +137,16 @@ fn read_ahead_for_values_turns_off_at_the_large_mean() {
     assert_eq!(ReadAhead::for_values(0, 0), ReadAhead::Kernel);
 }
 
-/// A descriptor pinned for a file of large values is advised random access:
-/// left on the kernel's default, each lookup would wait for readahead past
-/// its value.
+/// A descriptor pinned for a blob file is advised random access, as every
+/// lookup's descriptor is: its lookups read through it, and left on the
+/// kernel's default each would wait for readahead past its value.
 #[test]
-fn pinned_blob_file_of_large_values_is_advised_random() {
+fn pinned_blob_file_is_advised_random() {
     let spy = Arc::new(HintSpy::new());
-    let accessor = FileAccessor::pinned_blob_file(spy.clone(), ReadAhead::Off);
+    let accessor = FileAccessor::pinned_blob_file(spy.clone());
 
     assert!(matches!(accessor, FileAccessor::File(_)));
     assert_eq!(spy.hints(), [FileHint::Random]);
-}
-
-/// A descriptor pinned for a file of small values is left on the kernel's
-/// policy: its readahead brings in the values the next lookups read.
-#[test]
-fn pinned_blob_file_of_small_values_is_not_advised() {
-    let spy = Arc::new(HintSpy::new());
-    let accessor = FileAccessor::pinned_blob_file(spy.clone(), ReadAhead::Kernel);
-
-    assert!(matches!(accessor, FileAccessor::File(_)));
-    assert_eq!(spy.hints(), []);
 }
 
 /// A blob file descriptor placed in the cache every lookup shares is advised
