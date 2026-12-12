@@ -284,6 +284,11 @@ impl AbstractTree for AnyTree {
     }
 
     #[inline]
+    fn held_bytes(&self) -> u64 {
+        forward!(self.held_bytes())
+    }
+
+    #[inline]
     fn sync_devices(&self) -> crate::Result<()> {
         forward!(self.sync_devices())
     }

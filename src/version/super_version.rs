@@ -224,16 +224,16 @@ use arc_swap::ArcSwap;
 
 use crate::path::Path;
 
-/// A file a deferred flush wrote and no sync has made durable yet: the
-/// install that persists the version naming it syncs it first. Held only
-/// until that install, which is also the one that drops a file a compaction
-/// consumed, so holding it keeps no file on disk longer.
+/// A file a deferred flush or compaction wrote and no sync has made durable
+/// yet, with what it was written for: the install that persists the version
+/// naming it syncs it first. Held only until that install, or until an
+/// install stops naming it, so holding it keeps no file on disk longer.
 #[derive(Clone)]
 pub(crate) enum UnsyncedFile {
     /// A table.
-    Table(crate::Table),
+    Table(crate::Table, crate::fs::WriteOrigin),
     /// A blob file.
-    Blob(crate::vlog::BlobFile),
+    Blob(crate::vlog::BlobFile, crate::fs::WriteOrigin),
 }
 
 /// Whether a tree's backend syncs files one at a time
@@ -272,48 +272,52 @@ pub(crate) struct SyncPlan<'a> {
     presynced: Vec<bool>,
 }
 
-/// A file a flush wrote, borrowed: what syncing it takes, with what the
-/// install has of it.
+/// A file a flush or a compaction wrote, borrowed: what syncing it takes,
+/// with what the install has of it and what it was written for, as the open
+/// that syncs it names it.
 #[derive(Clone, Copy)]
 pub(crate) enum FlushFile<'a> {
     /// A table.
-    Table(&'a crate::Table, Written<'a>),
+    Table(&'a crate::Table, Written<'a>, crate::fs::WriteOrigin),
     /// A blob file.
-    Blob(&'a crate::vlog::BlobFile, Written<'a>),
+    Blob(
+        &'a crate::vlog::BlobFile,
+        Written<'a>,
+        crate::fs::WriteOrigin,
+    ),
 }
 
 impl<'a> FlushFile<'a> {
     /// The file's backend and path.
     fn location(self) -> (&'a Arc<dyn Fs>, &'a Path) {
         match self {
-            Self::Table(table, _) => (&table.fs, &table.path),
-            Self::Blob(blob_file, _) => (&blob_file.0.fs, &blob_file.0.path),
+            Self::Table(table, ..) => (&table.fs, &table.path),
+            Self::Blob(blob_file, ..) => (&blob_file.0.fs, &blob_file.0.path),
         }
     }
 
     /// What the file was written for, as the open that syncs it names it.
     const fn origin(self) -> crate::fs::WriteOrigin {
         match self {
-            Self::Table(..) => crate::fs::WriteOrigin::FlushTable,
-            Self::Blob(..) => crate::fs::WriteOrigin::FlushBlob,
+            Self::Table(_, _, origin) | Self::Blob(_, _, origin) => origin,
         }
     }
 
     /// What the install has of the file.
     const fn written(self) -> Written<'a> {
         match self {
-            Self::Table(_, written) | Self::Blob(_, written) => written,
+            Self::Table(_, written, _) | Self::Blob(_, written, _) => written,
         }
     }
 }
 
 impl UnsyncedFile {
-    /// The file, borrowed: a deferred flush keeps no handle open for the
+    /// The file, borrowed: a deferred install keeps no handle open for the
     /// persist that syncs it, which may come much later.
     pub(crate) const fn as_flush_file(&self) -> FlushFile<'_> {
         match self {
-            Self::Table(table) => FlushFile::Table(table, Written::Closed),
-            Self::Blob(blob_file) => FlushFile::Blob(blob_file, Written::Closed),
+            Self::Table(table, origin) => FlushFile::Table(table, Written::Closed, *origin),
+            Self::Blob(blob_file, origin) => FlushFile::Blob(blob_file, Written::Closed, *origin),
         }
     }
 
@@ -321,8 +325,8 @@ impl UnsyncedFile {
     /// (see `table::Inner::sync_failed`).
     fn sync_failed(&self) -> &crate::table::SyncFailed {
         match self {
-            Self::Table(table) => &table.sync_failed,
-            Self::Blob(blob_file) => &blob_file.0.sync_failed,
+            Self::Table(table, _) => &table.sync_failed,
+            Self::Blob(blob_file, _) => &blob_file.0.sync_failed,
         }
     }
 
@@ -331,16 +335,16 @@ impl UnsyncedFile {
     /// each other.
     fn lock_order(&self) -> (bool, u64) {
         match self {
-            Self::Table(table) => (false, table.id()),
-            Self::Blob(blob_file) => (true, blob_file.id()),
+            Self::Table(table, _) => (false, table.id()),
+            Self::Blob(blob_file, _) => (true, blob_file.id()),
         }
     }
 
     /// Whether `other` is the same file.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Table(a), Self::Table(b)) => a.id() == b.id(),
-            (Self::Blob(a), Self::Blob(b)) => a.id() == b.id(),
+            (Self::Table(a, _), Self::Table(b, _)) => a.id() == b.id(),
+            (Self::Blob(a, _), Self::Blob(b, _)) => a.id() == b.id(),
             _ => false,
         }
     }
@@ -349,8 +353,8 @@ impl UnsyncedFile {
     /// names the file.
     fn named_by(&self, tables: &crate::HashSet<crate::TableId>, version: &Version) -> bool {
         match self {
-            Self::Table(table) => tables.contains(&table.id()),
-            Self::Blob(blob_file) => version.blob_files.get(blob_file.id()).is_some(),
+            Self::Table(table, _) => tables.contains(&table.id()),
+            Self::Blob(blob_file, _) => version.blob_files.get(blob_file.id()).is_some(),
         }
     }
 }
@@ -505,6 +509,12 @@ pub struct SuperVersions {
     /// has made durable: the persist that next names them syncs them first.
     unsynced: Vec<UnsyncedFile>,
 
+    /// The bytes on disk of the files [`Self::persisted`] names and the
+    /// current version does not, which the next persist lets go of: the
+    /// inputs of deferred compactions. Shared with the tree's metrics (see
+    /// `with_held`).
+    held: Arc<portable_atomic::AtomicU64>,
+
     /// Stable comparator identity persisted in every version file.
     comparator_name: Arc<str>,
 
@@ -652,6 +662,7 @@ impl SuperVersions {
             current: initial,
             persisted: version,
             unsynced: Vec::new(),
+            held: Arc::default(),
             comparator_name,
             sync_mode,
             serial_syncs: Arc::default(),
@@ -961,9 +972,24 @@ impl SuperVersions {
             hook();
         }
         match files {
+            // A failed install may have left a torn record at the end of the
+            // edit log, which an open in the default recovery mode refuses the
+            // store over: the install persists past it, as below.
+            NewFiles::Deferred(files) if self.rotation_pending => {
+                self.unsynced.extend(files);
+                self.persist_version(tree_path, &next_version.version, fs, runtime, encryption)?;
+            }
             // The floor rides in the version too: lost with it in a crash,
-            // together with the flush whose collection raised it.
-            NewFiles::Deferred(files) => self.unsynced.extend(files),
+            // together with the flush or compaction whose collection raised
+            // it. A file an earlier deferred install wrote and this version
+            // no longer names (a compaction consumed it) is named by no
+            // persisted version either, so it is let go now rather than kept
+            // for a persist that will never name it.
+            NewFiles::Deferred(files) => {
+                self.unsynced.extend(files);
+                self.unsynced = self.unsynced_named_by(&next_version.version);
+                self.note_held(&next_version.version);
+            }
             // An append that failed may have left a torn record at the end of
             // the edit log, which an open in the default recovery mode refuses
             // the store over: the flush rotates past it before it returns, as
@@ -1039,19 +1065,25 @@ impl SuperVersions {
         sync_new_table_directories(&persisted, next, tree_path, fs, self.sync_mode)?;
         // Outputs are kept only while the next persist rotates, which removes
         // them. What the install retires is judged against the version in
-        // memory, not the manifest: a self-described flush's files are named
-        // by no manifest yet, and durable all the same, so their removal must
-        // not reach their device before this edit does. Installs that write no
-        // manifest only add files, so that version holds every one the
-        // manifest names.
-        let manifest_mode = manifest_sync_mode(
-            &self.current.version,
-            next,
-            &self.kept_outputs,
-            tree_path,
-            fs,
-            self.sync_mode,
-        );
+        // memory and against the manifest's: a self-described flush's files
+        // are named by no manifest yet, and durable all the same, while the
+        // inputs of a deferred compaction are named only by the manifest, and
+        // go once this edit replaces it. Either removal must not reach its
+        // device before this edit does.
+        let manifest_mode = [&self.current.version, &persisted]
+            .into_iter()
+            .map(|prior| {
+                manifest_sync_mode(
+                    prior,
+                    next,
+                    &self.kept_outputs,
+                    tree_path,
+                    fs,
+                    self.sync_mode,
+                )
+            })
+            .find(|&mode| mode == SyncMode::Full)
+            .unwrap_or(self.sync_mode);
         self.persist_change(
             tree_path,
             &persisted,
@@ -1063,7 +1095,43 @@ impl SuperVersions {
         )?;
         self.unsynced.clear();
         self.persisted = next.clone();
+        // `next` becomes the current version too, so nothing is held.
+        self.held.store(0, core::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    /// Records what the persisted version holds on disk beyond `next`, the
+    /// version an install keeps in memory only. A stat that fails keeps the
+    /// figure it had: it only paces the caller's persists and is counted as
+    /// used by the space checks, and the next install measures again.
+    fn note_held(&self, next: &Version) {
+        match crate::storage_stats::held_bytes(&self.persisted, next) {
+            Ok(bytes) => self
+                .held
+                .store(bytes, core::sync::atomic::Ordering::Release),
+            Err(e) => log::warn!("Could not measure the files held for the persisted version: {e}"),
+        }
+    }
+
+    /// The bytes on disk the next persist lets go of (see `held`).
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the figure [`Self::held_bytes`] reads, for the tree and its
+    /// compactions to read without this history's lock.
+    pub(crate) fn held_handle(&self) -> Arc<portable_atomic::AtomicU64> {
+        Arc::clone(&self.held)
+    }
+
+    /// Keeps the figure [`Self::held_bytes`] reads in `held`, which the
+    /// tree's metrics report as it changes.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub(crate) fn with_held(mut self, held: Arc<portable_atomic::AtomicU64>) -> Self {
+        held.store(self.held_bytes(), core::sync::atomic::Ordering::Release);
+        self.held = held;
+        self
     }
 
     /// The tree's answer to whether its backend syncs files one at a time,

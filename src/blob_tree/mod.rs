@@ -2110,6 +2110,10 @@ impl AbstractTree for BlobTree {
         self.index.persist_flushes()
     }
 
+    fn held_bytes(&self) -> u64 {
+        self.index.held_bytes()
+    }
+
     fn next_table_id(&self) -> TableId {
         self.index.next_table_id()
     }
@@ -2697,11 +2701,12 @@ impl AbstractTree for BlobTree {
             // flush through the handles they were written through.
             let keep_open =
                 self.index.config.flush_durability == crate::config::FlushDurability::Synced;
+            let writeback = self.index.config.writeback_for(!keep_open);
             table_writer = table_writer
                 .use_sync_mode(self.index.config.sync_mode)
                 .use_durability(crate::config::FlushDurability::Deferred)
                 .use_keep_open(keep_open)
-                .use_writeback_bytes(self.index.config.writeback_bytes);
+                .use_writeback_bytes(writeback);
             table_writer = table_writer.use_seqno_in_index(rc.seqno_in_index);
             table_writer = table_writer.use_zone_map(rc.zone_map);
             table_writer = table_writer
@@ -2782,7 +2787,7 @@ impl AbstractTree for BlobTree {
                 .use_sync_mode(self.index.config.sync_mode)
                 .use_durability(crate::config::FlushDurability::Deferred)
                 .use_keep_open(keep_open)
-                .use_writeback_bytes(self.index.config.writeback_bytes)
+                .use_writeback_bytes(writeback)
                 .use_lifetime_groups(kv_opts.lifetime_groups)
                 .use_frame_sizes(kv_opts.frame_sizes())
                 .use_dictionary_classes(kv_opts.dictionary_classes)

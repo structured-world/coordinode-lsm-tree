@@ -128,6 +128,31 @@ want to trim, not after every flush; one barrier covers every flush before it.
 Every other install (a compaction, an ingestion, a drop) persists the pending
 flushes with it, and so do `create_checkpoint` and dropping the tree.
 
+### Deferring compactions too
+
+A compaction still syncs its output and the manifest on its own, so a tree
+under deferred flushes keeps issuing syncs of its own beside your log. Under
+`Config::compaction_durability(CompactionDurability::Deferred)` a compaction
+writes its output unsynced and installs it in memory only, as a deferred flush
+does, and `persist_flushes` syncs it and writes it to the manifest with the
+flushes. Between two barriers the tree then issues no sync of a table, a blob
+file or the manifest.
+
+The inputs of such a compaction stay on disk until the barrier that no longer
+names them: after a power loss the tree opens at the last persisted state with
+every file it names, and redoes the compaction. Until then they take disk
+space beside the output; `held_bytes` reports how much, so you can call
+`persist_flushes` by size as well as by time, and the space checks that refuse
+writes and compactions count it as used. An output a later compaction consumes
+before any barrier goes at once. A table drop, a `clear`, an ingestion and a
+compaction that slices an input on a tight disk stay durable at once, and
+persist the deferred installs with them.
+
+A file no sync follows until a barrier (a deferred flush's, a deferred
+compaction's) asks the device for no writeback even under
+`Config::writeback_bytes`: there is no final sync for it to shorten, and it
+may be a table a compaction removes before any barrier needs it.
+
 After a power loss the tree opens at the last persisted state: the tables of
 flushes after it are named by no manifest and are removed on open, as if those
 flushes never ran. Their records are above your trim watermark, so the replay of

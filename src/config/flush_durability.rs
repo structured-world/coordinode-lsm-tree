@@ -26,11 +26,15 @@ pub enum FlushDurability {
     ///
     /// For a caller that keeps its own write-ahead log: its log makes a write
     /// durable, so the syncs a flush would issue buy nothing until the caller
-    /// wants to drop that part of its log. Every other install (a compaction,
-    /// an ingestion, a drop) stays durable and persists the deferred flushes
-    /// with it, and so does a checkpoint. A tree that is dropped persists them
-    /// when it can: a failure there is logged, not returned, and the flushes
-    /// it left out reopen as after a power loss.
+    /// wants to drop that part of its log. Every other install (an ingestion,
+    /// a drop, and a compaction unless
+    /// [`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred)
+    /// defers it as well) stays durable and persists the deferred flushes with
+    /// it, and so does a checkpoint. A tree that is dropped persists them when
+    /// it can: a failure there is logged, not returned, and the flushes it
+    /// left out reopen as after a power loss. A deferred flush asks for no
+    /// writeback while it writes, whatever
+    /// [`Config::writeback_bytes`](crate::Config::writeback_bytes) says.
     ///
     /// After a power loss the tree opens at the last persisted state: the
     /// tables of later flushes are named by no manifest and are removed on

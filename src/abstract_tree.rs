@@ -751,8 +751,12 @@ pub trait AbstractTree: sealed::Sealed {
     /// table of theirs fails the open instead of being taken for a flush a
     /// power loss cut short (see [`flush_active_memtable`](Self::flush_active_memtable)).
     ///
-    /// Every other install (a compaction, an ingestion, a drop) persists the
-    /// pending flushes with it, and so do a checkpoint and a dropped tree.
+    /// Every other install (an ingestion, a drop, and a compaction unless the
+    /// tree defers those too) persists the pending flushes with it, and so do
+    /// a checkpoint and a dropped tree. Under
+    /// [`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred)
+    /// it persists the compactions installed before it the same way, and then
+    /// lets go of the inputs they consumed (see [`held_bytes`](Self::held_bytes)).
     ///
     /// # Examples
     ///
@@ -788,6 +792,33 @@ pub trait AbstractTree: sealed::Sealed {
     /// may never do. A reopen leaves that flush out for the caller's journal
     /// to replay.
     fn persist_flushes(&self) -> crate::Result<()>;
+
+    /// Bytes on disk the next [`persist_flushes`](Self::persist_flushes) lets
+    /// go of: the inputs of compactions installed under
+    /// [`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred),
+    /// which stay while the version on disk names them.
+    ///
+    /// A caller can persist once this grows past what it is willing to keep,
+    /// as well as on a timer. The space checks that refuse writes and
+    /// compactions count these bytes as used. `0` right after a persist and
+    /// under the default durability.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// use lsm_tree::{AbstractTree, Config, SequenceNumberCounter};
+    ///
+    /// let tree = Config::new(
+    ///     folder.path(),
+    ///     SequenceNumberCounter::default(),
+    ///     SequenceNumberCounter::default(),
+    /// )
+    /// .open()?;
+    /// assert_eq!(tree.held_bytes(), 0);
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    fn held_bytes(&self) -> u64;
 
     /// Makes durable everything this tree synced on each device it lies on:
     /// the tree folder's, that of every level's tables, that of the

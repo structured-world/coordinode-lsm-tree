@@ -380,6 +380,10 @@ pub(super) fn prepare_table_writer(
     // `update_runtime_config`, letting one SST mix its compression or
     // `seqno_in_index` from snapshot A with `kv_checksums` from snapshot B.
     rc: &crate::runtime_config::RuntimeConfig,
+    // Whether the install takes the outputs unsynced, for the persist that
+    // next names them to sync (see `install_merge`): their writers then sync
+    // nothing and start no writeback.
+    deferred: bool,
 ) -> crate::Result<MultiWriter> {
     let (table_base_folder, level_fs) = opts.config.tables_folder_for_level(payload.dest_level);
     // Every output's id is above its inputs': an output takes the age of its
@@ -411,6 +415,11 @@ pub(super) fn prepare_table_writer(
 
     if let Some(marker) = transform_marker {
         table_writer = table_writer.use_transform_marker(marker);
+    }
+    if deferred {
+        table_writer = table_writer
+            .use_durability(crate::config::FlushDurability::Deferred)
+            .use_writeback_bytes(0);
     }
 
     // Parallel block compression: hand the (per-tree or caller-shared) pool to
@@ -932,11 +941,18 @@ pub(super) fn charge_installed(
 /// version while the compaction ran: the outputs were written from tables the
 /// tree no longer holds (a `clear` removed them), so they are declined, and the
 /// run removes them as it removes any output it did not install.
+///
+/// `deferred` installs the version in memory only, the outputs unsynced, for
+/// the persist that next names them to sync and write to the manifest; their
+/// writers must have been made with the same answer (see
+/// [`prepare_table_writer`]). The inputs then stay on disk while the persisted
+/// version still names them.
 pub(super) fn install_merge(
     super_version: &mut SuperVersions,
     opts: &Options,
     payload: &CompactionPayload,
     outputs: Vec<ProducedOutput>,
+    deferred: bool,
 ) -> crate::Result<Option<usize>> {
     if !holds_every_input(
         &super_version.latest_version().version,
@@ -1113,7 +1129,31 @@ pub(super) fn install_merge(
     for sizing in &filter_sizings {
         sizing.release_replaced();
     }
-    super_version.upgrade_version(
+    // Deferred, the outputs are the persist's to sync: kept, each by its own
+    // handle, until the persist that names them, or until a later install
+    // stops naming them.
+    let files = if deferred {
+        crate::version::NewFiles::Deferred(
+            created_tables
+                .iter()
+                .map(|table| {
+                    crate::version::UnsyncedFile::Table(
+                        table.clone(),
+                        crate::fs::WriteOrigin::CompactionTable,
+                    )
+                })
+                .chain(created_blob_files.iter().map(|blob_file| {
+                    crate::version::UnsyncedFile::Blob(
+                        blob_file.clone(),
+                        crate::fs::WriteOrigin::CompactionBlob,
+                    )
+                }))
+                .collect(),
+        )
+    } else {
+        crate::version::NewFiles::Synced
+    };
+    super_version.upgrade_version_adding(
         &opts.config.path,
         |current| {
             let mut copy = current.clone();
@@ -1144,6 +1184,7 @@ pub(super) fn install_merge(
         opts.runtime_config.load_full(),
         opts.encryption.clone(),
         retention,
+        files,
     )?;
     // The version names the outputs now, so the run must not remove them.
     opts.outputs.installed();

@@ -157,6 +157,11 @@ pub struct TreeInner {
     /// [`SuperVersions::l0_runs_handle`]).
     pub(crate) l0_runs: Arc<crate::memtable::own_line::OwnLine<core::sync::atomic::AtomicUsize>>,
 
+    /// The bytes the next persist lets go of (shared with
+    /// [`version_history`](Self::version_history) via
+    /// [`SuperVersions::held_handle`]).
+    pub(crate) held_bytes: Arc<portable_atomic::AtomicU64>,
+
     pub(crate) compaction_state: Arc<Mutex<CompactionState>>,
 
     /// Tree configuration
@@ -440,6 +445,11 @@ impl TreeInner {
         let insert_gate = super_versions.insert_gate_handle();
         let l0_runs = super_versions.l0_runs_handle();
         let serial_syncs = super_versions.serial_syncs();
+        #[cfg(feature = "metrics")]
+        let metrics = Metrics::default();
+        #[cfg(feature = "metrics")]
+        let super_versions = super_versions.with_held(Arc::clone(&metrics.held_bytes));
+        let held_bytes = super_versions.held_handle();
         #[cfg(feature = "std")]
         if let Some(budget) = &config.write_buffer_budget {
             budget.register(Arc::downgrade(&latest_super_version));
@@ -469,6 +479,7 @@ impl TreeInner {
             #[cfg(feature = "std")]
             insert_gate,
             l0_runs,
+            held_bytes,
             stop_signal,
             major_compaction_lock: RwLock::default(),
             flush_lock: Mutex::default(),
@@ -487,7 +498,7 @@ impl TreeInner {
             admission_used_cache: Mutex::new(None),
 
             #[cfg(feature = "metrics")]
-            metrics: Metrics::default().into(),
+            metrics: metrics.into(),
 
             #[cfg(test)]
             test_hooks: TestHooks::default(),

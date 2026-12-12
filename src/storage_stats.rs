@@ -1015,6 +1015,34 @@ pub(crate) fn compute_used_bytes_but(
     Ok(used_bytes)
 }
 
+/// The physical bytes of the files `persisted` names and `current` does not:
+/// what a persist of `current` lets go of. Each held file is stat-ed, the
+/// others not at all.
+///
+/// # Errors
+///
+/// Propagates the stat failures of the held tables and blob files.
+pub(crate) fn held_bytes(persisted: &Version, current: &Version) -> crate::Result<u64> {
+    if persisted.id() == current.id() {
+        return Ok(0);
+    }
+    let named: crate::HashSet<crate::TableId> =
+        current.iter_tables().map(crate::table::Table::id).collect();
+    // Bounded by the filesystem capacity, as `compute_used_bytes` is.
+    let mut held = 0u64;
+    for table in persisted.iter_tables() {
+        if !named.contains(&table.id()) {
+            held += table_on_disk_bytes(table)?;
+        }
+    }
+    for blob in persisted.blob_files.iter() {
+        if current.blob_files.get(blob.id()).is_none() {
+            held += blob_on_disk_bytes(blob)?;
+        }
+    }
+    Ok(held)
+}
+
 /// The physical bytes a live blob file occupies.
 ///
 /// Blob files are punched in place by the same tight-space reclaim as SSTs, so
