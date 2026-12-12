@@ -12085,15 +12085,13 @@ pub(crate) fn evicts(file: &std::fs::File) -> crate::Result<bool> {
     Ok(cold)
 }
 
-/// A lookup reads a cold data block of 4 MiB or more in requests one after
-/// another where its tree's I/O strategy says the device does not rotate, and
-/// in one request where it rotates. Guards both ways: one request of the
-/// whole under random advice left a 4 MiB block in single pages (warm reads
-/// after it at 0.78 of `RocksDB`'s time against 0.67) and read cold at 0.82
-/// against 0.54; in order on rotating disks it held the p99 at 1.02-1.05.
+/// A lookup reads a cold data block of 4 MiB or more in one request through
+/// its random-access descriptor, on any device: a point read takes its own
+/// bytes and nothing the kernel would read ahead of them, as `RocksDB` reads.
+/// Guards the p99 of cold lookups against readahead past the block.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Result<()> {
+fn a_cold_large_lookup_reads_its_block_in_one_request() -> crate::Result<()> {
     use crate::{AbstractTree, fs::FsFile as _};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12133,8 +12131,8 @@ fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Re
         return Ok(());
     }
 
-    // The table's one data block starts the file; read in order, its second
-    // request starts 128 KiB in.
+    // The table's one data block starts the file; read in requests one after
+    // another, the second would start 128 KiB in.
     let second = Arc::new(AtomicUsize::new(0));
     let read_once = |strategy: crate::io_policy::IoStrategy| -> crate::Result<usize> {
         tree.0.runtime_config.set_io_strategy(strategy);
@@ -12158,29 +12156,26 @@ fn a_cold_large_lookup_reads_its_block_in_order_on_a_solid_device() -> crate::Re
         Ok(second.load(Ordering::SeqCst))
     };
 
-    let solid = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
-    assert_eq!(
-        read_once(solid)?,
-        1,
-        "in order on a device that does not rotate"
-    );
-    let rotating = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(true));
-    assert_eq!(read_once(rotating)?, 0, "in one request on rotating disks");
+    for rotates in [Some(false), Some(true), None] {
+        let strategy = crate::io_policy::IoStrategy::for_scheduler(false).on_device(rotates);
+        assert_eq!(
+            read_once(strategy)?,
+            0,
+            "in one request, device rotates: {rotates:?}"
+        );
+    }
     Ok(())
 }
 
-/// A lookup whose read of a small data block waits on the device asks for the
-/// 128 KiB after it in the background, from the block's end: the table is
-/// advised random access, so the read took the block alone, and the lookups
-/// nearby find their blocks on their way. A scan asks for nothing, as it
-/// reads ahead by itself. The wait is held by the test, a millisecond inside
-/// the read, so the case does not hang on how fast the disk under the build
-/// is. Guards cold small lookups, which waited for the kernel's readahead
-/// window at 1.07-1.30 of `RocksDB`'s time at p99 and read every block from
-/// the device without the request.
+/// A lookup whose read of a small data block waits on the device asks the
+/// kernel for nothing past the block, and neither does a scan. The wait is
+/// held by the test, a millisecond inside the read, so the case does not hang
+/// on how fast the disk under the build is. Guards cold point reads' p99: the
+/// 128 KiB asked after each cold block kept the device busy, and the next
+/// lookups' own reads queued behind it, at 1.2-1.6 of `RocksDB`'s p99.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
+fn a_cold_small_lookup_asks_for_nothing_past_its_block() -> crate::Result<()> {
     use crate::{AbstractTree, table::block_index::BlockIndex as _};
 
     let folder = tempdir()?;
@@ -12217,7 +12212,6 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
     let Some(first) = table.block_index.iter().find_map(Result::ok) else {
         panic!("the table holds data blocks");
     };
-    let block_end = first.offset().0 + u64::from(first.size());
     injector.clear();
     injector.hook_read_at(
         name.clone(),
@@ -12226,10 +12220,9 @@ fn a_cold_small_lookup_asks_for_the_blocks_after_it() -> crate::Result<()> {
     );
 
     assert!(tree.get(0u64.to_be_bytes(), SeqNo::MAX)?.is_some());
-    assert_eq!(
-        injector.prefetches_for(&name),
-        [(block_end, 128 * 1024)],
-        "one request, from the end of the block that waited"
+    assert!(
+        injector.prefetches_for(&name).is_empty(),
+        "a lookup asks for nothing past the block that waited"
     );
 
     // A scan whose read of the same block waits as long still asks nothing.

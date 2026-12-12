@@ -232,17 +232,14 @@ fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()>
     Ok(())
 }
 
-/// A lookup reads a cold value of 4 MiB or more in order, through the blob
-/// file's descriptor on the kernel's readahead, where its tree's I/O strategy
-/// says the device does not rotate, and through the lookup's descriptor alone
-/// where it rotates. Guards both ways: read in one request under random advice
-/// a 4 MiB value read warm after it at 0.71-0.72 of `RocksDB`'s time against
-/// 0.66-0.67 on main, and in order on rotating disks a 4 MiB block's p99 rose
-/// to 1.02-1.05.
+/// A lookup reads a cold value of 4 MiB or more through its own random-access
+/// descriptor on any device, and never opens the blob file's descriptor on
+/// the kernel's readahead: a point read takes its own bytes, as `RocksDB`
+/// reads. Guards the p99 of cold lookups against readahead past the value.
 #[cfg(target_os = "linux")]
 #[test]
 #[expect(clippy::expect_used, reason = "test code")]
-fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> {
+fn a_cold_large_value_is_read_through_the_lookup_descriptor() -> crate::Result<()> {
     use crate::{AbstractTree, file_accessor::ReadAhead, fs::FsFile as _};
 
     // On the disk under the build's own folder: a memory file system keeps
@@ -307,13 +304,13 @@ fn a_cold_large_value_is_read_in_order_on_a_solid_device() -> crate::Result<()> 
             .is_some())
     };
 
-    let rotating = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(true));
-    assert!(!read_cold(rotating)?, "in one request on rotating disks");
-    let solid = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
-    assert!(
-        read_cold(solid)?,
-        "in order on a device that does not rotate"
-    );
+    for rotates in [Some(true), Some(false), None] {
+        let strategy = crate::io_policy::IoStrategy::for_scheduler(false).on_device(rotates);
+        assert!(
+            !read_cold(strategy)?,
+            "no readahead descriptor, device rotates: {rotates:?}"
+        );
+    }
     Ok(())
 }
 
