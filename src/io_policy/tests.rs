@@ -253,24 +253,6 @@ fn a_cold_read_is_split_only_under_an_idling_scheduler_off_rotation() {
     assert!(!IoStrategy::NONE.splits_cold_reads());
 }
 
-/// A cold table block of 4 MiB or more is read in order on any device known
-/// not to rotate, whatever its scheduler, and as the smaller ones on a device
-/// that rotates or says nothing. Guards the warm reads after a cold one on a
-/// solid device (0.67 of `RocksDB`'s time read in order, 0.78 in one request)
-/// and the p99 of a cold read on rotating disks (1.02-1.05 in order, 0.98-1.01
-/// in one request).
-#[test]
-fn a_cold_large_block_is_read_in_order_only_off_rotation() {
-    for idles in [true, false] {
-        let strategy = IoStrategy::for_scheduler(idles);
-        assert!(!strategy.reads_cold_in_order());
-        assert!(strategy.on_device(Some(false)).reads_cold_in_order());
-        assert!(!strategy.on_device(Some(true)).reads_cold_in_order());
-        assert!(!strategy.on_device(None).reads_cold_in_order());
-    }
-    assert!(!IoStrategy::NONE.reads_cold_in_order());
-}
-
 /// A tree opening on a device that does not rotate splits its cold reads,
 /// and a refresh after the device under the location changed (a volume
 /// moved onto rotating disks) switches every tree on it back to one request.

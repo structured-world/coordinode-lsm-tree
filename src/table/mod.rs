@@ -9935,12 +9935,11 @@ impl Table {
                 None
             };
 
-        // A table's lookups read with the kernel's readahead off. Around a
-        // large block the kernel would read as much again that nothing asked
-        // for; around a small one it waits for a window of neighbours, which
-        // cost cold lookups 1.07-1.30 of RocksDB's time at p99. A lookup's
-        // cold small block asks for its neighbours in the background instead,
-        // once it is read (`prefetch_neighbours`).
+        // A table's lookups read with the kernel's readahead off and take only
+        // their own blocks, as RocksDB reads: bytes read ahead of a lookup,
+        // by the kernel or asked for after a cold block, keep the device busy
+        // and the next lookups' reads queue behind them (cold p99 1.07-1.6 of
+        // RocksDB's).
         let read_ahead = crate::file_accessor::ReadAhead::Off;
         let file_accessor = if let Some(dt) = descriptor_table {
             FileAccessor::DescriptorTable {

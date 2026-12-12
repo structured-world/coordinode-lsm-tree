@@ -11896,14 +11896,13 @@ fn flushed_tree(folder: &std::path::Path, values: &[Vec<u8>]) -> crate::Result<c
     Ok(tree)
 }
 
-/// A lookup reads a cold block in parts or in order only in a table whose
-/// data blocks average a megabyte or more, and only while its tree's I/O
-/// strategy says so; a table of small blocks never asks the strategy. Parts
-/// pay under a scheduler that idles between queues on a device that does not
-/// rotate, order on any device that does not rotate. Guards against parts
-/// issued on rotating storage (1 MiB at 1.83 of `RocksDB`'s time), order
-/// there (a 4 MiB read's p99 at 1.02-1.05 against 0.98-1.01), and a plain
-/// tree of large values left reading whole where they pay.
+/// A lookup reads a cold block in parts only in a table whose data blocks
+/// average a megabyte or more, and only while its tree's I/O strategy says
+/// so; a table of small blocks never asks the strategy. Parts pay under a
+/// scheduler that idles between queues on a device that does not rotate.
+/// Guards against parts issued on rotating storage (1 MiB at 1.83 of
+/// `RocksDB`'s time), and a plain tree of large values left reading whole
+/// where they pay.
 #[test]
 fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::Result<()> {
     use crate::AbstractTree;
@@ -11925,7 +11924,7 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
             .collect::<Vec<_>>(),
     )?;
     let in_parts = crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false));
-    let in_order = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
+    let not_idling = crate::io_policy::IoStrategy::for_scheduler(false).on_device(Some(false));
     let whole = crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(true));
     let unknown = crate::io_policy::IoStrategy::for_scheduler(true).on_device(None);
 
@@ -11942,18 +11941,9 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
         tree.0.runtime_config.set_io_strategy(in_parts);
         let cold = table.cold_reads();
         assert_eq!(cold.splits, large_blocks, "in parts under BFQ");
-        assert_eq!(cold.in_order, large_blocks, "in order under BFQ");
-        tree.0.runtime_config.set_io_strategy(in_order);
-        let cold = table.cold_reads();
-        assert!(
-            !cold.splits,
-            "no parts under a scheduler that does not idle"
-        );
-        assert_eq!(cold.in_order, large_blocks, "in order on any solid device");
-        for strategy in [whole, unknown] {
+        for strategy in [not_idling, whole, unknown] {
             tree.0.runtime_config.set_io_strategy(strategy);
-            let cold = table.cold_reads();
-            assert!(!cold.splits && !cold.in_order, "whole");
+            assert!(!table.cold_reads().splits, "whole");
         }
     }
     Ok(())
@@ -12025,9 +12015,8 @@ fn a_scan_reads_a_table_through_a_descriptor_of_its_own() -> crate::Result<()> {
 }
 
 /// A tree of large values kept in its tables, on a device and scheduler that
-/// reward parts, reads a cold data block and returns its value as written: a
-/// block under 4 MiB in parts the block does not divide into evenly, and one
-/// of 4 MiB in order.
+/// reward parts, reads a cold data block in parts and returns its value as
+/// written, for a block of 4 MiB and one the parts do not divide evenly.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()> {
@@ -12044,11 +12033,7 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
         .runtime_config
         .set_io_strategy(crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)));
     for table in tree.current_version().iter_tables() {
-        let cold = table.cold_reads();
-        assert!(
-            cold.splits && cold.in_order,
-            "the lookups read in parts and in order"
-        );
+        assert!(table.cold_reads().splits, "the lookups read in parts");
         let file = std::fs::File::open(&*table.path)?;
         file.sync_all()?;
         file.hint(crate::fs::FileHint::WriteOnce)?;
