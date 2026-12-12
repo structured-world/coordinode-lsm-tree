@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.0.0...v8.1.0) - 2026-12-12
+
+### Added
+
+- *(blob_tree)* merge operands over cell rows by field ([#1132](https://github.com/structured-world/coordinode-lsm-tree/pull/1132))
+- *(batch)* write rows of cells in a WriteBatch ([#1130](https://github.com/structured-world/coordinode-lsm-tree/pull/1130))
+
+### Fixed
+
+- *(table)* pin a filter or index block the cache refuses ([#1142](https://github.com/structured-world/coordinode-lsm-tree/pull/1142))
+
+### Performance
+
+- *(read)* index prefixes in partitioned filters, point reads take only their own bytes ([#1143](https://github.com/structured-world/coordinode-lsm-tree/pull/1143))
+- *(multi_get)* plan data blocks without per-block allocations ([#1140](https://github.com/structured-world/coordinode-lsm-tree/pull/1140))
+- *(read)* build read-path errors only when they are returned ([#1137](https://github.com/structured-world/coordinode-lsm-tree/pull/1137))
+- *(table)* tell a cold small block by its read time ([#1135](https://github.com/structured-world/coordinode-lsm-tree/pull/1135))
+- *(read)* bring the cold large-value read p99 under RocksDB's ([#1128](https://github.com/structured-world/coordinode-lsm-tree/pull/1128))
+
 ## [8.0.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v7.6.0...v8.0.0) - 2026-11-30
 
 ### Added
