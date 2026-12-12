@@ -12,10 +12,12 @@ use crate::path::Path;
 /// Who reads ahead of a read of a table or blob file: what its descriptor
 /// is advised.
 ///
-/// A lookup, single or batched, reads every table and blob file with the
-/// kernel's readahead off and takes only its own bytes, as `RocksDB` reads
-/// every file; a scan reads through a descriptor of its own on the kernel's
-/// readahead.
+/// A lookup, single or batched, reads every table and blob file through a
+/// descriptor advised random access and asks for only its own bytes, as
+/// `RocksDB` reads every file; the advice is a hint the kernel may weigh, not
+/// a bound on what it reads. With a descriptor cache a scan reads through a
+/// descriptor of its own on the kernel's readahead; a pinned descriptor is
+/// the only one its file has, and scans read through it as lookups do.
 ///
 /// A scan reads a file's values in the order they lie, so the kernel's window
 /// brings in what it reads next, in folios that grow as the window does; a
