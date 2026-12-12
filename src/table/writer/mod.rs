@@ -4144,13 +4144,13 @@ impl Writer {
         self.torn_batch
     }
 
-    /// Removes the file of a table a batch tore, which can never finish:
-    /// left where it lies, a repair would read it as a table that lost its
-    /// end. The writer goes first, closing its handle on the file, so a
-    /// backend that refuses to unlink an open file (Windows) removes it too.
+    /// Removes the file of a table that will never finish, a batch having
+    /// torn it or its ingestion failed: left where it lies, a repair would
+    /// read it as a table that lost its end. The writer goes first, closing
+    /// its handle on the file, so a backend that refuses to unlink an open
+    /// file (Windows) removes it too.
     #[cfg(feature = "columnar")]
-    pub(crate) fn discard_torn(self) -> crate::Result<()> {
-        debug_assert!(self.torn_batch, "only a torn table is discarded");
+    pub(crate) fn discard(self) -> crate::Result<()> {
         let fs = Arc::clone(&self.fs);
         let path = self.path.clone();
         drop(self);
@@ -5173,7 +5173,7 @@ impl Writer {
         // read as a table that lost its end.
         #[cfg(feature = "columnar")]
         if self.torn_batch {
-            self.discard_torn()?;
+            self.discard()?;
             return Err(crate::Error::IncompleteBatch);
         }
 
