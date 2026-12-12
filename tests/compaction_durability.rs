@@ -134,6 +134,24 @@ fn named_tables(tree: &AnyTree) -> Vec<u64> {
     ids
 }
 
+/// Waits until no table of `ids` on `fs` is an emptied file still waiting for
+/// the background deleter's unlink, for at most a few seconds.
+fn settle_removals(fs: &dyn Fs, ids: &[u64]) {
+    let pending = || {
+        ids.iter().any(|id| {
+            fs.metadata(&tables().join(id.to_string()))
+                .is_ok_and(|meta| meta.len == 0)
+        })
+    };
+    for _ in 0..500 {
+        if !pending() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the background deleter did not unlink {ids:?}");
+}
+
 /// Three keys, each flushed into a table of its own, and persisted.
 fn three_persisted_tables(tree: &AnyTree) -> lsm_tree::Result<()> {
     for (seqno, key) in [(0, "a"), (1, "b"), (2, "c")] {
@@ -326,6 +344,55 @@ fn a_power_loss_before_the_barrier_reopens_at_the_inputs() -> lsm_tree::Result<(
     Ok(())
 }
 
+/// Synced flushes, which no manifest names yet and an open installs from
+/// their own description, consumed by a deferred compaction before any
+/// barrier: a power loss keeps every key they returned. Guards against such
+/// an input let go once the current version stops naming it, while the
+/// compaction's output is not yet durable and the manifest never named the
+/// input, which would lose writes a flush acknowledged.
+#[test]
+fn a_deferred_compaction_keeps_synced_flushes_it_consumes_until_the_barrier() -> lsm_tree::Result<()>
+{
+    for blobs in [false, true] {
+        let disk = Disk::new();
+        let config = |fs: Arc<dyn Fs>| {
+            let config = deferred(fs).flush_durability(FlushDurability::Synced);
+            if blobs {
+                config.with_kv_separation(Some(
+                    KvSeparationOptions::default().separation_threshold(1),
+                ))
+            } else {
+                config
+            }
+        };
+        let tree = open(config(disk.fs()));
+        for (seqno, key) in [(0, "a"), (1, "b"), (2, "c")] {
+            tree.insert(key, "v", seqno);
+            tree.flush_active_memtable(0)?;
+        }
+        let inputs = named_tables(&tree);
+        tree.major_compact(u64::MAX, 0)?;
+        assert_eq!(tree.table_count(), 1);
+        let held = tree.held_bytes();
+        // A file let go of is emptied at once and unlinked by the background
+        // deleter: let it finish before the power goes, as it would long
+        // before a barrier.
+        settle_removals(&disk.crash, &inputs);
+
+        let crash = disk.power_loss(tree);
+        let tree = open(config(Arc::new(crash)));
+        for key in ["a", "b", "c"] {
+            assert_eq!(
+                value(&tree, key).as_deref(),
+                Some("v"),
+                "blobs={blobs}: {key}"
+            );
+        }
+        assert!(held > 0, "blobs={blobs}: the flushes were counted as held");
+    }
+    Ok(())
+}
+
 /// What the barrier persisted survives a power loss, with no input left.
 /// Guards against a barrier that writes the manifest without syncing the
 /// compaction's output.
@@ -488,6 +555,124 @@ fn a_blob_trees_deferred_compaction_survives_a_power_loss() -> lsm_tree::Result<
             Some("x".repeat(64).as_str())
         );
     }
+    Ok(())
+}
+
+/// A deferred compaction that relocates a blob file writes the copy unsynced
+/// and keeps the stale file for the persisted version, which a power loss
+/// before the barrier reopens with every value from. Guards against the
+/// relocated copy taken for durable by the persisted version, and against the
+/// stale file removed while the manifest on disk still names it.
+#[test]
+fn a_deferred_blob_relocation_keeps_the_stale_file_until_the_barrier() -> lsm_tree::Result<()> {
+    let big = "neptune!".repeat(16_000);
+    let new_big = "winter!".repeat(16_000);
+    let disk = Disk::new();
+    let config = |fs: Arc<dyn Fs>| {
+        deferred(fs)
+            .with_kv_separation(Some(KvSeparationOptions::default().age_cutoff(1.0)))
+            .blob_compression(lsm_tree::CompressionType::None)
+    };
+    let fs = Arc::new(CountingFs::new(disk.fs()));
+    let tree = open(config(fs.clone()));
+    tree.insert("big", big.as_str(), 0);
+    tree.insert("big2", big.as_str(), 0);
+    tree.flush_active_memtable(0)?;
+    tree.insert("big", new_big.as_str(), 1);
+    tree.flush_active_memtable(0)?;
+    // The first records the stale value, the second relocates its file.
+    tree.major_compact(64_000_000, 1_000)?;
+    tree.persist_flushes()?;
+    let before = fs.stats().snapshot();
+    tree.major_compact(64_000_000, 1_000)?;
+    let relocated = fs
+        .stats()
+        .snapshot()
+        .since(&before)
+        .expect("one counter set");
+    assert!(
+        relocated.origin(WriteOrigin::CompactionBlob).bytes > 0,
+        "a blob file was relocated: {relocated:?}"
+    );
+    assert_eq!(relocated.syncs(), 0, "the relocation synced: {relocated:?}");
+    assert!(tree.held_bytes() > 0, "the stale blob file is held");
+
+    let crash = disk.power_loss(tree);
+    let tree = open(config(Arc::new(crash)));
+    assert_eq!(value(&tree, "big").as_deref(), Some(new_big.as_str()));
+    assert_eq!(value(&tree, "big2").as_deref(), Some(big.as_str()));
+    Ok(())
+}
+
+/// A deferred trivial move rewrites nothing and syncs nothing, and a power
+/// loss before the barrier reopens with the table where the manifest left it.
+/// Guards against a move that writes the manifest on its own.
+#[test]
+fn a_deferred_move_writes_nothing_until_the_barrier() -> lsm_tree::Result<()> {
+    let fs = Arc::new(CountingFs::new(Arc::new(MemFs::new())));
+    let tree = open(deferred(fs.clone()));
+    tree.insert("a", "v", 0);
+    tree.flush_active_memtable(0)?;
+    tree.persist_flushes()?;
+
+    let before = fs.stats().snapshot();
+    tree.compact(Arc::new(lsm_tree::compaction::MoveDown(0, 2)), 0)?;
+    let moved = fs
+        .stats()
+        .snapshot()
+        .since(&before)
+        .expect("one counter set");
+    assert_eq!(moved.syncs(), 0, "the move synced: {moved:?}");
+    assert_eq!(tree.held_bytes(), 0, "a move lets go of no file");
+
+    let before = fs.stats().snapshot();
+    tree.persist_flushes()?;
+    let persisted = fs
+        .stats()
+        .snapshot()
+        .since(&before)
+        .expect("one counter set");
+    assert!(
+        persisted.origin(WriteOrigin::Manifest).syncs >= 1,
+        "the barrier writes the move: {persisted:?}"
+    );
+    assert_eq!(value(&tree, "a").as_deref(), Some("v"));
+    Ok(())
+}
+
+/// After an install whose manifest write failed, a deferred compaction writes
+/// the manifest on its own: the failed append may have left a torn record,
+/// which an open refuses the store over until a rotation supersedes it.
+/// Guards against a deferred install leaving that record for a power loss to
+/// find.
+#[test]
+fn a_deferred_compaction_after_a_failed_write_rotates_the_manifest() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let tree = open(deferred(disk.fs()));
+    for (seqno, key) in [(0, "a"), (1, "b")] {
+        tree.insert(key, "v", seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    disk.fs.injector().arm(
+        FaultRule::new(FaultOp::Write, Fault::Error(lsm_tree::io::ErrorKind::Other))
+            .on_path("edits-")
+            .once(),
+    );
+    assert!(tree.persist_flushes().is_err(), "the barrier fails");
+
+    tree.major_compact(u64::MAX, 0)?;
+    assert_eq!(
+        tree.held_bytes(),
+        0,
+        "the compaction persisted on its own, holding nothing"
+    );
+
+    let crash = disk.power_loss(tree);
+    let tree = open(deferred(Arc::new(crash)));
+    for key in ["a", "b"] {
+        assert_eq!(value(&tree, key).as_deref(), Some("v"), "{key}");
+    }
+    assert_eq!(tree.table_count(), 1, "the compaction is durable");
     Ok(())
 }
 

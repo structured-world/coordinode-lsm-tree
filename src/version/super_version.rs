@@ -366,8 +366,16 @@ pub(crate) enum NewFiles {
     /// None yet: the version is installed in memory only, and the next
     /// install that persists, or [`SuperVersions::persist_current`], syncs
     /// them and writes it to the manifest (a flush under
-    /// [`FlushDurability::Deferred`](crate::config::FlushDurability::Deferred)).
+    /// [`FlushDurability::Deferred`](crate::config::FlushDurability::Deferred),
+    /// a move under
+    /// [`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred)).
+    /// The version only adds files to the one it replaces.
     Deferred(Vec<UnsyncedFile>),
+    /// As [`Self::Deferred`], for a version that also stops naming files
+    /// (a merge under
+    /// [`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred)):
+    /// what the persist would still need of them is kept until it.
+    DeferredReplacing(Vec<UnsyncedFile>),
     /// Their writers did, and the files describe themselves: the version is
     /// installed in memory only, and the next install that persists writes
     /// it to the manifest, while an open until then finds the files by their
@@ -509,10 +517,20 @@ pub struct SuperVersions {
     /// has made durable: the persist that next names them syncs them first.
     unsynced: Vec<UnsyncedFile>,
 
-    /// The bytes on disk of the files [`Self::persisted`] names and the
-    /// current version does not, which the next persist lets go of: the
-    /// inputs of deferred compactions. Shared with the tree's metrics (see
-    /// `with_held`).
+    /// Tables a deferred merge consumed that no manifest names and that are
+    /// durable all the same: a synced flush's, which an open installs from
+    /// their own description. Kept until the next persist writes a manifest
+    /// that supersedes them, so a power loss before it still finds them.
+    retained_tables: Vec<crate::Table>,
+
+    /// The blob files of [`Self::retained_tables`]' flushes a deferred merge
+    /// let go of, kept with them.
+    retained_blobs: Vec<crate::vlog::BlobFile>,
+
+    /// The bytes on disk the next persist lets go of: the files
+    /// [`Self::persisted`] names and the current version does not (the
+    /// inputs of deferred merges), and the retained ones. Shared with the
+    /// tree's metrics (see `with_held`).
     held: Arc<portable_atomic::AtomicU64>,
 
     /// Stable comparator identity persisted in every version file.
@@ -662,6 +680,8 @@ impl SuperVersions {
             current: initial,
             persisted: version,
             unsynced: Vec::new(),
+            retained_tables: Vec::new(),
+            retained_blobs: Vec::new(),
             held: Arc::default(),
             comparator_name,
             sync_mode,
@@ -975,20 +995,19 @@ impl SuperVersions {
             // A failed install may have left a torn record at the end of the
             // edit log, which an open in the default recovery mode refuses the
             // store over: the install persists past it, as below.
-            NewFiles::Deferred(files) if self.rotation_pending => {
+            NewFiles::Deferred(files) | NewFiles::DeferredReplacing(files)
+                if self.rotation_pending =>
+            {
                 self.unsynced.extend(files);
                 self.persist_version(tree_path, &next_version.version, fs, runtime, encryption)?;
             }
             // The floor rides in the version too: lost with it in a crash,
             // together with the flush or compaction whose collection raised
-            // it. A file an earlier deferred install wrote and this version
-            // no longer names (a compaction consumed it) is named by no
-            // persisted version either, so it is let go now rather than kept
-            // for a persist that will never name it.
-            NewFiles::Deferred(files) => {
-                self.unsynced.extend(files);
-                self.unsynced = self.unsynced_named_by(&next_version.version);
-                self.note_held(&next_version.version);
+            // it. A version that only adds files lets go of nothing, and
+            // holds what the one before it held.
+            NewFiles::Deferred(files) => self.unsynced.extend(files),
+            NewFiles::DeferredReplacing(files) => {
+                self.defer_replacing(&next_version.version, files)?;
             }
             // An append that failed may have left a torn record at the end of
             // the edit log, which an open in the default recovery mode refuses
@@ -1095,22 +1114,85 @@ impl SuperVersions {
         )?;
         self.unsynced.clear();
         self.persisted = next.clone();
-        // `next` becomes the current version too, so nothing is held.
+        // `next` becomes the current version too, and the manifest names
+        // every flush the retained tables came from: nothing is held.
+        self.retained_tables.clear();
+        self.retained_blobs.clear();
         self.held.store(0, core::sync::atomic::Ordering::Release);
         Ok(())
     }
 
-    /// Records what the persisted version holds on disk beyond `next`, the
-    /// version an install keeps in memory only. A stat that fails keeps the
-    /// figure it had: it only paces the caller's persists and is counted as
-    /// used by the space checks, and the next install measures again.
-    fn note_held(&self, next: &Version) {
-        match crate::storage_stats::held_bytes(&self.persisted, next) {
-            Ok(bytes) => self
-                .held
-                .store(bytes, core::sync::atomic::Ordering::Release),
-            Err(e) => log::warn!("Could not measure the files held for the persisted version: {e}"),
+    /// What a deferred install of `next`, a version that stops naming files
+    /// of the current one, keeps and lets go of, with `files` the unsynced
+    /// files it adds:
+    ///
+    /// - a file the persisted version names stays with it;
+    /// - a file an earlier deferred install wrote and `next` no longer names
+    ///   is named by no persisted version either, and goes now;
+    /// - a durable file no manifest names (a synced flush's, found by an open
+    ///   from its own description) is retained until the next persist, which
+    ///   supersedes it.
+    ///
+    /// Everything is worked out before anything changes, so a failure leaves
+    /// the history as it was.
+    ///
+    /// # Errors
+    ///
+    /// A stat of a held file that fails: the install is refused rather than
+    /// counting less than the persist would let go of.
+    fn defer_replacing(&mut self, next: &Version, files: Vec<UnsyncedFile>) -> crate::Result<()> {
+        let prior = &self.current.version;
+        let named: crate::HashSet<crate::TableId> =
+            next.iter_tables().map(crate::Table::id).collect();
+        let persisted: crate::HashSet<crate::TableId> =
+            self.persisted.iter_tables().map(crate::Table::id).collect();
+        let mut unsynced_tables = crate::HashSet::<crate::TableId>::default();
+        let mut unsynced_blobs = crate::HashSet::<crate::vlog::BlobFileId>::default();
+        for file in &self.unsynced {
+            match file {
+                UnsyncedFile::Table(table, _) => unsynced_tables.insert(table.id()),
+                UnsyncedFile::Blob(blob_file, _) => unsynced_blobs.insert(blob_file.id()),
+            };
         }
+        let mut retained_tables = self.retained_tables.clone();
+        retained_tables.extend(
+            prior
+                .iter_tables()
+                .filter(|table| {
+                    !named.contains(&table.id())
+                        && !persisted.contains(&table.id())
+                        && !unsynced_tables.contains(&table.id())
+                })
+                .cloned(),
+        );
+        let mut retained_blobs = self.retained_blobs.clone();
+        retained_blobs.extend(
+            prior
+                .blob_files
+                .iter()
+                .filter(|blob_file| {
+                    next.blob_files.get(blob_file.id()).is_none()
+                        && self.persisted.blob_files.get(blob_file.id()).is_none()
+                        && !unsynced_blobs.contains(&blob_file.id())
+                })
+                .cloned(),
+        );
+        // Both are bounded by the disk, so their sum cannot overflow.
+        let held = crate::storage_stats::held_bytes(&self.persisted, next)?
+            + crate::storage_stats::files_on_disk_bytes(&retained_tables, &retained_blobs)?;
+        let unsynced: Vec<UnsyncedFile> = self
+            .unsynced
+            .iter()
+            .cloned()
+            .chain(files)
+            .filter(|file| file.named_by(&named, next))
+            .collect();
+
+        self.unsynced = unsynced;
+        self.retained_tables = retained_tables;
+        self.retained_blobs = retained_blobs;
+        self.held.store(held, core::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// The bytes on disk the next persist lets go of (see `held`).

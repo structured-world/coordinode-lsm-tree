@@ -1133,7 +1133,7 @@ pub(super) fn install_merge(
     // handle, until the persist that names them, or until a later install
     // stops naming them.
     let files = if deferred {
-        crate::version::NewFiles::Deferred(
+        crate::version::NewFiles::DeferredReplacing(
             created_tables
                 .iter()
                 .map(|table| {

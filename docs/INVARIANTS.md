@@ -172,8 +172,9 @@ matching entry (and add one for a new subsystem).
   and is unlinked after that last holder releases it, never while in use. A
   compaction under `CompactionDurability::Deferred` installs in memory only,
   so its inputs stay until the next `persist_flushes` writes a manifest that no
-  longer names them; an output a later compaction consumes before then is named
-  by neither and goes at once. A premature delete would fault an active read,
+  longer names them, the tables of synced flushes no manifest names yet
+  included (an open finds those by their own description); an output a later
+  compaction consumes before then is named by neither and goes at once. A premature delete would fault an active read,
   or leave the manifest a power loss falls back to naming a file that is gone.
   Enforced by the version ref-counting in `src/version` and the file GC in
   `src/compaction` / `src/tree` (tests `tests/compaction_durability.rs`).

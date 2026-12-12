@@ -125,8 +125,9 @@ fn persist_flushes(&self) -> crate::Result<()>;
 recipe above stays correct unchanged: a flush advances the watermark only once
 it is persisted, and you trim against that. Call `persist_flushes` when you
 want to trim, not after every flush; one barrier covers every flush before it.
-Every other install (a compaction, an ingestion, a drop) persists the pending
-flushes with it, and so do `create_checkpoint` and dropping the tree.
+Every other install (an ingestion, a drop, and a compaction unless compactions
+are deferred too, see below) persists the pending flushes with it, and so do
+`create_checkpoint` and dropping the tree.
 
 ### Deferring compactions too
 
