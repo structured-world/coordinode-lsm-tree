@@ -677,7 +677,8 @@ impl BlobSource {
         })
     }
 
-    /// `blob_file` open, from the descriptor cache or opened now: it may
+    /// `blob_file` open for a batched lookup, from the descriptor cache or
+    /// opened now, advised random access as a single lookup's is: it may
     /// block, so a batched read calls it from a job.
     pub(crate) fn open_blob_file(
         &self,
@@ -686,7 +687,7 @@ impl BlobSource {
         let id = crate::GlobalTableId::from((self.tree_id, blob_file.id()));
         Ok(blob_file
             .file_accessor()
-            .get_or_open_blob_file(&id, &blob_file.0.path, blob_file.0.meta.read_ahead())?
+            .get_or_open_blob_file(&id, &blob_file.0.path, crate::file_accessor::ReadAhead::Off)?
             .0)
     }
 

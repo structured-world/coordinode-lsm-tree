@@ -12,11 +12,10 @@ use crate::path::Path;
 /// Who reads ahead of a read of a table or blob file: what its descriptor
 /// is advised.
 ///
-/// A lookup reads a file of large values (or of large data blocks) with the
-/// kernel's readahead off, as `RocksDB` reads every file; a scan of a blob
-/// file reads it with readahead on. A file of small values or blocks keeps
-/// the kernel's policy, which reads a lone small read at a random offset as
-/// it is and reads ahead only of one that follows the reads before it.
+/// A lookup, single or batched, reads every table and blob file with the
+/// kernel's readahead off and takes only its own bytes, as `RocksDB` reads
+/// every file; a scan reads through a descriptor of its own on the kernel's
+/// readahead.
 ///
 /// A scan reads a file's values in the order they lie, so the kernel's window
 /// brings in what it reads next, in folios that grow as the window does; a
