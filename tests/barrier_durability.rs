@@ -357,6 +357,44 @@ fn an_edit_dropping_a_blob_file_on_another_volume_is_synced_in_full() -> lsm_tre
     Ok(())
 }
 
+/// Synced flushes on another volume than the manifest, consumed by a deferred
+/// compaction, go with the persist that supersedes them, which syncs its
+/// manifest edit in full: a barrier on the manifest's volume would not keep
+/// their removal from reaching the tables' volume first, and a power loss
+/// could then lose both the edit naming the output and the flushes it
+/// replaced.
+#[test]
+fn a_persist_releasing_retained_flushes_on_another_volume_is_synced_in_full() -> lsm_tree::Result<()>
+{
+    let recorder = lsm_tree::fs::FaultFs::new(MemFs::new());
+    let injector = recorder.injector();
+    let fs = NestedFs::new(Arc::new(recorder), "tables");
+    let tree = Config::new(
+        base(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
+    .sync_mode(SyncMode::Barrier)
+    .compaction_durability(lsm_tree::config::CompactionDurability::Deferred)
+    .open()?;
+    for i in 0..KEYS {
+        tree.insert(key(i), "v", i as u64);
+        tree.flush_active_memtable(0)?;
+    }
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(tree.held_bytes() > 0, "the synced flushes are retained");
+
+    tree.persist_flushes()?;
+    let edit_syncs = injector.sync_modes_for("edits-");
+    assert_eq!(
+        edit_syncs.last(),
+        Some(&SyncMode::Full),
+        "the edit releasing the flushes: {edit_syncs:?}"
+    );
+    Ok(())
+}
+
 /// The tables a compaction of unknown install outcome kept, on another volume
 /// than the manifest, go with the rotation that supersedes that install, here
 /// a persist's that drops and narrows nothing, so the kept tables alone call

@@ -393,6 +393,30 @@ fn a_deferred_compaction_keeps_synced_flushes_it_consumes_until_the_barrier() ->
     Ok(())
 }
 
+/// The persisted watermark a caller trims its log by keeps counting synced
+/// flushes a deferred compaction consumed before any barrier: they stay on
+/// disk and an open still installs them. Guards against the watermark going
+/// back because a compaction ran, which would hold back a caller's trim.
+#[test]
+fn the_persisted_seqno_keeps_synced_flushes_a_deferred_compaction_consumed() -> lsm_tree::Result<()>
+{
+    let tree = open(deferred(Arc::new(MemFs::new())).flush_durability(FlushDurability::Synced));
+    for seqno in 0..3_u64 {
+        tree.insert(format!("k{seqno}"), "v", seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    assert_eq!(tree.get_highest_persisted_seqno(), Some(2));
+    tree.major_compact(u64::MAX, 0)?;
+    assert_eq!(
+        tree.get_highest_persisted_seqno(),
+        Some(2),
+        "the consumed flushes are still durable"
+    );
+    tree.persist_flushes()?;
+    assert_eq!(tree.get_highest_persisted_seqno(), Some(2));
+    Ok(())
+}
+
 /// What the barrier persisted survives a power loss, with no input left.
 /// Guards against a barrier that writes the manifest without syncing the
 /// compaction's output.

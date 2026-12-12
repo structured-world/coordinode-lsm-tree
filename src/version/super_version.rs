@@ -170,11 +170,13 @@ fn flush_devices_of(
 /// and a barrier on the manifest's device would not keep that change from
 /// reaching the file's own device first. The same holds for `kept_outputs`,
 /// outputs of an install of unknown outcome that the rotation this edit makes
-/// removes.
+/// removes, and for `retained`, the tables and blob files deferred merges
+/// consumed that the edit lets go of.
 fn manifest_sync_mode(
     prior: &Version,
     next: &Version,
     kept_outputs: &[crate::compaction::output_ledger::KeptOutputs],
+    retained: (&[crate::Table], &[crate::vlog::BlobFile]),
     tree_path: &Path,
     manifest_fs: &dyn Fs,
     sync_mode: SyncMode,
@@ -209,7 +211,21 @@ fn manifest_sync_mode(
             .flat_map(crate::compaction::output_ledger::KeptOutputs::files)
             .any(|(file_fs, path)| elsewhere(file_fs, path))
     };
-    if mutates_table_elsewhere || mutates_blob_file_elsewhere() || removes_kept_elsewhere() {
+    let releases_retained_elsewhere = || {
+        retained
+            .0
+            .iter()
+            .any(|table| elsewhere(&*table.fs, &table.path))
+            || retained
+                .1
+                .iter()
+                .any(|blob_file| elsewhere(&*blob_file.0.fs, &blob_file.0.path))
+    };
+    if mutates_table_elsewhere
+        || mutates_blob_file_elsewhere()
+        || removes_kept_elsewhere()
+        || releases_retained_elsewhere()
+    {
         SyncMode::Full
     } else {
         sync_mode
@@ -1087,8 +1103,9 @@ impl SuperVersions {
         // memory and against the manifest's: a self-described flush's files
         // are named by no manifest yet, and durable all the same, while the
         // inputs of a deferred compaction are named only by the manifest, and
-        // go once this edit replaces it. Either removal must not reach its
-        // device before this edit does.
+        // go once this edit replaces it, as the retained synced flushes such a
+        // compaction consumed do. No removal may reach its device before this
+        // edit does.
         let manifest_mode = [&self.current.version, &persisted]
             .into_iter()
             .map(|prior| {
@@ -1096,6 +1113,7 @@ impl SuperVersions {
                     prior,
                     next,
                     &self.kept_outputs,
+                    (&self.retained_tables, &self.retained_blobs),
                     tree_path,
                     fs,
                     self.sync_mode,
@@ -1458,8 +1476,9 @@ impl SuperVersions {
 
     /// The highest seqno a power loss now keeps: of the tables the manifest
     /// names, and of the self-described ones the current version holds, which
-    /// an open installs from their own description. A deferred flush's tables
-    /// count only once a persist names them, synced or not before it.
+    /// an open installs from their own description, the retained ones a
+    /// deferred merge consumed among them. A deferred flush's tables count
+    /// only once a persist names them, synced or not before it.
     pub(crate) fn durable_highest_seqno(&self) -> Option<crate::SeqNo> {
         self.persisted
             .iter_tables()
@@ -1469,6 +1488,7 @@ impl SuperVersions {
                     .iter_tables()
                     .filter(|table| table.metadata.flush.is_some()),
             )
+            .chain(self.retained_tables.iter())
             .map(crate::Table::get_highest_seqno)
             .max()
     }
