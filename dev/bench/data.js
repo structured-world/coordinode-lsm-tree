@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797095219472,
+  "lastUpdate": 1797095224121,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -145386,6 +145386,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.414206431,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea2b9eb7ec20038fa0369c86c67029989e6b488c",
+          "message": "perf(read): index prefixes in partitioned filters, point reads take only their own bytes (#1143)\n\nReplaces #1139: the same change, squashed into one commit on main. Also\ncarries the point read change of #1145.\n\n## Summary\n\n- Partitioned filters now index the prefixes of a configured prefix\nextractor, so a prefix scan or prefix probe skips deep tables (L3 and\nbelow by default) that hold no key with the prefix.\n- A point read (`get`, `prefix_get`, `multi_get`) on tables and blob\nfiles reads through a descriptor advised random access and asks the\ndevice only for its own bytes: no neighbour prefetch after a cold block,\nno in-order readahead of large blocks or values. Scans keep their own\nread-ahead.\n\n## Changes\n\nPrefixes in partitioned filters:\n\n- A partitioned filter writes each prefix into the partitions its keys\nfall in, a boundary-spanning prefix into each of them, and records the\nextractor's name.\n- A prefix probe selects partitions through the top-level index from the\nprefix's key range and answers absent only when every selected partition\ndoes.\n- A table decodes its filter's partition index once at open (each\npartition's last key and handle); a live open fails on an entry that\ndoes not decode, so a walk over the partitions always ends at the last\none. The decode copies each key straight from the block and sizes its\nvectors by the entries it reads, never by the trailer's count. An index\nentry with an unknown marker fails the parse in every build, debug\nincluded.\n- Repeated prefixes are dropped as keys arrive instead of by a sort;\n`PrefixExtractor::for_each_prefix` lets an extractor emit prefixes\nwithout boxing an iterator per key. A key whose extractor panics is\nrolled back from the filter state, and an extractor set after the first\nkey is not taken.\n- A columnar batch that fails, or whose extractor panics, after part of\nit was written cannot finish its table: the writer refuses later batches\nand will not rotate past it, and the table's file is removed as the\ningestion's finish returns `Error::IncompleteBatch`, so an ingestion\nthat goes on after the error adds nothing to the tree.\n- A table with a partitioned filter asks the OS for the whole filter\npartition section when it opens, as an asynchronous hint (RocksDB reads\nevery filter partition of a level-0 or prefetch-on-open table into its\ncache at the same point).\n- Benches: partitioned filters with prefixes in the filter bench; prefix\nscans and gets in the compare harness, RocksDB's point-read options\nbuilt once outside the timers.\n\nPoint reads take only their own bytes:\n\n- The neighbour prefetch after a cold small block and the in-order read\nof cold blocks and blob values of 4 MiB or more are removed; a cold\nblock or value is read by one request, or in parts where the cold-read\npolicy splits it.\n- A pinned blob file descriptor (no descriptor cache), a descriptor a\nflush or reopen puts into the cache, and a blob file a batched lookup\nopens are advised random access, as a lookup's descriptor is.\n- A table scan reads ahead by its own window, which does not depend on\nthe kernel's advice; a blob scan coalesces its window's values into\nshared requests; a scan opens its own descriptor where a descriptor\ncache exists.\n\n## Measurements\n\nThe tables below were measured at 2a82753e65, before the point read\nchange; bases main 87801bb4d3 and v8.0.0, each running the branch's\nharness. The point read change moves the cold point and prefix get\ngroups (it gives up the mean that neighbour prefetch won on dense cold\nreads); those groups are being measured again against v8.0.0 and RocksDB\non the current head.\n\n**Prefix groups, 70k keys** (3 rounds per base; ratio to RocksDB, lower\nis faster)\n\n| group | branch | main | v8.0.0 | time vs main | time vs v8.0.0 |\n|---|---|---|---|---|---|\n| prefix_scan | 0.41-0.59 | 0.40-0.42 | 0.40-0.49 | +6% (median) | +6%\n(median) |\n| prefix_scan_cold | 0.31-0.34 | 0.31-0.33 | 0.32-0.38 | +4.0% | -3.6% |\n| prefix_scan_absent | 0.23-0.33 | 1.02-1.19 | 1.01-1.11 | -76% | -76% |\n| prefix_scan_absent_cold | 0.14-0.18 | 18-21 | 30-33 | -99% | -99.6% |\n| prefix_get | 0.39-0.48 | 0.48-0.50 | 0.47-0.51 | -0.2% | -7.5% |\n| prefix_get_absent | 0.33-0.36 | 0.53-0.58 | 0.56-0.62 | -38% | -46% |\n| prefix_get_absent_cold | 0.13-0.36 | 0.42-0.45 | 0.43-0.61 | -38% |\n-74% |\n\n**Prefix groups, 1M keys, warm** (3 rounds per base)\n\n| group | branch | main | v8.0.0 | time vs main | time vs v8.0.0 |\n|---|---|---|---|---|---|\n| prefix_scan | 0.48-0.52 | 0.44-0.47 | 0.41-0.49 | +4.0% | +0.4% |\n| prefix_scan_absent | 0.25-0.32 | 1.29-1.51 | 1.31-1.52 | -77% | -78% |\n| prefix_get | 0.48-0.51 | 0.52-0.53 | 0.50-0.52 | -2.2% | -4.1% |\n| prefix_get_absent | 0.41-0.44 | 0.62-0.65 | 0.62-0.66 | -33% | -34% |\n\n**Read path, callgrind instructions** (70k keys, partitioned filter and\nindex, 8-byte extractor; branch vs main)\n\n| op | change |\n|---|---|\n| prefix get, present | -35.8% |\n| prefix get, absent | -47% |\n| prefix scan, present | +4.8% (the partition probe that absent scans\ndepend on) |\n| prefix scan, absent | -78% |\n\n**Write path**: callgrind instructions for inserting N keys into a tree\nand flushing are within +-0.6% of main and of v8.0.0, with and without\nan extractor, at 1k and 70k keys; `write_throughput` timings move inside\ntheir 15-40% within-round spread.\n\n## Testing\n\n- Tests for the point read change: a cold small lookup asks for nothing\npast its block; a cold large lookup reads its block in one request under\nevery rotation setting; a large blob value is read through the lookup\ndescriptor; pinned and batched blob descriptors are advised random\naccess.\n- Format, clippy (default, all features, sst-dump) and the nextest suite\n(default and all features) run in CI across its platform matrix.\n\n## Related\n\n- #1141: cold present-prefix reads slower than RocksDB on a high-latency\nvolume.\n\nCloses #1125\nCloses #1144\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Prefix scans can use partitioned filters to skip tables that cannot\ncontain matching keys, including queries spanning multiple filter\npartitions.\n* Added benchmark coverage for prefix scans and point lookups, including\nabsent-prefix and cold-read scenarios.\n* **Bug Fixes**\n* Incomplete columnar ingestions are rejected, and their partial table\noutput is discarded.\n* Improved validation of filter partition indexes and checks for missing\nkeys or prefixes during table recovery.\n* **Performance**\n* Blob lookups use random-access reads; cold-read behavior is\nsimplified.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-12T17:17:00+02:00",
+          "tree_id": "872bb04523c4de4daea63bca7033258289a44e80",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/ea2b9eb7ec20038fa0369c86c67029989e6b488c"
+        },
+        "date": 1797095222802,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 748.849,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 163.040284ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 235.054,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 195.296046ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1166.229,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 252.200054ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 5926.523,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 22440.576,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 27.391,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 56.623103,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.421571028,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 25.119,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.475071,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.414691543,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
