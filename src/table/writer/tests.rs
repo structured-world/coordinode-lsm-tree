@@ -866,6 +866,55 @@ fn write_columnar_batch_enforces_the_ingest_contract() -> crate::Result<()> {
     Ok(())
 }
 
+/// A write that fails part way through a columnar batch tears the table: its
+/// finish refuses it and removes its file rather than leave a table that lost
+/// its end.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_finish_after_a_torn_batch_refuses_and_removes_the_file() -> crate::Result<()> {
+    use crate::comparator::default_comparator;
+    use crate::fs::{Fault, FaultFs, FaultOp, FaultRule};
+    use crate::table::columnar::entries_to_column_batch;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("torn");
+    let fault = FaultFs::new(StdFs);
+    let injector = fault.injector();
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(fault))?.use_columnar(true);
+    // Values no codec shrinks and past any write buffer, so the first row
+    // reaches the file as the batch is written and the write after it fails.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut value = || -> alloc::vec::Vec<u8> {
+        (0..4 << 20)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    };
+    let batch = entries_to_column_batch(&alloc::vec![
+        InternalValue::from_components(b"a0".to_vec(), value(), 0, ValueType::Value),
+        InternalValue::from_components(b"a1".to_vec(), value(), 0, ValueType::Value),
+    ])?;
+    injector.arm(
+        FaultRule::new(FaultOp::Write, Fault::Error(crate::io::ErrorKind::Other))
+            .on_path("torn")
+            .skip(1),
+    );
+    let failed = writer.write_columnar_batch(&batch, &default_comparator());
+    injector.clear();
+    assert!(failed.is_err(), "the write of a0 and a1 fails");
+
+    assert!(matches!(
+        writer.finish(),
+        Err(crate::Error::IncompleteBatch)
+    ));
+    assert!(!path.exists(), "the torn table's file is removed");
+    Ok(())
+}
+
 /// A columnar batch is written and registered before its locator slots are
 /// folded in; the estimates the table rotates on must still count them.
 #[cfg(feature = "columnar")]

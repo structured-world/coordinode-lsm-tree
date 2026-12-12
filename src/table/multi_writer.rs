@@ -2658,14 +2658,13 @@ impl MultiWriter {
         Ok(last)
     }
 
-    /// Removes the current table's file when a batch tore it, for a write
-    /// that fails without reaching [`Self::finish`]; the writer goes with it.
+    /// Removes the current table's file for an ingestion that fails without
+    /// reaching [`Self::finish`]: the table never finishes, torn by the batch
+    /// or not, and left where it lies a repair would read it as a table that
+    /// lost its end. The writer goes with it.
     #[cfg(feature = "columnar")]
-    pub(crate) fn discard_torn(self) -> crate::Result<()> {
-        if self.writer.has_torn_batch() {
-            self.writer.discard_torn()?;
-        }
-        Ok(())
+    pub(crate) fn discard_current(self) -> crate::Result<()> {
+        self.writer.discard()
     }
 
     /// [`Self::write_columnar_batch`] for a batch within one key domain.
@@ -2918,7 +2917,7 @@ impl MultiWriter {
     pub(crate) fn finish(mut self) -> crate::Result<Written> {
         #[cfg(feature = "columnar")]
         if self.writer.has_torn_batch() {
-            self.writer.discard_torn()?;
+            self.writer.discard()?;
             return Err(crate::Error::IncompleteBatch);
         }
         self.split_tombstones_past_the_last_key()?;

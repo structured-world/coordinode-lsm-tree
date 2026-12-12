@@ -11900,7 +11900,7 @@ impl Table {
         // resolves it, and the ones after it reuse it.
         let fd = LookupFd::default();
         let mut walked = false;
-        for at in first..partitions.len() {
+        for (at, handle) in partitions.handles().iter().enumerate().skip(first) {
             if walked
                 && let Bound::Included(upper) | Bound::Excluded(upper) = bounds.1
                 && partitions
@@ -11909,11 +11909,8 @@ impl Table {
             {
                 break;
             }
-            let Some(handle) = partitions.handle(at) else {
-                break;
-            };
             let block = self.load_block(
-                &handle,
+                handle,
                 BlockType::Filter,
                 CompressionType::None,
                 #[cfg(zstd_any)]
