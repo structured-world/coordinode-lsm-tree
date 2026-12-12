@@ -395,6 +395,51 @@ fn a_persist_releasing_retained_flushes_on_another_volume_is_synced_in_full() ->
     Ok(())
 }
 
+/// A synced flush's blob file on another volume than the manifest, whose last
+/// value a deferred compaction collected, is retained with the flush until the
+/// persist, whose edit is synced in full: its removal must not reach the blobs
+/// volume before the edit that stops naming the flush reaches its own.
+#[test]
+fn a_persist_releasing_a_retained_blob_file_on_another_volume_is_synced_in_full()
+-> lsm_tree::Result<()> {
+    let recorder = lsm_tree::fs::FaultFs::new(MemFs::new());
+    let injector = recorder.injector();
+    let fs = NestedFs::new(Arc::new(recorder), "blobs");
+    let tree = Config::new(
+        base(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
+    .sync_mode(SyncMode::Barrier)
+    .compaction_durability(lsm_tree::config::CompactionDurability::Deferred)
+    .with_kv_separation(Some(
+        lsm_tree::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .open()?;
+    tree.insert("key", "a blob value", 0);
+    tree.flush_active_memtable(0)?;
+    tree.remove("key", 1);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(u64::MAX, 2)?;
+    assert_eq!(
+        tree.blob_file_count(),
+        0,
+        "the compaction collected the value"
+    );
+    assert!(tree.held_bytes() > 0, "the flush's blob file is retained");
+
+    tree.persist_flushes()?;
+    assert_eq!(tree.held_bytes(), 0);
+    let edit_syncs = injector.sync_modes_for("edits-");
+    assert_eq!(
+        edit_syncs.last(),
+        Some(&SyncMode::Full),
+        "the edit releasing the blob file: {edit_syncs:?}"
+    );
+    Ok(())
+}
+
 /// The tables a compaction of unknown install outcome kept, on another volume
 /// than the manifest, go with the rotation that supersedes that install, here
 /// a persist's that drops and narrows nothing, so the kept tables alone call
