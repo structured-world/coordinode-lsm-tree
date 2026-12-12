@@ -410,12 +410,6 @@ pub(crate) const SPLIT_MIN: usize = 1 << 20;
 #[cfg(feature = "std")]
 const SPLIT_PARTS: usize = 4;
 
-/// The least time a read of a block under 256 KiB takes when it waited on the
-/// device: out of the page cache such a block is copied in a few
-/// microseconds, while a random read of a solid device takes tens of them.
-#[cfg(feature = "std")]
-pub(crate) const DEVICE_READ: core::time::Duration = core::time::Duration::from_micros(20);
-
 /// Whether the page cache holds nothing of `file` at `offset`, where the
 /// backend can tell: a read of it waits for the device.
 #[cfg(all(feature = "std", target_os = "linux"))]
@@ -517,57 +511,6 @@ pub(crate) fn read_exact_split(
     Ok(unsafe { slice.assume_filled() })
 }
 
-/// The bytes a read in order asks for at a time.
-#[cfg(feature = "std")]
-const IN_ORDER_CHUNK: usize = 128 * 1024;
-
-/// The fewest bytes a cold read is issued in order for: past a smaller read
-/// the window the kernel reads ahead weighs on it, and a cold 1 MiB read's
-/// p99 went from 0.81 to 1.24 of `RocksDB`'s on `NVMe`.
-#[cfg(feature = "std")]
-pub(crate) const IN_ORDER_MIN: usize = 4 * 1024 * 1024;
-
-/// [`read_exact`], issued as requests of [`IN_ORDER_CHUNK`] one after
-/// another, through a descriptor on the kernel's readahead: the kernel sees
-/// them follow one another, reads ahead of each into large folios, and a
-/// warm read later copies out of those faster than out of the single pages
-/// one request of the whole leaves.
-///
-/// # Errors
-///
-/// A request's I/O error; a short read is
-/// [`crate::io::ErrorKind::UnexpectedEof`].
-#[cfg(feature = "std")]
-pub(crate) fn read_exact_in_order(
-    file: &dyn FsFile,
-    offset: u64,
-    size: usize,
-) -> crate::io::Result<Slice> {
-    let mut slice = UnfilledSlice::new(size);
-    let mut at = offset;
-    for memory in slice.uninit_mut().chunks_mut(IN_ORDER_CHUNK) {
-        let len = memory.len();
-        let mut target = ReadBuf::uninit(memory);
-        file.read_at_buf(&mut target, at)?;
-        if target.filled() != len {
-            return Err(crate::io::Error::new(
-                crate::io::ErrorKind::UnexpectedEof,
-                "read_exact_in_order: a request came back short",
-            ));
-        }
-        at = at.checked_add(len as u64).ok_or_else(|| {
-            crate::io::Error::new(
-                crate::io::ErrorKind::InvalidInput,
-                "read_exact_in_order: offset past the largest file position",
-            )
-        })?;
-    }
-    // SAFETY: every request filled its memory whole, as checked, and the
-    // requests cover the slice.
-    #[expect(unsafe_code, reason = "see safety")]
-    Ok(unsafe { slice.assume_filled() })
-}
-
 /// [`read_exact`], a portion at a time under `pace` (see [`read_at_paced`]).
 pub(crate) fn read_exact_paced(
     file: &dyn FsFile,
@@ -578,34 +521,6 @@ pub(crate) fn read_exact_paced(
     let mut slice = UnfilledSlice::new(size);
     let mut target = slice.target();
     read_at_paced(file, &mut target, offset, pace)?;
-    let bytes_read = target.filled();
-    if bytes_read != size {
-        return Err(short_read(file, offset, size, bytes_read));
-    }
-
-    // SAFETY: `ReadBuf` counts every byte filled, which safe code can only
-    // claim of bytes it was given initialized.
-    #[expect(unsafe_code, reason = "see safety")]
-    Ok(unsafe { slice.assume_filled() })
-}
-
-/// [`read_exact`], setting `waited` when the request, timed apart from the
-/// allocation of its buffer, took [`DEVICE_READ`] or longer.
-#[cfg(feature = "std")]
-pub(crate) fn read_exact_timed(
-    file: &dyn FsFile,
-    offset: u64,
-    size: usize,
-    waited: &core::cell::Cell<bool>,
-) -> crate::io::Result<Slice> {
-    let mut slice = UnfilledSlice::new(size);
-    let mut target = slice.target();
-    // no-std: caller-provided clock
-    let started = std::time::Instant::now();
-    file.read_at_buf(&mut target, offset)?;
-    if started.elapsed() >= DEVICE_READ {
-        waited.set(true);
-    }
     let bytes_read = target.filled();
     if bytes_read != size {
         return Err(short_read(file, offset, size, bytes_read));

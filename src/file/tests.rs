@@ -47,43 +47,6 @@ fn dict_dir_entry_refuses_every_name_it_does_not_own() {
     }
 }
 
-/// A read issued in order returns the bytes one request returns, for lengths
-/// a whole number of its requests, ones that are not, and ones shorter than a
-/// request, from the start of the file and from inside it; and a read past
-/// the file's end is short, as one request's is. Guards each request's offset
-/// and the memory it fills.
-#[test]
-fn a_read_issued_in_order_returns_what_one_request_returns() -> crate::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("in-order.bin");
-    let bytes: Vec<u8> = (0..5_000_011_u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-        .collect();
-    File::create(&path)?.write_all(&bytes)?;
-    let file = File::open(&path)?;
-
-    for (offset, size) in [
-        (0_usize, 0_usize),
-        (0, 1),
-        (9, 4_096),
-        (0, 128 * 1024),
-        (3, 128 * 1024 + 1),
-        (4_097, (4 << 20) + 13),
-        (0, bytes.len()),
-    ] {
-        let in_order = read_exact_in_order(&file, offset as u64, size)?;
-        assert_eq!(
-            &*in_order,
-            &bytes[offset..offset + size],
-            "{size} bytes at {offset}"
-        );
-    }
-
-    let err = read_exact_in_order(&file, 10, bytes.len()).unwrap_err();
-    assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof);
-    Ok(())
-}
-
 /// A read issued in parts returns the bytes one request returns, for a
 /// length the parts divide, one they do not, and ones shorter than the
 /// parts' count, from the start of the file and from inside it; and a read
