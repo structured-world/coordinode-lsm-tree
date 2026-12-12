@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797113304755,
+  "lastUpdate": 1797113309379,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -146406,6 +146406,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.414691543,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "91d5c64c48559509a64a9a5fb43464f0dfe11c34",
+          "message": "test(filter): reach the paths the partitioned prefix filter change left untested (#1147)\n\n## Summary\n\n- Reaches with tests the paths the partitioned prefix filter and point\nread change (#1143) left untested.\n- An ingestion that fails as it finishes now removes the table it was\nwriting whether or not the batch tore it.\n\n## Changes\n\n- `src/table/filter_partitions/tests.rs`: an index written with restart\npoints apart stores keys as a shared prefix and a rest; the test decodes\nit whole and seeks through it.\n- `src/table/writer/tests.rs`: a table writer used on its own refuses to\nfinish after a torn columnar batch and removes its file.\n- `src/table/mod.rs`: the prefix probe of a partitioned filter walks the\npartition handles directly, without a branch for a partition past the\ncount that no walk reaches.\n- `src/table/writer/mod.rs`, `src/table/multi_writer.rs`,\n`src/tree/ingest.rs`: `Writer::discard` and\n`MultiWriter::discard_current` remove the table being written; an\ningestion whose last batch fails as it finishes calls the latter whether\nor not the batch tore the table, since the table never finishes either\nway and left on disk a repair would read it as one that lost its end.\n- `src/tree/torn_batch_tests.rs`: an ingestion whose finish fails before\nthe batch tears anything (the batch's table cannot be opened) leaves no\ntable file and an empty tree.\n\n## Measurements\n\nThe prefix probe walk, head against main, compare harness on a Linux SSD\nhost, 3 rounds, both sides running their own harness. Median ns/op of\nour engine; the probe runs in every prefix group, the absent ones are\nwhere it decides the answer.\n\n| group | 70k head | 70k main | change | 1M head | 1M main | change |\n|---|---|---|---|---|---|---|\n| prefix_scan | 10968 | 11437 | -4.1% | 16682 | 16723 | -0.2% |\n| prefix_scan_cold | 68951 | 67197 | +2.6% | 399421 | 402697 | -0.8% |\n| prefix_scan_absent | 970 | 973 | -0.3% | 1179 | 1191 | -1.0% |\n| prefix_scan_absent_cold | 1204 | 1288 | -6.5% | 1970 | 1967 | +0.2% |\n| prefix_get | 2606 | 2720 | -4.2% | 3532 | 3700 | -4.5% |\n| prefix_get_cold | 155839 | 156832 | -0.6% | 205771 | 206447 | -0.3% |\n| prefix_get_absent | 376 | 381 | -1.3% | 484 | 494 | -2.0% |\n| prefix_get_absent_cold | 562 | 571 | -1.6% | 1023 | 1065 | -3.9% |\n\nThe one positive cell, prefix_scan_cold at 70k, sits inside main's own\nround spread (64558-72640 ns).\n\n## Testing\n\nFormat, clippy (default and all features) and the ingestion, prefix and\npartition tests pass locally; the full suite runs in CI.\n\nCloses #1146\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Failed or incomplete columnar batch writes no longer leave behind\npartial table files. Errors during batch completion are reported while\nkeeping the tree free of incomplete entries.\n* Improved cleanup of abandoned table writes after ingestion failures,\nincluding failures while opening a table.\n* **Tests**\n* Added coverage for partition-filter seeking between partition\nboundaries and restoring full keys.\n* Added regression coverage for cleanup after failures during columnar\nbatch writing and ingestion.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-12T20:19:07Z",
+          "tree_id": "b25139e50d84cf54990af6244612a4fb4c51cf5f",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/91d5c64c48559509a64a9a5fb43464f0dfe11c34"
+        },
+        "date": 1797113308118,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 655.9680000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 163.664305ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 230.52,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 209.470868ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1587.551,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 262.588588ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 5616.597,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21093.932,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 27.391,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 55.672831,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.419784081,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 27.615,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 59.736063,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.418817502,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
