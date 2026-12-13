@@ -2792,17 +2792,37 @@ impl Table {
                 .columnar_point_version(handle, key, seqno, fd)?
                 .map(|version| (version.value_type, version.seqno, version.value)));
         }
-        let Some(data_block) = self.load_data_block(handle, fd)? else {
-            return Ok(None);
-        };
-        match hint {
+        let search = |data_block: &DataBlock| match hint {
             Some((slot, is_entry)) => {
                 data_block.point_read_value_at_slot(slot, is_entry, key, seqno, &self.comparator)
             }
             None => {
                 data_block.point_read_value_hashed(key, Some(key_hash), seqno, &self.comparator)
             }
+        };
+        // A block the cache holds is searched where it lies: the value found
+        // is a slice of it, and the block itself is not cloned out and
+        // dropped again around the search. A block with a per-KV footer is
+        // stripped of it on load, which takes a block of its own.
+        if self.metadata.kv_checksum_algo.is_none()
+            && let Some(held) = crate::table::util::cached_held_block(
+                self.global_id(),
+                &self.cache,
+                handle,
+                BlockType::Data,
+                #[cfg(feature = "metrics")]
+                &self.metrics,
+                ReadCharge::Foreground,
+            )
+            .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?
+        {
+            fd.note_data_block(*handle.offset(), held.data.len() as u64);
+            return search(DataBlock::view(&held));
         }
+        let Some(data_block) = self.load_data_block(handle, fd)? else {
+            return Ok(None);
+        };
+        search(&data_block)
     }
 
     /// [`Self::block_point_value`] for a read that wants the entry: the entry,

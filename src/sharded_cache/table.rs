@@ -975,8 +975,12 @@ impl<K, V> Bucket<'_, K, V> {
         let slot = self.table.slot(link);
         let meta = slot.meta.load(Ordering::Relaxed);
         slot.hash.store(hash, Ordering::Release);
-        let weight = u32::try_from(weight).expect("the cache refuses an entry above MAX_WEIGHT");
-        slot.weight.store(weight, Ordering::Release);
+        debug_assert!(weight <= MAX_WEIGHT, "the cache refuses heavier entries");
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "every insert refuses an entry above MAX_WEIGHT first"
+        )]
+        slot.weight.store(weight as u32, Ordering::Release);
         // Released: a reader walking through the entry this slot held loads
         // the link and then looks at the slot's version again. Its load of
         // this link has to bring the store that freed the slot with it, or

@@ -1344,6 +1344,12 @@ where
         shard.table.pin(h, key, true).map(Held)
     }
 
+    /// [`Self::get_held`] without counting a hit.
+    pub(crate) fn peek_held(&self, key: &K) -> Option<Held<'_, K, V>> {
+        let (h, shard) = self.locate(key);
+        shard.table.pin(h, key, false).map(Held)
+    }
+
     /// Returns the value for `key` WITHOUT counting it as a hit (no promotion).
     pub(crate) fn peek(&self, key: &K) -> Option<V> {
         let (h, shard) = self.locate(key);
