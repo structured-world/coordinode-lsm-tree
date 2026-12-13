@@ -564,6 +564,10 @@ pub struct SuperVersions {
     /// records the highest it decides.
     flush_seqs: Arc<super::FlushSeqs>,
 
+    /// The flush watermark the last manifest write recorded, at least: the
+    /// one the open recovered until this history writes one.
+    recorded_watermark: u64,
+
     /// Version id of the installed on-disk snapshot. Each version upgrade
     /// appends a [`VersionEdit`](crate::version::edit::VersionEdit) to the log
     /// `edits-{snapshot_id}` instead of rewriting the whole manifest; once that
@@ -702,6 +706,9 @@ impl SuperVersions {
             comparator_name,
             sync_mode,
             serial_syncs: Arc::default(),
+            // The numbers start after the watermark the installed snapshot
+            // records, and no flush has taken one yet.
+            recorded_watermark: flush_seqs.decided(),
             flush_seqs,
             snapshot_id,
             log_rotate_bytes,
@@ -729,7 +736,14 @@ impl SuperVersions {
     /// manifest: an open whose log ends with it finds no flush beyond what the
     /// manifest names (see [`super::routes`]). Nothing when the current
     /// version is not the persisted one, or a rotation is due (the log may end
-    /// in a torn record): that close is not clean.
+    /// in a torn record): that close is not clean. Nothing either for a tree
+    /// whose snapshots record no level route, unless a flush failed since the
+    /// last manifest write: the mark only lets the next open skip the check
+    /// of those routes, which passes with none, and its sync would be a
+    /// close's only one. A failed flush still needs the edit's watermark: a
+    /// whole table of it that could not be removed is taken in by an open
+    /// until a manifest decides it. Unsynced the edit is no option: a torn
+    /// mark fails an open under the default recovery mode.
     ///
     /// # Errors
     ///
@@ -740,12 +754,16 @@ impl SuperVersions {
         tree_path: &Path,
         fs: &dyn Fs,
     ) -> crate::Result<()> {
-        if self.persisted.id() != self.current.version.id() || self.rotation_pending {
+        if (self.routes.is_empty() && !self.flush_seqs.failed_above(self.recorded_watermark))
+            || self.persisted.id() != self.current.version.id()
+            || self.rotation_pending
+        {
             return Ok(());
         }
+        let decided = self.flush_seqs.decided();
         let persisted = &self.persisted;
         let mut edit = persisted.diff(persisted)?;
-        edit.flush_watermark = Some(self.flush_seqs.decided());
+        edit.flush_watermark = Some(decided);
         edit.retention_floor = Some(persisted.retention_floor());
         edit.dicts = Some(persisted.dicts().to_vec());
         edit.clean_close = true;
@@ -755,6 +773,7 @@ impl SuperVersions {
                 if let Some(bytes) = &mut self.log_bytes {
                     *bytes += appended;
                 }
+                self.recorded_watermark = decided;
                 Ok(())
             }
             // An edit with no change always fits a record.
@@ -1711,7 +1730,8 @@ impl SuperVersions {
             // Every edit says how far the synced flushes are decided. The
             // watermark is positional after the floor and the dictionary set,
             // which it states in full.
-            edit.flush_watermark = Some(self.flush_seqs.decided());
+            let decided = self.flush_seqs.decided();
+            edit.flush_watermark = Some(decided);
             edit.retention_floor
                 .get_or_insert_with(|| next.retention_floor());
             edit.dicts.get_or_insert_with(|| next.dicts().to_vec());
@@ -1720,6 +1740,7 @@ impl SuperVersions {
             match appended {
                 Ok(Some(appended)) => {
                     self.log_bytes = Some(log_size + appended);
+                    self.recorded_watermark = decided;
                     return Ok(());
                 }
                 // The edit is too large for one record and nothing was
@@ -1747,6 +1768,7 @@ impl SuperVersions {
 
         // Rotation: write `next` as a fresh full snapshot and install it.
         let old_snapshot = self.snapshot_id;
+        let decided = self.flush_seqs.decided();
         if let Err(e) = super::persist_version_with(
             tree_path,
             next,
@@ -1755,13 +1777,14 @@ impl SuperVersions {
             runtime,
             encryption,
             sync_mode,
-            self.flush_seqs.decided(),
+            decided,
             &self.routes,
         ) {
             self.rotation_pending = true;
             return Err(e);
         }
         self.rotation_pending = false;
+        self.recorded_watermark = decided;
         // The snapshot on disk names none of the kept outputs, and no version
         // in memory ever did.
         for kept in self.kept_outputs.drain(..) {

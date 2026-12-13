@@ -251,13 +251,10 @@ fn each_tree_operation_syncs_only_what_it_makes_durable() {
             "dropping the tables a tombstone spans (blob: {blob})"
         );
 
-        // The close appends the edit saying every flush is in the manifest.
+        // Every flush is in the manifest already, and a tree without level
+        // routes writes no clean-close edit: the close syncs nothing.
         drop(tree);
-        assert_eq!(
-            census.take(),
-            vec![(Synced::EditLog, SyncKind::FileData)],
-            "closing (blob: {blob})"
-        );
+        assert_eq!(census.take(), vec![], "closing (blob: {blob})");
         // A reopen installs what it recovered as a fresh snapshot, so what it
         // serves is durable whatever the syncs before it reported.
         let tree = open(&base, &fs, blob, None);

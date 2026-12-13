@@ -32,6 +32,25 @@ fn only_an_installed_flush_counts_as_returned() {
     assert_eq!(seqs.begin(), Some((failed + 1, first)));
 }
 
+/// Only a flush that ended without installing counts as failed, and only
+/// above the watermark a manifest recorded. Guards against a close that
+/// skips its edit while a failed flush is left for an open to take in.
+#[test]
+fn only_a_flush_ended_without_install_counts_as_failed() {
+    let seqs = FlushSeqs::after(5);
+    let installed = take(&seqs);
+    seqs.installed(installed);
+    seqs.end(installed);
+    assert!(!seqs.failed_above(5), "an installed flush did not fail");
+    let failed = take(&seqs);
+    seqs.end(failed);
+    assert!(seqs.failed_above(5));
+    assert!(
+        !seqs.failed_above(seqs.decided()),
+        "a manifest recording the decided watermark decides it"
+    );
+}
+
 /// The last numbers are not handed out: a flush past them is written to the
 /// manifest by name. Guards against the counter overflowing on a watermark a
 /// manifest records at the top of the range.

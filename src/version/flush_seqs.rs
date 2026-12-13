@@ -38,6 +38,10 @@ struct State {
     /// one an open decided: each flush's tables record it, so an open tells a
     /// flush that returned from one a power loss cut short.
     returned: u64,
+    /// The highest number of a flush that ended without installing its
+    /// tables: a whole table of it that could not be removed is taken in by
+    /// an open until a manifest decides it.
+    failed: u64,
 }
 
 impl FlushSeqs {
@@ -54,6 +58,7 @@ impl FlushSeqs {
             in_flight: None,
             cleared: decided,
             returned: decided,
+            failed: decided,
         }))
     }
 
@@ -80,7 +85,15 @@ impl FlushSeqs {
         let mut state = self.0.lock();
         if state.in_flight == Some(seq) {
             state.in_flight = None;
+            state.failed = state.failed.max(seq);
         }
+    }
+
+    /// Whether a flush above `watermark`, the highest number a manifest on
+    /// disk decides, ended without installing its tables.
+    #[must_use]
+    pub(crate) fn failed_above(&self, watermark: u64) -> bool {
+        self.0.lock().failed > watermark
     }
 
     /// The flush that took `seq` installed its tables and returns: ended

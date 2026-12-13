@@ -263,6 +263,32 @@ fn a_deferred_flush_syncs_nothing_until_the_barrier() -> lsm_tree::Result<()> {
     Ok(())
 }
 
+/// Closing a tree without level routes after a barrier syncs nothing: the
+/// clean-close mark only lets the next open skip a check of routes, and such a
+/// tree records none. Guards against a sync of the manifest per tree on the
+/// close, which on a slow device makes a shutdown of many trees take seconds.
+#[test]
+fn closing_a_tree_without_routes_after_the_barrier_syncs_nothing() -> lsm_tree::Result<()> {
+    let fs = Arc::new(CountingFs::new(Arc::new(MemFs::new())));
+    let tree = open(deferred(fs.clone()).table_file_pool(0));
+    tree.insert("a", "1", 0);
+    tree.flush_active_memtable(0)?;
+    tree.persist_flushes()?;
+
+    let before = fs.stats().snapshot();
+    tree.close().wait();
+    let closed = fs
+        .stats()
+        .snapshot()
+        .since(&before)
+        .expect("one counter set");
+    assert_eq!(closed.syncs(), 0, "the close synced: {closed:?}");
+
+    let tree = open(deferred(fs.clone()).table_file_pool(0));
+    assert_eq!(value(&tree, "a").as_deref(), Some("1"));
+    Ok(())
+}
+
 /// A power loss before the barrier takes the flushes after the last barrier
 /// and nothing before it, and the tree opens at that barrier with the lost
 /// flushes' tables removed. Guards against the manifest naming a table a
