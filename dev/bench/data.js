@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797166968914,
+  "lastUpdate": 1797166973396,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -147426,6 +147426,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.418817502,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e9f0c1fd91a6896344a4c3cf1b291ab52be4bba3",
+          "message": "feat(compaction): defer compaction installs to persist_flushes (#1148)\n\n## Summary\n\n- `Config::compaction_durability(CompactionDurability::Deferred)` makes\na compaction wait for `persist_flushes` as a deferred flush does: it\nwrites its output unsynced and installs its version in memory only, so\nbetween two barriers the tree issues no sync of a table, a blob file or\nthe manifest beside the caller's log.\n- The inputs stay on disk until the barrier that no longer names them;\n`held_bytes()` and the `held_bytes` metric report them, and the space\nchecks count them as used.\n\n## Changes\n\n- A merge (serial or sub-compactions) and a trivial move install with\n`NewFiles::Deferred`; their table and blob writers sync nothing and\nstart no writeback. A tight-space slice, a merge-on-read relocation, a\ntable drop, a clear and an ingestion stay durable at once and persist\nthe deferred installs with them.\n- A file is let go only when neither the current version nor the\npersisted one names it: the persisted version keeps the inputs, and a\ndeferred merge drops from the unsynced list every file its version no\nlonger names, so an intermediate output a later compaction consumes is\nremoved before any persist. A synced flush's tables, which no manifest\nnames yet and an open installs from their own description, are retained\nwith their blob files until the persist when a deferred merge consumes\nthem. A deferred flush only adds files and keeps the append path, with\nno pruning and no measuring.\n- `persist_flushes` syncs every deferred file, the folders of the tables\nit adds and the manifest, then releases what the persisted version no\nlonger names; a crash between the manifest and the release leaves\norphans that open removes.\n- A pending manifest rotation forces the write for a deferred install\ntoo.\n- `AbstractTree::held_bytes()` and `Metrics::held_bytes()` read one\nfigure, a running total of the files each deferred merge starts to hold,\nmeasured before it commits (a failed measurement refuses the install)\nand reset by a persist; the write admission gate, the compaction space\ngate, the tight-space quota and the locality relocation count it as\nused.\n- A deferred flush's writers ask for no writeback and reserve nothing\neither.\n- The persist's sync of a deferred file is counted under the origin it\nwas written for (a compaction output under `CompactionTable`).\n- Under `SyncMode::Barrier` the manifest edit that lets go of a held\ninput or a retained flush on another device is synced in full.\n- `get_highest_persisted_seqno` counts the retained synced flushes,\nwhich an open still installs; only a table that describes its flush is\nretained.\n- A synced flush makes the blob files its tables link durable before its\nown files, ordered against its own next step, since a row it writes may\nreuse a relocated reference: it syncs the pending ones, and under\n`SyncMode::Barrier` flushes the device of a synced one that lies apart\nfrom that step. A flush that links none depends on none.\n- A deferred install whose forced rotation fails takes its outputs off\nthe unsynced list again.\n- A tree whose close-time persist fails withdraws the deletion of every\nfile the persisted version names and of the retained ones, so the\nmanifest it falls back to still opens; an open removes what no manifest\nnames.\n- Docs: `docs/external-wal.md`, `docs/INVARIANTS.md`, the\n`FlushDurability` and `writeback_bytes` docs.\n\nA table file pool refill still syncs its folder for the files it makes\nahead; that is the pool's sync, not a table's.\n\n## Testing\n\n`tests/compaction_durability.rs` covers the syncs a deferred compaction\nand a deferred move issue, the inputs held to the barrier, synced\nflushes a deferred compaction consumes, a chain of compactions before\none barrier, a power loss before the barrier, after it and after each\nsync of it, removals that fail after the manifest, a deferred compaction\nafter a failed manifest write, a blob tree and a blob relocation, the\nwrite quota and writeback. Format, clippy (default, all features,\nsst-dump), the full nextest suite, doc tests, the doc build and the\nno-std check pass locally on macOS; CI runs the platform matrix.\n\nCloses #1123\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added an option to defer compaction durability until persistence,\nalongside deferred flush durability.\n* Added `held_bytes` reporting for storage retained by deferred\ncompactions until persistence.\n* **Bug Fixes**\n* Improved durability and recovery behavior for deferred compactions,\nincluding retained files, manifests, and blob data.\n  * Included retained storage in quota and space checks.\n* **Documentation**\n* Clarified how deferred compaction, persistence, and retained storage\nbehave.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-13T13:12:33+02:00",
+          "tree_id": "b4bef9a77e014cd54d015e73c86397c8de1df194",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/e9f0c1fd91a6896344a4c3cf1b291ab52be4bba3"
+        },
+        "date": 1797166972144,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 679.8839999999999,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 185.490453ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 294.207,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 212.687725ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1183.745,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 243.621361ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6392.625,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 23094.127,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 29.663,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.755327,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.432694034,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 28.863,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.704447,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.417708395,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
