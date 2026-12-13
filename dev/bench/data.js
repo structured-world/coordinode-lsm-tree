@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797183194309,
+  "lastUpdate": 1797183198770,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -149466,6 +149466,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.411372541,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "255865126+sw-release-bot[bot]@users.noreply.github.com",
+            "name": "sw-release-bot[bot]",
+            "username": "sw-release-bot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3cfa4fae15d76de896ff57013b1c2a1783fe7788",
+          "message": "chore: release v8.1.0 (#1129)\n\n## 🤖 New release\n\n* `coordinode-lsm-tree`: 8.0.0 -> 8.1.0\n\n<details><summary><i><b>Changelog</b></i></summary><p>\n\n<blockquote>\n\n##\n[8.1.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.0.0...v8.1.0)\n- 2026-12-13\n\n### Added\n\n- *(compaction)* defer compaction installs to persist_flushes\n([#1148](https://github.com/structured-world/coordinode-lsm-tree/pull/1148))\n- *(blob_tree)* merge operands over cell rows by field\n([#1132](https://github.com/structured-world/coordinode-lsm-tree/pull/1132))\n- *(batch)* write rows of cells in a WriteBatch\n([#1130](https://github.com/structured-world/coordinode-lsm-tree/pull/1130))\n\n### Fixed\n\n- *(table)* pin a filter or index block the cache refuses\n([#1142](https://github.com/structured-world/coordinode-lsm-tree/pull/1142))\n\n### Performance\n\n- *(close)* skip the clean-close sync for a tree without level routes\n([#1150](https://github.com/structured-world/coordinode-lsm-tree/pull/1150))\n- *(read)* index prefixes in partitioned filters, point reads take only\ntheir own bytes\n([#1143](https://github.com/structured-world/coordinode-lsm-tree/pull/1143))\n- *(multi_get)* plan data blocks without per-block allocations\n([#1140](https://github.com/structured-world/coordinode-lsm-tree/pull/1140))\n- *(read)* build read-path errors only when they are returned\n([#1137](https://github.com/structured-world/coordinode-lsm-tree/pull/1137))\n- *(table)* tell a cold small block by its read time\n([#1135](https://github.com/structured-world/coordinode-lsm-tree/pull/1135))\n- *(read)* bring the cold large-value read p99 under RocksDB's\n([#1128](https://github.com/structured-world/coordinode-lsm-tree/pull/1128))\n\n### Testing\n\n- *(filter)* reach the paths the partitioned prefix filter change left\nuntested\n([#1147](https://github.com/structured-world/coordinode-lsm-tree/pull/1147))\n</blockquote>\n\n\n</p></details>\n\n---\nThis PR was generated with\n[release-plz](https://github.com/release-plz/release-plz/).\n\nCo-authored-by: sw-release-bot[bot] <255865126+sw-release-bot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-13T17:13:37+02:00",
+          "tree_id": "062c4b237b35007cea7404a7b60ee53ff2a66018",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/3cfa4fae15d76de896ff57013b1c2a1783fe7788"
+        },
+        "date": 1797183197481,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 677.686,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 161.827262ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 243.44199999999998,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 226.696736ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1271.311,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 265.093889ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6861.421,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21568.470999999998,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 25.903,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 56.426495,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.414617111,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 25.743,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 56.524799,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.409275552,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
