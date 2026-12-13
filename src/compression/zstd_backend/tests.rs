@@ -874,9 +874,14 @@ fn the_compressor_cache_key_ignores_the_seed_below_level_19() {
 }
 
 /// A thread's compressor takes another dictionary at the same level without
-/// being rebuilt, as each blob file brings its own: every frame decodes under
-/// the dictionary it was compressed with, going from one to the other and
-/// back.
+/// being rebuilt, as each blob file brings its own. Whatever it held before,
+/// a frame must be the one a fresh compressor writes for that dictionary and
+/// level: anything the previous dictionary left behind (its primed match
+/// state, the entropy tables a finalized dictionary lends) would change the
+/// bytes, and a frame read against the wrong history decodes to garbage.
+/// Covered for every strategy class the levels select (fast, dfast, lazy,
+/// single-pass `btultra`, two-pass `btultra2`), with a finalized dictionary
+/// among raw-content ones.
 #[test]
 fn a_compressor_changing_dictionaries_writes_each_frame_under_its_own() {
     let content = |seed: u32| -> Vec<u8> {
@@ -891,17 +896,50 @@ fn a_compressor_changing_dictionaries_writes_each_frame_under_its_own() {
             .collect()
     };
     let (first, second) = (content(1), content(2));
-    let dicts = [ZstdDictionary::new(&first), ZstdDictionary::new(&second)];
-    // Each value is a slice of its dictionary, so it compresses to a match
-    // only under that one.
-    let values = [&first[1_000..1_300], &second[2_000..2_300]];
-    for round in [0, 1, 0, 1, 1, 0] {
-        let (dict, value) = (&dicts[round], values[round]);
-        let frame = ZstdProvider::compress_with_dict(value, 3, dict, true).expect("compress");
-        assert!(frame.len() < value.len() / 2, "matched its dictionary");
-        let back =
-            ZstdProvider::decompress_with_dict(&frame, dict, value.len() + 1).expect("decompress");
-        assert_eq!(back, value);
+    let dicts = [
+        ZstdDictionary::new(&first),
+        ZstdDictionary::new(&second),
+        ZstdDictionary::new(DICT),
+    ];
+    // Each raw-content value is a slice of its dictionary, so it compresses
+    // to a match only under that one.
+    let values = [&first[1_000..1_300], &second[2_000..2_300], PLAINTEXT];
+    let order = [0, 1, 0, 2, 1, 1, 2, 0, 2];
+
+    // (level, two-pass seed): 19 without the seed is the single-pass build.
+    for (level, two_pass_seed) in [(1, true), (3, true), (9, true), (19, false), (22, true)] {
+        for &at in &order {
+            let (dict, value) = (&dicts[at], values[at]);
+            let frame = ZstdProvider::compress_with_dict(value, level, dict, two_pass_seed)
+                .expect("compress");
+            // A new thread starts with no compressor, so this one is built
+            // for the dictionary alone.
+            let fresh = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| ZstdProvider::compress_with_dict(value, level, dict, two_pass_seed))
+                    .join()
+                    .expect("fresh thread")
+            })
+            .expect("fresh compress");
+            assert_eq!(
+                frame, fresh,
+                "level {level}, dictionary {at}: a reused compressor writes the fresh frame"
+            );
+            if at < 2 {
+                assert!(
+                    frame.len() < value.len() / 2,
+                    "level {level}, dictionary {at}: matched its dictionary"
+                );
+            }
+            let back = ZstdProvider::decompress_with_dict(&frame, dict, value.len() + 1)
+                .expect("decompress");
+            assert_eq!(back, value, "level {level}, dictionary {at}");
+            let other = &dicts[(at + 1) % dicts.len()];
+            assert!(
+                ZstdProvider::decompress_with_dict(&frame, other, value.len() + 1).is_err(),
+                "level {level}, dictionary {at}: another dictionary refuses the frame"
+            );
+        }
     }
 }
 
