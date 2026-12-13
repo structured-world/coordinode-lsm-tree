@@ -34,12 +34,13 @@ const CANDIDATES: [u8; 5] = [0, 1, 2, 4, 8];
 /// small (see [`ENTRY_FLOOR`]).
 const SAMPLE: u64 = 256;
 
-/// Bytes a shadow holds per entry: its slot in the table (48), its place in
-/// a queue (8) and its share of the buckets (8).
+/// Bytes a shadow holds per entry: its slot in the table (40), its place in
+/// a queue, the node and the slot's state beside it (16), and its share of
+/// the buckets (8).
 const ENTRY_BYTES: u64 = 64;
 
 /// Bytes a shadow holds per key it remembers having refused or evicted: the
-/// fingerprint in its queue and in its set.
+/// three words of its ghost table per key.
 const GHOST_BYTES: u64 = 24;
 
 /// A shadow remembers one such key per this many entries it can hold. The

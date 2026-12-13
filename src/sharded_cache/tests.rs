@@ -317,14 +317,11 @@ fn an_entry_heavier_than_a_shard_is_kept_within_the_capacity() {
     for shard in 0..8 {
         let (_, resident) = c.shard_state(shard).unwrap();
         assert!(resident <= 100 - 240 / 8, "shard {shard} holds {resident}");
-        // What a shard publishes as its room is what it was evicted down
-        // to: a miss asking whether it has room is not told of the bytes
-        // the large entry was just given.
-        let published = c.shards[shard]
-            .0
-            .capacity
-            .load(core::sync::atomic::Ordering::Relaxed);
-        assert!(published <= 100 - 240 / 8, "shard {shard} says {published}");
+        // What a shard offers a miss as its room is what it was evicted
+        // down to: a miss asking whether it has room is not told of the
+        // bytes the large entry was just given.
+        let room = c.shards[shard].0.policy.limit(c.lent());
+        assert!(room <= 100 - 240 / 8, "shard {shard} offers {room}");
     }
 
     c.remove(&1_000);
@@ -387,20 +384,17 @@ fn a_writer_that_does_not_wait_takes_a_large_entry_with_its_locks_free() {
     assert_eq!(c.get(&1_000), Some(vec![7u8; 400]));
 }
 
-/// The same writer drops the entry when its shard's lock is taken, and when
-/// another large insert is under way: it waits for neither.
+/// The same writer drops the entry when its bucket is held by another writer,
+/// and when another large insert is under way: it waits for neither.
 #[test]
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the locks are held across the inserts on purpose"
-)]
 fn a_writer_that_does_not_wait_drops_a_large_entry_at_a_taken_lock() {
     let c = byte_cache(800);
-    let shard = &c.shards[c.index_of(c.hasher.hash_one(1_000u64))].0;
-    let held = c.lock(shard);
+    let hash = c.hasher.hash_one(1_000u64);
+    let shard = &c.shards[c.index_of(hash)].0;
+    let held = shard.table.bucket(hash, true).expect("a free bucket");
     c.try_insert_with_priority(1_000, vec![7u8; 400], Priority::Normal);
-    c.release(shard, held, Evicted::new());
-    assert!(!c.contains(&1_000), "its shard's lock was taken");
+    drop(held);
+    assert!(!c.contains(&1_000), "its bucket was taken");
 
     let large = c.large.lock();
     c.insert(1_000, vec![7u8; 400]);
@@ -408,15 +402,14 @@ fn a_writer_that_does_not_wait_drops_a_large_entry_at_a_taken_lock() {
     assert!(!c.contains(&1_000), "a large insert was under way");
 }
 
-/// A writer that does not wait leaves the large entries of shards whose
-/// locks are taken where they are, when it looks for room and when it sweeps
-/// the queue.
+/// A writer that does not wait leaves the large entries whose buckets other
+/// writers hold where they are, when it looks for room; a sweep of the queue
+/// keeps them.
+#[cfg(feature = "std")]
 #[test]
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the lock is held across the inserts on purpose"
-)]
-fn a_writer_that_does_not_wait_passes_over_a_taken_shards_large_entries() {
+fn a_writer_that_does_not_wait_passes_over_a_taken_buckets_large_entries() {
+    use std::sync::mpsc;
+
     // Two large entries of 300 in shards of their own, the cache's seven
     // eighths nearly full of them.
     let c = byte_cache(800);
@@ -426,23 +419,39 @@ fn a_writer_that_does_not_wait_passes_over_a_taken_shards_large_entries() {
     c.insert(first, vec![1u8; 300]);
     c.insert(second, vec![2u8; 300]);
 
-    // The oldest one's shard is taken: the third finds no room.
-    let shard = &c.shards[0].0;
-    let held = c.lock(shard);
-    c.try_insert_with_priority(third, vec![3u8; 300], Priority::Normal);
-    assert!(!c.contains(&third));
-    assert!(c.contains(&second));
+    std::thread::scope(|scope| {
+        // Another writer holds the oldest one's bucket until told to let go.
+        let (taken, held) = mpsc::channel();
+        let (release, done) = mpsc::channel::<()>();
+        let c = &c;
+        scope.spawn(move || {
+            let bucket = c.shards[0]
+                .0
+                .table
+                .bucket(c.hasher.hash_one(first), true)
+                .expect("a free bucket");
+            taken.send(()).expect("test thread");
+            done.recv().expect("test thread");
+            drop(bucket);
+        });
+        held.recv().expect("holder");
 
-    // A key written over and over from such a writer sweeps the queue, the
-    // taken shard's node kept for the next sweep.
-    c.remove(&second);
-    for _ in 0..200 {
-        c.try_insert_with_priority(third, vec![3u8; 150], Priority::Normal);
-    }
-    let queued = c.large.lock().queue.len();
-    assert!(queued < 100, "{queued} nodes queued");
-    c.release(shard, held, Evicted::new());
-    assert!(c.contains(&first), "the taken shard's entry was left");
+        // The third finds no room.
+        c.try_insert_with_priority(third, vec![3u8; 300], Priority::Normal);
+        assert!(!c.contains(&third));
+        assert!(c.contains(&second));
+
+        // A key written over and over from such a writer sweeps the queue,
+        // the taken bucket's node kept.
+        c.remove(&second);
+        for _ in 0..200 {
+            c.try_insert_with_priority(third, vec![3u8; 150], Priority::Normal);
+        }
+        let queued = c.large.lock().queue.len();
+        assert!(queued < 100, "{queued} nodes queued");
+        release.send(()).expect("holder");
+    });
+    assert!(c.contains(&first), "the taken bucket's entry was left");
     assert!(c.contains(&third));
 }
 
@@ -516,19 +525,22 @@ fn a_large_entry_the_main_queues_leave_no_room_for_evicts_nothing() {
     assert!(small.iter().all(|k| c.contains(k)));
 }
 
-/// A large entry that goes in while another shard's writer holds its lock
-/// sees that shard as it was published before the writer grew it. The writer
-/// reads the share its shard lends again before it publishes, and evicts
-/// down to it: left to the shard's next writer, the cache held the growth
-/// and the large entry both.
+/// A large entry that goes in while a writer of another shard grows that
+/// shard to its capacity leaves the cache within its capacity once both are
+/// done: the writer evicts against the share its shard lends as of its
+/// eviction, and the large entry has the cache give way for what it weighs
+/// past its capacity.
+#[cfg(feature = "std")]
 #[test]
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the lock is held across the large insert on purpose; `release` drops it"
-)]
-fn a_writer_overtaken_by_a_large_entry_gives_up_its_shards_share() {
+fn a_shard_grown_while_a_large_entry_goes_in_gives_up_its_share() {
     // Two shards of 1 MiB, 512 KiB of ordinary entries in each.
-    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    let c = alloc::sync::Arc::new(ShardedCache::with_weighter(
+        2 << 20,
+        2,
+        1024,
+        LenWeighter,
+        FxBuildHasher,
+    ));
     for shard in 0..2 {
         for k in keys_of_shard(&c, shard, 0).take(32) {
             c.insert(k, vec![0u8; 16 << 10]);
@@ -536,29 +548,27 @@ fn a_writer_overtaken_by_a_large_entry_gives_up_its_shards_share() {
     }
     assert_eq!(c.weight(), 1 << 20);
 
-    // A writer grows the first shard to its capacity and has not published.
-    let grown: alloc::vec::Vec<u64> = keys_of_shard(&c, 0, 1_000_000).take(32).collect();
-    let shard = &c.shards[0].0;
-    let mut evicted = Evicted::new();
-    let mut write = c.lock(shard);
-    for &k in &grown {
-        let value = vec![0u8; 16 << 10];
-        write.insert_entry(
-            c.hasher.hash_one(k),
-            k,
-            value,
-            16 << 10,
-            Priority::Normal,
-            &mut evicted,
-        );
+    for round in 0..20u64 {
+        // A writer grows the first shard to its capacity meanwhile.
+        let grown: alloc::vec::Vec<u64> = keys_of_shard(&c, 0, 1_000_000 * (round + 1))
+            .take(32)
+            .collect();
+        let writer = {
+            let c = alloc::sync::Arc::clone(&c);
+            std::thread::spawn(move || {
+                for k in grown {
+                    c.insert(k, vec![0u8; 16 << 10]);
+                }
+            })
+        };
+        // A large entry of 1 MiB goes into the second shard.
+        let large = keys_of_shard(&c, 1, 900_000_000 + round * 1_000)
+            .next()
+            .unwrap();
+        c.insert(large, vec![7u8; 1 << 20]);
+        writer.join().expect("writer");
+        assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
     }
-    // A large entry of 1 MiB goes into the second shard meanwhile.
-    let large = keys_of_shard(&c, 1, 9_000_000).next().unwrap();
-    c.insert(large, vec![7u8; 1 << 20]);
-    assert!(c.contains(&large));
-
-    c.release(shard, write, evicted);
-    assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
 }
 
 /// A cache shrunk to where its main queues and its large entries do not both
@@ -599,24 +609,23 @@ fn main_entries_read_between_every_turn_are_evicted_in_the_end() {
     for k in 0..4u64 {
         c.insert_with_priority(k, vec![0u8; 100], Priority::High);
     }
-    let shard = c.shards.first().expect("one shard");
-    let mut write = c.lock(&shard.0);
-    let before = write.policy().main_bytes;
+    let shard = &c.shards.first().expect("one shard").0;
+    let before = shard.policy.main_bytes();
     assert_eq!(before, 400, "self-check: the entries are in the main queue");
 
     let mut evicted = Evicted::new();
+    let mut spared = 0;
     let mut turns = 0;
-    while write.policy().main_bytes == before {
+    while shard.policy.main_bytes() == before {
         turns += 1;
         assert!(turns <= 1_000, "no entry evicted in {turns} turns");
         for k in 0..4u64 {
             assert!(c.get(&k).is_some());
         }
-        assert!(write.evict_from_main(&mut evicted));
+        assert!(c.evict_from_main(shard, &mut spared, &mut evicted));
     }
     // Four entries of three credits each, and the turn that gives up.
     assert!(turns <= 4 * 4 + 1, "{turns} turns");
-    c.release(&shard.0, write, evicted);
 }
 
 /// A shrink evicts the large entries the new capacity has no room for while
@@ -1387,4 +1396,192 @@ fn an_insert_evicting_more_than_it_holds_in_place_drops_each_once() {
 
     drop(c);
     assert_eq!(drops.load(Ordering::Relaxed), 21, "each value once");
+}
+
+/// Thirty-two threads inserting at every priority, in turns that wait and
+/// that do not, reading, admitting, replacing, removing and evicting, entries
+/// of the shards' queues and large ones alike, leave a cache whose byte tally
+/// is what its entries weigh, within its capacity, every value not resident
+/// dropped once and every resident one once with the cache.
+#[cfg(feature = "std")]
+#[test]
+fn thirty_two_threads_keep_the_byte_tally_and_drop_each_value_once() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    let drops = alloc::sync::Arc::new(AtomicUsize::new(0));
+    let made = alloc::sync::Arc::new(AtomicUsize::new(0));
+    // Four shards of 100,000: entries of 70,000 are large ones.
+    let cache = alloc::sync::Arc::new(ShardedCache::with_weighter(
+        400_000,
+        4,
+        1024,
+        CountedWeight,
+        FxBuildHasher,
+    ));
+    let workers: Vec<_> = (0..32u64)
+        .map(|t| {
+            let (cache, drops, made) = (
+                alloc::sync::Arc::clone(&cache),
+                alloc::sync::Arc::clone(&drops),
+                alloc::sync::Arc::clone(&made),
+            );
+            thread::spawn(move || {
+                let value = |weight| {
+                    made.fetch_add(1, Ordering::Relaxed);
+                    alloc::sync::Arc::new(Counted {
+                        weight,
+                        drops: alloc::sync::Arc::clone(&drops),
+                    })
+                };
+                for i in 0..6_000u64 {
+                    let key = (t * 7_919 + i * 31) % 1_500;
+                    let weight = if key % 211 == 0 {
+                        70_000
+                    } else {
+                        50 + (key * 37) % 2_000
+                    };
+                    match (t + i) % 10 {
+                        0 => cache.insert(key, value(weight)),
+                        1 => cache.insert_with_priority(key, value(weight), Priority::High),
+                        2 => cache.insert_with_priority(key, value(weight), Priority::Probation),
+                        3 => cache.try_insert_with_priority(key, value(weight), Priority::Normal),
+                        4 => {
+                            if cache.admit(&key, weight) {
+                                cache.insert(key, value(weight));
+                            }
+                        }
+                        5 | 6 => {
+                            if let Some(held) = cache.get(&key) {
+                                assert_eq!(held.weight, weight);
+                            }
+                        }
+                        7 => {
+                            let _ = cache.peek(&key);
+                        }
+                        8 => {
+                            let _ = cache.contains(&key);
+                        }
+                        _ => cache.remove(&key),
+                    }
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().expect("worker panicked");
+    }
+
+    assert_eq!(
+        cache.weight(),
+        cache.held_weight(),
+        "the tally is what the entries weigh"
+    );
+    for shard in 0..4 {
+        let [small, main, small_held, main_held] = cache.queue_tallies(shard).expect("shard");
+        assert_eq!((small, main), (small_held, main_held), "shard {shard}");
+    }
+    assert!(cache.weight() <= 400_000, "weight {}", cache.weight());
+    assert_eq!(
+        drops.load(Ordering::Relaxed) + cache.len(),
+        made.load(Ordering::Relaxed),
+        "every value not resident was dropped once"
+    );
+    drop(cache);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        made.load(Ordering::Relaxed),
+        "each value once"
+    );
+}
+
+/// A slot of a row gate's shadow, an 8-byte key and a 4-byte value, takes 40
+/// bytes: what the gate counts each shadow entry's slot at.
+#[test]
+fn a_shadow_slot_takes_forty_bytes() {
+    assert_eq!(super::table::slot_bytes::<u64, u32>(), 40);
+}
+
+/// A value that, when dropped, counts any lock of its cache held at that
+/// moment: a reader or writer of the cache could be held up behind the drop.
+struct Watched {
+    weight: u64,
+    cache: alloc::sync::Weak<WatchedCache>,
+    drops: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    under_lock: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+}
+
+type WatchedCache = ShardedCache<u64, alloc::sync::Arc<Watched>, WatchedWeight, FxBuildHasher>;
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering;
+        self.drops.fetch_add(1, Ordering::Relaxed);
+        if let Some(cache) = self.cache.upgrade()
+            && cache.locks_held() > 0
+        {
+            self.under_lock.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WatchedWeight;
+impl Weighter<u64, alloc::sync::Arc<Watched>> for WatchedWeight {
+    fn weight(&self, _: &u64, v: &alloc::sync::Arc<Watched>) -> u64 {
+        v.weight
+    }
+}
+
+/// No value replaced, removed, evicted, trimmed by a shrink, swept or given
+/// way by a large entry is destructed while the cache holds a lock a reader
+/// or another writer could wait on.
+#[test]
+fn no_value_is_dropped_while_the_cache_holds_a_lock() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let drops = alloc::sync::Arc::new(AtomicUsize::new(0));
+    let under_lock = alloc::sync::Arc::new(AtomicUsize::new(0));
+    // Two shards of 100,000: 70,000 is a large entry.
+    let cache: alloc::sync::Arc<WatchedCache> = alloc::sync::Arc::new(ShardedCache::with_weighter(
+        200_000,
+        2,
+        1024,
+        WatchedWeight,
+        FxBuildHasher,
+    ));
+    let value = |weight| {
+        alloc::sync::Arc::new(Watched {
+            weight,
+            cache: alloc::sync::Arc::downgrade(&cache),
+            drops: alloc::sync::Arc::clone(&drops),
+            under_lock: alloc::sync::Arc::clone(&under_lock),
+        })
+    };
+
+    // Replaced and removed.
+    cache.insert(1, value(100));
+    cache.insert(1, value(100));
+    cache.remove(&1);
+    // Evicted from the shards' queues by inserts past the capacity.
+    for key in 10..3_000 {
+        cache.insert(key, value(200));
+    }
+    // Large entries evicting each other.
+    for key in 5_000..5_010 {
+        cache.insert(key, value(70_000));
+    }
+    // Trimmed by a shrink, swept by a predicate.
+    cache.set_capacity(50_000);
+    #[cfg(feature = "std")]
+    cache.remove_where(|key| key % 2 == 0);
+    cache.set_capacity(200_000);
+
+    let dropped = drops.load(Ordering::Relaxed);
+    assert!(dropped > 2_000, "{dropped} dropped");
+    assert_eq!(
+        under_lock.load(Ordering::Relaxed),
+        0,
+        "values dropped under a lock"
+    );
 }
