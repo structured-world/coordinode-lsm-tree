@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797198471463,
+  "lastUpdate": 1797198475939,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -150486,6 +150486,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.409275552,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c26da7adc511ac2e1b9d9107d8df0c69db455286",
+          "message": "chore: update every dependency, drop the 5.x converter (#1154)\n\n## Summary\n\n- Every dependency of every manifest (crate, tools, fuzz) is on its\nlatest release, majors included, and no manifest declares a dependency\nit does not use.\n- The offline 5.x to 6.0 converter is gone, with the engine code only it\nused. A store of another format is refused as before, and the message\nnames the release that wrote it.\n- The row-gate shadow-memory test checks its bound at the peak and runs\nin a tenth of the time.\n\n## Changes\n\n- Fuzz crates: `afl` 0.19, `rand` and `rand_chacha` 0.10 (range methods\nfrom `RngExt`); `fuzz/table_read` drops the unused `tempfile`.\n- `tools/compare-rocksdb`: SurrealKV as `\"1\"` (1.4) instead of an exact\n`=1.1.1`.\n- Removed `tools/v5-to-v6`, `src/import.rs`, and the writer plumbing\nonly it used: prebuilt filters and locators (`PrebuiltFilter`,\n`use_prebuilt_filter`, `use_prebuilt_locator`, the prebuilt constructors\nof the full and partitioned filter writers), `cover_key_range`,\n`record_highest_kv_seqno`, `write_counted`, `count_prebuilt_keys`,\n`Table::local_seqno_bounds` and the row-major `LayerSolution::Rows`\ninput of the BuRR encoder. `write_keyed` no longer checks for a prebuilt\nfilter on every row.\n- `Error` display for `InvalidVersion` and `UnsupportedFormat`: the\nremedy is the release that wrote the store; docs, comments and tests no\nlonger mention a converter. CI steps, the README row and the conversion\nsection of `docs/columnar-addressing.md` removed.\n- `row_gate` test: 20,000 reads per configuration, bound checked every\n1,000 reads.\n\n## Testing\n\nFormatting, clippy in every CI configuration (crate, fuzz crates,\n`db_bench`, `sst-dump`, `compare-rocksdb`), doc builds, the no-std\nchecks, the full test suite and the doc tests pass locally on macOS; CI\nruns the full matrix.\n\n## Measurement\n\nThe table writer's per-row path changed (`write_keyed` no longer checks\nfor a prebuilt filter). A/B against `main` (3cfa4fae15) on one Linux\nbenchmark host, `db_bench` built in release, 2M entries of 16 B keys and\n100 B values, lz4, five alternating rounds; median ops/s, `main` → this\nPR:\n\n| workload | main | this PR | change |\n|---|---:|---:|---:|\n| fillseq | 1,896k | 1,905k | +0.5% |\n| fillrandom | 369.4k | 372.6k | +0.9% |\n| overwrite | 374.7k | 375.9k | +0.3% |\n\np99 latency is within the same spread on both sides (fillrandom 8.8-9.5\nµs, overwrite 8.8-9.2 µs). No regression; the gain is inside the\nround-to-round spread. Foreign CPU on the host stayed near 0.1 cores,\nthough the runner's own measurement accounting did not qualify the run.\n\nCloses #1153",
+          "timestamp": "2026-12-13T22:01:52+02:00",
+          "tree_id": "84d378b427c5d1335a213198287977564d2f5c30",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/c26da7adc511ac2e1b9d9107d8df0c69db455286"
+        },
+        "date": 1797198474656,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 689.03,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 179.628673ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 256.927,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 214.804075ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1299.795,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 263.895754ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 10893.145,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 24777.306999999997,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 24.623,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 55.607295,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.41961526,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 26.991,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 56.623103,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.415169785,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
