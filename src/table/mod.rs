@@ -11764,6 +11764,14 @@ impl Table {
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// Withdraws [`Self::mark_as_deleted`]: the file stays on disk when its
+    /// last handle drops, for an open to keep or remove as orphaned.
+    pub(crate) fn keep_on_drop(&self) {
+        self.0
+            .is_deleted
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
     /// Checks if a key range overlaps (partially or fully) with this table's key range.
     pub(crate) fn check_key_range_overlap_cmp(
         &self,

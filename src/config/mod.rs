@@ -5,6 +5,7 @@
 pub(crate) mod blob_lifetime;
 mod block_size;
 mod column_encoding;
+mod compaction_durability;
 mod compression;
 mod delete_strategy;
 mod filter;
@@ -17,6 +18,7 @@ mod restart_interval;
 pub use blob_lifetime::{LifetimeGroups, LifetimeHint, LifetimeHintFn};
 pub use block_size::{BlockSizePolicy, MAX_BLOCK_SIZE};
 pub use column_encoding::{ColumnEncoding, ColumnEncodingPolicy};
+pub use compaction_durability::CompactionDurability;
 pub use compression::CompressionPolicy;
 pub use delete_strategy::{DeleteStrategy, DeleteStrategyPolicy};
 pub use filter::{BloomConstructionPolicy, FilterAdvisor, FilterPolicy, FilterPolicyEntry};
@@ -1161,6 +1163,10 @@ pub struct Config {
     /// [`Config::flush_durability`].
     pub(crate) flush_durability: FlushDurability,
 
+    /// When a compaction's version becomes durable. Set via
+    /// [`Config::compaction_durability`].
+    pub(crate) compaction_durability: CompactionDurability,
+
     /// Bytes a table or blob file gathers between the writebacks its writer
     /// starts. Set via [`Config::writeback_bytes`].
     pub(crate) writeback_bytes: u64,
@@ -1497,6 +1503,7 @@ impl Default for Config {
             manifest_recovery_mode: ManifestRecoveryMode::AbsoluteConsistency,
             sync_mode: SyncMode::Normal,
             flush_durability: FlushDurability::Synced,
+            compaction_durability: CompactionDurability::Synced,
             writeback_bytes: 0,
             table_target_size: DEFAULT_TABLE_TARGET_SIZE,
             directory_lock: true,
@@ -3122,6 +3129,57 @@ impl Config {
         self
     }
 
+    /// Sets when the version a compaction installs becomes durable.
+    ///
+    /// Defaults to [`CompactionDurability::Synced`]: a compaction syncs its
+    /// outputs and writes the manifest before it lets go of its inputs.
+    /// [`CompactionDurability::Deferred`] leaves both to
+    /// [`AbstractTree::persist_flushes`](crate::AbstractTree::persist_flushes),
+    /// so a tree issues no sync of its own between the barriers its caller
+    /// calls.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// use lsm_tree::{
+    ///     AbstractTree, Config, SequenceNumberCounter,
+    ///     config::{CompactionDurability, FlushDurability},
+    /// };
+    ///
+    /// let tree = Config::new(
+    ///     folder.path(),
+    ///     SequenceNumberCounter::default(),
+    ///     SequenceNumberCounter::default(),
+    /// )
+    /// .flush_durability(FlushDurability::Deferred)
+    /// .compaction_durability(CompactionDurability::Deferred)
+    /// .open()?;
+    /// tree.insert("a", "1", 0);
+    /// tree.flush_active_memtable(0)?;
+    /// tree.insert("a", "2", 1);
+    /// tree.flush_active_memtable(0)?;
+    /// tree.major_compact(u64::MAX, 2)?;
+    /// // The flushed table the compaction consumed stays on disk until the
+    /// // next persist, which no longer names it.
+    /// tree.persist_flushes()?;
+    /// assert_eq!(tree.held_bytes(), 0);
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    #[must_use]
+    pub fn compaction_durability(mut self, durability: CompactionDurability) -> Self {
+        self.compaction_durability = durability;
+        self
+    }
+
+    /// The writeback interval for a file written for an install that
+    /// `deferred` says syncs nothing: none, as no sync follows it until a
+    /// persist, and writeback would only push out a file a compaction may
+    /// remove before then. Reserving blocks ahead goes with writeback.
+    pub(crate) const fn writeback_for(&self, deferred: bool) -> u64 {
+        if deferred { 0 } else { self.writeback_bytes }
+    }
+
     /// Sets how many bytes a table or blob file gathers before its writer
     /// asks the device to start writing them back, without waiting; `0`, the
     /// default, asks for none, as `RocksDB`'s `bytes_per_sync` defaults to.
@@ -3143,9 +3201,13 @@ impl Config {
     /// - on rotating storage each request is waited on, once per value of a
     ///   megabyte or more: 1 MiB values at 1.20 with them, 0.91 without;
     /// - the file reaches the device in pieces, several requests beside the
-    ///   caller's journal on a shared device instead of one sync, and under
-    ///   [`FlushDurability::Deferred`] it also writes out tables a compaction
-    ///   removes before any persist needs them.
+    ///   caller's journal on a shared device instead of one sync.
+    ///
+    /// A file no sync follows until a persist (a flush under
+    /// [`FlushDurability::Deferred`], a compaction under
+    /// [`CompactionDurability::Deferred`]) asks for no writeback and reserves
+    /// nothing: there is no final sync for it to shorten, and it may be a table
+    /// a compaction removes before any persist needs it.
     ///
     /// # Examples
     ///

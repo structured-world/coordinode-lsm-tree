@@ -377,7 +377,17 @@ fn open_writer<'w>(
     .use_target_size(blob_opts.file_target_size)
     .use_compression(rc.blob_compression)
     .use_sync_mode(shared.opts.config.sync_mode)
-    .use_writeback_bytes(shared.opts.config.writeback_bytes)
+    // A filter runs in a merge only, never in a tight-space slice, so its
+    // files are installed as the merge's are.
+    .use_durability(super::worker::blob_durability(
+        shared.opts.defers_installs(),
+    ))
+    .use_writeback_bytes(
+        shared
+            .opts
+            .config
+            .writeback_for(shared.opts.defers_installs()),
+    )
     .use_lifetime_groups(blob_opts.lifetime_groups)
     .use_frame_sizes(blob_opts.frame_sizes())
     .use_dictionary_classes(blob_opts.dictionary_classes)

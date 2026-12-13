@@ -164,14 +164,20 @@ matching entry (and add one for a new subsystem).
 
 ## File lifecycle and concurrency
 
-- **A file referenced by the current version or an in-flight reader is never
-  deleted.** Compaction installs the new version and only then drops inputs; the
-  tree keeps only the current version, so an input is released at once unless
-  an open iterator or point read still holds a version that references it, and
-  is unlinked after that last reader releases it, never while in use. A
-  premature delete would fault an active read. Enforced by the version
-  ref-counting in `src/version` and the file GC in `src/compaction` /
-  `src/tree`.
+- **A file referenced by the current version, by the version the manifest on
+  disk holds, or by an in-flight reader is never deleted.** Compaction installs
+  the new version and only then drops inputs; the tree keeps the current
+  version and the persisted one, so an input is released once neither names it
+  and no open iterator or point read still holds a version that references it,
+  and is unlinked after that last holder releases it, never while in use. A
+  compaction under `CompactionDurability::Deferred` installs in memory only,
+  so its inputs stay until the next `persist_flushes` writes a manifest that no
+  longer names them, the tables of synced flushes no manifest names yet
+  included (an open finds those by their own description); an output a later
+  compaction consumes before then is named by neither and goes at once. A premature delete would fault an active read,
+  or leave the manifest a power loss falls back to naming a file that is gone.
+  Enforced by the version ref-counting in `src/version` and the file GC in
+  `src/compaction` / `src/tree` (tests `tests/compaction_durability.rs`).
 
 - **A table's name is durable before the manifest edit that names it.** A
   tables folder keeps a pool of empty files under the names of tables to come,

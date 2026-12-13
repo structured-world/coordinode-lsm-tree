@@ -146,6 +146,11 @@ pub(crate) struct Options {
     /// [`do_compaction`] gives each run its own, as it does `outputs`.
     pub(crate) work: Arc<super::work::WorkLedger>,
 
+    /// The bytes the tree's persisted version holds on disk beyond the
+    /// current one (see `SuperVersions::held_bytes`), read without the
+    /// version lock a compaction may already hold.
+    pub(crate) held_bytes: Arc<portable_atomic::AtomicU64>,
+
     #[cfg(feature = "metrics")]
     pub metrics: Arc<Metrics>,
 }
@@ -179,10 +184,43 @@ impl Options {
             capacity: Arc::clone(&tree.compaction_capacity),
             outputs: super::output_ledger::OutputLedger::default(),
             work: Arc::default(),
+            held_bytes: Arc::clone(&tree.held_bytes),
 
             #[cfg(feature = "metrics")]
             metrics: tree.metrics.clone(),
         }
+    }
+
+    /// The bytes the tree takes on disk, against its quota: every file of
+    /// `version`, and the files the persisted version still holds beyond it,
+    /// which stay until the next persist.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the stat failures of `version`'s files.
+    pub(crate) fn used_bytes(&self, version: &Version) -> crate::Result<u64> {
+        // Both are bounded by the disk, so their sum cannot overflow.
+        Ok(crate::storage_stats::compute_used_bytes(version)?
+            + self.held_bytes.load(core::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Whether a merge or a move installs its version in memory only, its
+    /// outputs unsynced, for `persist_flushes` to make durable
+    /// ([`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred)).
+    /// A tight-space slice and a merge-on-read relocation stay durable at once
+    /// whatever this says.
+    pub(crate) fn defers_installs(&self) -> bool {
+        self.config.compaction_durability == crate::config::CompactionDurability::Deferred
+    }
+}
+
+/// How a compaction's file writer leaves its file at finish: unsynced when
+/// `deferred` installs it for a later persist to sync, synced otherwise.
+pub(super) const fn blob_durability(deferred: bool) -> crate::config::FlushDurability {
+    if deferred {
+        crate::config::FlushDurability::Deferred
+    } else {
+        crate::config::FlushDurability::Synced
     }
 }
 
@@ -1010,7 +1048,7 @@ fn space_gate_for_merge(
         // min-semantics (not masking). The footprint stat is propagated, not
         // swallowed (an undercounted `used` would overstate the headroom).
         let quota_headroom = match rc.storage_limit_bytes {
-            Some(limit) => limit.saturating_sub(crate::storage_stats::compute_used_bytes(version)?),
+            Some(limit) => limit.saturating_sub(opts.used_bytes(version)?),
             None => u64::MAX,
         };
         Some(super::capacity::Check {
@@ -2603,7 +2641,8 @@ fn run_tight_space_compaction(
     // clamp-to-zero matches the gate's min-semantics (a quota set below the
     // live footprint leaves no headroom).
     let quota_limit = opts.runtime_config.load().storage_limit_bytes;
-    let used_at_start = crate::storage_stats::compute_used_bytes(&latest.version)?;
+    // With what the persisted version still holds: on disk until a persist.
+    let used_at_start = opts.used_bytes(&latest.version)?;
     let quota_headroom = match quota_limit {
         Some(limit) => limit
             .saturating_sub(used_at_start)
@@ -2992,11 +3031,14 @@ fn run_tight_space_compaction(
                 drop(filter_sizing);
                 drop(current_stale);
                 let tail_out = produced.created_tables().len();
+                // Durable at once, as every slice is: its outputs were
+                // written synced (see `run_subcompaction`).
                 let installed = super::flavour::install_merge(
                     &mut opts.version_history.write(),
                     opts,
                     &slice_payload,
                     vec![produced],
+                    false,
                 )?;
                 return Ok(tables_out + installed.map_or(0, |_| tail_out));
             };
@@ -3718,6 +3760,9 @@ fn run_subcompaction(
     // so its block compression must stay serial (nested-pool deadlock otherwise).
     // whole_run = false: several sub-compactions (or tight-space slices) share
     // this payload's lineage, so no single writer may close the run.
+    // A tight-space slice (the one run with a governor) is installed durable
+    // at once, whatever the tree defers: see `Options::defers_installs`.
+    let deferred = opts.defers_installs() && governor.is_none();
     let mut table_writer = super::flavour::prepare_table_writer(
         version,
         opts,
@@ -3727,6 +3772,7 @@ fn run_subcompaction(
         transform_marker,
         false,
         rc,
+        deferred,
     )?;
     if let Some(upper) = range_upper {
         table_writer.limit_cut_alignment(upper);
@@ -3767,7 +3813,8 @@ fn run_subcompaction(
             .use_target_size(blob_opts.file_target_size)
             .use_passthrough_compression(rc.blob_compression)
             .use_sync_mode(opts.config.sync_mode)
-            .use_writeback_bytes(opts.config.writeback_bytes)
+            .use_durability(blob_durability(deferred))
+            .use_writeback_bytes(opts.config.writeback_for(deferred))
             .use_lifetime_groups(blob_opts.lifetime_groups)
             .use_frame_sizes(blob_opts.frame_sizes())
             .use_dictionary_classes(blob_opts.dictionary_classes)
@@ -4030,7 +4077,14 @@ fn move_tables(
     };
     opts.work.plan(estimate);
 
-    version_history_lock.upgrade_version(
+    // A move adds no file, so a deferred one has nothing to sync: the persist
+    // writes where the tables now lie.
+    let files = if opts.defers_installs() {
+        crate::version::NewFiles::Deferred(Vec::new())
+    } else {
+        crate::version::NewFiles::Synced
+    };
+    version_history_lock.upgrade_version_adding(
         &opts.config.path,
         |current| {
             let mut copy = current.clone();
@@ -4049,6 +4103,7 @@ fn move_tables(
         opts.encryption.clone(),
         // A trivial move rewrites nothing: every version survives as-is.
         crate::version::RetentionEffect::Keep,
+        files,
     )?;
     // The estimate of a move is the move.
     opts.work.moved(estimate.expected.moved);
@@ -4394,7 +4449,7 @@ fn pick_blob_files_for_locality(
 
     let rc = opts.runtime_config.load_full();
     let quota_headroom = match rc.storage_limit_bytes {
-        Some(limit) => limit.saturating_sub(crate::storage_stats::compute_used_bytes(version)?),
+        Some(limit) => limit.saturating_sub(opts.used_bytes(version)?),
         None => u64::MAX,
     };
     let blob_dir = opts.config.path.join(BLOBS_FOLDER);
@@ -4650,11 +4705,13 @@ fn run_merge_on_read_relocation(
 
     let produced =
         super::flavour::ProducedOutput::for_relocation(relocated, source.clone(), copied);
+    // Durable at once: the relocation synced its copy as it wrote it.
     let result = super::flavour::install_merge(
         &mut opts.version_history.write(),
         opts,
         payload,
         vec![produced],
+        false,
     );
 
     compaction_state
@@ -4965,16 +5022,21 @@ fn merge_tables(
             let mut compaction_state = opts.compaction_state.lock();
             let mut version_history_lock = opts.version_history.write();
 
-            let tables_out =
-                super::flavour::install_merge(&mut version_history_lock, opts, payload, outputs)
-                    .inspect_err(|e| {
-                        // The run removes the outputs it failed to install; the
-                        // inputs only need to be shown again.
-                        log::error!("Sub-compaction install failed: {e:?}");
-                        compaction_state
-                            .hidden_set_mut()
-                            .show(payload.table_ids.iter().copied());
-                    })?;
+            let tables_out = super::flavour::install_merge(
+                &mut version_history_lock,
+                opts,
+                payload,
+                outputs,
+                opts.defers_installs(),
+            )
+            .inspect_err(|e| {
+                // The run removes the outputs it failed to install; the
+                // inputs only need to be shown again.
+                log::error!("Sub-compaction install failed: {e:?}");
+                compaction_state
+                    .hidden_set_mut()
+                    .show(payload.table_ids.iter().copied());
+            })?;
             // Held until the install: the installed outputs name their
             // dictionaries from here on (see `WritePin`).
             drop(rc);
@@ -5149,6 +5211,7 @@ fn merge_tables(
         transform_marker,
         true,
         &rc,
+        opts.defers_installs(),
     )?;
 
     let start = Instant::now();
@@ -5194,7 +5257,8 @@ fn merge_tables(
                 .use_target_size(blob_opts.file_target_size)
                 .use_passthrough_compression(rc.blob_compression)
                 .use_sync_mode(opts.config.sync_mode)
-                .use_writeback_bytes(opts.config.writeback_bytes)
+                .use_durability(blob_durability(opts.defers_installs()))
+                .use_writeback_bytes(opts.config.writeback_for(opts.defers_installs()))
                 .use_lifetime_groups(blob_opts.lifetime_groups)
                 .use_frame_sizes(blob_opts.frame_sizes())
                 .use_dictionary_classes(blob_opts.dictionary_classes)
@@ -5473,6 +5537,7 @@ fn merge_tables(
         opts,
         payload,
         vec![produce_output],
+        opts.defers_installs(),
     )
     .inspect_err(|e| {
         // NOTE: We cannot use hidden_guard here because we already locked the compaction state

@@ -234,6 +234,10 @@ pub struct Metrics {
     /// [`Self::ecc_secded_corrected`]; the two are disjoint by recovery
     /// mechanism and sum to the total on-read ECC recoveries.
     pub(crate) ecc_shard_recovered: AtomicUsize,
+
+    /// The tree's version history's own figure of the bytes the next persist
+    /// lets go of (see [`Self::held_bytes`]), shared rather than copied.
+    pub(crate) held_bytes: alloc::sync::Arc<AtomicU64>,
 }
 
 /// What a tree took in from its caller, before any encoding: the payload the
@@ -478,6 +482,17 @@ impl Metrics {
     /// The weight of the blocks in [`Self::block_cache_refused_count`].
     pub fn block_cache_refused_bytes(&self) -> u64 {
         self.block_cache_refused_bytes.load(Relaxed)
+    }
+
+    /// Bytes on disk the next
+    /// [`AbstractTree::persist_flushes`](crate::AbstractTree::persist_flushes)
+    /// lets go of: the inputs of compactions installed under
+    /// [`CompactionDurability::Deferred`](crate::config::CompactionDurability::Deferred),
+    /// kept while the persisted version still names them. The same figure as
+    /// [`AbstractTree::held_bytes`](crate::AbstractTree::held_bytes); `0`
+    /// right after a persist and under the default durability.
+    pub fn held_bytes(&self) -> u64 {
+        self.held_bytes.load(Relaxed)
     }
 
     /// Separated-value misses served by another read's concurrent load of the
