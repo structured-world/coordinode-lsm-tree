@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797176733982,
+  "lastUpdate": 1797176738731,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -148446,6 +148446,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.417708395,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "51b2778bd26d1b3778f903a66280e4567d76de19",
+          "message": "perf(close): skip the clean-close sync for a tree without level routes (#1150)\n\n## Summary\n\n- Closing a tree without level routes no longer writes and syncs a\nclean-close edit when nothing needs it: after `persist_flushes` its\nclose syncs nothing.\n- A tree with level routes keeps the synced mark, which lets its next\nopen run without one of them.\n- A close after a synced flush that failed since the last manifest write\nstill writes the edit, so its watermark keeps that flush out of the next\nopen.\n\n## Changes\n\n- `SuperVersions::record_clean_close` writes nothing when the tree's\nsnapshots record no route and no flush failed above the watermark the\nlast manifest write recorded. The mark only lets the next open skip\n`routes::check`, which passes with no recorded route anyway, so its\n`fdatasync` bought nothing and was the close's only sync.\n- A failed flush whose whole table could not be removed is taken in by\nan open until a manifest decides it: `FlushSeqs` records the highest\nflush that ended without installing, and `SuperVersions` the watermark\nits last manifest write recorded, so the close writes the edit exactly\nthen.\n- The mark stays synced where it is written: an unsynced one can tear on\na power loss, and the default\n`ManifestRecoveryMode::AbsoluteConsistency` refuses an open whose last\nedit is torn.\n- `tests/sync_census.rs` now expects no sync on the close of its\nroute-less tree.\n\n## Testing\n\n`closing_a_tree_without_routes_after_the_barrier_syncs_nothing` counts\nthe syncs of a close after a barrier and reopens the tree;\n`a_whole_failed_flush_stays_out_after_a_clean_close` reopens a\nroute-less tree after a failed flush whose table stayed on disk. Format\nand clippy (default and all features) pass locally on macOS; CI runs the\nfull suite and the platform matrix.\n\nCloses #1149\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Closing a tree with no pending data changes no longer triggers\nunnecessary filesystem syncs.\n* Values from completed flushes remain available after closing and\nreopening the store.\n* Data from a failed flush is not mistakenly included after a clean\nclose and reopen.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-13T15:55:14+02:00",
+          "tree_id": "b558cc6d4f1db810badc00d98f184a32ee72bf33",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/51b2778bd26d1b3778f903a66280e4567d76de19"
+        },
+        "date": 1797176737285,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 703.894,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 173.424044ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 251.17100000000002,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 188.428763ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1238.5919999999999,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 256.772387ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 7348.121,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 20747.615,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 24.255,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.427647,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.417504365,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 24.351,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.016319,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.411372541,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
