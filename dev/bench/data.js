@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797166973396,
+  "lastUpdate": 1797176728509,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106330,6 +106330,90 @@ window.BENCHMARK_DATA = {
             "value": 383048.2920645626,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 11.0us | P99.9: 43.2us\nthreads: 1 | elapsed: 0.52s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "51b2778bd26d1b3778f903a66280e4567d76de19",
+          "message": "perf(close): skip the clean-close sync for a tree without level routes (#1150)\n\n## Summary\n\n- Closing a tree without level routes no longer writes and syncs a\nclean-close edit when nothing needs it: after `persist_flushes` its\nclose syncs nothing.\n- A tree with level routes keeps the synced mark, which lets its next\nopen run without one of them.\n- A close after a synced flush that failed since the last manifest write\nstill writes the edit, so its watermark keeps that flush out of the next\nopen.\n\n## Changes\n\n- `SuperVersions::record_clean_close` writes nothing when the tree's\nsnapshots record no route and no flush failed above the watermark the\nlast manifest write recorded. The mark only lets the next open skip\n`routes::check`, which passes with no recorded route anyway, so its\n`fdatasync` bought nothing and was the close's only sync.\n- A failed flush whose whole table could not be removed is taken in by\nan open until a manifest decides it: `FlushSeqs` records the highest\nflush that ended without installing, and `SuperVersions` the watermark\nits last manifest write recorded, so the close writes the edit exactly\nthen.\n- The mark stays synced where it is written: an unsynced one can tear on\na power loss, and the default\n`ManifestRecoveryMode::AbsoluteConsistency` refuses an open whose last\nedit is torn.\n- `tests/sync_census.rs` now expects no sync on the close of its\nroute-less tree.\n\n## Testing\n\n`closing_a_tree_without_routes_after_the_barrier_syncs_nothing` counts\nthe syncs of a close after a barrier and reopens the tree;\n`a_whole_failed_flush_stays_out_after_a_clean_close` reopens a\nroute-less tree after a failed flush whose table stayed on disk. Format\nand clippy (default and all features) pass locally on macOS; CI runs the\nfull suite and the platform matrix.\n\nCloses #1149\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Closing a tree with no pending data changes no longer triggers\nunnecessary filesystem syncs.\n* Values from completed flushes remain available after closing and\nreopening the store.\n* Data from a failed flush is not mistakenly included after a clean\nclose and reopen.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-13T15:55:14+02:00",
+          "tree_id": "b558cc6d4f1db810badc00d98f184a32ee72bf33",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/51b2778bd26d1b3778f903a66280e4567d76de19"
+        },
+        "date": 1797176726982,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 151161.4340828946,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.8us | P99.9: 28.2us\nthreads: 1 | elapsed: 3.54s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3166852.3286625217,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 953797.2459114062,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.6us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 456337.83339631406,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 6.9us | P99.9: 23.0us\nthreads: 1 | elapsed: 0.44s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3601809.7076767636,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.1us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 316877.4480525688,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.5us | P99.9: 15.6us\nthreads: 1 | elapsed: 0.63s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 193116.812758409,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 10.2us | P99.9: 22.0us\nthreads: 1 | elapsed: 1.04s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 897755.7833595893,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.2us | P99.9: 12.6us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1043545.9134974217,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.8us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 310569.5843848346,
+            "unit": "ops/sec",
+            "extra": "P50: 2.4us | P99: 17.9us | P99.9: 103.0us\nthreads: 1 | elapsed: 0.64s | num: 200000 | iterations: 3"
           }
         ]
       }
