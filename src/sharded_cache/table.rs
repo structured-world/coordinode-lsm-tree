@@ -39,14 +39,57 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use portable_atomic::AtomicU64;
+use sync::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Mutex, Ordering};
 
-#[cfg(feature = "std")]
-type Mutex<T> = parking_lot::Mutex<T>;
-// no-std: the spin lock below is the no-std arm already.
-#[cfg(not(feature = "std"))]
-type Mutex<T> = spin::Mutex<T>;
+/// The atomics and the lock the table is built of: loom's in its models
+/// (tests built with `--cfg loom`), which explore every order the table's
+/// threads can take. A build with `--cfg loom` that is not a test, such as a
+/// lint of the whole crate, takes the ordinary ones.
+mod sync {
+    #[cfg(not(all(test, loom)))]
+    pub(super) use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+    #[cfg(all(test, loom))]
+    pub(super) use loom::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    #[cfg(not(all(test, loom)))]
+    pub(super) use portable_atomic::AtomicU64;
+
+    #[cfg(all(feature = "std", not(all(test, loom))))]
+    pub(super) type Mutex<T> = parking_lot::Mutex<T>;
+    // no-std: the spin lock below is the no-std arm already.
+    #[cfg(all(not(feature = "std"), not(all(test, loom))))]
+    pub(super) type Mutex<T> = spin::Mutex<T>;
+
+    /// loom's lock, with the calls of the others.
+    #[cfg(all(test, loom))]
+    pub(super) struct Mutex<T>(loom::sync::Mutex<T>);
+
+    #[cfg(all(test, loom))]
+    impl<T> Mutex<T> {
+        pub(super) fn new(value: T) -> Self {
+            Self(loom::sync::Mutex::new(value))
+        }
+
+        pub(super) fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        pub(super) fn try_lock(&self) -> Option<loom::sync::MutexGuard<'_, T>> {
+            self.0.try_lock().ok()
+        }
+    }
+
+    /// A pause in a wait for another thread: a yield to loom's scheduler in
+    /// its models, which otherwise explore the wait forever.
+    #[inline]
+    pub(super) fn pause() {
+        #[cfg(all(test, loom))]
+        loom::thread::yield_now();
+        #[cfg(not(all(test, loom)))]
+        core::hint::spin_loop();
+    }
+}
 
 /// No slot: the end of a chain or of the free list. Slot numbers stay below
 /// it, so a bucket head has its top bit free for [`LOCKED`].
@@ -162,8 +205,8 @@ const fn segment_len(segment: usize) -> usize {
 #[inline]
 fn relax(spins: &mut u32) {
     *spins = spins.saturating_add(1);
-    if *spins < 64 {
-        core::hint::spin_loop();
+    if cfg!(all(test, loom)) || *spins < 64 {
+        sync::pause();
         return;
     }
     // no-std: a caller-provided yield hook.
@@ -175,24 +218,25 @@ fn relax(spins: &mut u32) {
 
 /// The buckets this thread holds, counted in builds with debug assertions:
 /// a thread that holds one and waits for another, or rebuilds the table,
-/// would wait on itself where the two are the same.
+/// would wait on itself where the two are the same. Not in loom's models,
+/// whose threads share one thread's locals.
 mod held {
-    #[cfg(all(debug_assertions, feature = "std"))]
+    #[cfg(all(debug_assertions, feature = "std", not(loom)))]
     std::thread_local! {
         static BUCKETS: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
     }
 
     #[inline]
     pub(super) fn add(by: isize) {
-        #[cfg(all(debug_assertions, feature = "std"))]
+        #[cfg(all(debug_assertions, feature = "std", not(loom)))]
         BUCKETS.with(|held| held.set(held.get() + by));
-        #[cfg(not(all(debug_assertions, feature = "std")))]
+        #[cfg(not(all(debug_assertions, feature = "std", not(loom))))]
         let _ = by;
     }
 
     #[inline]
     pub(super) fn assert_none(what: &str) {
-        #[cfg(all(debug_assertions, feature = "std"))]
+        #[cfg(all(debug_assertions, feature = "std", not(loom)))]
         BUCKETS.with(|held| {
             assert_eq!(
                 held.get(),
@@ -200,7 +244,7 @@ mod held {
                 "{what} waited for by a thread holding a bucket"
             );
         });
-        #[cfg(not(all(debug_assertions, feature = "std")))]
+        #[cfg(not(all(debug_assertions, feature = "std", not(loom))))]
         let _ = what;
     }
 }
@@ -235,13 +279,22 @@ struct Slot<K, V> {
 }
 
 /// Bytes a slot of keys `K` and values `V` takes in the slab.
+#[cfg(all(test, loom))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+mod loom_tests;
+
 #[cfg(test)]
 pub(super) const fn slot_bytes<K, V>() -> usize {
     size_of::<Slot<K, V>>()
 }
 
 impl<K, V> Slot<K, V> {
-    const fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             meta: AtomicU64::new(FREE),
             hash: AtomicU64::new(0),
@@ -360,6 +413,9 @@ struct Writes {
     /// Held by the one writer rebuilding the buckets, with the arrays it
     /// left behind; a reader that finds a rebuild under way waits on it.
     rebuild: Mutex<Vec<Retired>>,
+    /// Writers holding a bucket, in loom's models of a single bucket.
+    #[cfg(all(test, loom))]
+    holders: AtomicUsize,
 }
 
 // SAFETY: a reader on any thread reads keys and values in place (`Sync`) and
@@ -373,7 +429,7 @@ unsafe impl<K: Send, V: Send> Send for Table<K, V> {}
 impl<K, V> Table<K, V> {
     pub(super) fn new() -> Self {
         Self {
-            segments: [const { AtomicPtr::new(core::ptr::null_mut()) }; SEGMENTS],
+            segments: core::array::from_fn(|_| AtomicPtr::new(core::ptr::null_mut())),
             buckets: AtomicPtr::new(Buckets::allocate(FIRST_BUCKETS)),
             mask: AtomicUsize::new(FIRST_BUCKETS - 1),
             rebuilds: AtomicUsize::new(0),
@@ -382,6 +438,8 @@ impl<K, V> Table<K, V> {
                 allocated: AtomicU32::new(0),
                 len: AtomicUsize::new(0),
                 rebuild: Mutex::new(Vec::new()),
+                #[cfg(all(test, loom))]
+                holders: AtomicUsize::new(0),
             },
         }
     }
@@ -652,26 +710,45 @@ impl<K, V> Table<K, V> {
                 continue;
             }
             let head = self.buckets().head(hash);
+            // Test, then set: a writer waiting on a held bucket only reads
+            // its head, so the holder's stores to it are the only writes to
+            // that cache line, and the set is an exchange that succeeds only
+            // on the free head it read.
+            let mut spins = 0_u32;
             loop {
-                let before = head.fetch_or(LOCKED, Ordering::Acquire);
-                if before & LOCKED == 0 {
-                    break;
+                let seen = head.load(Ordering::Relaxed);
+                if seen & LOCKED == 0 {
+                    if head
+                        .compare_exchange_weak(
+                            seen,
+                            seen | LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    continue;
                 }
                 if !wait {
                     return None;
                 }
                 // Held by another writer of this bucket, or by a rebuild
                 // that left this array locked for good.
-                let mut spins = 0_u32;
-                while head.load(Ordering::Relaxed) & LOCKED != 0 {
-                    if self.rebuilds.load(Ordering::Acquire) != rebuilds {
-                        continue 'retry;
-                    }
-                    relax(&mut spins);
+                if self.rebuilds.load(Ordering::Acquire) != rebuilds {
+                    continue 'retry;
                 }
+                relax(&mut spins);
             }
             if self.rebuilds.load(Ordering::Acquire) == rebuilds {
                 held::add(1);
+                #[cfg(all(test, loom))]
+                assert_eq!(
+                    self.writes.holders.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "two writers hold a bucket"
+                );
                 return Some(Bucket { table: self, head });
             }
             // A rebuild began after the look above and waits for this bit.
@@ -704,7 +781,20 @@ impl<K, V> Table<K, V> {
             // Every chain held, for good: a writer of this array that still
             // waits on it sees the counter move and starts over.
             let mut spins = 0_u32;
-            while head.fetch_or(LOCKED, Ordering::Acquire) & LOCKED != 0 {
+            loop {
+                let seen = head.load(Ordering::Relaxed);
+                if seen & LOCKED == 0
+                    && head
+                        .compare_exchange_weak(
+                            seen,
+                            seen | LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    break;
+                }
                 relax(&mut spins);
             }
             let mut link = head.load(Ordering::Relaxed) & !LOCKED;
@@ -826,11 +916,17 @@ impl<K: Eq, V> Table<K, V> {
 }
 
 impl<K, V> Drop for Table<K, V> {
+    // Loads rather than `get_mut`, which loom's atomics do not have: with
+    // `&mut self` no other thread is left to order against.
     fn drop(&mut self) {
-        let allocated = *self.writes.allocated.get_mut();
+        let allocated = self.writes.allocated.load(Ordering::Acquire);
         for link in 0..allocated.min(NIL) {
             let (segment, offset) = place(link);
-            let Some(base) = self.segments.get_mut(segment).map(|at| *at.get_mut()) else {
+            let Some(base) = self
+                .segments
+                .get(segment)
+                .map(|at| at.load(Ordering::Acquire))
+            else {
                 continue;
             };
             if base.is_null() {
@@ -842,14 +938,14 @@ impl<K, V> Drop for Table<K, V> {
             #[expect(unsafe_code, reason = "see safety")]
             unsafe {
                 let slot = &mut *base.add(offset);
-                if *slot.meta.get_mut() & STATE != FREE {
+                if slot.meta.load(Ordering::Acquire) & STATE != FREE {
                     slot.key.get_mut().assume_init_drop();
                     slot.value.get_mut().assume_init_drop();
                 }
             }
         }
-        for (segment, at) in self.segments.iter_mut().enumerate() {
-            let base = *at.get_mut();
+        for (segment, at) in self.segments.iter().enumerate() {
+            let base = at.load(Ordering::Acquire);
             if !base.is_null() {
                 // SAFETY: stored once from a boxed slice of this length.
                 #[expect(unsafe_code, reason = "see safety")]
@@ -861,8 +957,12 @@ impl<K, V> Drop for Table<K, V> {
                 }
             }
         }
-        let current = Retired(*self.buckets.get_mut(), *self.mask.get_mut() + 1);
-        for Retired(at, len) in self.writes.rebuild.get_mut().drain(..).chain([current]) {
+        let current = Retired(
+            self.buckets.load(Ordering::Acquire),
+            self.mask.load(Ordering::Acquire) + 1,
+        );
+        let retired = core::mem::take(&mut *self.writes.rebuild.lock());
+        for Retired(at, len) in retired.into_iter().chain([current]) {
             // SAFETY: each array was allocated with this length, is freed
             // once, and no reader is left.
             #[expect(unsafe_code, reason = "see safety")]
@@ -916,6 +1016,8 @@ pub(super) struct Bucket<'a, K, V> {
 impl<K, V> Drop for Bucket<'_, K, V> {
     fn drop(&mut self) {
         held::add(-1);
+        #[cfg(all(test, loom))]
+        self.table.writes.holders.fetch_sub(1, Ordering::SeqCst);
         self.head.fetch_and(!LOCKED, Ordering::Release);
     }
 }
@@ -1009,10 +1111,10 @@ impl<K, V> Bucket<'_, K, V> {
     /// slot before it in the chain. `None` for the head, whose lock bit a
     /// store keeps.
     fn link_to(&self, link: u32) -> Option<&AtomicU32> {
-        if self.head.load(Ordering::Relaxed) & !LOCKED == link {
+        if self.head.load(Ordering::Acquire) & !LOCKED == link {
             return None;
         }
-        let mut at = self.table.slot(self.head.load(Ordering::Relaxed) & !LOCKED);
+        let mut at = self.table.slot(self.head.load(Ordering::Acquire) & !LOCKED);
         loop {
             let next = at.next.load(Ordering::Relaxed);
             debug_assert!(next != NIL, "a visible slot is in its chain");
@@ -1074,7 +1176,7 @@ impl<K, V> Bucket<'_, K, V> {
         freq: u8,
         queue: Queue,
     ) -> Node {
-        let first = self.head.load(Ordering::Relaxed) & !LOCKED;
+        let first = self.head.load(Ordering::Acquire) & !LOCKED;
         let node = self.fill(hash, key, value, weight, freq, queue, first);
         self.head.store(node.link | LOCKED, Ordering::Release);
         self.table.writes.len.fetch_add(1, Ordering::Relaxed);
@@ -1120,7 +1222,7 @@ impl<K, V> Bucket<'_, K, V> {
 impl<K: Eq, V> Bucket<'_, K, V> {
     /// The visible slot holding `key`.
     pub(super) fn find(&self, hash: u64, key: &K) -> Option<u32> {
-        let mut link = self.head.load(Ordering::Relaxed) & !LOCKED;
+        let mut link = self.head.load(Ordering::Acquire) & !LOCKED;
         while link != NIL {
             if self.table.hash(link) == hash && self.key(link) == key {
                 return Some(link);

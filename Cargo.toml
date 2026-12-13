@@ -373,8 +373,14 @@ structured-zstd = { version = "0.5", features = ["dict-builder", "lsm"] }
 # and the fixtures that stamp checksums independently of it.
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
+# Models of the cache table's slot protocol, built with `--cfg loom` (see
+# `src/sharded_cache/table/loom_tests.rs`).
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(loom)',
   'cfg(coverage,coverage_nightly)',
   'cfg(zstd_any)',
   'cfg(io_uring_fs)',
