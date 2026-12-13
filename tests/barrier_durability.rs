@@ -4,7 +4,7 @@
 //! table that did not survive, and loses nothing synced before a device flush.
 
 use lsm_tree::config::LevelRoute;
-use lsm_tree::fs::{CrashFs, Fs, MemFs, SyncMode};
+use lsm_tree::fs::{CrashFs, Fs, MemFs, SyncKind, SyncMode};
 use lsm_tree::{AbstractTree, AnyTree, Config, SequenceNumberCounter};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -446,16 +446,11 @@ fn a_persist_releasing_a_retained_blob_file_on_another_volume_is_synced_in_full(
 /// are the next write that depends on the blob file, not the manifest.
 #[test]
 fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_tree::Result<()> {
-    let flushed = flushes_reusing_a_relocated_reference(
+    let syncs = flushes_reusing_a_relocated_reference(
         lsm_tree::config::CompactionDurability::Deferred,
         false,
     )?;
-    assert!(
-        flushed
-            .iter()
-            .any(|path| !path.ancestors().any(|folder| folder.ends_with("hot"))),
-        "the blobs' volume was not flushed before the tables: {flushed:?}"
-    );
+    assert_blobs_flushed_before_tables(&syncs, "pending");
     Ok(())
 }
 
@@ -471,27 +466,43 @@ fn a_flush_reusing_a_barrier_synced_blob_flushes_its_device_before_its_tables()
         (lsm_tree::config::CompactionDurability::Deferred, true),
         (lsm_tree::config::CompactionDurability::Synced, false),
     ] {
-        let flushed = flushes_reusing_a_relocated_reference(durability, persist)?;
-        assert!(
-            flushed
-                .iter()
-                .any(|path| !path.ancestors().any(|folder| folder.ends_with("hot"))),
-            "{durability:?}: the blobs' volume was not flushed before the tables: {flushed:?}"
-        );
+        let syncs = flushes_reusing_a_relocated_reference(durability, persist)?;
+        assert_blobs_flushed_before_tables(&syncs, &format!("{durability:?}"));
     }
     Ok(())
 }
 
+/// Asserts that a flush of a device apart from the `hot` volume precedes the
+/// first sync of a file on `hot` in `syncs`: the tables may survive a power
+/// loss only once the blob file they reference already does.
+fn assert_blobs_flushed_before_tables(syncs: &[(PathBuf, SyncKind)], case: &str) {
+    let on_hot = |path: &PathBuf| path.ancestors().any(|folder| folder.ends_with("hot"));
+    let first_table_sync = syncs
+        .iter()
+        .position(|(path, kind)| {
+            matches!(kind, SyncKind::File | SyncKind::FileData) && on_hot(path)
+        })
+        .unwrap_or_else(|| panic!("{case}: no table was synced: {syncs:?}"));
+    assert!(
+        syncs[..first_table_sync]
+            .iter()
+            .any(|(path, kind)| *kind == SyncKind::Device && !on_hot(path)),
+        "{case}: the blobs' volume was not flushed before the tables: {syncs:?}"
+    );
+}
+
 /// Relocates a blob value with `durability`, persists when `persist`, then
 /// flushes a row reusing the relocated reference into a table on the `hot`
-/// volume, returning the devices that flush flushed.
+/// volume, returning the syncs that flush issued, in call order.
 fn flushes_reusing_a_relocated_reference(
     durability: lsm_tree::config::CompactionDurability,
     persist: bool,
-) -> lsm_tree::Result<Vec<PathBuf>> {
+) -> lsm_tree::Result<Vec<(PathBuf, SyncKind)>> {
     use lsm_tree::blob_tree::field_row::{FIRST_FIELD_COLUMN, Field};
 
-    let fs = NestedFs::new(Arc::new(MemFs::new()), "hot");
+    let recorder = lsm_tree::fs::FaultFs::new(MemFs::new());
+    let injector = recorder.injector();
+    let fs = NestedFs::new(Arc::new(recorder), "hot");
     let base = base();
     let AnyTree::Blob(tree) = Config::new(
         &base,
@@ -544,12 +555,9 @@ fn flushes_reusing_a_relocated_reference(
         .expect("the body");
     tree.insert_cells("doc", &[Field::bytes(status, b"final"), body], 2)?;
     drop(row);
-    fs.flushed
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    let _ = injector.take_syncs();
     tree.flush_active_memtable(0)?;
-    Ok(fs.flushed())
+    Ok(injector.take_syncs())
 }
 
 /// The tables a compaction of unknown install outcome kept, on another volume
