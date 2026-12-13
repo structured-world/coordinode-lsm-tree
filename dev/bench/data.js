@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797183198770,
+  "lastUpdate": 1797198466269,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106498,6 +106498,90 @@ window.BENCHMARK_DATA = {
             "value": 405268.0600598511,
             "unit": "ops/sec",
             "extra": "P50: 2.4us | P99: 7.2us | P99.9: 28.9us\nthreads: 1 | elapsed: 0.49s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c26da7adc511ac2e1b9d9107d8df0c69db455286",
+          "message": "chore: update every dependency, drop the 5.x converter (#1154)\n\n## Summary\n\n- Every dependency of every manifest (crate, tools, fuzz) is on its\nlatest release, majors included, and no manifest declares a dependency\nit does not use.\n- The offline 5.x to 6.0 converter is gone, with the engine code only it\nused. A store of another format is refused as before, and the message\nnames the release that wrote it.\n- The row-gate shadow-memory test checks its bound at the peak and runs\nin a tenth of the time.\n\n## Changes\n\n- Fuzz crates: `afl` 0.19, `rand` and `rand_chacha` 0.10 (range methods\nfrom `RngExt`); `fuzz/table_read` drops the unused `tempfile`.\n- `tools/compare-rocksdb`: SurrealKV as `\"1\"` (1.4) instead of an exact\n`=1.1.1`.\n- Removed `tools/v5-to-v6`, `src/import.rs`, and the writer plumbing\nonly it used: prebuilt filters and locators (`PrebuiltFilter`,\n`use_prebuilt_filter`, `use_prebuilt_locator`, the prebuilt constructors\nof the full and partitioned filter writers), `cover_key_range`,\n`record_highest_kv_seqno`, `write_counted`, `count_prebuilt_keys`,\n`Table::local_seqno_bounds` and the row-major `LayerSolution::Rows`\ninput of the BuRR encoder. `write_keyed` no longer checks for a prebuilt\nfilter on every row.\n- `Error` display for `InvalidVersion` and `UnsupportedFormat`: the\nremedy is the release that wrote the store; docs, comments and tests no\nlonger mention a converter. CI steps, the README row and the conversion\nsection of `docs/columnar-addressing.md` removed.\n- `row_gate` test: 20,000 reads per configuration, bound checked every\n1,000 reads.\n\n## Testing\n\nFormatting, clippy in every CI configuration (crate, fuzz crates,\n`db_bench`, `sst-dump`, `compare-rocksdb`), doc builds, the no-std\nchecks, the full test suite and the doc tests pass locally on macOS; CI\nruns the full matrix.\n\n## Measurement\n\nThe table writer's per-row path changed (`write_keyed` no longer checks\nfor a prebuilt filter). A/B against `main` (3cfa4fae15) on one Linux\nbenchmark host, `db_bench` built in release, 2M entries of 16 B keys and\n100 B values, lz4, five alternating rounds; median ops/s, `main` → this\nPR:\n\n| workload | main | this PR | change |\n|---|---:|---:|---:|\n| fillseq | 1,896k | 1,905k | +0.5% |\n| fillrandom | 369.4k | 372.6k | +0.9% |\n| overwrite | 374.7k | 375.9k | +0.3% |\n\np99 latency is within the same spread on both sides (fillrandom 8.8-9.5\nµs, overwrite 8.8-9.2 µs). No regression; the gain is inside the\nround-to-round spread. Foreign CPU on the host stayed near 0.1 cores,\nthough the runner's own measurement accounting did not qualify the run.\n\nCloses #1153",
+          "timestamp": "2026-12-13T22:01:52+02:00",
+          "tree_id": "84d378b427c5d1335a213198287977564d2f5c30",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/c26da7adc511ac2e1b9d9107d8df0c69db455286"
+        },
+        "date": 1797198465001,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 146329.12564229633,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.9us | P99.9: 28.0us\nthreads: 1 | elapsed: 3.66s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3174933.216470391,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 1.4us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 918723.4994780776,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.2us | P99.9: 11.4us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 428380.484702066,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.1us | P99.9: 30.7us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3613602.865948433,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.0us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 320863.34314704564,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.4us | P99.9: 15.1us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 194025.76207323943,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.9us | P99.9: 21.1us\nthreads: 1 | elapsed: 1.03s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 878723.3060720118,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.3us | P99.9: 11.8us\nthreads: 1 | elapsed: 0.23s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1064097.8210229496,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 351941.3165728367,
+            "unit": "ops/sec",
+            "extra": "P50: 2.5us | P99: 13.7us | P99.9: 69.5us\nthreads: 1 | elapsed: 0.57s | num: 200000 | iterations: 3"
           }
         ]
       }
