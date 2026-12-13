@@ -680,6 +680,12 @@ impl AbstractTree for Tree {
         self.0.persist_flushes()
     }
 
+    fn held_bytes(&self) -> u64 {
+        self.0
+            .held_bytes
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
     fn next_table_id(&self) -> TableId {
         self.0.table_id_counter.get()
     }
@@ -1354,7 +1360,9 @@ impl AbstractTree for Tree {
                 .use_keep_open(
                     self.config.flush_durability == crate::config::FlushDurability::Synced,
                 )
-                .use_writeback_bytes(self.config.writeback_bytes);
+                .use_writeback_bytes(self.config.writeback_for(
+                    self.config.flush_durability == crate::config::FlushDurability::Deferred,
+                ));
 
             table_writer = table_writer.use_seqno_in_index(rc.seqno_in_index);
             table_writer = table_writer.use_zone_map(rc.zone_map);
@@ -1548,21 +1556,27 @@ impl AbstractTree for Tree {
         // The snapshot the install below takes, loaded once: it carries the
         // flush strategy for the device under the tree too.
         let runtime = self.0.runtime_config.load_full();
+        // The blob files of compactions a synced flush makes durable before it
+        // returns; those still unsynced are taken off that list at its install.
+        let mut pending_blobs: Vec<crate::version::UnsyncedFile> = Vec::new();
         let files = match self.config.flush_durability {
             // Kept, each with a handle of its own, until the persist that
             // syncs them.
             crate::config::FlushDurability::Deferred => crate::version::NewFiles::Deferred(
                 tables
                     .iter()
-                    .cloned()
-                    .map(crate::version::UnsyncedFile::Table)
-                    .chain(
-                        blob_files
-                            .unwrap_or(&[])
-                            .iter()
-                            .cloned()
-                            .map(crate::version::UnsyncedFile::Blob),
-                    )
+                    .map(|table| {
+                        crate::version::UnsyncedFile::Table(
+                            table.clone(),
+                            crate::fs::WriteOrigin::FlushTable,
+                        )
+                    })
+                    .chain(blob_files.unwrap_or(&[]).iter().map(|blob_file| {
+                        crate::version::UnsyncedFile::Blob(
+                            blob_file.clone(),
+                            crate::fs::WriteOrigin::FlushBlob,
+                        )
+                    }))
                     .collect(),
             ),
             crate::config::FlushDurability::Synced => {
@@ -1579,6 +1593,47 @@ impl AbstractTree for Tree {
                 let schedule = runtime.io.sync_schedule(started_writeback, backend_serial);
                 let self_described =
                     !tables.is_empty() && tables.iter().all(|table| table.metadata.flush.is_some());
+                // What depends on these files next: the flush's own tables,
+                // which a later flush names as returned, or else the manifest.
+                let step: (&dyn crate::fs::Fs, &Path) = match tables.first() {
+                    Some(table) if self_described => {
+                        (&*table.fs, crate::file::entry_directory(&table.path))
+                    }
+                    _ => (&*self.config.fs, &self.config.path),
+                };
+                // A row this flush writes may reuse a reference into a blob
+                // file a compaction relocated: the flush returns durable, so
+                // the files its tables link are durable before its own are,
+                // ordered against the same next step. One a deferred install
+                // left unsynced is synced; under a barrier, one synced against
+                // the manifest is only ordered on its device, which is flushed
+                // when it is not the step's. A file written after the row took
+                // its reference is not one it can name, and a flush that links
+                // no blob file asks for nothing; while neither can be (no
+                // barrier, and no deferred install left a blob file unsynced),
+                // the tables' links are not even read.
+                let barrier = self.config.sync_mode == crate::fs::SyncMode::Barrier;
+                if barrier || self.version_history.read().has_unsynced_blobs() {
+                    let mut linked = crate::HashSet::<crate::vlog::BlobFileId>::default();
+                    for table in tables {
+                        linked.extend(table.blob_links()?.iter().map(|link| link.blob_file_id));
+                    }
+                    if !linked.is_empty() {
+                        let versions = self.version_history.read();
+                        pending_blobs = versions.unsynced_blobs_in(&linked);
+                        if barrier {
+                            pending_blobs.extend(versions.synced_blobs_apart_from(&linked, step));
+                        }
+                    }
+                }
+                if !pending_blobs.is_empty() {
+                    crate::version::SuperVersions::sync_unsynced(
+                        &pending_blobs,
+                        self.config.sync_mode,
+                        runtime.io.sync_schedule(false, backend_serial),
+                        step,
+                    )?;
+                }
                 // A self-described flush owes no later persist: its tables'
                 // names are made durable here too, each folder on the backend
                 // holding it (a routed level lies on another one than the
@@ -1592,24 +1647,24 @@ impl AbstractTree for Tree {
                 } else {
                     Vec::new()
                 };
-                // What depends on these files next: the flush's own tables,
-                // which a later flush names as returned, or else the manifest.
-                let step: (&dyn crate::fs::Fs, &Path) = match tables.first() {
-                    Some(table) if self_described => {
-                        (&*table.fs, crate::file::entry_directory(&table.path))
-                    }
-                    _ => (&*self.config.fs, &self.config.path),
-                };
                 // Each file through the handle it was written through, when
                 // its writer kept it open for this sync.
                 crate::version::SuperVersions::sync_files(
                     tables
                         .iter()
                         .map(|table| {
-                            crate::version::FlushFile::Table(table, kept.table(table.id()))
+                            crate::version::FlushFile::Table(
+                                table,
+                                kept.table(table.id()),
+                                crate::fs::WriteOrigin::FlushTable,
+                            )
                         })
                         .chain(blob_files.unwrap_or(&[]).iter().map(|blob| {
-                            crate::version::FlushFile::Blob(blob, kept.blob(blob.id()))
+                            crate::version::FlushFile::Blob(
+                                blob,
+                                kept.blob(blob.id()),
+                                crate::fs::WriteOrigin::FlushBlob,
+                            )
                         })),
                     &folders,
                     self.config.sync_mode,
@@ -1639,6 +1694,7 @@ impl AbstractTree for Tree {
 
         let mut _compaction_state = self.compaction_state.lock();
         let mut version_lock = self.version_history.write();
+        version_lock.forget_synced(&pending_blobs);
 
         // A sealed memtable that left the version while it was flushed was
         // removed with its data (a `clear`): the tables written from it hold
@@ -5547,7 +5603,12 @@ impl Tree {
         // TOCTOU bug: a flush installing a new version between the two reads
         // could pair an old (larger) disk usage with new (smaller) pending
         // bytes — or vice versa — and open the gate incorrectly.
-        let super_version = self.version_history.read().latest_version();
+        // The bytes kept for the persisted version count as used: they are on
+        // disk until the next persist, as the current version's files are.
+        let (super_version, held) = {
+            let history = self.version_history.read();
+            (history.latest_version(), history.held_bytes())
+        };
         let vid = super_version.version.id();
 
         // True physical footprint, including blob files — the SAME basis
@@ -5601,6 +5662,9 @@ impl Tree {
                 }
             }
         };
+        // Read beside the cache, not kept in it: a persist changes it without
+        // a new current version. Bounded by the disk, as `used` is.
+        let used = used + held;
 
         // Effective limit is the tighter of the configured quota and the
         // physical disk headroom (free + what we already occupy): the disk can
@@ -6366,6 +6430,11 @@ impl Tree {
         if config.filter_advisor.is_some() {
             super_versions = super_versions.with_filter_budget(Arc::clone(&filter_budget));
         }
+        #[cfg(feature = "metrics")]
+        {
+            super_versions = super_versions.with_held(Arc::clone(&metrics.held_bytes));
+        }
+        let held_bytes = super_versions.held_handle();
         #[cfg(feature = "std")]
         let latest_super_version = super_versions.latest_handle();
         #[cfg(feature = "std")]
@@ -6390,6 +6459,7 @@ impl Tree {
             #[cfg(feature = "std")]
             insert_gate,
             l0_runs,
+            held_bytes,
             stop_signal,
             config: Arc::new(config),
             major_compaction_lock: RwLock::default(),

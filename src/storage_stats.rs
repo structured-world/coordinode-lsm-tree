@@ -1015,6 +1015,26 @@ pub(crate) fn compute_used_bytes_but(
     Ok(used_bytes)
 }
 
+/// The physical bytes of `tables` and `blobs`.
+///
+/// # Errors
+///
+/// Propagates the stat failures of the files.
+pub(crate) fn files_on_disk_bytes(
+    tables: &[crate::table::Table],
+    blobs: &[crate::vlog::BlobFile],
+) -> crate::Result<u64> {
+    // Bounded by the filesystem capacity, as `compute_used_bytes` is.
+    let mut bytes = 0u64;
+    for table in tables {
+        bytes += table_on_disk_bytes(table)?;
+    }
+    for blob in blobs {
+        bytes += blob_on_disk_bytes(blob)?;
+    }
+    Ok(bytes)
+}
+
 /// The physical bytes a live blob file occupies.
 ///
 /// Blob files are punched in place by the same tight-space reclaim as SSTs, so

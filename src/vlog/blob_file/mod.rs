@@ -485,6 +485,14 @@ impl BlobFile {
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// Withdraws [`Self::mark_as_deleted`]: the file stays on disk when its
+    /// last handle drops, for an open to keep or remove as orphaned.
+    pub(crate) fn keep_on_drop(&self) {
+        self.0
+            .is_deleted
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
     /// Marks this view to punch the consumed `[data_start, offset)` data frames
     /// when its last `Arc` drops (see [`Inner::punch_on_drop`]). `offset` is an
     /// absolute data-section position. Set on the PRIOR view once a tight-space

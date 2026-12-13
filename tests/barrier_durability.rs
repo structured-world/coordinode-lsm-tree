@@ -4,7 +4,7 @@
 //! table that did not survive, and loses nothing synced before a device flush.
 
 use lsm_tree::config::LevelRoute;
-use lsm_tree::fs::{CrashFs, Fs, MemFs, SyncMode};
+use lsm_tree::fs::{CrashFs, Fs, MemFs, SyncKind, SyncMode};
 use lsm_tree::{AbstractTree, AnyTree, Config, SequenceNumberCounter};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -355,6 +355,209 @@ fn an_edit_dropping_a_blob_file_on_another_volume_is_synced_in_full() -> lsm_tre
         "the edit dropping the blob file: {edit_syncs:?}"
     );
     Ok(())
+}
+
+/// Synced flushes on another volume than the manifest, consumed by a deferred
+/// compaction, go with the persist that supersedes them, which syncs its
+/// manifest edit in full: a barrier on the manifest's volume would not keep
+/// their removal from reaching the tables' volume first, and a power loss
+/// could then lose both the edit naming the output and the flushes it
+/// replaced.
+#[test]
+fn a_persist_releasing_retained_flushes_on_another_volume_is_synced_in_full() -> lsm_tree::Result<()>
+{
+    let recorder = lsm_tree::fs::FaultFs::new(MemFs::new());
+    let injector = recorder.injector();
+    let fs = NestedFs::new(Arc::new(recorder), "tables");
+    let tree = Config::new(
+        base(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
+    .sync_mode(SyncMode::Barrier)
+    .compaction_durability(lsm_tree::config::CompactionDurability::Deferred)
+    .open()?;
+    for i in 0..KEYS {
+        tree.insert(key(i), "v", i as u64);
+        tree.flush_active_memtable(0)?;
+    }
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(tree.held_bytes() > 0, "the synced flushes are retained");
+
+    tree.persist_flushes()?;
+    let edit_syncs = injector.sync_modes_for("edits-");
+    assert_eq!(
+        edit_syncs.last(),
+        Some(&SyncMode::Full),
+        "the edit releasing the flushes: {edit_syncs:?}"
+    );
+    Ok(())
+}
+
+/// A synced flush's blob file on another volume than the manifest, whose last
+/// value a deferred compaction collected, is retained with the flush until the
+/// persist, whose edit is synced in full: its removal must not reach the blobs
+/// volume before the edit that stops naming the flush reaches its own.
+#[test]
+fn a_persist_releasing_a_retained_blob_file_on_another_volume_is_synced_in_full()
+-> lsm_tree::Result<()> {
+    let recorder = lsm_tree::fs::FaultFs::new(MemFs::new());
+    let injector = recorder.injector();
+    let fs = NestedFs::new(Arc::new(recorder), "blobs");
+    let tree = Config::new(
+        base(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
+    .sync_mode(SyncMode::Barrier)
+    .compaction_durability(lsm_tree::config::CompactionDurability::Deferred)
+    .with_kv_separation(Some(
+        lsm_tree::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .open()?;
+    tree.insert("key", "a blob value", 0);
+    tree.flush_active_memtable(0)?;
+    tree.remove("key", 1);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(u64::MAX, 2)?;
+    assert_eq!(
+        tree.blob_file_count(),
+        0,
+        "the compaction collected the value"
+    );
+    assert!(tree.held_bytes() > 0, "the flush's blob file is retained");
+
+    tree.persist_flushes()?;
+    assert_eq!(tree.held_bytes(), 0);
+    let edit_syncs = injector.sync_modes_for("edits-");
+    assert_eq!(
+        edit_syncs.last(),
+        Some(&SyncMode::Full),
+        "the edit releasing the blob file: {edit_syncs:?}"
+    );
+    Ok(())
+}
+
+/// A synced flush whose tables lie on another volume than the blob files,
+/// reusing a reference into a blob file a deferred relocation wrote, flushes
+/// the blobs' volume before its tables can survive on their own: the tables
+/// are the next write that depends on the blob file, not the manifest.
+#[test]
+fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_tree::Result<()> {
+    let syncs = flushes_reusing_a_relocated_reference(
+        lsm_tree::config::CompactionDurability::Deferred,
+        false,
+    )?;
+    assert_blobs_flushed_before_tables(&syncs, "pending");
+    Ok(())
+}
+
+/// A blob file a relocation wrote is only barrier-synced on the manifest's
+/// volume once a persist (or a synced compaction's install) names it: nothing
+/// has flushed that volume. A synced flush whose tables lie on another volume
+/// and reuse a reference into it flushes the blobs' volume before its tables
+/// can survive without the blob file.
+#[test]
+fn a_flush_reusing_a_barrier_synced_blob_flushes_its_device_before_its_tables()
+-> lsm_tree::Result<()> {
+    for (durability, persist) in [
+        (lsm_tree::config::CompactionDurability::Deferred, true),
+        (lsm_tree::config::CompactionDurability::Synced, false),
+    ] {
+        let syncs = flushes_reusing_a_relocated_reference(durability, persist)?;
+        assert_blobs_flushed_before_tables(&syncs, &format!("{durability:?}"));
+    }
+    Ok(())
+}
+
+/// Asserts that a flush of a device apart from the `hot` volume precedes the
+/// first sync of a file on `hot` in `syncs`: the tables may survive a power
+/// loss only once the blob file they reference already does.
+fn assert_blobs_flushed_before_tables(syncs: &[(PathBuf, SyncKind)], case: &str) {
+    let on_hot = |path: &PathBuf| path.ancestors().any(|folder| folder.ends_with("hot"));
+    let first_table_sync = syncs
+        .iter()
+        .position(|(path, kind)| {
+            matches!(kind, SyncKind::File | SyncKind::FileData) && on_hot(path)
+        })
+        .unwrap_or_else(|| panic!("{case}: no table was synced: {syncs:?}"));
+    assert!(
+        syncs[..first_table_sync]
+            .iter()
+            .any(|(path, kind)| *kind == SyncKind::Device && !on_hot(path)),
+        "{case}: the blobs' volume was not flushed before the tables: {syncs:?}"
+    );
+}
+
+/// Relocates a blob value with `durability`, persists when `persist`, then
+/// flushes a row reusing the relocated reference into a table on the `hot`
+/// volume, returning the syncs that flush issued, in call order.
+fn flushes_reusing_a_relocated_reference(
+    durability: lsm_tree::config::CompactionDurability,
+    persist: bool,
+) -> lsm_tree::Result<Vec<(PathBuf, SyncKind)>> {
+    use lsm_tree::blob_tree::field_row::{FIRST_FIELD_COLUMN, Field};
+
+    let recorder = lsm_tree::fs::FaultFs::new(MemFs::new());
+    let injector = recorder.injector();
+    let fs = NestedFs::new(Arc::new(recorder), "hot");
+    let base = base();
+    let AnyTree::Blob(tree) = Config::new(
+        &base,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
+    .sync_mode(SyncMode::Barrier)
+    .compaction_durability(durability)
+    .with_kv_separation(Some(
+        lsm_tree::KvSeparationOptions::default()
+            .separation_threshold(64)
+            .age_cutoff(1.0),
+    ))
+    .blob_compression(lsm_tree::CompressionType::None)
+    .level_routes(vec![LevelRoute {
+        levels: 0..1,
+        path: base.join("hot"),
+        fs: Arc::clone(&fs) as Arc<dyn Fs>,
+    }])
+    .open()?
+    else {
+        panic!("a blob tree");
+    };
+    let status = FIRST_FIELD_COLUMN;
+    let body_column = FIRST_FIELD_COLUMN + 1;
+    tree.insert_cells(
+        "doc",
+        &[
+            Field::bytes(status, b"draft"),
+            Field::bytes(body_column, &[b'b'; 64_000]),
+        ],
+        0,
+    )?;
+    tree.insert("junk", vec![b'j'; 64_000], 0);
+    tree.flush_active_memtable(0)?;
+    tree.insert("junk", "small", 1);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64_000_000, 1_000)?;
+    tree.major_compact(64_000_000, 1_000)?;
+    if persist {
+        tree.persist_flushes()?;
+    }
+
+    let row = tree.get_cells("doc", u64::MAX)?.expect("the row");
+    let body = row
+        .fields()?
+        .into_iter()
+        .find(|field| field.column == body_column)
+        .expect("the body");
+    tree.insert_cells("doc", &[Field::bytes(status, b"final"), body], 2)?;
+    drop(row);
+    let _ = injector.take_syncs();
+    tree.flush_active_memtable(0)?;
+    Ok(injector.take_syncs())
 }
 
 /// The tables a compaction of unknown install outcome kept, on another volume
