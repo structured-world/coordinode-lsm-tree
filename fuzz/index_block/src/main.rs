@@ -9,7 +9,7 @@ use lsm_tree::{
         block::{BlockOffset, BlockType, Header, ParsedItem},
     },
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 /// What a handle is, compared field by field (`KeyedBlockHandle` has no

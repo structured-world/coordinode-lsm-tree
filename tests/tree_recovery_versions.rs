@@ -125,8 +125,7 @@ fn tree_rejects_pre_v6_manifest() -> lsm_tree::Result<()> {
     // InvalidVersion at recovery time rather than silently misreading
     // bytes later. V5 is asserted alongside V3 and V4 so the boundary stays
     // exact and a future "accept V5 if …" relaxation lights up the test
-    // rather than passing quietly; V5 stores go through the offline
-    // converter instead.
+    // rather than passing quietly; V5 stores stay with the 5.x release.
     for pre_v6 in [3_u8, 4_u8, 5_u8] {
         let folder = get_tmp_folder();
         let path = folder.path();

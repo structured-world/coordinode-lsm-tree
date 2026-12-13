@@ -104,8 +104,8 @@
 //! any section is parsed. Older manifests usually fail earlier, at the
 //! manifest footer (see [`FormatVersion`]); the engine knows no earlier
 //! layout, so it cannot tell such a manifest from a damaged one, and
-//! `Config::repair` treats it as unreadable. A V5 store is converted by the
-//! separate offline converter; the engine carries no V5 decoder.
+//! `Config::repair` treats it as unreadable. A V5 store stays with the 5.x
+//! release that wrote it; the engine carries no V5 decoder.
 #![deny(clippy::all, missing_docs, clippy::cargo)]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::indexing_slicing)]
@@ -326,12 +326,6 @@ pub(crate) mod dicts;
 
 mod double_ended_peekable;
 mod error;
-
-/// Building a tree's files from parts another store holds, for the offline
-/// converter from the previous major format.
-#[doc(hidden)]
-#[cfg(feature = "std")]
-pub mod import;
 
 #[doc(hidden)]
 pub mod file;

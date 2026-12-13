@@ -250,32 +250,6 @@ shadowed, deleted or too-new version is never read through the projector. Of
 a cells table it reads a field's own column, and the object of a field held
 by reference only for a row it returns and only when the field is projected.
 
-## What this means for the conversion
-
-The offline converter preserves the logical geometry and changes only the
-physical placement: row groups keep their boundaries, rows keep their
-ordinals, `block_id` keeps its meaning. The locator is repacked to address the
-same logical units; the delete bitmap's positions are unchanged **because the
-positions are unchanged**, though the lookup that finds them is rebuilt, since
-it was keyed by a file offset that no longer exists.
-
-A converted columnar table records its value layout like any other: whole
-for a table the row path produced, split for one ingested as fields. The 5.x
-format carries no such marker, so the converter decides it per table from how
-the table was written, and stamps it.
-
-A restriction bound is a KEY, not a position, so it converts unchanged. The
-hole punch underneath it does not: it names a byte prefix of a file the
-conversion does not produce. A converted table is written whole, and its
-prefix is reclaimed again by a later tight-space compaction or not at all.
-
-If the page format turns out not to express the geometry above, that is a
-finding about the format and it goes back to the page work before the wire
-format is fixed. It is never a licence for the converter to renumber: a
-migration that moved row ordinals would have to translate every dependent
-reference through an explicit mapping, multiplying the invariants in flight
-for no benefit that the next compaction does not deliver anyway.
-
 ## What this means for field-level blob references
 
 A blob reference stored in a column is addressed like any other cell: row

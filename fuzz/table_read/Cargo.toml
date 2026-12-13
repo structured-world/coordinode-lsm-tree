@@ -4,9 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-afl = "0.18"
+afl = "0.19"
 arbitrary = { version = "1", features = ["derive"] }
 lsm-tree = { package = "coordinode-lsm-tree", path = "../.." }
-rand_chacha = "0.9"
-rand = "0.9"
-tempfile = "3.23.0"
+rand_chacha = "0.10"
+rand = "0.10"

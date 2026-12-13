@@ -81,8 +81,7 @@
 /// converted here. `Tree::open` fails at whichever gate above notices first.
 /// `Config::repair` refuses a V5 manifest the same way; an older manifest,
 /// which fails at the footer, is to repair indistinguishable from a damaged
-/// one. A V5 store is converted by the separate offline converter, which
-/// carries the V5 decoder so the engine does not have to.
+/// one. A V5 store stays with the 5.x release that wrote it.
 ///
 /// What the refusal buys is that recovery, salvage, patrol scrub and verify
 /// have no second layout to reason about: every one of them can assume the

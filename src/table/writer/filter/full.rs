@@ -47,10 +47,6 @@ pub(crate) struct FullFilterWriter {
 
     /// Keys registered, fewer than the hashes under a prefix extractor.
     keys: usize,
-
-    /// A filter built elsewhere, written as it is in place of one built from
-    /// registered keys.
-    prebuilt: Option<Vec<u8>>,
 }
 
 impl FullFilterWriter {
@@ -67,7 +63,6 @@ impl FullFilterWriter {
             sizing: None,
             key_range: None,
             keys: 0,
-            prebuilt: None,
         }
     }
 
@@ -88,17 +83,6 @@ impl FullFilterWriter {
             sizing,
             key_range,
             ..Self::new(bloom_policy)
-        }
-    }
-
-    /// A writer that writes `filter`, the wire bytes of a filter, instead of
-    /// building one. How many hashes it holds is not known here: a prefix
-    /// extractor may have added some, so the output reports none and the
-    /// table records no count.
-    pub(crate) fn prebuilt(filter: Vec<u8>) -> Self {
-        Self {
-            prebuilt: Some(filter),
-            ..Self::new(BloomConstructionPolicy::default())
         }
     }
 
@@ -288,10 +272,8 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
 
     fn held_bytes(&self) -> u64 {
         // The previous key's prefix hashes stay allocated until `finish`.
-        let prebuilt = self.prebuilt.as_ref().map_or(0, Vec::capacity);
         ((self.bloom_hash_buffer.capacity() + self.previous_prefixes.capacity())
-            * core::mem::size_of::<u64>()
-            + prebuilt) as u64
+            * core::mem::size_of::<u64>()) as u64
     }
 
     fn finish_scratch_bytes(&self) -> u64 {
@@ -305,15 +287,6 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
     }
 
     fn finish_output_bytes(&self) -> u64 {
-        if let Some(filter) = &self.prebuilt {
-            return crate::table::block::framed_len_bound(
-                filter.len() as u64,
-                crate::table::block::BlockType::Filter,
-                CompressionType::None,
-                self.encryption.as_deref(),
-                self.ecc,
-            );
-        }
         whole_output_bytes(
             self.bloom_hash_buffer.len(),
             self.bound_policy(),
@@ -327,31 +300,6 @@ impl<W: crate::io::Write + crate::io::Seek> FilterWriter<W> for FullFilterWriter
         file_writer: &mut crate::sfa::Writer<ChecksummedWriter<W>>,
         _last_key: Option<&UserKey>,
     ) -> crate::Result<super::FilterOutput> {
-        if let Some(filter_bytes) = &self.prebuilt {
-            file_writer.start("filter")?;
-            let at = super::super::next_block_at(self.table_id, file_writer);
-            Block::write_into(
-                file_writer,
-                filter_bytes,
-                crate::table::block::BlockIdentity {
-                    table_id: self.table_id,
-                    block_type: crate::table::block::BlockType::Filter,
-                    dict_id: 0,
-                    window_log: 0,
-                },
-                &self.transform(),
-                at,
-            )?;
-            // The source of a carried filter records no hash count, and under
-            // a prefix extractor its hashes outnumber its keys, so no count is
-            // known: the table records none, and its key count stands in for
-            // it, as for any table without one.
-            return Ok(super::FilterOutput {
-                blocks: 1,
-                hashes: 0,
-                partition_hashes: 0,
-            });
-        }
         if self.bloom_hash_buffer.is_empty() {
             log::trace!("Filter writer has no buffered hashes - not building filter");
             return Ok(super::FilterOutput::default());

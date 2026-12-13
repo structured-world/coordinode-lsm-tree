@@ -663,8 +663,8 @@ pub(crate) fn manifest_file_of(name: &str) -> Option<ManifestFile> {
 /// A folder with a version pointer (`current`) holds a store of the format
 /// before this one, whose writer made a snapshot durable before it rewrote the
 /// pointer: a higher snapshot there may be one that was never installed. Such
-/// a store is refused as [`crate::Error::InvalidVersion`], for the offline
-/// converter, which reads it by its pointer; this engine writes no pointer.
+/// a store is refused as [`crate::Error::InvalidVersion`]: it stays with the
+/// release that wrote it, and this engine writes no pointer.
 ///
 /// # Errors
 ///

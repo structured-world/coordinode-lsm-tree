@@ -115,27 +115,13 @@ pub(crate) fn encoded_len(filter: &BurrFilter) -> usize {
             .sum::<usize>()
 }
 
-/// A layer's solution as [`encode_layers`] takes it.
-#[derive(Clone, Copy)]
-pub(crate) enum LayerSolution<'a> {
-    /// Rows, row-major, each row's result in its low `r` bits, as an imported
-    /// solution comes.
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "only the std import hands in a solution as rows")
-    )]
-    Rows(&'a [u64]),
-    /// The bit-sliced payload itself, as a build solves it.
-    Packed(&'a [u8]),
-}
-
 /// One layer of a solution as [`encode_layers`] writes it: its slot count,
-/// its per-block thresholds and its solution.
+/// its per-block thresholds and its bit-sliced payload, as a build solves it.
 #[derive(Clone, Copy)]
 pub(crate) struct LayerParts<'a> {
     pub(crate) m: usize,
     pub(crate) thresholds: &'a [u8],
-    pub(crate) solution: LayerSolution<'a>,
+    pub(crate) solution: &'a [u8],
 }
 
 /// Appends a built [`BurrFilter`] in the wire format to `buf`.
@@ -144,7 +130,7 @@ pub(crate) fn encode_into(filter: &BurrFilter, buf: &mut Vec<u8>) {
     let layers = filter.layers_inner().iter().map(|layer| LayerParts {
         m: layer.m,
         thresholds: &layer.thresholds,
-        solution: LayerSolution::Packed(&layer.z),
+        solution: &layer.z,
     });
     // Header. The filter_type tag distinguishes a membership payload
     // (probe → bool) from a retrieval payload (recover → locator); both
@@ -248,22 +234,10 @@ pub(crate) fn encode_layers<'a>(
                 .expect("vec write");
         }
         buf.extend_from_slice(layer.thresholds);
-        // What is stored, cached and probed is the bit-sliced form. A build
-        // solves straight into it; an imported solution is transposed here,
-        // into its place.
-        match layer.solution {
-            LayerSolution::Packed(payload) => {
-                debug_assert_eq!(payload.len(), z_byte_len, "a layer's payload size");
-                buf.extend_from_slice(payload);
-            }
-            LayerSolution::Rows(rows) => {
-                let at = buf.len();
-                buf.resize(at + z_byte_len, 0);
-                if let Some(payload) = buf.get_mut(at..) {
-                    super::packed::transpose_into(rows, r, payload);
-                }
-            }
-        }
+        // What is stored, cached and probed is the bit-sliced form, which a
+        // build solves straight into.
+        debug_assert_eq!(layer.solution.len(), z_byte_len, "a layer's payload size");
+        buf.extend_from_slice(layer.solution);
     }
 }
 

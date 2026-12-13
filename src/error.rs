@@ -55,22 +55,11 @@ pub enum Error {
     /// keeping one would put a legacy decode path on the read hot path for as
     /// long as any cold level went un-rewritten.
     ///
-    /// The store is intact and its data is not lost — the table has to be
-    /// rewritten by the offline converter before this release can open it.
-    /// Blob files of an earlier layout are not rewritten by it: a store
-    /// holding them is opened with the release that wrote it.
-    /// Reported when the table is opened rather than from inside the first
-    /// read, so an operator learns what to do instead of seeing a parse fail
-    /// somewhere under a `get`.
-    ///
-    /// **On the converter not being in the tree yet.** The gate and the
-    /// converter are separate deliverables that block the same release, so no
-    /// published build ever refuses a store it has no tool for. Keeping a
-    /// migration-capable reader in the engine until the tool lands was
-    /// considered and rejected: a legacy decode path on the read hot path
-    /// would outlive the migration by however long the coldest level goes
-    /// un-rewritten, which for a bottom level can be indefinitely. The engine
-    /// carries one format; conversion is a one-way offline step.
+    /// The store is intact and its data is not lost: it is opened with the
+    /// release that wrote it. Reported when the table is opened rather than
+    /// from inside the first read, so an operator learns what to do instead
+    /// of seeing a parse fail somewhere under a `get`. The engine carries one
+    /// format and no converter between formats.
     UnsupportedFormat {
         /// Which part of the table is in the unsupported format.
         part: FormatPart,
@@ -701,18 +690,12 @@ impl core::fmt::Display for Error {
                 "LsmTreeError: this store is in on-disk format {found}, but this \
                  release reads only format {current}. ",
             )?;
-            // Only the format immediately before the current one has a
-            // converter; older and newer stores are read by the release that
-            // wrote them.
-            return if found.checked_add(1) == Some(current) {
-                write!(
-                    f,
-                    "The data is intact: run the offline converter over the store, \
-                     then open it again.",
-                )
-            } else {
-                write!(f, "Open it with the release that wrote it.")
-            };
+            // No converter ships: a store of another format is read by the
+            // release that wrote it.
+            return write!(
+                f,
+                "The data is intact: open it with the release that wrote it."
+            );
         }
         if let Self::UnsupportedFormat {
             part,
@@ -725,20 +708,10 @@ impl core::fmt::Display for Error {
                 Some(v) => write!(f, "format {v}")?,
                 None => write!(f, "the original unstamped format")?,
             }
-            // The offline converter rewrites tables, not blob files.
-            if *part == FormatPart::BlobFiles {
-                return write!(
-                    f,
-                    ", but this release reads only format {expected}. The data is \
-                     intact: the offline converter does not rewrite blob files, so \
-                     open the store with the release that wrote it.",
-                );
-            }
             return write!(
                 f,
                 ", but this release reads only format {expected}. The data is \
-                 intact: run the offline converter over the store to rewrite \
-                 its {part}, then open it again.",
+                 intact: open the store with the release that wrote it.",
             );
         }
         write!(f, "LsmTreeError: {self:?}")

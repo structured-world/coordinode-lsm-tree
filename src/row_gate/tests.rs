@@ -175,24 +175,31 @@ fn a_load_timed_fast_does_not_make_a_miss_cheap() {
 /// shadow remembers a quarter as many keys as it can hold entries. A
 /// thousand remembered keys a shadow, whatever the cache, were 120 KiB by
 /// themselves: more than a 16 MiB cache's whole share.
+///
+/// Every read here is played, where a tree plays one in [`SAMPLE`]: the
+/// shadows of the largest cache are full within 5,000 reads and hold their
+/// most there, so 20,000 reads, checked every thousand, cover the peak and
+/// the level they settle at.
 #[test]
 fn the_shadows_stay_within_a_two_hundredth_of_the_cache() {
     for cache in [2 << 20, CACHE, 256 << 20] {
         for row in [24, 100, 300, 4_000] {
             let gate = gate();
-            for n in 0..200_000 {
+            for n in 1..=20_000 {
                 let key = hash(n) % 5_000_000;
                 let block = BlockSeen {
                     offset: key / 64 * 4_096,
                     weight: 4_096,
                 };
                 gate.observe(cache, 1, hash(key), row, block, 0, true, gate.resizes());
+                if n % 1_000 == 0 {
+                    assert!(
+                        gate.memory() <= cache / 200,
+                        "a cache of {cache}, rows of {row}, after {n} reads: {} bytes",
+                        gate.memory(),
+                    );
+                }
             }
-            assert!(
-                gate.memory() <= cache / 200,
-                "a cache of {cache}, rows of {row}: {} bytes",
-                gate.memory(),
-            );
             assert!(gate.memory() > 0, "a cache of {cache}, rows of {row}");
         }
     }

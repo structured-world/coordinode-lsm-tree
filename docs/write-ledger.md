@@ -102,9 +102,9 @@ records it.
   copies it inside the clone call, below the wrapper. The clone's length is
   counted in `cloned_bytes`, apart from `bytes`: what the clones wrote lies
   between zero and it, and the wrapper cannot tell which.
-- **Writes through another backend.** A repair run, a restore of a pinned
-  version or the offline converter given a plain backend is not counted; given
-  the medium's `CountingFs`, it is, like any tree.
+- **Writes through another backend.** A repair run or a restore of a pinned
+  version given a plain backend is not counted; given the medium's
+  `CountingFs`, it is, like any tree.
 
 ## Scope and resets
 

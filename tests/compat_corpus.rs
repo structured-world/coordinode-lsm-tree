@@ -84,7 +84,7 @@ fn regenerate_golden_corpus() {
 }
 
 #[test]
-fn golden_v5_corpus_is_refused_at_open_naming_the_converter() {
+fn golden_v5_corpus_is_refused_at_open_naming_the_release_that_wrote_it() {
     // The 6.0 format replaces its predecessor outright and no reader for the
     // old layout ships, so this fixture — written by 5.6.0 — must no longer
     // open. It is refused at the manifest's format version, before any table
@@ -95,10 +95,8 @@ fn golden_v5_corpus_is_refused_at_open_naming_the_converter() {
     //     and then fails somewhere under a `get` tells an operator nothing
     //     about what to do, and may have served reads from the levels that
     //     happened to parse before reaching one that did not.
-    //   * it is a TYPED error that names the remedy, not a parse failure.
-    //
-    // When the offline converter lands, the companion test to write is the
-    // positive one: convert this same fixture and assert it opens and reads.
+    //   * it is a TYPED error that names the remedy, not a parse failure: no
+    //     converter ships, so the remedy is the release that wrote the store.
     let fixture = Path::new(FIXTURE);
     assert!(
         fixture.join("v0").exists(),
@@ -127,11 +125,11 @@ fn golden_v5_corpus_is_refused_at_open_naming_the_converter() {
         "expected the format-version refusal for a V5 store, got: {err:?}",
     );
     // The message is the operator-facing half of the contract: a Debug dump
-    // would not tell anyone that a tool exists.
+    // would not tell anyone what to do.
     let rendered = err.to_string();
     assert!(
-        rendered.contains("offline converter"),
-        "the error must name the converter, got: {rendered}",
+        rendered.contains("release that wrote it") && !rendered.contains("converter"),
+        "the error must name the release that wrote the store, got: {rendered}",
     );
 }
 

@@ -1248,8 +1248,8 @@ fn recover_refuses_a_manifest_of_another_format_version() -> crate::Result<()> {
 /// pointer (one cut short by a crash) is not the store's. Neither an open nor
 /// a repair may take that leftover for the installed snapshot, which an open
 /// would answer with damage and a repair with a silent, lossy rebuild in this
-/// format: the store is refused as one of another format, for the offline
-/// converter, which reads it through its own engine and pointer.
+/// format: the store is refused as one of another format, which the release
+/// that wrote it reads through its own pointer.
 #[test]
 fn a_store_with_a_version_pointer_is_refused_as_another_format() -> crate::Result<()> {
     use std::io::Write;
@@ -1739,7 +1739,7 @@ fn a_stray_zero_padded_snapshot_name_does_not_hide_the_installed_one() -> crate:
 /// of another format must stop it there. Read as "no manifest", the rebuild
 /// would republish the old store in the current format and drop what only the
 /// manifest held (restrictions, retention floor, blob GC state): a migration
-/// that belongs to the offline converter, done silently and lossily.
+/// done silently and lossily.
 #[test]
 fn repair_refuses_a_store_of_another_format_version() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;

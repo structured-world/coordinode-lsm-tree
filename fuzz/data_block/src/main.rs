@@ -9,7 +9,7 @@ use lsm_tree::{
         block::{BlockType, Header, ParsedItem},
     },
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 #[derive(Arbitrary, Clone, Debug)]

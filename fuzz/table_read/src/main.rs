@@ -7,7 +7,7 @@ use lsm_tree::{
     fs::{Fs, MemFs},
     table::{RecoverParams, Table, Writer},
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::sync::Arc;
 
