@@ -682,7 +682,11 @@ impl SuperVersions {
     /// manifest: an open whose log ends with it finds no flush beyond what the
     /// manifest names (see [`super::routes`]). Nothing when the current
     /// version is not the persisted one, or a rotation is due (the log may end
-    /// in a torn record): that close is not clean.
+    /// in a torn record): that close is not clean. Nothing either for a tree
+    /// whose snapshots record no level route: the mark only lets the next open
+    /// skip the check of those, which passes with none, and its sync would be
+    /// a close's only one. Unsynced it is no option: a torn mark fails an open
+    /// under the default recovery mode.
     ///
     /// # Errors
     ///
@@ -693,7 +697,10 @@ impl SuperVersions {
         tree_path: &Path,
         fs: &dyn Fs,
     ) -> crate::Result<()> {
-        if self.persisted.id() != self.current.version.id() || self.rotation_pending {
+        if self.routes.is_empty()
+            || self.persisted.id() != self.current.version.id()
+            || self.rotation_pending
+        {
             return Ok(());
         }
         let persisted = &self.persisted;
