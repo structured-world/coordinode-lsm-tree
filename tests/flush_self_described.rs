@@ -1462,6 +1462,51 @@ fn a_whole_failed_flush_is_not_taken_in_beside_its_retry() -> lsm_tree::Result<(
     Ok(())
 }
 
+/// A flush that failed after writing a whole table, which could not be
+/// removed, stays out after a clean close of a tree with no level route: the
+/// close records that the manifest decides it. Guards against a close that
+/// skips its edit for such a tree and leaves the failed flush to an open,
+/// which takes in the table of the last flush above the recorded watermark.
+#[test]
+fn a_whole_failed_flush_stays_out_after_a_clean_close() -> lsm_tree::Result<()> {
+    use lsm_tree::io::ErrorKind;
+    let disk = Disk::new();
+    let tree = config(disk.fs()).open()?;
+    tree.insert("a", "1", 0);
+    tree.flush_active_memtable(0)?;
+    tree.persist_flushes()?;
+    tree.insert("b", "2", 1);
+    // The table is written and synced whole; the folder's sync fails, and so
+    // does the removal of the table.
+    let injector = disk.fs.injector();
+    injector.arm(
+        FaultRule::new(FaultOp::SyncDirectory, Fault::Error(ErrorKind::Other))
+            .on_path("tables")
+            .once(),
+    );
+    injector
+        .arm(FaultRule::new(FaultOp::RemoveFile, Fault::Error(ErrorKind::Other)).on_path("tables"));
+    assert!(
+        tree.flush_active_memtable(0).is_err(),
+        "self-check: the flush fails"
+    );
+    injector.clear();
+    // A clean close: nothing fails.
+    drop(tree);
+    let crash = disk.crash.clone();
+    assert_eq!(
+        data_files(&crash, &at(DB).join("tables"))?.len(),
+        2,
+        "self-check: the failed flush's table is on the disk"
+    );
+
+    let tree = config(Arc::new(crash)).open()?;
+    assert_eq!(value(&tree, "a")?.as_deref(), Some("1"));
+    assert_eq!(value(&tree, "b")?, None, "the failed flush is not taken in");
+    assert_eq!(tree.table_count(), 1, "only the first flush's table");
+    Ok(())
+}
+
 /// A flush whose blob file kept its trailer and lost frames is not taken in:
 /// the latest flush, which never returned, is set aside, and the open reads
 /// without it. Guards against an open that adopts the blob file on its index
