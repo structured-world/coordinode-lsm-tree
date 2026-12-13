@@ -284,9 +284,9 @@ impl CompressionProvider for ZstdProvider {
             } else {
                 let configured = CompressionLevel::from_level(level);
                 let mut compressor = FrameCompressor::new(configured);
-                // Before the dictionary: attaching it builds match-finder state
-                // from the parameters in force, so the strategy has to be the
-                // final one by then.
+                // The dictionary is primed into the match finder at each
+                // frame's start, from the parameters in force then, so the
+                // strategy may be set either side of the attach.
                 if single_pass {
                     use_single_pass(&mut compressor, configured)?;
                 }
