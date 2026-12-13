@@ -903,6 +903,33 @@ pub(crate) fn cached_block(
     #[cfg(feature = "metrics")] metrics: &Metrics,
     charge: ReadCharge,
 ) -> crate::Result<Option<Block>> {
+    Ok(cached_held_block(
+        table_id,
+        cache,
+        handle,
+        block_type,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+    )?
+    .map(|held| (*held).clone()))
+}
+
+/// [`cached_block`] holding the block in place in the cache instead of
+/// cloning it out, for a reader that only looks into it.
+#[expect(
+    clippy::inline_always,
+    reason = "every block load starts here: a point read's, an index walk's, a scan's"
+)]
+#[inline(always)]
+pub(crate) fn cached_held_block<'a>(
+    table_id: GlobalTableId,
+    cache: &'a Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+) -> crate::Result<Option<crate::cache::HeldBlock<'a>>> {
     log::trace!("load {block_type:?} block {handle:?}");
 
     // Invariant: manifest Blocks have their own reader path and
@@ -915,12 +942,7 @@ pub(crate) fn cached_block(
         return Err(crate::Error::InvalidTag(("BlockType", block_type.into())));
     }
 
-    let cached = if charge.touches_cache() {
-        cache.get_block(table_id, handle.offset())
-    } else {
-        cache.peek_block(table_id, handle.offset())
-    };
-    if let Some(block) = cached {
+    if let Some(block) = cache.held_block(table_id, handle.offset(), charge.touches_cache()) {
         // Per-KV checking is a header flag, not a block type, so a data
         // block is always BlockType::Data on disk — an exact role match is
         // the right swap-defence check here.

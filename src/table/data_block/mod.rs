@@ -630,6 +630,7 @@ impl DataBlockParsedItem {
 
 /// Block that contains key-value pairs (user data)
 #[derive(Clone)]
+#[repr(transparent)]
 pub struct DataBlock {
     pub inner: Block,
 }
@@ -675,6 +676,20 @@ impl DataBlock {
     #[must_use]
     pub fn new(inner: Block) -> Self {
         Self { inner }
+    }
+
+    /// Reads a block held elsewhere as a data block, without taking it: for
+    /// a block held in place in the cache. As for [`Self::new`], the caller
+    /// makes sure it is one, with no per-KV checksum footer to strip.
+    #[must_use]
+    pub(crate) const fn view(inner: &Block) -> &Self {
+        // SAFETY: `DataBlock` is `repr(transparent)` over its one field, a
+        // `Block`, so the two have the same layout and the reference keeps
+        // the borrow's lifetime.
+        #[expect(unsafe_code, reason = "see safety")]
+        unsafe {
+            &*core::ptr::from_ref(inner).cast::<Self>()
+        }
     }
 
     /// Builds a `DataBlock` from a freshly loaded block, transparently

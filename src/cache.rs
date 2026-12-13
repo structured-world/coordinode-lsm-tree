@@ -26,6 +26,21 @@ const TAG_DIRECTORY: u8 = 4;
 /// by its frame and its record's offset in it.
 const TAG_BLOB_RECORD: u8 = 5;
 
+/// A block held in place in the cache (see [`Cache::held_block`]).
+pub(crate) struct HeldBlock<'a>(crate::sharded_cache::Held<'a, CacheKey, Item>);
+
+impl core::ops::Deref for HeldBlock<'_> {
+    type Target = Block;
+
+    fn deref(&self) -> &Block {
+        match &*self.0 {
+            Item::Block(block) => block,
+            // `Cache::held_block` hands out a block entry only.
+            _ => unreachable!("a held block is a block entry"),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Item {
     Block(Block),
@@ -1052,6 +1067,29 @@ impl Cache {
             #[cfg(feature = "columnar")]
             Item::Directory(..) => unreachable!("invalid cache item"),
         })
+    }
+
+    /// The block at `offset` of table `id`, held in place in the cache rather
+    /// than cloned out: for a reader that only looks into it, which then costs
+    /// no change to the count of the block's buffer. `touch` promotes the
+    /// entry as [`Self::get_block`] does; without it the entry is left as
+    /// [`Self::peek_block`] leaves it. The cache cannot drop the block while
+    /// this is held.
+    #[must_use]
+    pub(crate) fn held_block(
+        &self,
+        id: GlobalTableId,
+        offset: BlockOffset,
+        touch: bool,
+    ) -> Option<HeldBlock<'_>> {
+        let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
+        let held = if touch {
+            self.data.get_held(&key)?
+        } else {
+            self.data.peek_held(&key)?
+        };
+        // The tag in the key says what the entry holds.
+        matches!(*held, Item::Block(_)).then_some(HeldBlock(held))
     }
 
     /// The decoded directory of the row group at `offset`, with its block's
