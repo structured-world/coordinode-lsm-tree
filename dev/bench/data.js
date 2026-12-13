@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797198475939,
+  "lastUpdate": 1797204806434,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106582,6 +106582,90 @@ window.BENCHMARK_DATA = {
             "value": 351941.3165728367,
             "unit": "ops/sec",
             "extra": "P50: 2.5us | P99: 13.7us | P99.9: 69.5us\nthreads: 1 | elapsed: 0.57s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "255865126+sw-release-bot[bot]@users.noreply.github.com",
+            "name": "sw-release-bot[bot]",
+            "username": "sw-release-bot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "708fe5fd62a5b5d36011ef031185c6f7860fc39d",
+          "message": "chore: release v8.1.1 (#1155)\n\n## 🤖 New release\n\n* `coordinode-lsm-tree`: 8.1.0 -> 8.1.1\n\n<details><summary><i><b>Changelog</b></i></summary><p>\n\n<blockquote>\n\n##\n[8.1.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.0.0...v8.1.0)\n- 2026-12-13\n\n### Added\n\n- *(compaction)* defer compaction installs to persist_flushes\n([#1148](https://github.com/structured-world/coordinode-lsm-tree/pull/1148))\n- *(blob_tree)* merge operands over cell rows by field\n([#1132](https://github.com/structured-world/coordinode-lsm-tree/pull/1132))\n- *(batch)* write rows of cells in a WriteBatch\n([#1130](https://github.com/structured-world/coordinode-lsm-tree/pull/1130))\n\n### Fixed\n\n- *(table)* pin a filter or index block the cache refuses\n([#1142](https://github.com/structured-world/coordinode-lsm-tree/pull/1142))\n\n### Performance\n\n- *(close)* skip the clean-close sync for a tree without level routes\n([#1150](https://github.com/structured-world/coordinode-lsm-tree/pull/1150))\n- *(read)* index prefixes in partitioned filters, point reads take only\ntheir own bytes\n([#1143](https://github.com/structured-world/coordinode-lsm-tree/pull/1143))\n- *(multi_get)* plan data blocks without per-block allocations\n([#1140](https://github.com/structured-world/coordinode-lsm-tree/pull/1140))\n- *(read)* build read-path errors only when they are returned\n([#1137](https://github.com/structured-world/coordinode-lsm-tree/pull/1137))\n- *(table)* tell a cold small block by its read time\n([#1135](https://github.com/structured-world/coordinode-lsm-tree/pull/1135))\n- *(read)* bring the cold large-value read p99 under RocksDB's\n([#1128](https://github.com/structured-world/coordinode-lsm-tree/pull/1128))\n\n### Testing\n\n- *(filter)* reach the paths the partitioned prefix filter change left\nuntested\n([#1147](https://github.com/structured-world/coordinode-lsm-tree/pull/1147))\n</blockquote>\n\n\n</p></details>\n\n---\nThis PR was generated with\n[release-plz](https://github.com/release-plz/release-plz/).\n\nCo-authored-by: sw-release-bot[bot] <255865126+sw-release-bot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-13T22:33:02+02:00",
+          "tree_id": "721c82e125fec2dab16dd52568a42a038e132a94",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/708fe5fd62a5b5d36011ef031185c6f7860fc39d"
+        },
+        "date": 1797204805179,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 147468.4064581714,
+            "unit": "ops/sec",
+            "extra": "P50: 0.5us | P99: 15.5us | P99.9: 28.6us\nthreads: 1 | elapsed: 3.63s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3063881.124843903,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.7us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.07s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 941063.2905669787,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 454356.03351508215,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 7.0us | P99.9: 24.5us\nthreads: 1 | elapsed: 0.44s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3631453.9106764016,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.1us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 324853.2604119194,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.5us | P99.9: 15.5us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 199411.00211598203,
+            "unit": "ops/sec",
+            "extra": "P50: 4.3us | P99: 9.5us | P99.9: 22.0us\nthreads: 1 | elapsed: 1.00s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 1003877.4918705124,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 10.7us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1070119.4312676925,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 0.9us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 305134.07068523817,
+            "unit": "ops/sec",
+            "extra": "P50: 2.4us | P99: 18.4us | P99.9: 105.3us\nthreads: 1 | elapsed: 0.66s | num: 200000 | iterations: 3"
           }
         ]
       }
