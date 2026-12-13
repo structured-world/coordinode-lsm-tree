@@ -1559,6 +1559,35 @@ impl SuperVersions {
             .collect()
     }
 
+    /// The blob files among `ids` the current version names, already synced,
+    /// on another device than `step`. Under [`SyncMode::Barrier`] a sync
+    /// ordered against the manifest leaves such a file only ordered on its
+    /// device, never flushed: a synced flush whose tables link it, with
+    /// `step` the next write on their device, flushes that device first.
+    pub(crate) fn synced_blobs_apart_from(
+        &self,
+        ids: &crate::HashSet<crate::vlog::BlobFileId>,
+        (step_fs, step_path): (&dyn Fs, &Path),
+    ) -> Vec<UnsyncedFile> {
+        self.current
+            .version
+            .blob_files
+            .iter()
+            .filter(|blob_file| {
+                ids.contains(&blob_file.id())
+                    && !self.unsynced.iter().any(|file| {
+                        matches!(file, UnsyncedFile::Blob(pending, _) if pending.id() == blob_file.id())
+                    })
+                    && blob_file.0.path.parent().is_none_or(|folder| {
+                        !same_device(&*blob_file.0.fs, folder, step_fs, step_path)
+                    })
+            })
+            .map(|blob_file| {
+                UnsyncedFile::Blob(blob_file.clone(), crate::fs::WriteOrigin::CompactionBlob)
+            })
+            .collect()
+    }
+
     /// The files deferred flushes left unsynced that `version` names.
     pub(crate) fn unsynced_named_by(&self, version: &Version) -> Vec<UnsyncedFile> {
         if self.unsynced.is_empty() {

@@ -446,6 +446,49 @@ fn a_persist_releasing_a_retained_blob_file_on_another_volume_is_synced_in_full(
 /// are the next write that depends on the blob file, not the manifest.
 #[test]
 fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_tree::Result<()> {
+    let flushed = flushes_reusing_a_relocated_reference(
+        lsm_tree::config::CompactionDurability::Deferred,
+        false,
+    )?;
+    assert!(
+        flushed
+            .iter()
+            .any(|path| !path.ancestors().any(|folder| folder.ends_with("hot"))),
+        "the blobs' volume was not flushed before the tables: {flushed:?}"
+    );
+    Ok(())
+}
+
+/// A blob file a relocation wrote is only barrier-synced on the manifest's
+/// volume once a persist (or a synced compaction's install) names it: nothing
+/// has flushed that volume. A synced flush whose tables lie on another volume
+/// and reuse a reference into it flushes the blobs' volume before its tables
+/// can survive without the blob file.
+#[test]
+fn a_flush_reusing_a_barrier_synced_blob_flushes_its_device_before_its_tables()
+-> lsm_tree::Result<()> {
+    for (durability, persist) in [
+        (lsm_tree::config::CompactionDurability::Deferred, true),
+        (lsm_tree::config::CompactionDurability::Synced, false),
+    ] {
+        let flushed = flushes_reusing_a_relocated_reference(durability, persist)?;
+        assert!(
+            flushed
+                .iter()
+                .any(|path| !path.ancestors().any(|folder| folder.ends_with("hot"))),
+            "{durability:?}: the blobs' volume was not flushed before the tables: {flushed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Relocates a blob value with `durability`, persists when `persist`, then
+/// flushes a row reusing the relocated reference into a table on the `hot`
+/// volume, returning the devices that flush flushed.
+fn flushes_reusing_a_relocated_reference(
+    durability: lsm_tree::config::CompactionDurability,
+    persist: bool,
+) -> lsm_tree::Result<Vec<PathBuf>> {
     use lsm_tree::blob_tree::field_row::{FIRST_FIELD_COLUMN, Field};
 
     let fs = NestedFs::new(Arc::new(MemFs::new()), "hot");
@@ -457,7 +500,7 @@ fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_
     )
     .with_shared_fs(Arc::clone(&fs) as Arc<dyn Fs>)
     .sync_mode(SyncMode::Barrier)
-    .compaction_durability(lsm_tree::config::CompactionDurability::Deferred)
+    .compaction_durability(durability)
     .with_kv_separation(Some(
         lsm_tree::KvSeparationOptions::default()
             .separation_threshold(64)
@@ -489,6 +532,9 @@ fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_
     tree.flush_active_memtable(0)?;
     tree.major_compact(64_000_000, 1_000)?;
     tree.major_compact(64_000_000, 1_000)?;
+    if persist {
+        tree.persist_flushes()?;
+    }
 
     let row = tree.get_cells("doc", u64::MAX)?.expect("the row");
     let body = row
@@ -503,15 +549,7 @@ fn a_flush_reusing_a_pending_blob_flushes_its_device_before_its_tables() -> lsm_
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
     tree.flush_active_memtable(0)?;
-
-    let flushed = fs.flushed();
-    assert!(
-        flushed
-            .iter()
-            .any(|path| !path.ancestors().any(|folder| folder.ends_with("hot"))),
-        "the blobs' volume was not flushed before the tables: {flushed:?}"
-    );
-    Ok(())
+    Ok(fs.flushed())
 }
 
 /// The tables a compaction of unknown install outcome kept, on another volume

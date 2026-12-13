@@ -1556,8 +1556,8 @@ impl AbstractTree for Tree {
         // The snapshot the install below takes, loaded once: it carries the
         // flush strategy for the device under the tree too.
         let runtime = self.0.runtime_config.load_full();
-        // The blob files of deferred compactions a synced flush syncs before
-        // it returns, taken off the unsynced list at its install.
+        // The blob files of compactions a synced flush makes durable before it
+        // returns; those still unsynced are taken off that list at its install.
         let mut pending_blobs: Vec<crate::version::UnsyncedFile> = Vec::new();
         let files = match self.config.flush_durability {
             // Kept, each with a handle of its own, until the persist that
@@ -1602,22 +1602,28 @@ impl AbstractTree for Tree {
                     _ => (&*self.config.fs, &self.config.path),
                 };
                 // A row this flush writes may reuse a reference into a blob
-                // file a deferred compaction relocated and no sync has made
-                // durable: the flush returns durable, so the pending files its
-                // tables link are synced before its own are, ordered against
-                // the same next step. A file written after the row took its
-                // reference is not one it can name, and a flush that links no
-                // blob file asks for nothing; while no deferred install left a
-                // blob file unsynced (every tree without blob files, every
-                // tree between barriers that relocated none), the tables'
-                // links are not even read.
-                if self.version_history.read().has_unsynced_blobs() {
+                // file a compaction relocated: the flush returns durable, so
+                // the files its tables link are durable before its own are,
+                // ordered against the same next step. One a deferred install
+                // left unsynced is synced; under a barrier, one synced against
+                // the manifest is only ordered on its device, which is flushed
+                // when it is not the step's. A file written after the row took
+                // its reference is not one it can name, and a flush that links
+                // no blob file asks for nothing; while neither can be (no
+                // barrier, and no deferred install left a blob file unsynced),
+                // the tables' links are not even read.
+                let barrier = self.config.sync_mode == crate::fs::SyncMode::Barrier;
+                if barrier || self.version_history.read().has_unsynced_blobs() {
                     let mut linked = crate::HashSet::<crate::vlog::BlobFileId>::default();
                     for table in tables {
                         linked.extend(table.blob_links()?.iter().map(|link| link.blob_file_id));
                     }
                     if !linked.is_empty() {
-                        pending_blobs = self.version_history.read().unsynced_blobs_in(&linked);
+                        let versions = self.version_history.read();
+                        pending_blobs = versions.unsynced_blobs_in(&linked);
+                        if barrier {
+                            pending_blobs.extend(versions.synced_blobs_apart_from(&linked, step));
+                        }
                     }
                 }
                 if !pending_blobs.is_empty() {
