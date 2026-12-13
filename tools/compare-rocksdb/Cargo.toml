@@ -47,11 +47,9 @@ lsm-tree = { package = "coordinode-lsm-tree", path = "../..", features = ["zstd"
 # actually need (a future `*_lz4` variant adds rocksdb's `lz4`).
 rocksdb = { version = "0.25", default-features = false, features = ["zstd"] }
 # SurrealKV — pure-Rust embedded LSM/MVCC store, the Rust-native
-# comparison point. No FFI / libclang burden (unlike rocksdb). Pinned to an
-# exact release: this crate commits no Cargo.lock, so a caret range would let
-# the comparison point move between runs of the same commit, and a published
-# version, unlike a git tag, cannot be retargeted.
-surrealkv = "=1.1.1"
+# comparison point. No FFI / libclang burden (unlike rocksdb). Its newest
+# release is what we compare against.
+surrealkv = "1"
 # SurrealKV needs a tokio runtime: its `build()` spawns background
 # compaction tasks via `tokio::spawn`, and `commit()` is async. The
 # harness is sync, so each surrealkv arm owns a multi-thread

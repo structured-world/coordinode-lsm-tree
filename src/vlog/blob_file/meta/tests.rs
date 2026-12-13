@@ -49,9 +49,9 @@ fn test_blob_file_meta_retired_version_rejected() {
     }
 }
 
-/// The refusal of a blob file of an earlier layout names a remedy an operator
-/// can follow: the offline converter does not rewrite blob files, so it names
-/// the release that wrote the store rather than the converter.
+/// The refusal of a part of an earlier layout names a remedy an operator can
+/// follow: no converter ships, so it names the release that wrote the store,
+/// for blob files and table parts alike.
 #[test]
 fn an_earlier_blob_layout_names_the_release_that_wrote_it() {
     let rendered = crate::Error::UnsupportedFormat {
@@ -61,14 +61,9 @@ fn an_earlier_blob_layout_names_the_release_that_wrote_it() {
     }
     .to_string();
     assert!(
-        rendered.contains("release that wrote it"),
+        rendered.contains("release that wrote it") && !rendered.contains("converter"),
         "the remedy: {rendered}"
     );
-    assert!(
-        !rendered.contains("run the offline converter"),
-        "the converter does not rewrite blob files: {rendered}"
-    );
-    // A table part of an earlier layout, which the converter does rewrite.
     let table = crate::Error::UnsupportedFormat {
         part: crate::FormatPart::Columnar,
         found: None,
@@ -76,7 +71,9 @@ fn an_earlier_blob_layout_names_the_release_that_wrote_it() {
     }
     .to_string();
     assert!(
-        table.contains("unstamped") && table.contains("run the offline converter"),
+        table.contains("unstamped")
+            && table.contains("release that wrote it")
+            && !table.contains("converter"),
         "{table}"
     );
 }

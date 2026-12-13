@@ -9397,7 +9397,7 @@ fn recover_salvage_degrades_a_persistent_filter_index_read() -> crate::Result<()
 }
 
 /// A columnar table stamped with a layout this release does not read is
-/// refused at OPEN, as the typed format error that names the converter.
+/// refused at OPEN, as the typed format error.
 ///
 /// The alternative is what makes this matter: the table would open, and the
 /// first read of a row group would fail as a block-role mismatch. Salvage and

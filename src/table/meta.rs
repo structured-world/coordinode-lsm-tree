@@ -319,7 +319,7 @@ pub struct ParsedMeta {
     /// `None` means the key is ABSENT, which is what a table written before
     /// the stamp existed looks like — and every such table carries the v1
     /// layout this release cannot read. The recover path refuses one that
-    /// actually has a filter or locator section, naming the offline converter,
+    /// actually has a filter or locator section with a typed format error,
     /// rather than letting the mismatch surface as a parse error inside the
     /// first point read. A table with neither section is unaffected: there is
     /// nothing to misread.
@@ -330,9 +330,9 @@ pub struct ParsedMeta {
     ///
     /// `None` means the key is ABSENT: a table written before the stamp
     /// existed, whose row groups are each one block. The recover path refuses
-    /// a COLUMNAR table that does not carry the current format, naming the
-    /// offline converter; a row-major table is unaffected, since it has no
-    /// row groups to misread.
+    /// a COLUMNAR table that does not carry the current format with a typed
+    /// format error; a row-major table is unaffected, since it has no row
+    /// groups to misread.
     pub columnar_format: Option<u8>,
 
     /// Which blob-file layout this table's `linked_blob_files` records
@@ -928,8 +928,8 @@ impl ParsedMeta {
             .map(|item| item.value);
         // Required: L0 is ordered by it, and a table id is no stand-in for a
         // compaction output's age. No released version wrote V6 tables
-        // without it, so there is no older V6 shape to fall back for; V5
-        // stores reach V6 only through the offline converter, which stamps it.
+        // without it, so there is no older V6 shape to fall back for, and a
+        // V5 store is refused before its tables are read.
         let recency = read_u64!(block, b"recency", &cmp);
         // Compaction lineage: consecutive little-endian input ids. A payload
         // that is not a whole number of ids is corrupt meta.

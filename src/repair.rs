@@ -4198,8 +4198,8 @@ fn sweep_superseded_by_committed_manifest(
         Err(e) if is_environmental(&e) => return Err(e),
         // A manifest of another format is not damage: it is a store this
         // engine does not write. Rebuilding it here would convert it silently
-        // and drop what only its manifest holds; the offline converter is
-        // the one path from an older format.
+        // and drop what only its manifest holds; such a store stays with the
+        // release that wrote it.
         Err(e @ crate::Error::InvalidVersion(_)) => return Err(e),
         // A manifest that does not load cleanly is exactly the case repair
         // exists for: nothing committed to consult, the scan rebuilds from

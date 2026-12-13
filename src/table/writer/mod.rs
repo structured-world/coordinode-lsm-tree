@@ -230,8 +230,7 @@ impl LinkedBlobFiles {
 ///
 /// This is the only layout the V6 format has; there is no key-less variant to
 /// fall back to. V6 tables were never released without the keys, and tables in
-/// the older format are converted by the offline migration tool, which derives
-/// each span from the table's own entries, instead of being read here.
+/// the older format are not read here.
 ///
 /// # Errors
 ///
@@ -573,7 +572,7 @@ pub struct Writer {
     hash_indexed: bool,
 
     /// Whether keys are registered in a filter built here. Follows
-    /// `bloom_policy` and `prebuilt_filter`, for the row path.
+    /// `bloom_policy`, for the row path.
     filtered: bool,
 
     /// Whether something keys by a key's hash: the filter, the locator or the
@@ -736,25 +735,6 @@ pub struct Writer {
 
     /// Largest locator slot recorded so far, which sizes the section's width.
     locator_max_slot: u64,
-
-    /// A membership filter built elsewhere, written at `finish` in place of
-    /// one built from the keys; while it is set no key is registered.
-    prebuilt_filter: Option<PrebuiltFilter>,
-
-    /// Whether the filter is one built elsewhere, whose policy this writer
-    /// does not know, so the table records no width for it.
-    carries_filter: bool,
-
-    /// The prebuilt partition the table's keys have reached.
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "only the std import hands in a prebuilt filter")
-    )]
-    prebuilt_partition: usize,
-
-    /// A `locator` section built elsewhere, written at `finish` in place of
-    /// one built from the keys.
-    prebuilt_locator: Option<Vec<u8>>,
 
     /// Heap bytes the per-key and per-block state holds for `finish`, and the
     /// bytes `finish` will append, as of the last data block. Refreshed once
@@ -945,18 +925,13 @@ pub struct Writer {
     /// [`crate::table::file_pool::Writing`]).
     writing: Option<crate::table::file_pool::Writing>,
 
-    /// The age to record instead of the clock or the inputs' age; `None` for
-    /// every table the engine writes itself.
+    /// The age to record instead of the clock or the inputs' age, set by
+    /// tests; `None` for every table the engine writes.
     created_at: Option<u128>,
 
     /// The tree's clock, read for the age when nothing above sets it; `None`
     /// reads the process clock.
     clock: Option<Arc<dyn crate::Clock>>,
-
-    /// The key range to record instead of the rows' own, set by a caller that
-    /// ordered it under the tree's comparator; `None` for every table the
-    /// engine writes itself.
-    key_range_cover: Option<(UserKey, UserKey)>,
 
     /// Every tag a row group of this table was written under. Tags are unique
     /// within the table, which is what makes a page's stamp name exactly one
@@ -1184,58 +1159,6 @@ impl PageOut<'_, '_> {
     }
 }
 
-/// A membership filter built elsewhere, as the wire bytes it is written as.
-#[cfg_attr(
-    not(feature = "std"),
-    expect(dead_code, reason = "only the std import hands in a prebuilt filter")
-)]
-pub(crate) enum PrebuiltFilter {
-    /// One filter over the whole table.
-    Full(Vec<u8>),
-    /// Filters over key ranges, in key order: the last key each covers, its
-    /// bytes, and the distinct keys of the table that fall in it, which the
-    /// writer counts as they arrive and records as the hashes it holds: what
-    /// prefixes its source added the writer cannot tell.
-    Partitioned(Vec<(UserKey, Vec<u8>, u64)>),
-}
-
-impl PrebuiltFilter {
-    /// Counts `key`, the table's next distinct key, against the partition
-    /// that covers it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::InvalidHeader`] for a key past the last
-    /// partition: no filter would answer for it, so a read would miss it.
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "only the std import hands in a prebuilt filter")
-    )]
-    fn count_key(
-        &mut self,
-        key: &[u8],
-        cursor: &mut usize,
-        comparator: &dyn crate::comparator::UserComparator,
-    ) -> crate::Result<()> {
-        let Self::Partitioned(partitions) = self else {
-            return Ok(());
-        };
-        while partitions
-            .get(*cursor)
-            .is_some_and(|(end, _, _)| comparator.compare(key, end) == core::cmp::Ordering::Greater)
-        {
-            *cursor += 1;
-        }
-        let (_, _, keys) = partitions
-            .get_mut(*cursor)
-            .ok_or(crate::Error::InvalidHeader(
-                "a key past the last prebuilt filter partition",
-            ))?;
-        *keys += 1;
-        Ok(())
-    }
-}
-
 /// Where the next block `file_writer` receives lands in table `table_id`'s
 /// file: the place its stored checksum is bound to.
 pub(crate) fn next_block_at<W: crate::io::Write + crate::io::Seek>(
@@ -1414,10 +1337,6 @@ impl Writer {
             locators: Vec::new(),
             locator_block_id: 0,
             locator_max_slot: 0,
-            prebuilt_filter: None,
-            carries_filter: false,
-            prebuilt_partition: 0,
-            prebuilt_locator: None,
             held_state_bytes: 0,
             finish_metadata_bytes: 0,
             layout_bytes: 0,
@@ -1487,7 +1406,6 @@ impl Writer {
             writing: None,
             created_at: None,
             clock: None,
-            key_range_cover: None,
 
             #[cfg(zstd_any)]
             zstd_dictionary: None,
@@ -1765,11 +1683,7 @@ impl Writer {
             weak_tombstone_reclaimable: self.meta.weak_tombstone_reclaimable_count as u64,
             key_count: self.meta.key_count as u64,
             filter_hashes: self.meta.filter_hashes,
-            // A carried filter was built under its source's policy, not this
-            // writer's: the table records none, and the width the filter
-            // itself has stands for it.
-            filter_bits: (!self.carries_filter)
-                .then(|| crate::filter_budget::bits_of(self.bloom_policy)),
+            filter_bits: Some(crate::filter_budget::bits_of(self.bloom_policy)),
             filter_partition_hashes: self.meta.filter_partition_hashes,
             // Borrowed from the writer, which the caller still writes through:
             // set by the caller, see `indexed_extractor`.
@@ -1869,8 +1783,7 @@ impl Writer {
             if self.partitioned_filter {
                 params.filter_partition_hashes = params.filter_partition_hashes.max(1);
             }
-            params.prefix_extractor =
-                indexed_extractor(self.prefix_extractor.as_deref(), self.carries_filter);
+            params.prefix_extractor = self.prefix_extractor.as_deref().map(PrefixExtractor::name);
         }
         let has_lineage = params.lineage.is_some();
         params.lineage_transformed |= has_lineage;
@@ -2926,9 +2839,8 @@ impl Writer {
     }
 
     /// Sets the age the table records, in nanoseconds since the Unix epoch,
-    /// instead of the time it is finished: a table rebuilt from another store
-    /// keeps the age of the data it carries.
-    #[cfg(feature = "std")]
+    /// instead of the time it is finished. Used by the columnar tests.
+    #[cfg(all(test, feature = "columnar"))]
     #[must_use]
     pub(crate) fn use_created_at(mut self, created_at: u128) -> Self {
         self.assert_not_started("use_created_at");
@@ -2978,34 +2890,8 @@ impl Writer {
     /// Derives the row path's flags from the settings they follow.
     fn refresh_key_hashing(&mut self) {
         self.hash_indexed = self.data_block_hash_ratio > 0.0;
-        self.filtered = self.bloom_policy.is_active() && self.prebuilt_filter.is_none();
+        self.filtered = self.bloom_policy.is_active();
         self.hashes_keys = self.filtered || self.locator.is_some() || self.hash_indexed;
-    }
-
-    /// Writes `filter`, built elsewhere for exactly the keys this table will
-    /// hold, as the table's membership filter instead of building one from
-    /// them. Must be set before the first key.
-    #[cfg(feature = "std")]
-    #[must_use]
-    pub(crate) fn use_prebuilt_filter(mut self, filter: PrebuiltFilter) -> Self {
-        self.assert_not_started("use_prebuilt_filter");
-        self.prebuilt_filter = Some(filter);
-        self.carries_filter = true;
-        self.refresh_key_hashing();
-        self
-    }
-
-    /// Writes `section`, a `locator` section built elsewhere for exactly the
-    /// keys and blocks this table will hold, instead of building one from
-    /// them. Must be set before the first key.
-    #[cfg(feature = "std")]
-    #[must_use]
-    pub(crate) fn use_prebuilt_locator(mut self, section: Vec<u8>) -> Self {
-        self.assert_not_started("use_prebuilt_locator");
-        self.locator = None;
-        self.prebuilt_locator = Some(section);
-        self.refresh_key_hashing();
-        self
     }
 
     /// When `enabled`, clears per-file copy-on-write on this table's (still
@@ -3063,14 +2949,6 @@ impl Writer {
         self
     }
 
-    /// Records `seqno` as the table's KV seqno bound instead of the one its
-    /// entries give: for a table rebuilt from another store, whose writer
-    /// counted an entry it synthesized for range tombstones alone as no KV.
-    #[cfg(feature = "std")]
-    pub(crate) fn record_highest_kv_seqno(&mut self, seqno: crate::SeqNo) {
-        self.meta.highest_kv_seqno = seqno;
-    }
-
     /// Adds a range tombstone to be written into this table's RT block.
     pub(crate) fn write_range_tombstone(&mut self, rt: RangeTombstone) {
         self.meta.lowest_seqno = self.meta.lowest_seqno.min(rt.seqno);
@@ -3083,15 +2961,6 @@ impl Writer {
     /// this writer, knowing only byte order, cannot take from them itself.
     pub(crate) fn cover_range_tombstones(&mut self, start: UserKey, end: UserKey) {
         self.range_tombstone_coverage = Some((start, end));
-    }
-
-    /// Records `[start, end]` as the table's key range, whatever entries it
-    /// holds: for a table rebuilt from another store, whose range tombstones
-    /// reach past its entries. The caller orders the range under the tree's
-    /// comparator, and it covers every entry the table receives.
-    #[cfg(feature = "std")]
-    pub(crate) fn cover_key_range(&mut self, start: UserKey, end: UserKey) {
-        self.key_range_cover = Some((start, end));
     }
 
     /// Writes an item.
@@ -3115,24 +2984,11 @@ impl Writer {
         item: InternalValue,
         continues: bool,
     ) -> crate::Result<()> {
-        // A prebuilt partitioned filter counts the keys each partition covers,
-        // which needs the comparator; an entry written here would escape that.
-        if matches!(self.prebuilt_filter, Some(PrebuiltFilter::Partitioned(_))) {
-            return Err(crate::Error::InvalidHeader(
-                "a table with a prebuilt partitioned filter takes its entries with a comparator",
-            ));
-        }
         let new_key =
             !continues || Self::last_key_in(&self.chunk, self.spilled_key.as_ref()).is_none();
         self.write_entry(item, new_key)
     }
 
-    /// [`Self::write`] into a table with a prebuilt filter of any shape: a new
-    /// key is counted against the partition that covers it, and a key none
-    /// covers is refused before it is written.
-    ///
-    /// # Errors
-    ///
     /// The last user key written. Takes the two fields rather than `&self` so a
     /// caller can hold another field mutably.
     #[inline]
@@ -3151,27 +3007,8 @@ impl Writer {
         Self::last_key_in(&self.chunk, self.spilled_key.as_ref())
     }
 
-    /// As [`Self::write`], plus the refusal of an uncovered key.
-    #[cfg(feature = "std")]
-    pub(crate) fn write_counted(
-        &mut self,
-        item: InternalValue,
-        comparator: &crate::SharedComparator,
-    ) -> crate::Result<()> {
-        let new_key = !Self::last_key_in(&self.chunk, self.spilled_key.as_ref())
-            .is_some_and(|c| crate::comparator::same_user_key(c, &item.key.user_key));
-        if new_key && let Some(prebuilt) = self.prebuilt_filter.as_mut() {
-            prebuilt.count_key(
-                &item.key.user_key,
-                &mut self.prebuilt_partition,
-                comparator.as_ref(),
-            )?;
-        }
-        self.write_entry(item, new_key)
-    }
-
-    /// The body of [`Self::write`], past the prebuilt-filter guard. `new_key`
-    /// is whether the table holds no row of this key yet.
+    /// The body of [`Self::write`]. `new_key` is whether the table holds no
+    /// row of this key yet.
     fn write_entry(&mut self, item: InternalValue, new_key: bool) -> crate::Result<()> {
         let value_type = item.key.value_type;
         let seqno = item.key.seqno;
@@ -4604,32 +4441,6 @@ impl Writer {
         )
     }
 
-    /// Counts each new key of `entries`, in order, against the partition of a
-    /// prebuilt filter that covers it, and refuses a key none of them covers,
-    /// before anything is written. Without a prebuilt filter it does nothing.
-    /// A column batch is written whole, not entry by entry, so only it needs
-    /// the count up front.
-    #[cfg(all(feature = "columnar", feature = "std"))]
-    pub(crate) fn count_prebuilt_keys(
-        &mut self,
-        entries: &[InternalValue],
-        comparator: &crate::SharedComparator,
-    ) -> crate::Result<()> {
-        if let Some(prebuilt) = self.prebuilt_filter.as_mut() {
-            let mut previous =
-                Self::last_key_in(&self.chunk, self.spilled_key.as_ref()).map(|k| &**k);
-            for entry in entries {
-                let key = &*entry.key.user_key;
-                if previous.is_some_and(|p| crate::comparator::same_user_key(p, key)) {
-                    continue;
-                }
-                prebuilt.count_key(key, &mut self.prebuilt_partition, comparator.as_ref())?;
-                previous = Some(key);
-            }
-        }
-        Ok(())
-    }
-
     /// Appends a columnar row group by copying its raw on-disk bytes
     /// **verbatim** — directory and every page, as the source wrote them —
     /// under one index entry, while folding the same per-row accounting a
@@ -4767,8 +4578,7 @@ impl Writer {
     /// are `rows`, read from `source`, a table written with `shape`.
     ///
     /// Returns `false`, writing nothing, when this table cannot take the block
-    /// as it is: a columnar table; one with a prebuilt filter; one whose
-    /// restart interval differs, since the locator names a key's restart head
+    /// as it is: a columnar table; one whose restart interval differs, since the locator names a key's restart head
     /// by the table's interval; one whose per-KV footer differs, since a
     /// table's reader strips the footer by its own descriptor; one whose hash
     /// index ratio differs, which the table records for all its blocks; a frame that is
@@ -4796,7 +4606,6 @@ impl Writer {
                 .then_some(algo)
         });
         if self.use_columnar
-            || self.prebuilt_filter.is_some()
             || self.data_block_restart_interval != shape.restart_interval
             || footer != shape.kv_checksum
             || self.data_block_hash_ratio.to_bits() != shape.hash_ratio_bits
@@ -5259,12 +5068,6 @@ impl Writer {
                 self.meta.last_key = Some(end);
             }
         }
-        // Reads skip a table by its key range before they look at its range
-        // tombstones, so the range has to reach as far as they do.
-        if let Some((start, end)) = self.key_range_cover.take() {
-            self.meta.first_key = Some(start);
-            self.meta.last_key = Some(end);
-        }
 
         // The index and filter writers are taken out whole (their stand-ins
         // hold no buffers), so the writer stays whole for the meta below.
@@ -5274,25 +5077,6 @@ impl Writer {
         let (index_block_count, tli_bytes) = index_writer.finish(&mut self.file_writer)?;
 
         log::trace!("Finishing filter writer");
-        // A filter built elsewhere is framed now, under the settings this
-        // table finished with.
-        if let Some(prebuilt) = self.prebuilt_filter.take() {
-            self.filter_writer = match prebuilt {
-                PrebuiltFilter::Full(filter) => Box::new(FullFilterWriter::prebuilt(filter))
-                    .use_table_id(self.table_id)
-                    .use_encryption(self.encryption.clone())
-                    .use_ecc(self.ecc),
-                PrebuiltFilter::Partitioned(partitions) => {
-                    Box::new(filter::PartitionedFilterWriter::prebuilt(
-                        partitions,
-                        self.table_id,
-                        self.encryption.clone(),
-                        self.ecc,
-                        self.index_block_compression,
-                    )?)
-                }
-            };
-        }
         let mut filter_writer = core::mem::replace(
             &mut self.filter_writer,
             Box::new(FullFilterWriter::new(self.bloom_policy)),
@@ -5529,12 +5313,9 @@ impl Writer {
         // the level's locator policy is enabled AND the per-SST widths fit the
         // actual layout (`build_locator_section` returns `None` to skip
         // gracefully otherwise). Absent for a default table, so no bytes added.
-        let locator_section = match self.prebuilt_locator.take() {
-            Some(section) => Some(section),
-            None => self.locator.and_then(|spec| {
-                crate::table::locator::build_locator_section(&self.locators, spec)
-            }),
-        };
+        let locator_section = self
+            .locator
+            .and_then(|spec| crate::table::locator::build_locator_section(&self.locators, spec));
         if let Some(section) = locator_section {
             start_section(
                 &mut self.file_writer,
@@ -5689,8 +5470,7 @@ impl Writer {
             },
             created_at_nanos,
         );
-        meta_params.prefix_extractor =
-            indexed_extractor(self.prefix_extractor.as_deref(), self.carries_filter);
+        meta_params.prefix_extractor = self.prefix_extractor.as_deref().map(PrefixExtractor::name);
 
         // MID meta copy — defends against torn-write at the file tail
         // (incomplete fsync). Written at the current writer cursor,
@@ -5933,19 +5713,6 @@ fn write_back_tail(
         }
     }
     Ok(())
-}
-
-/// The name of the extractor whose prefixes a table's filter indexes, full or
-/// partitioned. Only a filter built by the table's own writer does: a carried
-/// one indexes whatever its source's extractor emitted, which the writer
-/// cannot name.
-fn indexed_extractor(
-    extractor: Option<&dyn PrefixExtractor>,
-    carries_filter: bool,
-) -> Option<&str> {
-    extractor
-        .filter(|_| !carries_filter)
-        .map(PrefixExtractor::name)
 }
 
 /// What a table's meta block says of the ingestion that wrote it.

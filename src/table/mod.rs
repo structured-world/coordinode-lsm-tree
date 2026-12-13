@@ -9856,9 +9856,8 @@ impl Table {
         // rebuilt manifest would reference unconverted tables, repair would
         // report success, and the next ordinary open would refuse again. A
         // repair that reports success and leaves an unopenable store is worse
-        // than one that refuses. Turning salvage into a real migration means a
-        // keep-decision reason that forces the rewrite, which is the offline
-        // converter's job and is tracked with it.
+        // than one that refuses. A store of an earlier format stays with the
+        // release that wrote it.
         {
             let has_burr_section = regions.filter.is_some()
                 || regions.filter_tli.is_some()
@@ -12066,14 +12065,6 @@ impl Table {
     #[must_use]
     pub(crate) fn max_local_seqno(&self) -> SeqNo {
         self.metadata.seqnos.1
-    }
-
-    /// The local seqno bounds the meta records: the lowest and highest over
-    /// every entry and range tombstone, and the highest over the entries
-    /// alone.
-    #[cfg(feature = "std")]
-    pub(crate) fn local_seqno_bounds(&self) -> ((SeqNo, SeqNo), SeqNo) {
-        (self.metadata.seqnos, self.metadata.highest_kv_seqno)
     }
 
     /// Returns the highest sequence number from KV entries only,

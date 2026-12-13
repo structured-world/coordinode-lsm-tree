@@ -53,6 +53,7 @@ pub(crate) fn z_byte_len(m: usize, r: u8) -> Option<usize> {
 /// `rows[i]` holds row `i`'s value in its low `r` bits; any higher bit is
 /// ignored, so a caller that has already masked to `r` and one that has not
 /// produce the same payload. The words are ordered segment-major.
+#[cfg(test)]
 pub(crate) fn transpose_into(rows: &[u64], r: u8, out: &mut [u8]) {
     debug_assert_eq!(Some(out.len()), z_byte_len(rows.len(), r));
     let r = usize::from(r);

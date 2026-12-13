@@ -1816,7 +1816,7 @@ fn reconstruct_row_value(
     // The whole-value column's id is the engine's in every table this format
     // reads: an ingested batch may not use it, and nothing else writes caller
     // sub-columns. A table of the previous format that used it as a caller id
-    // is renumbered by the converter, never read here.
+    // is never read here.
     if cells::holds_cells(value_cols.iter().map(|c| &c.column_id)) {
         let mut row_cells = Vec::with_capacity(value_cols.len());
         for col in value_cols {
@@ -1864,8 +1864,8 @@ fn validate_columnar_columns(
         ));
     }
     // The seqno column is a typed `u64` and nothing else: the engine reads one
-    // format, and an opaque 8-byte seqno from an older layout is rewritten by
-    // the offline converter, not accepted here.
+    // format, and an opaque 8-byte seqno from an older layout is not accepted
+    // here.
     if key_col.column_id != COL_USER_KEY
         || key_col.type_tag != TypeTag::Bytes
         || seqno_col.column_id != COL_SEQNO

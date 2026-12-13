@@ -18804,7 +18804,7 @@ fn open_or_repair_propagates_an_unsupported_format_version() -> crate::Result<()
     .open_or_repair(RepairPolicy::default().salvage(true));
     assert!(
         matches!(result, Err(crate::Error::InvalidVersion(_))),
-        "an unsupported format needs a converter, never a destructive rebuild: {:?}",
+        "an unsupported format is refused, never rebuilt destructively: {:?}",
         result.map(|_| "opened"),
     );
 
