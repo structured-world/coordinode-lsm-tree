@@ -1532,6 +1532,108 @@ fn point_read_drawn(run: &mut Run, draw: Draw, seeds: &mut SeedStates) {
     }
 }
 
+/// Reader threads of the threaded Zipf reads.
+const READ_THREADS: &[usize] = &[1, 4, 8];
+
+/// Workload: the reads of [`Draw::Zipf`] at 70,000 keys, a pass split over
+/// T threads (`point_read_zipf_t<T>`): every thread reads every T-th draw,
+/// so the threads miss the cache and fill it at once, each fill evicting.
+/// The time is the pass's over its reads: time per read across the threads.
+/// The arms are ours, choosing its row cache share, and RocksDB.
+fn point_read_zipf_threads(run: &mut Run, seeds: &mut SeedStates) {
+    let none = Compression::None;
+    let series: Vec<(&str, Engine, Rows)> = [
+        ("ours", Engine::Ours, Rows::Chosen),
+        ("rocksdb", Engine::RocksDb, Rows::Off),
+    ]
+    .into_iter()
+    .filter(|&(label, ..)| run.wants_engine(label))
+    .collect();
+    for &threads in READ_THREADS {
+        let group_name = format!("point_read_zipf_t{threads}");
+        if !run.wants(&group_name) {
+            continue;
+        }
+        for n in run.sizes_of(&[70_000]) {
+            let inputs = WorkloadInputs::of(n, Values::Pool);
+            let order = Draw::Zipf.order(n);
+            let warm: Vec<(&'static str, WarmEngine)> = series
+                .iter()
+                .map(|&(label, engine, rows)| {
+                    let warm = WarmEngine::build(
+                        engine,
+                        none,
+                        IndexStrategy::Binary,
+                        rows,
+                        CACHE_BYTES,
+                        &inputs,
+                        seeds,
+                    );
+                    verify_point_reads(&warm, &inputs);
+                    (label, warm)
+                })
+                .collect();
+            let arms = warm
+                .iter()
+                .map(|(label, warm)| paired::Arm {
+                    label,
+                    routine: threaded_read_routine(warm, &inputs, &order, threads),
+                    metrics: None,
+                })
+                .collect();
+            run.measure(&group_name, n, arms);
+        }
+    }
+}
+
+/// One `get` per index of `order`, the indices dealt to `threads` threads in
+/// turn, timed from the threads' start to the last one's end.
+fn threaded_read_routine<'a>(
+    warm: &'a WarmEngine,
+    inputs: &'a WorkloadInputs,
+    order: &'a [u32],
+    threads: usize,
+) -> paired::Routine<'a> {
+    let key = move |at: u32| &inputs.keys[usize::try_from(at).expect("an index fits usize")];
+    let pass = move |read: &(dyn Fn(&[u8]) + Sync)| {
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                scope.spawn(move || {
+                    for &at in order.iter().skip(thread).step_by(threads) {
+                        read(key(at));
+                    }
+                });
+            }
+        });
+    };
+    match warm {
+        WarmEngine::Ours { tree, .. } => Box::new(move |iters| {
+            let read = |key: &[u8]| {
+                let got = tree.get(key, MAX_SEQNO).expect("ours: get");
+                std::hint::black_box(got);
+            };
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                pass(&read);
+            }
+            start.elapsed()
+        }),
+        WarmEngine::RocksDb { db, .. } => Box::new(move |iters| {
+            let read_opts = rocksdb_read_options();
+            let read = |key: &[u8]| {
+                let got = db.get_pinned_opt(key, &read_opts).expect("rocksdb: get");
+                std::hint::black_box(got);
+            };
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                pass(&read);
+            }
+            start.elapsed()
+        }),
+        WarmEngine::SurrealKv { .. } => unreachable!("the threaded reads run ours and RocksDB"),
+    }
+}
+
 /// One `get` per index of `order`, timed.
 fn drawn_read_routine<'a>(
     warm: &'a WarmEngine,
@@ -2278,6 +2380,7 @@ fn bench_seeded(run: &mut Run) {
     for draw in Draw::ALL {
         point_read_drawn(run, draw, &mut seeds);
     }
+    point_read_zipf_threads(run, &mut seeds);
     // The cold reads run the head-to-head arms on both table codecs: a cold
     // read is where blob files and tables meet the device.
     let cold = Spec {
@@ -4672,6 +4775,10 @@ const GROUP_NOTES: &[(&str, &str)] = &[
     (
         "point_read_zipf",
         "As point_read_uniform, the keys drawn by Zipf(0.99).",
+    ),
+    (
+        "point_read_zipf_t",
+        "As point_read_zipf at 70,000 keys, a pass split over T threads, each reading every T-th draw: the threads miss the cache and fill it at once. _t<T>: T = 1, 4 or 8. Time per read across all threads.",
     ),
     (
         "point_read_hot",
