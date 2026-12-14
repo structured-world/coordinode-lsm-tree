@@ -120,22 +120,52 @@ const GHOST_WORDS_PER_KEY: usize = 3;
 /// 2^32 later keys could read live again, a key admitted once more than it
 /// was refused. The set is a hint, so that costs one entry's place.
 struct Ghost {
-    words: alloc::boxed::Box<[AtomicU64]>,
+    buckets: alloc::boxed::Box<[GhostBucket]>,
     clock: AtomicU64,
     capacity: AtomicUsize,
+}
+
+/// The words of a ghost bucket, on one cache line: a probe reads one line.
+#[repr(align(64))]
+struct GhostBucket([AtomicU64; GHOST_WAYS]);
+
+/// What a ghost probe needs of the set, read once a probe: the clock's count
+/// and how many keys are remembered.
+#[derive(Clone, Copy)]
+struct GhostNow {
+    clock: u32,
+    capacity: usize,
+}
+
+impl GhostNow {
+    /// How many keys were remembered after `word`'s, or `None` for an empty
+    /// word.
+    fn age(self, word: u64) -> Option<u32> {
+        if word == 0 {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "the low half")]
+        Some(self.clock.wrapping_sub(word as u32))
+    }
+
+    fn live(self, word: u64) -> bool {
+        self.age(word)
+            .is_some_and(|age| (age as usize) < self.capacity)
+    }
 }
 
 impl Ghost {
     fn new(capacity: usize) -> Self {
         // Whole buckets, as few as hold the words: no rounding to a power of
         // two, which would double what a ghost set costs for some sizes.
-        let len = capacity
+        let buckets = capacity
             .saturating_mul(GHOST_WORDS_PER_KEY)
             .max(GHOST_WAYS)
-            .div_ceil(GHOST_WAYS)
-            .saturating_mul(GHOST_WAYS);
+            .div_ceil(GHOST_WAYS);
         Self {
-            words: (0..len).map(|_| AtomicU64::new(0)).collect(),
+            buckets: (0..buckets)
+                .map(|_| GhostBucket(core::array::from_fn(|_| AtomicU64::new(0))))
+                .collect(),
             clock: AtomicU64::new(0),
             capacity: AtomicUsize::new(capacity),
         }
@@ -145,53 +175,44 @@ impl Ghost {
         ((hash >> 32) | 1) << 32
     }
 
+    fn now(&self) -> GhostNow {
+        #[expect(clippy::cast_possible_truncation, reason = "stamps are 32 bits")]
+        GhostNow {
+            clock: self.clock.load(Ordering::Relaxed) as u32,
+            capacity: self.capacity.load(Ordering::Relaxed),
+        }
+    }
+
     /// The words of `hash`'s bucket.
     #[expect(
         clippy::indexing_slicing,
         reason = "a bucket number is below the bucket count"
     )]
-    fn bucket(&self, hash: u64) -> &[AtomicU64] {
-        let buckets = (self.words.len() / GHOST_WAYS) as u64;
+    fn bucket(&self, hash: u64) -> &[AtomicU64; GHOST_WAYS] {
+        let buckets = self.buckets.len() as u64;
         // The mixed hash scaled to the bucket count: the high half of the
         // product is below `buckets`.
         let mixed = hash.wrapping_mul(0xD6E8_FEB8_6659_FD93);
         let at = usize::try_from((u128::from(mixed) * u128::from(buckets)) >> 64).unwrap_or(0);
-        &self.words[at * GHOST_WAYS..(at + 1) * GHOST_WAYS]
-    }
-
-    /// How many keys were remembered after `word`'s, or `None` for an empty
-    /// word.
-    fn age(&self, word: u64) -> Option<u32> {
-        if word == 0 {
-            return None;
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "stamps are 32 bits")]
-        let now = self.clock.load(Ordering::Relaxed) as u32;
-        #[expect(clippy::cast_possible_truncation, reason = "the low half")]
-        Some(now.wrapping_sub(word as u32))
-    }
-
-    fn live(&self, word: u64) -> bool {
-        self.age(word)
-            .is_some_and(|age| (age as usize) < self.capacity.load(Ordering::Relaxed))
+        &self.buckets[at].0
     }
 
     /// Whether the key hashed to `hash` is remembered.
     fn contains(&self, hash: u64) -> bool {
-        let fingerprint = Self::fingerprint(hash);
+        let (fingerprint, now) = (Self::fingerprint(hash), self.now());
         self.bucket(hash).iter().any(|at| {
             let word = at.load(Ordering::Relaxed);
-            word & !0xFFFF_FFFF == fingerprint && self.live(word)
+            word & !0xFFFF_FFFF == fingerprint && now.live(word)
         })
     }
 
     /// Forgets `hash`, reporting whether it was remembered.
     fn take(&self, hash: u64) -> bool {
-        let fingerprint = Self::fingerprint(hash);
+        let (fingerprint, now) = (Self::fingerprint(hash), self.now());
         self.bucket(hash).iter().any(|at| {
             let word = at.load(Ordering::Relaxed);
             word & !0xFFFF_FFFF == fingerprint
-                && self.live(word)
+                && now.live(word)
                 && at
                     .compare_exchange(word, 0, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
@@ -200,43 +221,57 @@ impl Ghost {
 
     /// Remembers `hash`, unless it is remembered already.
     fn push(&self, hash: u64) {
-        if self.capacity.load(Ordering::Relaxed) == 0 || self.contains(hash) {
-            return;
+        self.remember(hash);
+    }
+
+    /// Remembers `hash`, reporting whether it was remembered already: one
+    /// pass over its bucket finds the key or the place to remember it in.
+    fn remember(&self, hash: u64) -> bool {
+        let (fingerprint, now) = (Self::fingerprint(hash), self.now());
+        if now.capacity == 0 {
+            return false;
         }
         let bucket = self.bucket(hash);
-        let stamp = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        // The emptiest place: a dead word, else the oldest. A push racing
-        // this one into the bucket may take the same place; one of the two
-        // keys is forgotten.
-        let Some(place) = bucket.iter().max_by_key(|at| {
+        // The emptiest place: a dead word, else the oldest.
+        let mut place = &bucket[0];
+        let mut emptiest = 0_u64;
+        for at in bucket {
             let word = at.load(Ordering::Relaxed);
-            if self.live(word) {
-                u64::from(self.age(word).unwrap_or(0))
-            } else {
-                u64::MAX
+            let room = match now.age(word) {
+                Some(age) if (age as usize) < now.capacity => {
+                    if word & !0xFFFF_FFFF == fingerprint {
+                        return true;
+                    }
+                    u64::from(age)
+                }
+                _ => u64::MAX,
+            };
+            if room > emptiest || core::ptr::eq(place, at) {
+                (place, emptiest) = (at, room);
             }
-        }) else {
-            return;
-        };
-        place.store(
-            Self::fingerprint(hash) | (stamp & 0xFFFF_FFFF),
-            Ordering::Relaxed,
-        );
+        }
+        // A push racing this one into the bucket may take the same place;
+        // one of the two keys is forgotten.
+        let stamp = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        place.store(fingerprint | (stamp & 0xFFFF_FFFF), Ordering::Relaxed);
+        false
     }
 
     /// Keys remembered now.
     fn len(&self) -> usize {
-        self.words
+        let now = self.now();
+        self.buckets
             .iter()
-            .filter(|at| self.live(at.load(Ordering::Relaxed)))
+            .flat_map(|bucket| &bucket.0)
+            .filter(|at| now.live(at.load(Ordering::Relaxed)))
             .count()
     }
 
-    /// Remembers `capacity` keys from now on, as many as the table holds two
+    /// Remembers `capacity` keys from now on, as many as the table holds
     /// words for at most.
     fn set_capacity(&self, capacity: usize) {
         self.capacity.store(
-            capacity.min(self.words.len() / GHOST_WORDS_PER_KEY),
+            capacity.min(self.buckets.len() * GHOST_WAYS / GHOST_WORDS_PER_KEY),
             Ordering::Relaxed,
         );
     }
@@ -254,10 +289,8 @@ impl Ghost {
 #[repr(align(64))]
 struct Policy {
     /// Nodes (see [`Node::pack`]) of the small and main queues.
-    small: SegQueue<u64>,
-    main: SegQueue<u64>,
-    /// Nodes in both queues, stale ones included.
-    queued: AtomicUsize,
+    small: NodeQueue,
+    main: NodeQueue,
     small_bytes: AtomicI64,
     main_bytes: AtomicI64,
     /// Per-shard byte capacity.
@@ -288,9 +321,8 @@ fn step(weight: u64) -> i64 {
 impl Policy {
     fn new(capacity: u64, ghost_capacity: usize) -> Self {
         Self {
-            small: SegQueue::new(),
-            main: SegQueue::new(),
-            queued: AtomicUsize::new(0),
+            small: NodeQueue::new(),
+            main: NodeQueue::new(),
             small_bytes: AtomicI64::new(0),
             main_bytes: AtomicI64::new(0),
             capacity: AtomicU64::new(capacity),
@@ -344,25 +376,41 @@ impl Policy {
         match queue {
             Queue::Main => {
                 self.main_bytes.fetch_add(step(weight), Ordering::Relaxed);
-                self.push(&self.main, node);
+                self.main.push(node);
             }
             Queue::Small => {
                 self.small_bytes.fetch_add(step(weight), Ordering::Relaxed);
-                self.push(&self.small, node);
+                self.small.push(node);
             }
             Queue::Large => {}
         }
     }
 
-    fn push(&self, queue: &SegQueue<u64>, node: Node) {
-        self.queued.fetch_add(1, Ordering::Relaxed);
-        queue.push(node.pack());
+    /// Nodes in both queues, stale ones included: read off the queues, so
+    /// a push or pop pays no tally of its own.
+    fn queued(&self) -> usize {
+        self.small.len() + self.main.len()
+    }
+}
+
+/// A FIFO of nodes (see [`Node::pack`]), pushed and popped by any writer.
+struct NodeQueue(SegQueue<u64>);
+
+impl NodeQueue {
+    const fn new() -> Self {
+        Self(SegQueue::new())
     }
 
-    fn pop(&self, queue: &SegQueue<u64>) -> Option<Node> {
-        let word = queue.pop()?;
-        self.queued.fetch_sub(1, Ordering::Relaxed);
-        Some(Node::unpack(word))
+    fn push(&self, node: Node) {
+        self.0.push(node.pack());
+    }
+
+    fn pop(&self) -> Option<Node> {
+        self.0.pop().map(Node::unpack)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -808,7 +856,7 @@ where
     /// the one to evict held: its node goes back in the queue.
     fn evict_from_small(&self, shard: &Shard<K, V>, wait: bool, evicted: &mut Evicted<V>) -> bool {
         let (table, policy) = (&shard.table, &shard.policy);
-        while let Some(node) = policy.pop(&policy.small) {
+        while let Some(node) = policy.small.pop() {
             // The node is this writer's alone now: no other writer moves its
             // entry's queue or lowers its frequency, readers only raise it.
             // An exchange that finds the frequency raised looks again.
@@ -827,7 +875,7 @@ where
                         .small_bytes
                         .fetch_sub(step(weight), Ordering::Relaxed);
                     policy.main_bytes.fetch_add(step(weight), Ordering::Relaxed);
-                    policy.push(&policy.main, node);
+                    policy.main.push(node);
                     return true;
                 }
                 // Cold: evict, remember the fingerprint in the ghost set.
@@ -835,7 +883,7 @@ where
                     Taken::Out => return true,
                     Taken::Gone => break,
                     Taken::Busy => {
-                        policy.push(&policy.small, node);
+                        policy.small.push(node);
                         return false;
                     }
                 }
@@ -866,18 +914,17 @@ where
         evicted: &mut Evicted<V>,
     ) -> bool {
         let (table, policy) = (&shard.table, &shard.policy);
-        while let Some(node) = policy.pop(&policy.main) {
+        while let Some(node) = policy.main.pop() {
             while let Some((freq, queue)) = table.state(node) {
                 if queue != Queue::Main {
                     break;
                 }
-                let bound = (policy.queued.load(Ordering::Relaxed) + 1) * usize::from(MAX_FREQ);
-                if *spared < bound && freq > 0 {
+                if freq > 0 && *spared < (policy.queued() + 1) * usize::from(MAX_FREQ) {
                     if !table.exchange(node, (freq, Queue::Main), (freq - 1, Queue::Main)) {
                         continue;
                     }
                     *spared += 1;
-                    policy.push(&policy.main, node);
+                    policy.main.push(node);
                     return true;
                 }
                 match self.evict_node(shard, node, false, wait, evicted) {
@@ -887,7 +934,7 @@ where
                     }
                     Taken::Gone => break,
                     Taken::Busy => {
-                        policy.push(&policy.main, node);
+                        policy.main.push(node);
                         return false;
                     }
                 }
@@ -902,7 +949,7 @@ where
     /// time; nodes the others push meanwhile wait for the next sweep.
     fn sweep_queues(shard: &Shard<K, V>) {
         let (table, policy) = (&shard.table, &shard.policy);
-        if policy.queued.load(Ordering::Relaxed) <= 2 * table.len() + 16 {
+        if policy.queued() <= 2 * table.len() + 16 {
             return;
         }
         if policy
@@ -914,11 +961,11 @@ where
         }
         for queue in [&policy.small, &policy.main] {
             for _ in 0..queue.len() {
-                let Some(node) = policy.pop(queue) else {
+                let Some(node) = queue.pop() else {
                     break;
                 };
                 if table.is_live(node) {
-                    policy.push(queue, node);
+                    queue.push(node);
                 }
             }
         }
@@ -1465,11 +1512,7 @@ where
         if room {
             return true;
         }
-        if policy.ghost.contains(h) {
-            return true;
-        }
-        policy.ghost.push(h);
-        false
+        policy.ghost.remember(h)
     }
 
     /// Whether `key`'s shard has ever had to evict to stay within capacity,
@@ -1654,14 +1697,7 @@ where
     /// Nodes in one shard's two queues, stale ones included.
     #[cfg(test)]
     fn queued_nodes(&self, shard: usize) -> Option<usize> {
-        Some(
-            self.shards
-                .get(shard)?
-                .0
-                .policy
-                .queued
-                .load(Ordering::Relaxed),
-        )
+        Some(self.shards.get(shard)?.0.policy.queued())
     }
 
     /// One shard's running tallies of the small and main queues, then the

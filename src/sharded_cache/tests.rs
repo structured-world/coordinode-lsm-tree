@@ -538,7 +538,7 @@ fn a_shrink_waits_for_an_eviction_in_flight() {
     let policy = &c.shards[0].0.policy;
     // Another writer's eviction, between taking the oldest node off the
     // small queue and evicting it.
-    let node = policy.pop(&policy.small).expect("a queued node");
+    let node = policy.small.pop().expect("a queued node");
 
     std::thread::scope(|scope| {
         let c = &c;
@@ -546,7 +546,7 @@ fn a_shrink_waits_for_an_eviction_in_flight() {
         std::thread::sleep(Duration::from_millis(100));
         // The eviction gives the node back, as one that found its bucket
         // held does.
-        policy.push(&policy.small, node);
+        policy.small.push(node);
         resize.join().expect("resize");
     });
     let (capacity, resident) = c.shard_state(0).expect("shard");
