@@ -436,6 +436,19 @@ fn a_writer_that_does_not_wait_passes_over_a_taken_buckets_large_entries() {
         });
         held.recv().expect("holder");
 
+        // The oldest entry's turn, its time in the cache served, passes
+        // over it while its bucket is held, and returns: the third insert
+        // below finds it still young and stops before any bucket.
+        let (at, node, _, _) = *c.large.lock().queue.front().expect("queued");
+        let mut evicted = Evicted::new();
+        let round = Round {
+            ages: false,
+            spare: false,
+            wait: false,
+        };
+        assert!(c.turn_large(&c.shards[at].0, node, true, round, &mut evicted) == Turn::Busy);
+        drop(evicted);
+
         // The third finds no room.
         c.try_insert_with_priority(third, vec![3u8; 300], Priority::Normal);
         assert!(!c.contains(&third));
@@ -453,6 +466,91 @@ fn a_writer_that_does_not_wait_passes_over_a_taken_buckets_large_entries() {
     });
     assert!(c.contains(&first), "the taken bucket's entry was left");
     assert!(c.contains(&third));
+}
+
+/// A writer that does not wait, evicting for its entry in a full shard,
+/// passes over the oldest entry when another writer holds its bucket: it
+/// returns while the bucket is still held, the entry left for a writer that
+/// waits, which then evicts the shard back within its capacity.
+#[cfg(feature = "std")]
+#[test]
+fn a_writer_that_does_not_wait_passes_over_a_held_victim() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Shard 0 holds 1000 bytes: ten entries of 100 fill it.
+    let c = byte_cache(8_000);
+    let keys: alloc::vec::Vec<u64> = keys_of_shard(&c, 0, 0).take(11).collect();
+    for &k in &keys[..10] {
+        c.insert(k, vec![0u8; 100]);
+    }
+    let oldest = keys[0];
+    let table = &c.shards[0].0.table;
+
+    let fresh = std::thread::scope(|scope| {
+        let (taken, held) = mpsc::channel();
+        let (release, done) = mpsc::channel::<()>();
+        let c = &c;
+        scope.spawn(move || {
+            let bucket = table
+                .bucket(c.hasher.hash_one(oldest), true)
+                .expect("a free bucket");
+            taken.send(()).expect("test thread");
+            done.recv().expect("test thread");
+            drop(bucket);
+        });
+        held.recv().expect("holder");
+        // A key whose bucket is free while the oldest entry's is held.
+        let fresh = keys_of_shard(c, 0, 1_000)
+            .find(|&k| table.bucket(c.hasher.hash_one(k), false).is_some())
+            .expect("a key of another bucket");
+
+        let (finished, returned) = mpsc::channel();
+        scope.spawn(move || {
+            c.try_insert_with_priority(fresh, vec![1u8; 100], Priority::Normal);
+            finished.send(()).expect("test thread");
+        });
+        let waited = returned.recv_timeout(Duration::from_secs(5)).is_err();
+        release.send(()).expect("holder");
+        assert!(!waited, "the insert waited for the held bucket");
+        fresh
+    });
+    assert!(c.contains(&oldest), "the held bucket's entry was left");
+    assert!(c.contains(&fresh));
+
+    c.insert(keys[10], vec![2u8; 100]);
+    let (capacity, resident) = c.shard_state(0).expect("shard");
+    assert!(resident <= capacity, "{resident} of {capacity} resident");
+}
+
+/// A resize that shrinks a shard while another writer's eviction holds a
+/// node off its queue returns only once the shard is within its new
+/// capacity: the bytes of that node are resident and no queue shows them.
+#[cfg(feature = "std")]
+#[test]
+fn a_shrink_waits_for_an_eviction_in_flight() {
+    use std::time::Duration;
+
+    let c = byte_cache(8_000);
+    for k in keys_of_shard(&c, 0, 0).take(4) {
+        c.insert(k, vec![0u8; 100]);
+    }
+    let policy = &c.shards[0].0.policy;
+    // Another writer's eviction, between taking the oldest node off the
+    // small queue and evicting it.
+    let node = policy.pop(&policy.small).expect("a queued node");
+
+    std::thread::scope(|scope| {
+        let c = &c;
+        let resize = scope.spawn(move || c.set_capacity(0));
+        std::thread::sleep(Duration::from_millis(100));
+        // The eviction gives the node back, as one that found its bucket
+        // held does.
+        policy.push(&policy.small, node);
+        resize.join().expect("resize");
+    });
+    let (capacity, resident) = c.shard_state(0).expect("shard");
+    assert!(resident <= capacity, "{resident} of {capacity} resident");
 }
 
 /// A large entry that is not pinned finds no room in what a pinned one
@@ -622,7 +720,7 @@ fn main_entries_read_between_every_turn_are_evicted_in_the_end() {
         for k in 0..4u64 {
             assert!(c.get(&k).is_some());
         }
-        assert!(c.evict_from_main(shard, &mut spared, &mut evicted));
+        assert!(c.evict_from_main(shard, &mut spared, true, &mut evicted));
     }
     // Four entries of three credits each, and the turn that gives up.
     assert!(turns <= 4 * 4 + 1, "{turns} turns");

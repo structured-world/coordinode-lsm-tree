@@ -444,6 +444,17 @@ enum Turn {
     Evicted,
 }
 
+/// What an eviction of one node of a shard's queues did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// The entry was taken out.
+    Out,
+    /// The node's entry is gone already.
+    Gone,
+    /// The entry's bucket is held by a writer this eviction does not wait for.
+    Busy,
+}
+
 /// What holds for every turn of one round over the large entries: whether
 /// the turns lower the credits of entries read since, whether they spare
 /// such entries at all, and whether they wait for a bucket another writer
@@ -701,7 +712,15 @@ where
 
     /// Evicts until `shard` is within capacity, and within its capacity less
     /// `lent` out of its small queue, handing what it evicts to `evicted`.
-    fn evict_to_capacity(&self, shard: &Shard<K, V>, lent: u64, evicted: &mut Evicted<V>) {
+    /// A writer that does not `wait` stops at an entry whose bucket another
+    /// writer holds, leaving the shard to the next writer that evicts.
+    fn evict_to_capacity(
+        &self,
+        shard: &Shard<K, V>,
+        lent: u64,
+        wait: bool,
+        evicted: &mut Evicted<V>,
+    ) {
         let policy = &shard.policy;
         if policy.resident_bytes() > policy.limit(lent) {
             policy.filled.store(true, Ordering::Relaxed);
@@ -710,7 +729,7 @@ where
         // spared by evictions far apart were read in between, not during.
         let mut spared = 0;
         while policy.resident_bytes() > policy.capacity() {
-            if !self.evict_one(shard, &mut spared, evicted) {
+            if !self.evict_one(shard, &mut spared, wait, evicted) {
                 // Both queues are out of live entries: nothing left to free,
                 // or what is left is held by other writers evicting.
                 break;
@@ -720,43 +739,57 @@ where
         // queue alone, an entry read since it went in moving to the main
         // queue on the way as at any eviction.
         while policy.resident_bytes() > policy.limit(lent) {
-            if !self.evict_from_small(shard, evicted) {
+            if !self.evict_from_small(shard, wait, evicted) {
                 break;
             }
         }
     }
 
     /// Frees (or migrates) one live entry. Returns `false` only when both
-    /// queues hold no live entry. A small→main migration returns `true`
+    /// queues hold no live entry, or the next one's bucket is held by a writer
+    /// this one does not `wait` for. A small→main migration returns `true`
     /// (progress) even though it frees no bytes: it shrinks the small queue,
     /// so a bounded number of further calls reach a real eviction.
     #[expect(
         clippy::if_same_then_else,
         reason = "the branches differ in which queue `||` tries first; the lint reads them as equal"
     )]
-    fn evict_one(&self, shard: &Shard<K, V>, spared: &mut usize, evicted: &mut Evicted<V>) -> bool {
+    fn evict_one(
+        &self,
+        shard: &Shard<K, V>,
+        spared: &mut usize,
+        wait: bool,
+        evicted: &mut Evicted<V>,
+    ) -> bool {
         let policy = &shard.policy;
         let prefer_small = policy.main_bytes() == 0
             || policy.small_bytes() >= policy.small_target.load(Ordering::Relaxed);
         if prefer_small {
-            self.evict_from_small(shard, evicted) || self.evict_from_main(shard, spared, evicted)
+            self.evict_from_small(shard, wait, evicted)
+                || self.evict_from_main(shard, spared, wait, evicted)
         } else {
-            self.evict_from_main(shard, spared, evicted) || self.evict_from_small(shard, evicted)
+            self.evict_from_main(shard, spared, wait, evicted)
+                || self.evict_from_small(shard, wait, evicted)
         }
     }
 
     /// Takes the entry of `node` out of `shard` as an eviction, remembering
-    /// its key in the ghost set when `ghost`. Returns `false` if the node's
-    /// entry is gone already.
+    /// its key in the ghost set when `ghost`. A writer that does not `wait`
+    /// leaves an entry whose bucket another writer holds.
     fn evict_node(
         &self,
         shard: &Shard<K, V>,
         node: Node,
         ghost: bool,
+        wait: bool,
         evicted: &mut Evicted<V>,
-    ) -> bool {
-        let Some(bucket) = shard.table.bucket_of_node(node, true) else {
-            return false;
+    ) -> Taken {
+        let Some(bucket) = shard.table.bucket_of_node(node, wait) else {
+            return if !wait && shard.table.is_live(node) {
+                Taken::Busy
+            } else {
+                Taken::Gone
+            };
         };
         let hash = shard.table.hash(node.link);
         let (queue, weight) = bucket.remove(node.link, evicted);
@@ -765,14 +798,15 @@ where
         if ghost {
             shard.policy.ghost.push(hash);
         }
-        true
+        Taken::Out
     }
 
     /// Processes the small queue's oldest live entry: a frequently-used one
     /// (freq > 0) migrates to the main queue; an unused one is evicted and its
     /// key recorded in the ghost set. Returns `false` if the small queue holds
-    /// no live entry.
-    fn evict_from_small(&self, shard: &Shard<K, V>, evicted: &mut Evicted<V>) -> bool {
+    /// no live entry, or a writer that does not `wait` found the bucket of
+    /// the one to evict held: its node goes back in the queue.
+    fn evict_from_small(&self, shard: &Shard<K, V>, wait: bool, evicted: &mut Evicted<V>) -> bool {
         let (table, policy) = (&shard.table, &shard.policy);
         while let Some(node) = policy.pop(&policy.small) {
             // The node is this writer's alone now: no other writer moves its
@@ -784,10 +818,11 @@ where
                 }
                 if freq > 0 {
                     // Hot: promote to main, reset frequency.
-                    if !table.exchange(node, (freq, Queue::Small), (0, Queue::Main)) {
+                    let Some(weight) =
+                        table.exchange_weighed(node, (freq, Queue::Small), (0, Queue::Main))
+                    else {
                         continue;
-                    }
-                    let weight = table.weight(node.link);
+                    };
                     policy
                         .small_bytes
                         .fetch_sub(step(weight), Ordering::Relaxed);
@@ -796,10 +831,14 @@ where
                     return true;
                 }
                 // Cold: evict, remember the fingerprint in the ghost set.
-                if self.evict_node(shard, node, true, evicted) {
-                    return true;
+                match self.evict_node(shard, node, true, wait, evicted) {
+                    Taken::Out => return true,
+                    Taken::Gone => break,
+                    Taken::Busy => {
+                        policy.push(&policy.small, node);
+                        return false;
+                    }
                 }
-                break;
             }
         }
         false
@@ -816,10 +855,14 @@ where
     /// one after another, as many as wear down every credit the queue can
     /// hold, are followed by one that takes its entry read or not. Without
     /// such reads the bound is never reached: the credits run out first.
+    ///
+    /// A writer that does not `wait` returns `false` at an entry to evict
+    /// whose bucket another writer holds, its node back in the queue.
     fn evict_from_main(
         &self,
         shard: &Shard<K, V>,
         spared: &mut usize,
+        wait: bool,
         evicted: &mut Evicted<V>,
     ) -> bool {
         let (table, policy) = (&shard.table, &shard.policy);
@@ -837,11 +880,17 @@ where
                     policy.push(&policy.main, node);
                     return true;
                 }
-                if self.evict_node(shard, node, false, evicted) {
-                    *spared = 0;
-                    return true;
+                match self.evict_node(shard, node, false, wait, evicted) {
+                    Taken::Out => {
+                        *spared = 0;
+                        return true;
+                    }
+                    Taken::Gone => break,
+                    Taken::Busy => {
+                        policy.push(&policy.main, node);
+                        return false;
+                    }
                 }
-                break;
             }
         }
         false
@@ -877,7 +926,8 @@ where
     }
 
     /// Writes `key` into `shard` through its held `bucket`, evicting to stay
-    /// within capacity.
+    /// within capacity; a writer that does not `wait` evicts what it can
+    /// without waiting for another writer's bucket.
     #[expect(
         clippy::too_many_arguments,
         reason = "an entry's parts, written together"
@@ -891,6 +941,7 @@ where
         value: V,
         weight: u64,
         priority: Priority,
+        wait: bool,
         evicted: &mut Evicted<V>,
     ) {
         let policy = &shard.policy;
@@ -948,7 +999,7 @@ where
         policy.enqueue(node, queue, weight);
         Self::sweep_queues(shard);
         let lent = self.lent();
-        self.evict_to_capacity(shard, lent, evicted);
+        self.evict_to_capacity(shard, lent, wait, evicted);
         // The main queue grew into the share the large entries were let in
         // on: they are the ones to give way.
         if lent > 0 && policy.resident_bytes() > policy.capacity().saturating_sub(lent) {
@@ -1013,7 +1064,18 @@ where
             policy
                 .small_target
                 .store(small_target(per_shard), Ordering::Relaxed);
-            self.evict_to_capacity(&shard.0, self.lent(), &mut evicted);
+            let mut spins = 0;
+            loop {
+                self.evict_to_capacity(&shard.0, self.lent(), true, &mut evicted);
+                if policy.resident_bytes() <= policy.capacity() {
+                    break;
+                }
+                // Bytes past the capacity that no queue shows are an entry
+                // another writer's eviction took off its queue: that writer
+                // frees it or gives the node back, and the shrink is done
+                // only once it has.
+                table::relax(&mut spins);
+            }
         }
         // A shard keeps its main queue whatever it lends, so the main queues
         // and the large entries that fit their own limit can together weigh
@@ -1208,6 +1270,7 @@ where
         // outranks this entry, and it is not taken.
         self.lend(
             self.large_resident.load(Ordering::Relaxed) + more,
+            wait,
             &mut evicted,
         );
         if self.weight() + more > self.capacity() {
@@ -1290,13 +1353,14 @@ where
 
     /// Has every shard give up its share of `large` bytes of large entries.
     /// Only a shard holding more than its capacity less that share has
-    /// anything to give up.
-    fn lend(&self, large: u64, evicted: &mut Evicted<V>) {
+    /// anything to give up; a writer that does not `wait` leaves what other
+    /// writers' buckets hold, and its entry is then refused for want of room.
+    fn lend(&self, large: u64, wait: bool, evicted: &mut Evicted<V>) {
         let lent = large.div_ceil(self.shards.len() as u64);
         let limit = self.shard_capacity().saturating_sub(lent);
         for shard in &self.shards {
             if shard.0.policy.resident_bytes() > limit {
-                self.evict_to_capacity(&shard.0, lent, evicted);
+                self.evict_to_capacity(&shard.0, lent, wait, evicted);
             }
         }
     }
@@ -1452,7 +1516,17 @@ where
         let mut evicted = Evicted::new();
         let (h, shard) = self.locate(&key);
         if let Some(bucket) = shard.table.bucket(h, wait) {
-            self.put(shard, bucket, h, key, value, weight, priority, &mut evicted);
+            self.put(
+                shard,
+                bucket,
+                h,
+                key,
+                value,
+                weight,
+                priority,
+                wait,
+                &mut evicted,
+            );
         } else {
             evicted.push(value);
         }
@@ -1483,6 +1557,7 @@ where
             value,
             weight,
             Priority::Normal,
+            true,
             &mut evicted,
         );
     }

@@ -6,7 +6,7 @@
 //! hold against a replace, a removal, the slot's reuse and an eviction's
 //! exchanges; writers of one bucket; the free list's pops and pushes.
 
-use super::{Node, Queue, Table};
+use super::{FIRST_BUCKETS, Node, Queue, Table, bucket_of};
 use crate::sharded_cache::Evicted;
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicUsize, Ordering};
@@ -35,9 +35,22 @@ fn val(id: u64, drops: &Arc<AtomicUsize>) -> Val {
 /// the reader meet on one chain.
 const HASH: u64 = 7;
 
+/// A hash of another bucket than [`HASH`]'s, for writers that must not
+/// meet on one bucket.
+fn other_hash() -> u64 {
+    let mask = FIRST_BUCKETS - 1;
+    (0..64)
+        .find(|&hash| bucket_of(hash, mask) != bucket_of(HASH, mask))
+        .expect("a hash of another bucket")
+}
+
 fn insert(table: &Table<u64, Val>, key: u64, value: Val) -> Node {
-    let bucket = table.bucket(HASH, true).expect("a waiting writer");
-    bucket.insert(HASH, key, value, 1, 0, Queue::Small)
+    insert_at(table, HASH, key, value)
+}
+
+fn insert_at(table: &Table<u64, Val>, hash: u64, key: u64, value: Val) -> Node {
+    let bucket = table.bucket(hash, true).expect("a waiting writer");
+    bucket.insert(hash, key, value, 1, 0, Queue::Small)
 }
 
 fn remove(table: &Table<u64, Val>, key: u64) {
@@ -63,12 +76,12 @@ fn a_held_value_outlives_its_replacement_and_drops_once() {
         let reader = {
             let (table, drops) = (Arc::clone(&table), Arc::clone(&drops));
             thread::spawn(move || {
-                if let Some(held) = table.pin(HASH, &1, true) {
-                    let id = held.value().id;
-                    assert!(id == 1 || id == 2, "found value {id}");
-                    if id == 1 {
-                        assert_eq!(drops.load(Ordering::SeqCst), 0, "dropped while held");
-                    }
+                // The key stays resident through the replace: a miss is a bug.
+                let held = table.pin(HASH, &1, true).expect("the key, old or new");
+                let id = held.value().id;
+                assert!(id == 1 || id == 2, "found value {id}");
+                if id == 1 {
+                    assert_eq!(drops.load(Ordering::SeqCst), 0, "dropped while held");
                 }
             })
         };
@@ -167,6 +180,36 @@ fn an_eviction_and_a_reader_agree_on_the_entry() {
     });
 }
 
+/// An eviction promoting an entry to the main queue moves that entry's
+/// bytes between the tallies, even when a writer removes it and takes its
+/// slot for a heavier entry meanwhile: the removal discounts the entry's own
+/// weight, and the promotion must carry that weight, not the next entry's.
+#[test]
+fn a_promotion_carries_the_weight_of_the_entry_it_promoted() {
+    loom::model(|| {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let table = Arc::new(Table::new());
+        let node = {
+            let bucket = table.bucket(HASH, true).expect("a waiting writer");
+            bucket.insert(HASH, 1, val(1, &drops), 1, 1, Queue::Small)
+        };
+
+        let writer = {
+            let (table, drops) = (Arc::clone(&table), Arc::clone(&drops));
+            thread::spawn(move || {
+                remove(&table, 1);
+                let bucket = table.bucket(HASH, true).expect("a waiting writer");
+                bucket.insert(HASH, 2, val(2, &drops), 2, 0, Queue::Small);
+            })
+        };
+
+        if let Some(weight) = table.exchange_weighed(node, (1, Queue::Small), (0, Queue::Main)) {
+            assert_eq!(weight, 1, "the promoted entry's weight");
+        }
+        writer.join().expect("writer");
+    });
+}
+
 /// Two writers inserting into one bucket, one taking a slot off the free
 /// list, both leave their entry in the chain. A writer waiting on the bucket
 /// only reads its head: when it set the lock bit with a read-modify-write,
@@ -195,12 +238,14 @@ fn writers_of_one_bucket_both_land() {
     });
 }
 
-/// A removal pushing a slot onto the free list while an insert pops it
-/// loses no slot and hands none out twice: the insert's entry and the other
-/// resident one are both found afterwards.
+/// A removal pushing a slot onto the free list while an insert into another
+/// bucket pops it loses no slot and hands none out twice: the insert's entry
+/// and the other resident one are both found afterwards. The two writers
+/// hold buckets of their own, so their pushes and pops interleave.
 #[test]
 fn a_push_racing_a_pop_of_the_free_list_hands_no_slot_out_twice() {
     loom::model(|| {
+        let other = other_hash();
         let drops = Arc::new(AtomicUsize::new(0));
         let table = Arc::new(Table::new());
         insert(&table, 9, val(9, &drops));
@@ -212,14 +257,15 @@ fn a_push_racing_a_pop_of_the_free_list_hands_no_slot_out_twice() {
             let table = Arc::clone(&table);
             thread::spawn(move || remove(&table, 8))
         };
-        insert(&table, 1, val(1, &drops));
+        insert_at(&table, other, 1, val(1, &drops));
         remover.join().expect("remover");
-        insert(&table, 2, val(2, &drops));
+        insert_at(&table, other, 2, val(2, &drops));
 
         assert_eq!(table.len(), 3);
-        for key in [7, 1, 2] {
+        assert_eq!(table.pin(HASH, &7, false).expect("resident").value().id, 7);
+        for key in [1, 2] {
             assert_eq!(
-                table.pin(HASH, &key, false).expect("resident").value().id,
+                table.pin(other, &key, false).expect("resident").value().id,
                 key
             );
         }

@@ -160,8 +160,14 @@ const VERSION_SHIFT: u32 = 32;
 
 /// Slots of the first segment of the slab; each next one holds twice the last.
 const FIRST: u32 = 32;
-/// Segments enough for every slot number below [`NIL`].
-const SEGMENTS: usize = 26;
+/// Segments enough for every slot number below [`NIL`]: 26 hold
+/// `FIRST * (2^26 - 1)`, 32 short of them.
+const SEGMENTS: usize = 27;
+
+const _: () = assert!(
+    place(NIL - 1).0 < SEGMENTS,
+    "the last slot number has a segment"
+);
 
 /// Buckets of a new table.
 const FIRST_BUCKETS: usize = 16;
@@ -203,7 +209,7 @@ const fn segment_len(segment: usize) -> usize {
 /// the core given up, so a holder the scheduler took off its core gets it
 /// back sooner than a waiter spinning through its time slice.
 #[inline]
-fn relax(spins: &mut u32) {
+pub(super) fn relax(spins: &mut u32) {
     *spins = spins.saturating_add(1);
     if cfg!(all(test, loom)) || *spins < 64 {
         sync::pause();
@@ -278,16 +284,19 @@ struct Slot<K, V> {
     value: UnsafeCell<MaybeUninit<V>>,
 }
 
-/// Bytes a slot of keys `K` and values `V` takes in the slab.
 #[cfg(all(test, loom))]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    reason = "test code"
-)]
+#[expect(clippy::expect_used, reason = "test setup and assertions")]
 mod loom_tests;
 
+/// The bit of [`Writes::holders`] for the bucket whose head is `head`: the
+/// heads of an array lie side by side, so each of a small table's buckets
+/// has a bit of its own.
+#[cfg(all(test, loom))]
+fn holder_bit(head: &AtomicU32) -> usize {
+    1 << (core::ptr::from_ref(head).addr() / size_of::<AtomicU32>() % usize::BITS as usize)
+}
+
+/// Bytes a slot of keys `K` and values `V` takes in the slab.
 #[cfg(test)]
 pub(super) const fn slot_bytes<K, V>() -> usize {
     size_of::<Slot<K, V>>()
@@ -413,7 +422,7 @@ struct Writes {
     /// Held by the one writer rebuilding the buckets, with the arrays it
     /// left behind; a reader that finds a rebuild under way waits on it.
     rebuild: Mutex<Vec<Retired>>,
-    /// Writers holding a bucket, in loom's models of a single bucket.
+    /// The buckets writers hold, a bit each, in loom's models.
     #[cfg(all(test, loom))]
     holders: AtomicUsize,
 }
@@ -672,6 +681,24 @@ impl<K, V> Table<K, V> {
         }
     }
 
+    /// [`Self::exchange`] for a move that carries the entry's bytes from one
+    /// queue's tally to another's: returns the weight of the entry moved.
+    ///
+    /// The weight is read before the exchange. Read after, it could be that
+    /// of an entry a writer put in the slot once this one was removed, which
+    /// discounts this entry's own weight. Read before, it is this entry's:
+    /// the acquiring load of a later entry's weight would make the exchange
+    /// see the slot freed since, and fail.
+    pub(super) fn exchange_weighed(
+        &self,
+        node: Node,
+        from: (u8, Queue),
+        to: (u8, Queue),
+    ) -> Option<u64> {
+        let weight = self.weight(node.link);
+        self.exchange(node, from, to).then_some(weight)
+    }
+
     /// Buckets locked by a writer now.
     #[cfg(test)]
     pub(super) fn locked_buckets(&self) -> usize {
@@ -745,7 +772,10 @@ impl<K, V> Table<K, V> {
                 held::add(1);
                 #[cfg(all(test, loom))]
                 assert_eq!(
-                    self.writes.holders.fetch_add(1, Ordering::SeqCst),
+                    self.writes
+                        .holders
+                        .fetch_or(holder_bit(head), Ordering::SeqCst)
+                        & holder_bit(head),
                     0,
                     "two writers hold a bucket"
                 );
@@ -1017,7 +1047,10 @@ impl<K, V> Drop for Bucket<'_, K, V> {
     fn drop(&mut self) {
         held::add(-1);
         #[cfg(all(test, loom))]
-        self.table.writes.holders.fetch_sub(1, Ordering::SeqCst);
+        self.table
+            .writes
+            .holders
+            .fetch_and(!holder_bit(self.head), Ordering::SeqCst);
         self.head.fetch_and(!LOCKED, Ordering::Release);
     }
 }
