@@ -197,6 +197,19 @@ impl Ghost {
         &self.buckets[at].0
     }
 
+    /// Starts loading `hash`'s bucket, for a probe that follows once the
+    /// key's table bucket is locked: the two memory reads overlap.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        let line = self.bucket(hash).as_ptr();
+        // no-std: other targets have no stable prefetch; the probe then
+        // loads the line itself.
+        #[cfg(target_arch = "x86_64")]
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(line.cast());
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = line;
+    }
+
     /// Whether the key hashed to `hash` is remembered.
     fn contains(&self, hash: u64) -> bool {
         let (fingerprint, now) = (Self::fingerprint(hash), self.now());
@@ -1558,6 +1571,10 @@ where
         }
         let mut evicted = Evicted::new();
         let (h, shard) = self.locate(&key);
+        // A fresh entry of these priorities asks the ghost set next.
+        if priority != Priority::High {
+            shard.policy.ghost.prefetch(h);
+        }
         if let Some(bucket) = shard.table.bucket(h, wait) {
             self.put(
                 shard,
