@@ -1290,6 +1290,39 @@ impl Table {
         )
     }
 
+    /// [`Self::load_block`] for a block the read only looks into, held in
+    /// place in the cache when it is there (see
+    /// [`crate::table::util::load_block_held`]). Not for data blocks, whose
+    /// reads note the block on `fd`.
+    fn load_block_held(
+        &self,
+        handle: &BlockHandle,
+        block_type: BlockType,
+        compression: CompressionType,
+        fd: &LookupFd,
+    ) -> crate::Result<crate::table::util::BlockRef<'_>> {
+        debug_assert_ne!(block_type, BlockType::Data);
+        crate::table::util::load_block_held(
+            self.global_id(),
+            &self.path,
+            &self.file_accessor,
+            &self.cache,
+            handle,
+            block_type,
+            compression,
+            self.encryption.as_deref(),
+            self.metadata.ecc_params,
+            #[cfg(zstd_any)]
+            None,
+            self.heal_hints.get().map(AsRef::as_ref),
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+            None,
+            fd,
+        )
+    }
+
     /// [`Self::load_block`] charged as `charge` says, for a read that is not a
     /// caller's, and told to `pace` when given.
     #[cfg_attr(
@@ -7506,15 +7539,12 @@ impl Table {
             FilterSource::None => Self::answer_bloom(None, key_hash),
             FilterSource::Pinned(block) => Self::answer_bloom(Some(block), key_hash),
             FilterSource::Block(handle) => {
-                let block = self.load_block(
-                    &handle,
-                    BlockType::Filter,
-                    CompressionType::None,
-                    #[cfg(zstd_any)]
-                    None,
-                    fd,
-                )?;
-                Self::answer_bloom(Some(&FilterBlock::new(block)), key_hash)
+                // Probed where the cache holds it: every reader of the level
+                // probes this block, so a clone's count change would be a
+                // write to one line many cores read.
+                let block =
+                    self.load_block_held(&handle, BlockType::Filter, CompressionType::None, fd)?;
+                Self::answer_bloom(Some(FilterBlock::view(&block)), key_hash)
             }
             FilterSource::PastPartitions => Ok(BloomResult::PastPartitions),
         }
@@ -7843,30 +7873,11 @@ impl Table {
             return Ok(Some(found));
         }
 
-        let Some(mut iter) = self.block_index.point_read_reader(key, seqno) else {
-            return Ok(None);
-        };
-
-        while let Some(block_handle) = iter.next_with(fd) {
-            let block_handle = block_handle?;
-
-            if let Some(found) =
-                self.block_point_value(block_handle.as_ref(), key, key_hash, seqno, None, fd)?
-            {
-                return Ok(Some(found));
-            }
-
-            // A block holding no version the read sees (the key absent from
-            // it, wholly deleted, or newer in every row) still ends the walk
-            // when its end key is past ours: an absent key stops there
-            // instead of probing every later candidate block.
-            if self.comparator.compare(block_handle.end_key(), key) == core::cmp::Ordering::Greater
-            {
-                return Ok(None);
-            }
-        }
-
-        Ok(None)
+        // The walk stops at the first block ending past the key, found or
+        // not: an absent key does not probe every later candidate block.
+        self.block_index.point_read_walk(key, seqno, fd, |handle| {
+            self.block_point_value(handle, key, key_hash, seqno, None, fd)
+        })
     }
 
     /// Like [`Table::get`], but also returns the [`Block`] containing the value.
@@ -7968,32 +7979,12 @@ impl Table {
             return Ok(Some(found));
         }
 
-        // Borrowing point-read seek: avoids cloning the index block + reuses
-        // the trailer metadata parsed at table open (see
-        // `BlockIndexImpl::point_read_reader`).
-        let Some(mut iter) = self.block_index.point_read_reader(key, seqno) else {
-            return Ok(None);
-        };
-
-        while let Some(block_handle) = iter.next_with(fd) {
-            let block_handle = block_handle?;
-
-            if let Some(found) =
-                self.block_point_entry(block_handle.as_ref(), key, key_hash, seqno, None, fd)?
-            {
-                return Ok(Some(found));
-            }
-
-            // A block holding no version the read sees still ends the walk
-            // when its end key is past ours: our key cannot be in the next
-            // block.
-            if self.comparator.compare(block_handle.end_key(), key) == core::cmp::Ordering::Greater
-            {
-                return Ok(None);
-            }
-        }
-
-        Ok(None)
+        // The index blocks are read in place (see
+        // `BlockIndexImpl::point_read_walk`), and the walk stops at the first
+        // block ending past the key.
+        self.block_index.point_read_walk(key, seqno, fd, |handle| {
+            self.block_point_entry(handle, key, key_hash, seqno, None, fd)
+        })
     }
 
     fn point_read(

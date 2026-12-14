@@ -777,6 +777,83 @@ pub fn load_block(
     )
 }
 
+/// A block a read only looks into: held in place in the cache on a hit, or
+/// the block read from the file (and cached) on a miss.
+pub(crate) enum BlockRef<'a> {
+    Held(crate::cache::HeldBlock<'a>),
+    Read(Block),
+}
+
+impl core::ops::Deref for BlockRef<'_> {
+    type Target = Block;
+
+    fn deref(&self) -> &Block {
+        match self {
+            Self::Held(held) => held,
+            Self::Read(block) => block,
+        }
+    }
+}
+
+/// [`load_block_paced`] for a read that only looks into the block: a cached
+/// block is held in place rather than cloned out, so the hit changes no
+/// count on the block's buffer, which every reader of the block shares.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
+)]
+#[inline]
+pub(crate) fn load_block_held<'a>(
+    table_id: GlobalTableId,
+    path: &Path,
+    file_accessor: &FileAccessor,
+    cache: &'a Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    compression: CompressionType,
+    encryption: Option<&dyn EncryptionProvider>,
+    ecc: Option<crate::table::block::EccParams>,
+    #[cfg(zstd_any)] zstd_dict: Option<&crate::compression::ZstdDictionary>,
+    heal_hints: Option<&crate::heal_hints::HealHints>,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+    pace: Option<&dyn ReadPacer>,
+    fd: &LookupFd,
+) -> crate::Result<BlockRef<'a>> {
+    if let Some(held) = cached_held_block(
+        table_id,
+        cache,
+        handle,
+        block_type,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+    )? {
+        return Ok(BlockRef::Held(held));
+    }
+    missed_block(
+        table_id,
+        path,
+        file_accessor,
+        cache,
+        handle,
+        block_type,
+        compression,
+        encryption,
+        ecc,
+        #[cfg(zstd_any)]
+        zstd_dict,
+        heal_hints,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+        pace,
+        fd,
+        None,
+    )
+    .map(BlockRef::Read)
+}
+
 /// [`load_block`], with `pace`, when given, told the offset and length of
 /// each portion of the read just before that portion is read from the file,
 /// and the file taken through `fd`, which the read's other blocks share.

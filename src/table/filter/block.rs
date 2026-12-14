@@ -5,12 +5,26 @@
 use crate::table::{Block, filter::ribbon::burr::contains_hash_from_bytes};
 
 #[derive(Clone)]
+#[repr(transparent)]
 pub struct FilterBlock(Block);
 
 impl FilterBlock {
     #[must_use]
     pub fn new(block: Block) -> Self {
         Self(block)
+    }
+
+    /// Reads a block held elsewhere as a filter block, without taking it: for
+    /// a block held in place in the cache.
+    #[must_use]
+    pub(crate) const fn view(block: &Block) -> &Self {
+        // SAFETY: `FilterBlock` is `repr(transparent)` over its one field, a
+        // `Block`, so the two have the same layout and the reference keeps
+        // the borrow's lifetime.
+        #[expect(unsafe_code, reason = "see safety")]
+        unsafe {
+            &*core::ptr::from_ref(block).cast::<Self>()
+        }
     }
 
     pub fn maybe_contains_hash(&self, hash: u64) -> crate::Result<bool> {

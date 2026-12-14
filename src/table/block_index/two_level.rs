@@ -6,13 +6,13 @@ use crate::SeqNo;
 use crate::comparator::SharedComparator;
 use crate::encryption::EncryptionProvider;
 use crate::file_accessor::FileAccessor;
-use crate::table::{IndexBlock, KeyedBlockHandle};
+use crate::table::{BlockHandle, IndexBlock, KeyedBlockHandle};
 use crate::{
     Cache, CompressionType, GlobalTableId, UserKey,
     table::{
         block::BlockType,
         block_index::{BlockIndexIter, iter::OwnedIndexBlockIter},
-        util::{LookupFd, ReadCharge, load_block_paced},
+        util::{BlockRef, LookupFd, ReadCharge, load_block_held, load_block_paced},
     },
 };
 use alloc::sync::Arc;
@@ -66,6 +66,36 @@ impl TwoLevelBlockIndex {
             pace: None,
             poisoned: false,
         }
+    }
+
+    /// The index partition at `handle` for a point read, held in place in
+    /// the cache when it is there, read through `fd` when not.
+    pub(super) fn point_read_partition(
+        &self,
+        handle: &BlockHandle,
+        fd: &LookupFd,
+    ) -> crate::Result<BlockRef<'_>> {
+        load_block_held(
+            self.table_id,
+            &self.path,
+            &self.file_accessor,
+            &self.cache,
+            handle,
+            BlockType::Index,
+            self.compression,
+            self.encryption.as_deref(),
+            self.ecc,
+            #[cfg(zstd_any)]
+            None,
+            // As for `Iter::next_with`: index-block ECC corrections are
+            // healed on read, not scheduled for recompaction.
+            None,
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+            None,
+            fd,
+        )
     }
 }
 

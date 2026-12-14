@@ -2,12 +2,12 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
+use crate::SeqNo;
 use crate::comparator::SharedComparator;
 use crate::table::block::{BlockType, Decoder, DecoderMeta, ParsedItem};
 use crate::table::block_index::{BlockIndexIter, iter::OwnedIndexBlockIter};
 use crate::table::index_block::IndexBlockParsedItem;
-use crate::table::{IndexBlock, KeyedBlockHandle};
-use crate::{SeqNo, Slice};
+use crate::table::{BlockHandle, IndexBlock, KeyedBlockHandle};
 
 /// Seqno-aware binary search positioning a freshly-built index decoder at the
 /// first block handle whose `end_key >= needle` (or equal with a head seqno at
@@ -16,7 +16,7 @@ use crate::{SeqNo, Slice};
 /// but drives the decoder directly: a fresh decoder has no peek/back-cursor
 /// state to reset, so those resets (and the double-ended peeking wrapper) are
 /// pure overhead on the point-read path.
-fn seek_index_block(
+pub(super) fn seek_index_block(
     decoder: &mut Decoder<'_, KeyedBlockHandle, IndexBlockParsedItem>,
     needle: &[u8],
     seqno: SeqNo,
@@ -60,15 +60,63 @@ fn seek_index_block(
     true
 }
 
+/// How a point read's walk of one index block ended.
+pub(super) enum Walk<T> {
+    /// The visit found what it looked for.
+    Found(T),
+    /// A block ending past the key was visited: no later block holds it.
+    Past,
+    /// The index block ran out first: the key may be in the next one.
+    Exhausted,
+}
+
+impl<T> Walk<T> {
+    pub(super) fn found(self) -> Option<T> {
+        match self {
+            Self::Found(found) => Some(found),
+            Self::Past | Self::Exhausted => None,
+        }
+    }
+}
+
+/// Visits, in order, the data block handles of `decoder`'s index block that
+/// may hold `needle` at `seqno`, until `visit` finds it or a block ending
+/// past `needle` was visited. The handles are read in place: no end key is
+/// copied out of the index block, nor a count on its buffer changed.
+pub(super) fn walk_index_block<T>(
+    mut decoder: Decoder<'_, KeyedBlockHandle, IndexBlockParsedItem>,
+    data: &[u8],
+    needle: &[u8],
+    seqno: SeqNo,
+    comparator: &SharedComparator,
+    visit: &mut impl FnMut(&BlockHandle) -> crate::Result<Option<T>>,
+) -> crate::Result<Walk<T>> {
+    if !seek_index_block(&mut decoder, needle, seqno, comparator) {
+        return Ok(Walk::Exhausted);
+    }
+    for item in decoder {
+        let handle = BlockHandle::new(item.offset, item.size).with_row_group(item.row_group);
+        if let Some(found) = visit(&handle)? {
+            return Ok(Walk::Found(found));
+        }
+        // A block holding no version the read sees still ends the walk when
+        // its end key is past the needle: the key cannot be in a later one.
+        if item.compare_key(needle, data, comparator.as_ref()) == core::cmp::Ordering::Greater {
+            return Ok(Walk::Past);
+        }
+    }
+    Ok(Walk::Exhausted)
+}
+
 /// Index that translates item keys to data block handles
 ///
 /// The index is fully loaded into memory.
 pub struct FullBlockIndex {
     block: IndexBlock,
     comparator: SharedComparator,
-    /// Trailer metadata parsed once at construction. The point-read fast
-    /// path ([`Self::point_read_reader`]) reuses it instead of re-parsing
-    /// the trailer on every lookup.
+    /// Trailer metadata parsed once at construction. The point-read walk
+    /// ([`Self::point_read_walk`]) reuses it instead of re-parsing the
+    /// trailer on every lookup.
     meta: DecoderMeta,
 }
 
@@ -104,30 +152,24 @@ impl FullBlockIndex {
         &self.block
     }
 
-    /// Borrowing point-read seek: positions a borrowing iterator at the
-    /// first block handle at or after `(needle, seqno)`.
-    ///
-    /// Unlike [`Self::forward_reader`] this does NOT clone the index block
-    /// (the returned iterator borrows it) and reuses the trailer metadata
-    /// parsed at construction, so a point read pays neither the block
-    /// refcount bump nor a trailer re-parse. Used by the table point-read
-    /// path; range scans keep the owned [`Self::forward_reader`].
-    pub fn point_read_reader(&self, needle: &[u8], seqno: SeqNo) -> Option<PointReadIter<'_>> {
-        // from_meta reuses the trailer parsed at construction; the seek closure
-        // borrows the comparator (no Arc bump). Driving the decoder directly
-        // skips the double-ended peeking wrapper and its no-op cache resets.
-        let mut decoder = Decoder::<KeyedBlockHandle, IndexBlockParsedItem>::from_meta(
-            &self.block.inner,
-            self.meta,
-        );
-        if seek_index_block(&mut decoder, needle, seqno, &self.comparator) {
-            Some(PointReadIter {
-                decoder,
-                data: &self.block.inner.data,
-            })
-        } else {
-            None
-        }
+    /// [`walk_index_block`] over this pinned index, with the trailer parsed
+    /// at construction: a point read pays neither a count on the block's
+    /// buffer nor a trailer parse. Range scans keep the owned
+    /// [`Self::forward_reader`].
+    pub(super) fn point_read_walk<T>(
+        &self,
+        needle: &[u8],
+        seqno: SeqNo,
+        visit: &mut impl FnMut(&BlockHandle) -> crate::Result<Option<T>>,
+    ) -> crate::Result<Walk<T>> {
+        walk_index_block(
+            Decoder::from_meta(&self.block.inner, self.meta),
+            &self.block.inner.data,
+            needle,
+            seqno,
+            &self.comparator,
+            visit,
+        )
     }
 
     pub fn forward_reader(&self, needle: &[u8], seqno: SeqNo) -> Option<Iter> {
@@ -144,30 +186,6 @@ impl FullBlockIndex {
             self.block.clone(),
             self.comparator.clone(),
         ))
-    }
-}
-
-/// Borrowing point-read iterator returned by
-/// [`FullBlockIndex::point_read_reader`].
-///
-/// Drives the index-block [`Decoder`] directly (forward-only) and materializes
-/// each parsed item into a [`KeyedBlockHandle`] against the borrowed block
-/// data. Both fields share an immutable borrow of the index block, so no
-/// `Arc`/`Bytes` clone happens per lookup.
-pub struct PointReadIter<'a> {
-    decoder: Decoder<'a, KeyedBlockHandle, IndexBlockParsedItem>,
-    data: &'a Slice,
-}
-
-impl Iterator for PointReadIter<'_> {
-    type Item = crate::Result<KeyedBlockHandle>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // materialize is infallible; wrap in Ok to match the owned
-        // `forward_reader` iterator's item type so the caller's `?` works.
-        self.decoder
-            .next()
-            .map(|item| Ok(item.materialize(self.data)))
     }
 }
 
