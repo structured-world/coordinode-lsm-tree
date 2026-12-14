@@ -562,6 +562,14 @@ impl<K, V> Table<K, V> {
         if before & (STATE | REFS) != RETIRED | REF {
             return;
         }
+        self.free_retired(link, slot, before);
+    }
+
+    /// Frees the slot a retired entry's last reader let go of: rare, and out
+    /// of line, so every place a reader lets go keeps only the decrement.
+    #[cold]
+    #[inline(never)]
+    fn free_retired(&self, link: u32, slot: &Slot<K, V>, before: u64) {
         // Retired with no reader left: no reader can join a retired slot and
         // its writer left it to its readers, so the word is this thread's.
         slot.meta.store(freed(before), Ordering::Release);
@@ -846,16 +854,22 @@ impl<K, V> Table<K, V> {
 }
 
 impl<K: Eq, V> Table<K, V> {
+    /// Waits for the rebuild behind the lock its writer holds: a writer the
+    /// scheduler took off its core mid-rebuild would otherwise have every
+    /// reader of the shard spin through its whole time slice. Out of line,
+    /// so a lookup keeps none of the lock's code.
+    #[cold]
+    #[inline(never)]
+    fn wait_rebuild(&self) {
+        drop(self.writes.rebuild.lock());
+    }
+
     /// Finds `key` and holds its slot, counting a hit on it when `hit`.
     pub(super) fn pin(&self, hash: u64, key: &K, hit: bool) -> Option<Pinned<'_, K, V>> {
         'walk: loop {
             let rebuilds = self.rebuilds.load(Ordering::Acquire);
             if rebuilds & 1 == 1 {
-                // Wait for the rebuild behind the lock its writer holds: a
-                // writer the scheduler took off its core mid-rebuild would
-                // otherwise have every reader of the shard spin through its
-                // whole time slice.
-                drop(self.writes.rebuild.lock());
+                self.wait_rebuild();
                 continue;
             }
             let buckets = self.buckets();
