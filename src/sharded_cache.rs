@@ -204,8 +204,12 @@ impl Ghost {
         let line = self.bucket(hash).as_ptr();
         // no-std: other targets have no stable prefetch; the probe then
         // loads the line itself.
+        // SAFETY: SSE is part of every x86_64 target, and a prefetch reads
+        // nothing through the pointer: it only hints the line to the cache.
         #[cfg(target_arch = "x86_64")]
-        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(line.cast());
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(line.cast());
+        }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = line;
     }
