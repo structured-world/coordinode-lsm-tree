@@ -16,6 +16,15 @@ use crate::table::{BlockHandle, IndexBlock, KeyedBlockHandle};
 /// but drives the decoder directly: a fresh decoder has no peek/back-cursor
 /// state to reset, so those resets (and the double-ended peeking wrapper) are
 /// pure overhead on the point-read path.
+///
+/// Inlined into each walk: out of line, the decoder is the caller's, behind
+/// a pointer the search's calls may write through, so every step of the
+/// search loads its fields again.
+#[expect(
+    clippy::inline_always,
+    reason = "the decoder's fields stay in registers only inside its owner"
+)]
+#[inline(always)]
 pub(super) fn seek_index_block(
     decoder: &mut Decoder<'_, KeyedBlockHandle, IndexBlockParsedItem>,
     needle: &[u8],
