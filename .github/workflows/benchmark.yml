@@ -231,7 +231,7 @@ jobs:
       # Installed the way the release workflow's release-plz action installs
       # it (prebuilt binary through cargo-binstall), at the version that action
       # runs, so both compute the same next version.
-      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536  # v1.29.0
+      - uses: cargo-bins/cargo-binstall@61bf47cba4e290bf1ba43faad383b29f44f7e5c6  # v1.30.0
         env:
           BINSTALL_VERSION: 1.23.0
 
