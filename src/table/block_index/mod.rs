@@ -3,23 +3,25 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 mod full;
-pub mod iter;
+pub(crate) mod iter;
 mod two_level;
 mod volatile;
 
-pub use full::FullBlockIndex;
-pub use two_level::TwoLevelBlockIndex;
-pub use volatile::VolatileBlockIndex;
+pub(crate) use full::FullBlockIndex;
+pub(crate) use two_level::TwoLevelBlockIndex;
+pub(crate) use volatile::VolatileBlockIndex;
 
 use super::KeyedBlockHandle;
 use crate::SeqNo;
 
-pub trait BlockIndex {
+pub(crate) trait BlockIndex {
     fn forward_reader(&self, needle: &[u8], seqno: SeqNo) -> Option<BlockIndexIterImpl>;
     fn iter(&self) -> BlockIndexIterImpl;
 }
 
-pub trait BlockIndexIter: DoubleEndedIterator<Item = crate::Result<KeyedBlockHandle>> {
+pub(crate) trait BlockIndexIter:
+    DoubleEndedIterator<Item = crate::Result<KeyedBlockHandle>>
+{
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool;
     fn seek_upper(&mut self, key: &[u8], seqno: SeqNo) -> bool;
 }
