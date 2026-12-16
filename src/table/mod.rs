@@ -1648,6 +1648,44 @@ impl Table {
         self.load_data_block_paced(handle, ReadCharge::Foreground, None, fd)
     }
 
+    /// [`Self::load_data_block`] for a row block the cache was just looked in
+    /// for and did not hold: read from the file without looking again. Not
+    /// for columnar tables or blocks with a per-KV footer, which load their
+    /// own way.
+    fn load_missed_row_block(
+        &self,
+        handle: &BlockHandle,
+        fd: &LookupFd,
+    ) -> crate::Result<DataBlock> {
+        debug_assert!(self.metadata.kv_checksum_algo.is_none());
+        let block = crate::table::util::load_block_missed(
+            self.global_id(),
+            &self.path,
+            &self.file_accessor,
+            &self.cache,
+            handle,
+            BlockType::Data,
+            self.metadata.data_block_compression,
+            self.encryption.as_deref(),
+            self.metadata.ecc_params,
+            #[cfg(zstd_any)]
+            self.zstd_dictionary.as_deref(),
+            self.heal_hints.get().map(AsRef::as_ref),
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+            None,
+            fd,
+            None,
+        )
+        .and_then(|block| {
+            fd.note_data_block(*handle.offset(), block.data.len() as u64);
+            DataBlock::from_loaded(block, false)
+        })
+        .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?;
+        Ok(block)
+    }
+
     /// [`Self::load_data_block`] for maintenance that sizes a rewrite of the
     /// table: not counted as a read, and told to `pace`, the rewrite's own,
     /// as the rewrite's reads are.
@@ -2837,25 +2875,28 @@ impl Table {
         // is a slice of it, and the block itself is not cloned out and
         // dropped again around the search. A block with a per-KV footer is
         // stripped of it on load, which takes a block of its own.
-        if self.metadata.kv_checksum_algo.is_none()
-            && let Some(held) = crate::table::util::cached_held_block(
-                self.global_id(),
-                &self.cache,
-                handle,
-                BlockType::Data,
-                #[cfg(feature = "metrics")]
-                &self.metrics,
-                ReadCharge::Foreground,
-            )
-            .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?
+        if self.metadata.kv_checksum_algo.is_some() {
+            let Some(data_block) = self.load_data_block(handle, fd)? else {
+                return Ok(None);
+            };
+            return search(&data_block);
+        }
+        if let Some(held) = crate::table::util::cached_held_block(
+            self.global_id(),
+            &self.cache,
+            handle,
+            BlockType::Data,
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+        )
+        .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?
         {
             fd.note_data_block(*handle.offset(), held.data.len() as u64);
             return search(DataBlock::view(&held));
         }
-        let Some(data_block) = self.load_data_block(handle, fd)? else {
-            return Ok(None);
-        };
-        search(&data_block)
+        // Missed: read from the file, the cache already looked in once.
+        search(&self.load_missed_row_block(handle, fd)?)
     }
 
     /// [`Self::block_point_value`] for a read that wants the entry: the entry,
