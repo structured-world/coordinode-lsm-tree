@@ -1054,6 +1054,7 @@ impl Cache {
     /// statistics as they were, for a reader that must not change what a later
     /// read finds cached.
     #[must_use]
+    #[cfg(feature = "columnar")]
     pub(crate) fn peek_block(&self, id: GlobalTableId, offset: BlockOffset) -> Option<Block> {
         let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
 
