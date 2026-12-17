@@ -23,6 +23,9 @@ use crate::{InternalValue, SeqNo, Slice, ValueType};
 use alloc::vec::Vec;
 
 impl Decodable<DataBlockParsedItem> for InternalValue {
+    // Called once per probe of a data block's binary search: kept inline in
+    // the search loop, as the block's other searches keep it.
+    #[inline]
     fn parse_restart_key<'a>(
         reader: &mut Cursor<&[u8]>,
         offset: usize,

@@ -545,6 +545,9 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         (restart_offsets, item_count, last_complete_end)
     }
 
+    // Inlined into each seek: out of line, the decoder's fields are reloaded
+    // through its pointer at every probe of the block search.
+    #[inline]
     fn binary_index_bounds(&self) -> Option<(usize, usize)> {
         let step_size = match self.binary_index_step_size {
             2 | 4 => usize::from(self.binary_index_step_size),
