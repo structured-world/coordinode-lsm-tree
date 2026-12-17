@@ -591,6 +591,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         Some((binary_index_offset, binary_index_end))
     }
 
+    #[inline]
     fn get_binary_index_reader(&self) -> Option<BinaryIndexReader<'_>> {
         let (binary_index_offset, _) = self.binary_index_bounds()?;
         if self.block.data.get(binary_index_offset - 1).copied()? != TRAILER_START_MARKER {
@@ -691,6 +692,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         Some(Cursor::new(data.get(offset..)?))
     }
 
+    #[inline]
     fn get_key_at(&self, pos: usize, entries_end: usize) -> Option<(&[u8], SeqNo)> {
         if pos >= entries_end {
             return None;
@@ -989,6 +991,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         )
     }
 
+    #[inline]
     fn compute_entries_end(&self) -> Option<usize> {
         let (binary_index_offset, _) = self.binary_index_bounds()?;
         if self.block.data.get(binary_index_offset - 1).copied()? != TRAILER_START_MARKER {
