@@ -810,6 +810,29 @@ fn cache_bytes_or(group: u64) -> u64 {
     })
 }
 
+/// Our cache as the run asks for it: `COMPARE_LOAD_COALESCING_US` sets how long
+/// cold loads must take before concurrent misses of one block share a load
+/// (`never` turns sharing off), and `COMPARE_ROWS_ADAPTIVE=off` sends every
+/// key of a row-cache arm through the row cache instead of the tree's chosen
+/// share. Both are for studying run-to-run behaviour; no published group sets
+/// them. A value neither form names stops the run.
+fn studied_cache(cache: lsm_tree::Cache) -> lsm_tree::Cache {
+    let cache = match std::env::var("COMPARE_LOAD_COALESCING_US") {
+        Ok(v) if v == "never" => cache.with_load_coalescing_after(std::time::Duration::MAX),
+        Ok(v) => cache.with_load_coalescing_after(std::time::Duration::from_micros(
+            v.parse().unwrap_or_else(|_| {
+                panic!("COMPARE_LOAD_COALESCING_US: not microseconds or `never`: {v}")
+            }),
+        )),
+        Err(_) => cache,
+    };
+    match std::env::var("COMPARE_ROWS_ADAPTIVE") {
+        Ok(v) if v == "off" => cache.with_adaptive_row_cache(false),
+        Ok(v) => panic!("COMPARE_ROWS_ADAPTIVE: only `off` is known: {v}"),
+        Err(_) => cache,
+    }
+}
+
 /// [`rocksdb_options`] with a block cache of `cache_bytes`.
 fn rocksdb_options_cached(
     compression: Compression,
@@ -988,11 +1011,11 @@ fn ours_config_cached(
     // the share of its keys that goes through the row cache; beside it one arm
     // sends every key through and one keeps no rows, so a run shows what the
     // tree's own choice costs or saves against both.
-    let config = config.use_cache(std::sync::Arc::new(
+    let config = config.use_cache(std::sync::Arc::new(studied_cache(
         lsm_tree::Cache::with_capacity_bytes(cache_bytes_or(cache_bytes))
             .with_row_cache(rows != Rows::Off)
             .with_adaptive_row_cache(rows != Rows::All),
-    ));
+    )));
     // Data-block hash index: a point get resolves a key to its in-block offset
     // by hash instead of binary-searching the restart array. 1.33 buckets/entry
     // is the rough equal of RocksDB's 0.75 utilization for the hash-index
