@@ -3067,6 +3067,20 @@ impl Table {
         u64::try_from(per_kilosecond).unwrap_or(u64::MAX)
     }
 
+    /// When this table's data was last read, as the statistics poll at `now`
+    /// (Unix seconds) settles it: the time of the first poll to see its point
+    /// reads move since the poll before, `0` while it was never read. The
+    /// reads themselves only count, so the answer is as fine as the polls.
+    pub(crate) fn last_access_secs(&self, now: u64) -> u64 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let reads = self.read_count.load(Relaxed);
+        if self.access_seen.swap(reads, Relaxed) != reads {
+            self.last_access_secs.store(now, Relaxed);
+            return now;
+        }
+        self.last_access_secs.load(Relaxed)
+    }
+
     /// The point reads that passed this table's filter since it was written.
     pub(crate) fn point_reads(&self) -> u64 {
         self.read_count.load(core::sync::atomic::Ordering::Relaxed)
@@ -7723,13 +7737,11 @@ impl Table {
     /// [`Self::record_access`] records one: what a batched read let through
     /// its gates.
     pub(crate) fn record_accesses(&self, reads: u64) {
+        // The read is only counted: when it happened is settled by the
+        // statistics poll that sees the count move (see
+        // `Self::last_access_secs`), not by a clock read on every lookup.
         self.read_count
             .fetch_add(reads, core::sync::atomic::Ordering::Relaxed);
-        #[cfg(feature = "std")]
-        self.last_access_secs.store(
-            crate::time::unix_timestamp().as_secs(),
-            core::sync::atomic::Ordering::Relaxed,
-        );
     }
 
     pub fn get(
@@ -10919,6 +10931,7 @@ impl Table {
                 scan_count: AtomicU64::new(0),
                 counting_since_secs: crate::time::unix_timestamp().as_secs(),
                 last_access_secs: AtomicU64::new(0),
+                access_seen: AtomicU64::new(0),
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
                 range_tombstones_end,

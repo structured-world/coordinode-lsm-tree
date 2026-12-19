@@ -424,6 +424,54 @@ fn storage_statistics_blanket_impl_over_real_tree() -> crate::Result<()> {
     Ok(())
 }
 
+/// A segment's last access is dated by the statistics poll that sees its
+/// reads move, not by the reads: a segment read since the last poll takes
+/// the new poll's time, one not read since keeps the time it had, and one
+/// never read stays at zero.
+#[test]
+fn last_access_is_dated_by_the_poll_that_sees_new_reads() -> crate::Result<()> {
+    use crate::{AbstractTree, Config, SeqNo, SequenceNumberCounter};
+
+    crate::time::with_test_clock(|clock| {
+        let dir = tempfile::tempdir()?;
+        let tree = Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .open()?;
+        tree.insert("a", "v", 0);
+        tree.flush_active_memtable(0)?;
+        let access = |tree: &crate::AnyTree| -> crate::Result<u64> {
+            Ok(AbstractTree::level_segment_stats(tree)?
+                .iter()
+                .flat_map(|level| &level.segments)
+                .map(|segment| segment.last_access_secs)
+                .max()
+                .unwrap_or(0))
+        };
+
+        clock.set_secs(1_000);
+        assert_eq!(access(&tree)?, 0, "a segment never read has no access time");
+
+        tree.get("a", SeqNo::MAX)?;
+        clock.set_secs(1_100);
+        assert_eq!(access(&tree)?, 1_100, "the poll dates the read it sees");
+
+        clock.set_secs(1_200);
+        assert_eq!(access(&tree)?, 1_100, "no read since: the time stays");
+
+        tree.get("a", SeqNo::MAX)?;
+        clock.set_secs(1_300);
+        assert_eq!(
+            access(&tree)?,
+            1_300,
+            "a new read takes the new poll's time"
+        );
+        Ok(())
+    })
+}
+
 /// The per-level accounting shares the tree-level basis: a restricted
 /// table's live `.restrict-bound` sidecar counts in `LevelStats` /
 /// `SegmentStats` too, or summing the levels stops reconciling with the
