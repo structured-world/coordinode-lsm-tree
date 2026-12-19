@@ -51,9 +51,14 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # extent growth, ECC heal, the full feature compatibility matrix), not
 # setup-regression-prone. They legitimately cross the 10s default ceiling,
 # so they get the same 30s window as proptests; every other test keeps the
-# 10s ceiling (see the audit note above).
+# 10s ceiling (see the audit note above). Also here, measured at 12-21s on
+# an idle 10-core M3 Pro and longest in a full parallel run: the row cache's
+# admission tests, which replay 70,000 keys for twelve rounds past their
+# cache to see it give the rows up; the read-ahead test, which decodes a
+# block in every stored form; and the tight-space power-loss test, which
+# reopens the tree at every sync of a pass.
 [[profile.default.overrides]]
-filter = "test(partial_decode_) | test(lazy_block) | test(ecc_heal_scheduled) | test(block_layout_section_roundtrips_for_large_zstd) | test(compatibility_matrix_round_trips)"
+filter = "test(partial_decode_) | test(lazy_block) | test(ecc_heal_scheduled) | test(block_layout_section_roundtrips_for_large_zstd) | test(compatibility_matrix_round_trips) | test(_past_its_cache_gives_up_its_rows) | test(a_scan_reading_ahead_decodes_every_stored_form_of_a_block) | test(tight_space_pass_survives_a_power_loss_at_every_sync)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 # Wall-clock concurrency stress: 4 writers + 2 readers contend on one
