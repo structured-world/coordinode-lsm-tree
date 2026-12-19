@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.2](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.1...v8.1.2) - 2026-12-19
+
+### Performance
+
+- *(read)* read cached blocks in place instead of cloning them ([#1161](https://github.com/structured-world/coordinode-lsm-tree/pull/1161))
+
 ## [8.1.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.0.0...v8.1.0) - 2026-12-13
 
 ### Added
