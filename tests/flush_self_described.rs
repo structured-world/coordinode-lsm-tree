@@ -82,13 +82,15 @@ impl Disk {
 /// A tree at [`DB`] on `fs`, without a table file pool: a flush makes its
 /// table's directory entry, so losing the folder's sync loses the table.
 fn config(fs: Arc<dyn Fs>) -> Config {
-    Config::new(
-        DB,
-        SequenceNumberCounter::default(),
-        SequenceNumberCounter::default(),
-    )
-    .with_shared_fs(fs)
-    .table_file_pool(0)
+    counted_config(fs, SequenceNumberCounter::default())
+}
+
+/// [`config`] whose sequence numbers come from `seqno`, so a test that
+/// takes its versions from it sees the flushes bound their floor by it.
+fn counted_config(fs: Arc<dyn Fs>, seqno: SequenceNumberCounter) -> Config {
+    Config::new(DB, seqno, SequenceNumberCounter::default())
+        .with_shared_fs(fs)
+        .table_file_pool(0)
 }
 
 /// [`config`] with every value kept apart in blob files.
@@ -554,13 +556,15 @@ fn a_flush_collecting_all_history_keeps_later_snapshots_after_a_power_loss() -> 
 #[test]
 fn partial_flushes_that_returned_survive_a_power_loss() -> lsm_tree::Result<()> {
     let disk = Disk::new();
-    let tree = config(disk.fs()).open()?;
-    tree.insert("a", "1", 0);
-    tree.insert("a", "2", 1);
+    // Versions taken from the tree's counter, which bounds a flush's floor.
+    let seqno = SequenceNumberCounter::default();
+    let tree = counted_config(disk.fs(), seqno.clone()).open()?;
+    tree.insert("a", "1", seqno.next());
+    tree.insert("a", "2", seqno.next());
     tree.rotate_memtable();
-    tree.insert("b", "1", 2);
+    tree.insert("b", "1", seqno.next());
     tree.rotate_memtable();
-    tree.insert("c", "1", 3);
+    tree.insert("c", "1", seqno.next());
     let through = tree.seal_active_memtable(1).expect("three are sealed");
 
     let lock = tree.get_flush_lock();
@@ -575,8 +579,8 @@ fn partial_flushes_that_returned_survive_a_power_loss() -> lsm_tree::Result<()> 
     assert_eq!(tree.sealed_memtable_count(), 1, "c stays sealed");
     let live = tree.oldest_retained_seqno();
     assert!(
-        live < 5,
-        "self-check: the live floor is bounded, got {live:?}"
+        (1..5).contains(&live),
+        "self-check: the oldest flush raised the floor, bounded by the counter, got {live:?}"
     );
     let crash = disk.power_loss(tree);
 
@@ -600,6 +604,11 @@ fn partial_flushes_that_returned_survive_a_power_loss() -> lsm_tree::Result<()> 
     assert_eq!(value(&tree, "b")?.as_deref(), Some("1"));
     assert_eq!(value(&tree, "c")?.as_deref(), Some("2"));
     assert_eq!(tree.table_count(), 3);
+    assert_eq!(
+        tree.oldest_retained_seqno(),
+        live,
+        "a flush collecting nothing keeps the floor"
+    );
     Ok(())
 }
 

@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Concurrent rotations never make a sealing by size seal a memtable below
-/// its threshold: every memtable it seals holds at least the threshold.
-/// Guards against the size check and the seal running under separate locks,
-/// where a rotation in between leaves a small memtable that is then sealed.
+/// Concurrent rotations and writers never make a sealing by size seal a
+/// memtable below its threshold: every memtable it seals holds at least the
+/// threshold. Guards against the size check and the seal running under
+/// separate locks, where a rotation in between installs a fresh memtable, a
+/// writer puts a little into it, and that small memtable is then sealed.
 #[test]
 fn concurrent_rotations_never_seal_below_the_threshold() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
@@ -26,9 +27,31 @@ fn concurrent_rotations_never_seal_below_the_threshold() -> crate::Result<()> {
     };
     let tree = Arc::new(tree);
     let threshold = 8 * 1024;
-    let stop = Arc::new(AtomicBool::new(false));
+    let value = vec![b'v'; 128];
 
-    // Rotates whatever is active and remembers what it sealed.
+    // Alone, a memtable below the threshold stays active and one that
+    // reached it is sealed.
+    let mut seqno = 0u64;
+    while tree.active_memtable().size() < threshold {
+        assert_eq!(
+            tree.seal_active_memtable(threshold),
+            None,
+            "below the threshold"
+        );
+        tree.insert(format!("solo{seqno:06}"), value.clone(), seqno);
+        seqno += 1;
+    }
+    let sealed = tree
+        .seal_active_memtable(threshold)
+        .expect("a memtable at the threshold is sealed");
+    assert_eq!(
+        tree.active_memtable().size(),
+        0,
+        "a fresh memtable is active"
+    );
+
+    // Then two writers seal by size while a rotator seals whatever is active.
+    let stop = Arc::new(AtomicBool::new(false));
     let rotator = {
         let tree = Arc::clone(&tree);
         let stop = Arc::clone(&stop);
@@ -43,37 +66,41 @@ fn concurrent_rotations_never_seal_below_the_threshold() -> crate::Result<()> {
             rotated
         })
     };
-    let mut by_size = BTreeSet::new();
-    let mut newest = None;
-    for seqno in 0..4_000u64 {
-        tree.insert(format!("key{seqno:06}"), vec![b'v'; 128], seqno);
-        let sealed = tree.seal_active_memtable(threshold);
-        // Read under the lock that sealed: a newest id that moved is the
-        // memtable this call or the rotator sealed since the last call.
-        if sealed != newest {
-            by_size.extend(sealed);
-            newest = sealed;
-        }
+    let writers: Vec<_> = (0..2u64)
+        .map(|writer| {
+            let tree = Arc::clone(&tree);
+            let value = value.clone();
+            std::thread::spawn(move || {
+                for i in 0..4_000u64 {
+                    let seqno = 1_000_000 * (writer + 1) + i;
+                    tree.insert(format!("w{writer}-{i:06}"), value.clone(), seqno);
+                    tree.seal_active_memtable(threshold);
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("writer");
     }
     stop.store(true, Ordering::Relaxed);
     let rotated = rotator.join().expect("rotator");
 
+    // Only the rotator and sealing by size seal here, so every sealed
+    // memtable the rotator did not seal was sealed by size.
     let latest = tree.version_history.read().latest_version();
-    let mut checked = 0;
+    assert!(
+        latest.sealed_memtables.iter().any(|mt| mt.id() == sealed),
+        "the memtable sealed alone is still sealed"
+    );
     for mt in latest.sealed_memtables.iter() {
-        if by_size.contains(&mt.id()) && !rotated.contains(&mt.id()) {
+        if !rotated.contains(&mt.id()) {
             assert!(
                 mt.size() >= threshold,
                 "memtable {} sealed by size holds {} bytes",
                 mt.id(),
                 mt.size()
             );
-            checked += 1;
         }
     }
-    assert!(
-        checked > 0,
-        "self-check: some memtables were sealed by size"
-    );
     Ok(())
 }

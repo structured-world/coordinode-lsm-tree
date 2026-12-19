@@ -399,33 +399,44 @@ impl MemFile {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut data = lock(&self.data)?;
-
-        let pos = if self.is_append {
-            data.len()
-        } else {
-            usize::try_from(self.cursor).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "write position exceeds addressable memory",
-                )
-            })?
-        };
-
-        let end = pos.checked_add(buf.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
-        })?;
-        if end > data.len()
-            && self
-                .full_refuses_growth
-                .load(portable_atomic::Ordering::Relaxed)
-        {
-            // The stored total locks every file's buffer, this one's included.
-            let growth = (end - data.len()) as u64;
+        let refuses = self
+            .full_refuses_growth
+            .load(portable_atomic::Ordering::Relaxed);
+        let (mut data, pos, end) = loop {
+            let data = lock(&self.data)?;
+            let len = data.len();
+            let pos = if self.is_append {
+                len
+            } else {
+                usize::try_from(self.cursor).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "write position exceeds addressable memory",
+                    )
+                })?
+            };
+            let end = pos.checked_add(buf.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
+            })?;
+            let punched = self.has_punches.load(portable_atomic::Ordering::Relaxed);
+            if !refuses || (end <= len && !punched) {
+                break (data, pos, end);
+            }
+            // The stored total and the punched ranges lock the state and every
+            // file's buffer, this one's included, so the check runs without
+            // it. A full disk refuses both the growth past the end and the
+            // punched bytes the write stores again.
             drop(data);
-            self.admit_growth(growth)?;
-            data = lock(&self.data)?;
-        }
+            let extension = if end > len { (end - len) as u64 } else { 0 };
+            let restored = self.punched_within(pos as u64, end.min(len) as u64);
+            self.admit_growth(extension + restored)?;
+            let data = lock(&self.data)?;
+            // Another handle changed the length meanwhile: an append's offset
+            // and the growth checked are stale, so check again.
+            if data.len() == len {
+                break (data, pos, end);
+            }
+        };
         if end > data.len() {
             data.resize(end, 0);
         }
@@ -477,6 +488,24 @@ impl MemFile {
             .iter()
             .find(|(_, data)| Arc::ptr_eq(data, &self.data))
             .map(|(path, _)| path.clone())
+    }
+
+    /// Punched bytes of this file inside `[start, end)`: what a write over
+    /// that span stores again. The caller holds no file's buffer.
+    fn punched_within(&self, start: u64, end: u64) -> u64 {
+        let state = self.state.read();
+        let Some(ranges) = self
+            .current_path(&state)
+            .and_then(|path| state.punched.get(&path))
+        else {
+            return 0;
+        };
+        ranges
+            .iter()
+            .map(|&(s, e)| (s.max(start), e.min(end)))
+            .filter(|&(s, e)| s < e)
+            .map(|(s, e)| e - s)
+            .sum()
     }
 
     /// Drops `[start, end)` from this file's punched ranges (a write re-wrote

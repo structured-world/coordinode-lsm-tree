@@ -3071,12 +3071,13 @@ impl Table {
     /// (Unix seconds) settles it: the time of the first poll to see its point
     /// reads move since the poll before, `0` while it was never read. The
     /// reads themselves only count, so the answer is as fine as the polls.
+    /// Polls may overlap: both values only move forward, so a poll that
+    /// publishes after a newer one never takes the time or the count back.
     pub(crate) fn last_access_secs(&self, now: u64) -> u64 {
         use core::sync::atomic::Ordering::Relaxed;
         let reads = self.read_count.load(Relaxed);
-        if self.access_seen.swap(reads, Relaxed) != reads {
-            self.last_access_secs.store(now, Relaxed);
-            return now;
+        if self.access_seen.fetch_max(reads, Relaxed) < reads {
+            return self.last_access_secs.fetch_max(now, Relaxed).max(now);
         }
         self.last_access_secs.load(Relaxed)
     }

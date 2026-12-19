@@ -468,6 +468,17 @@ fn last_access_is_dated_by_the_poll_that_sees_new_reads() -> crate::Result<()> {
             1_300,
             "a new read takes the new poll's time"
         );
+
+        // A poll that took its time before the last one and publishes after
+        // it (concurrent polls), or a clock stepped back, does not move the
+        // access back.
+        tree.get("a", SeqNo::MAX)?;
+        clock.set_secs(1_250);
+        assert_eq!(
+            access(&tree)?,
+            1_300,
+            "an older poll's time never replaces a newer one"
+        );
         Ok(())
     })
 }
