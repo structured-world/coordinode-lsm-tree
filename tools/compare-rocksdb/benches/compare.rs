@@ -183,7 +183,7 @@ use lsm_tree::{
 };
 
 /// In-block index strategy overlaid as a separate `point_read` series.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum IndexStrategy {
     /// Binary search over the restart array (the engine default).
     Binary,
@@ -2179,9 +2179,47 @@ struct SeedKey {
 /// writing the key set takes a fraction of a second, and a reopened SurrealKV
 /// starts from whatever its recovery rebuilds rather than from the state its
 /// writer left, which would change what its arms measure.
+///
+/// With `COMPARE_SEED_DIR` set, every state lives in that folder under
+/// [`SeedKey::name`] and outlives the run: a state already there is read as
+/// it is, and one missing is written there. Both sides of an A/B then read
+/// the same files, whatever each side's writer would make of the key set, and
+/// a state a run found slow can be kept and measured again. Each state a run
+/// uses is reported with [`report_seed`], so two runs can tell whether they
+/// started from the same files.
 #[derive(Default)]
 struct SeedStates {
-    dirs: HashMap<SeedKey, tempfile::TempDir>,
+    dirs: HashMap<SeedKey, SeedDir>,
+}
+
+/// Where a seeded state lives: written for this run, or kept across runs in
+/// `COMPARE_SEED_DIR`.
+enum SeedDir {
+    Run(tempfile::TempDir),
+    Kept(PathBuf),
+}
+
+impl SeedDir {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Run(dir) => dir.path(),
+            Self::Kept(path) => path,
+        }
+    }
+}
+
+impl SeedKey {
+    /// The folder name of this state in `COMPARE_SEED_DIR`.
+    fn name(self) -> String {
+        format!(
+            "{}-{:?}-{:?}-{}-{:?}",
+            self.engine.label(),
+            self.compression,
+            self.strategy,
+            self.n,
+            self.values
+        )
+    }
 }
 
 impl SeedStates {
@@ -2204,9 +2242,95 @@ impl SeedStates {
         };
         self.dirs
             .entry(key)
-            .or_insert_with(|| write_seed(key, inputs))
+            .or_insert_with(|| match std::env::var_os("COMPARE_SEED_DIR") {
+                Some(root) => SeedDir::Kept(kept_seed(Path::new(&root), key, inputs)),
+                None => {
+                    let dir = write_seed(key, inputs);
+                    report_seed(&key.name(), "written", dir.path());
+                    SeedDir::Run(dir)
+                }
+            })
             .path()
     }
+}
+
+/// The state for `key` in the folder `root`, written there first when it is
+/// missing. A state is written beside its final name and renamed into it, so
+/// a run cut short leaves no half-written state another run would read.
+fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
+    let path = root.join(key.name());
+    if path.is_dir() {
+        report_seed(&key.name(), "loaded", &path);
+        return path;
+    }
+    std::fs::create_dir_all(root)
+        .unwrap_or_else(|e| panic!("COMPARE_SEED_DIR {}: {e}", root.display()));
+    let staged = root.join(format!("{}.partial", key.name()));
+    if staged.exists() {
+        std::fs::remove_dir_all(&staged)
+            .unwrap_or_else(|e| panic!("remove {}: {e}", staged.display()));
+    }
+    let written = write_seed(key, inputs);
+    copy_dir(written.path(), &staged)
+        .unwrap_or_else(|e| panic!("keep the state in {}: {e}", staged.display()));
+    drop(written);
+    std::fs::rename(&staged, &path)
+        .unwrap_or_else(|e| panic!("rename {} into place: {e}", staged.display()));
+    report_seed(&key.name(), "written", &path);
+    path
+}
+
+/// Prints what the state at `path` holds: each file with its size and a
+/// hash of its bytes, and a hash over all of them, so runs can be compared
+/// by the files they started from. A file that cannot be read ends the run,
+/// as every I/O failure of the harness does.
+fn report_seed(name: &str, origin: &str, path: &Path) {
+    use std::hash::{Hash as _, Hasher as _};
+
+    fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, files);
+            } else {
+                let bytes =
+                    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("a file under the state")
+                    .display()
+                    .to_string();
+                files.push((rel, bytes));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(path, path, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    // `DefaultHasher::new` has fixed keys: the same bytes hash the same in
+    // every process.
+    let mut all = std::collections::hash_map::DefaultHasher::new();
+    let total: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+    eprintln!(
+        "compare-rocksdb: seed {name} {origin} at {}: {} files, {total} bytes",
+        path.display(),
+        files.len()
+    );
+    for (rel, bytes) in &files {
+        let mut one = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut one);
+        (rel, bytes).hash(&mut all);
+        eprintln!(
+            "compare-rocksdb: seed {name}   {rel} {} {:016x}",
+            bytes.len(),
+            one.finish()
+        );
+    }
+    eprintln!("compare-rocksdb: seed {name} hash {:016x}", all.finish());
 }
 
 /// A fresh directory holding a copy of the state at `seed`, on disk before it
