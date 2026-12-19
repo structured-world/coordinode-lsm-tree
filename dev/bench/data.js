@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797204816658,
+  "lastUpdate": 1797696571459,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106666,6 +106666,90 @@ window.BENCHMARK_DATA = {
             "value": 305134.07068523817,
             "unit": "ops/sec",
             "extra": "P50: 2.4us | P99: 18.4us | P99.9: 105.3us\nthreads: 1 | elapsed: 0.66s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee97827e8c854ad2b0954aeba044ddfcd6faa8ca",
+          "message": "ci(deps): bump cargo-bins/cargo-binstall from 1.29.0 to 1.30.0 (#1157)\n\nBumps\n[cargo-bins/cargo-binstall](https://github.com/cargo-bins/cargo-binstall)\nfrom 1.29.0 to 1.30.0.\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/cargo-bins/cargo-binstall/releases\">cargo-bins/cargo-binstall's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v1.30.0</h2>\n<p><em>Binstall is a tool to fetch and install Rust-based executables as\nbinaries. It aims to be a drop-in replacement for <code>cargo\ninstall</code> in most cases. Install it today with <code>cargo install\ncargo-binstall</code>, from the binaries below, or if you already have\nit, upgrade with <code>cargo binstall cargo-binstall</code>.</em></p>\n<h4>In this release:</h4>\n<ul>\n<li>Verify more kinds of package signatures, set with\n<code>algorithm</code> in\n<code>[package.metadata.binstall.signing]</code>:\n<ul>\n<li><code>&quot;ssh&quot;</code>: SSH signatures made with\n<code>ssh-keygen -Y sign</code> (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/1426\">#1426</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2822\">#2822</a>)</li>\n<li><code>&quot;sigstore&quot;</code>: Sigstore keyless signatures\n(<code>cosign sign-blob --bundle</code>) from any OIDC identity, checked\nagainst the <code>identity</code> and <code>issuer</code> the crate sets\n(<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/1425\">#1425</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2831\">#2831</a>)</li>\n<li><code>&quot;github-attestations&quot;</code>: GitHub artifact\nattestations of release assets, e.g. from <code>actions/attest</code> or\nGitHub's immutable releases. With <code>--only-signed</code>, a crate\nwithout a signing section is now accepted if its GitHub release assets\nhave a valid attestation (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/1683\">#1683</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2826\">#2826</a>)</li>\n</ul>\n</li>\n<li>Verify Minisign 2 (post-quantum SLH-DSA) signatures, which rsign2\n0.7 now makes by default (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2922\">#2922</a>)</li>\n<li>cargo-binstall's own releases are signed with both an Ed25519 key\n(<code>.sig</code>, checked by 1.29 and older) and an SLH-DSA key\n(<code>.minisig2</code>, checked from 1.30) (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2923\">#2923</a>)</li>\n<li><code>cfg(binstall_version_at_least = &quot;1.30&quot;)</code> in\n<code>[package.metadata.binstall.overrides]</code>, so a crate can use\nmetadata only newer versions understand (e.g. <code>{ bin }</code> in\n<code>pkg-url</code>, or a new signing algorithm) without breaking older\nones (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2889\">#2889</a>)</li>\n<li><code>--mirror FROM=TO</code> (<code>BINSTALL_MIRRORS</code>, or\n<code>[mirrors]</code> in <code>binstall.toml</code>) sends requests\nunder a URL prefix to a mirror, e.g. an Artifactory proxying github.com\nin an intranet, with credentials from the URL or <code>.netrc</code> (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2081\">#2081</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2894\">#2894</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2903\">#2903</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2904\">#2904</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2906\">#2906</a>)</li>\n<li>Read the release asset list on GitLab, Codeberg, Bitbucket and\nSourceForge with one request instead of probing every candidate URL,\nwhich got binstall rate limited by gitlab.com (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/1827\">#1827</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2824\">#2824</a>)</li>\n<li><code>--rate-limit</code> now applies per host, so being rate\nlimited by GitHub no longer slows down crates.io or QuickInstall (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/1560\">#1560</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2838\">#2838</a>)</li>\n<li>The GitHub Action verifies the attestation of the cargo-binstall it\ndownloads before running it (new <code>verify-attestation</code> input)\n(<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/1412\">#1412</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2833\">#2833</a>)</li>\n</ul>\n<h4>Security</h4>\n<ul>\n<li>Cap how much a download may write to disk, against decompression\nbombs: 2 GiB by default, set with <code>--max-unpack-size</code>\n(<code>BINSTALL_MAX_UNPACK_SIZE</code>, e.g. <code>4GiB</code> or\n<code>unlimited</code>) (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/745\">#745</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2801\">#2801</a>)</li>\n<li>Archives no longer decide any path on disk: extracted files are\nstored flat and the archive's directory tree is kept in memory (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2909\">#2909</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2912\">#2912</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2919\">#2919</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2921\">#2921</a>)</li>\n</ul>\n<h4>Fixed</h4>\n<ul>\n<li>Reject HTTP statuses outside 2xx that aren't errors to reqwest, e.g.\nGitHub's 618, whose body used to be installed as the binary (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2896\">#2896</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2897\">#2897</a>)</li>\n</ul>\n<h4>Other changes:</h4>\n<ul>\n<li>The e2e tests that run a local HTTPS server are now written in\nPython (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2917\">#2917</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2918\">#2918</a>\n<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2920\">#2920</a>)</li>\n<li>upgrade dependencies</li>\n</ul>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/61bf47cba4e290bf1ba43faad383b29f44f7e5c6\"><code>61bf47c</code></a>\nrelease: cargo-binstall v1.30.0 (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2935\">#2935</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/b568d926a27a90e70607b9b74c8f93e3a1a436aa\"><code>b568d92</code></a>\nchore: release (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2890\">#2890</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/65b9f20eafc91067733fcc969ce1694c97d51fbd\"><code>65b9f20</code></a>\ntest: expect <code>\\&lt;redacted&gt;</code> in GitUrl Display since\nsimple-git 0.3.2 (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2933\">#2933</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/30d2e6c6f3a2ca8e71eb5ea071f14366230209d1\"><code>30d2e6c</code></a>\nrefactor: Store extracted files flat, keep the tree in ExtractedFiles\n(<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2921\">#2921</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/4df5618fda8ef436467c6140bd9cd5f31cebc44c\"><code>4df5618</code></a>\nfeat: verify GitHub artifact attestations of release assets (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2826\">#2826</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/deb4e5f97931dc67a62785f3f3b95b79be026b7c\"><code>deb4e5f</code></a>\nfeat: verify SSH signatures (sshsig) of packages (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2822\">#2822</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/81e0fe95375c137eb585d6d9df4d243fcb6ca130\"><code>81e0fe9</code></a>\nfeat(action): verify the downloaded cargo-binstall attestation (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2833\">#2833</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/4c294f964cd4386e83bf00a6fda79c623548ff3d\"><code>4c294f9</code></a>\nfeat(release): sign releases with both Ed25519 and SLH-DSA keys (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2923\">#2923</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/c1e7cb3c129e6451dd8245c907f7e35505be434e\"><code>c1e7cb3</code></a>\ndep: Upgrade transitive dependencies (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2924\">#2924</a>)</li>\n<li><a\nhref=\"https://github.com/cargo-bins/cargo-binstall/commit/4273d443f22827ee61fd03c76c10458b830a4b40\"><code>4273d44</code></a>\nbuild(deps): bump the deps group with 3 updates (<a\nhref=\"https://redirect.github.com/cargo-bins/cargo-binstall/issues/2925\">#2925</a>)</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/cargo-bins/cargo-binstall/compare/4d49f1d1ac88532b821c23d8f99c7ead3753d536...61bf47cba4e290bf1ba43faad383b29f44f7e5c6\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\n\n[![Dependabot compatibility\nscore](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=cargo-bins/cargo-binstall&package-manager=github_actions&previous-version=1.29.0&new-version=1.30.0)](https://docs.github.com/en/github/managing-security-vulnerabilities/about-dependabot-security-updates#about-compatibility-scores)\n\nDependabot will resolve any conflicts with this PR as long as you don't\nalter it yourself. You can also trigger a rebase manually by commenting\n`@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits\nthat have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all\nof the ignore conditions of the specified dependency\n- `@dependabot ignore this major version` will close this PR and stop\nDependabot creating any more for this major version (unless you reopen\nthe PR or upgrade to it yourself)\n- `@dependabot ignore this minor version` will close this PR and stop\nDependabot creating any more for this minor version (unless you reopen\nthe PR or upgrade to it yourself)\n- `@dependabot ignore this dependency` will close this PR and stop\nDependabot creating any more for this dependency (unless you reopen the\nPR or upgrade to it yourself)\n\n\n</details>\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-19T16:21:32+02:00",
+          "tree_id": "ebfb353edd2d044ad21a59d43da10540eb5373dc",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/ee97827e8c854ad2b0954aeba044ddfcd6faa8ca"
+        },
+        "date": 1797696570120,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 144374.268071162,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.9us | P99.9: 28.8us\nthreads: 1 | elapsed: 3.71s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3145825.165984746,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.7us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 944352.7934319206,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.4us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 432180.4389981718,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.1us | P99.9: 25.5us\nthreads: 1 | elapsed: 0.46s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3540456.0925292536,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.6us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 314318.8289867207,
+            "unit": "ops/sec",
+            "extra": "P50: 2.8us | P99: 7.4us | P99.9: 15.4us\nthreads: 1 | elapsed: 0.64s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 196829.6798954684,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.6us | P99.9: 20.9us\nthreads: 1 | elapsed: 1.02s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 948161.9882228704,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.1us | P99.9: 11.5us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1047133.9000118332,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 373639.01917209255,
+            "unit": "ops/sec",
+            "extra": "P50: 2.4us | P99: 7.5us | P99.9: 43.3us\nthreads: 1 | elapsed: 0.54s | num: 200000 | iterations: 3"
           }
         ]
       }
