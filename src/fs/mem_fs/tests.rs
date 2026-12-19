@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::sync::Arc;
 use test_log::test;
 
@@ -500,6 +500,244 @@ fn append_mode() -> io::Result<()> {
     let mut buf = String::new();
     file.read_to_string(&mut buf)?;
     assert_eq!(buf, "hello world");
+    Ok(())
+}
+
+#[test]
+fn full_disk_appends_from_racing_handles_never_overwrite_each_other() -> io::Result<()> {
+    // With growth refusal on, an append checks the disk without holding the
+    // file: a second handle appending in that window must not land on the
+    // offset the first one already wrote, or a successful write is lost.
+    let fs = MemFs::with_capacity(1 << 30);
+    fs.set_full_refuses_growth(true);
+    let path = Path::new("/log");
+    fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    let (threads, per_thread) = (8, 2_000);
+    std::thread::scope(|s| {
+        // All writers start before any is joined, so their appends race.
+        let mut writers = Vec::new();
+        for _ in 0..threads {
+            let fs = fs.clone();
+            writers.push(s.spawn(move || -> io::Result<()> {
+                let mut file = fs.open(path, &FsOpenOptions::new().write(true).append(true))?;
+                for _ in 0..per_thread {
+                    file.write_all(&[1])?;
+                }
+                Ok(())
+            }));
+        }
+        for writer in writers {
+            writer
+                .join()
+                .map_err(|_| io::Error::other("writer thread panicked"))??;
+        }
+        io::Result::Ok(())
+    })?;
+    assert_eq!(
+        fs.metadata(path)?.len,
+        threads * per_thread,
+        "every successful append keeps its own byte",
+    );
+    Ok(())
+}
+
+#[test]
+fn full_disk_refuses_refilling_a_punched_hole() -> io::Result<()> {
+    // Writing into a punched hole stores those bytes again, as on a real disk:
+    // a full disk refuses it although the file does not grow, and an
+    // overwrite of bytes still stored goes through.
+    let fs = MemFs::with_capacity(2);
+    let path = Path::new("/f");
+    fs.open(path, &FsOpenOptions::new().write(true).create(true))?
+        .write_all(&[0xAB; 2])?;
+    fs.punch_hole(path, 0, 1)?;
+    fs.set_capacity(1);
+    fs.set_full_refuses_growth(true);
+
+    let mut file = fs.open(path, &FsOpenOptions::new().write(true))?;
+    let Err(refused) = file.write_all(&[0xCD]) else {
+        panic!("the hole does not fit a full disk");
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull);
+    // The hole is untouched, in its bytes and in the count: free space alone
+    // reads zero both at the capacity and past it.
+    assert_eq!(fs.stored_bytes(), 1, "the hole still frees its byte");
+    let mut byte = [0xFFu8; 1];
+    fs.open(path, &FsOpenOptions::new().read(true))?
+        .read_exact(&mut byte)?;
+    assert_eq!(byte, [0], "the hole still reads as zeros");
+
+    file.seek(std::io::SeekFrom::Start(1))?;
+    file.write_all(&[0xEF])?;
+    Ok(())
+}
+
+#[test]
+fn full_disk_admits_an_overwrite_that_stores_nothing_new() -> io::Result<()> {
+    // A file that once had a hole, refilled since, holds more than a capacity
+    // lowered afterwards: overwriting bytes still stored adds nothing, so a
+    // full disk lets it through, as it does for a file that never had a hole.
+    let fs = MemFs::with_capacity(2);
+    let path = Path::new("/f");
+    let mut file = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    file.write_all(&[0xAB; 2])?;
+    fs.punch_hole(path, 0, 1)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(&[0xCD])?;
+    fs.set_capacity(1);
+    fs.set_full_refuses_growth(true);
+
+    file.seek(std::io::SeekFrom::Start(1))?;
+    file.write_all(&[0xEF])?;
+    assert_eq!(fs.metadata(path)?.len, 2);
+    Ok(())
+}
+
+/// Rounds of each race below: enough for the threads' steps to interleave
+/// every way the scheduler offers, on any host.
+const RACE_ROUNDS: usize = 2_000;
+
+/// Runs `a` and `b` at once, released together.
+fn race<A: FnOnce() + Send, B: FnOnce() + Send>(a: A, b: B) {
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            a();
+        });
+        barrier.wait();
+        b();
+    });
+}
+
+#[test]
+fn two_writes_of_the_same_byte_both_fit_a_disk_of_one() -> io::Result<()> {
+    // Two handles store the same byte of an empty file on a one-byte disk
+    // that refuses growth: together they store one byte, so neither may be
+    // refused, in whatever order their steps run.
+    for _ in 0..RACE_ROUNDS {
+        let fs = MemFs::with_capacity(1);
+        fs.set_full_refuses_growth(true);
+        let path = Path::new("/f");
+        let opts = FsOpenOptions::new().write(true).create(true);
+        let (mut a, mut b) = (fs.open(path, &opts)?, fs.open(path, &opts)?);
+        let (mut ra, mut rb) = (Ok(()), Ok(()));
+        race(|| ra = a.write_all(&[0xAB]), || rb = b.write_all(&[0xAB]));
+        ra?;
+        rb?;
+        assert_eq!(fs.stored_bytes(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn two_equal_extensions_both_fit_a_disk_of_one() -> io::Result<()> {
+    // As for two writes: two handles extending an empty file to one byte
+    // store one byte between them, so neither is refused.
+    for _ in 0..RACE_ROUNDS {
+        let fs = MemFs::with_capacity(1);
+        fs.set_full_refuses_growth(true);
+        let path = Path::new("/f");
+        let opts = FsOpenOptions::new().write(true).create(true);
+        let (a, b) = (fs.open(path, &opts)?, fs.open(path, &opts)?);
+        let (mut ra, mut rb) = (Ok(()), Ok(()));
+        race(|| ra = a.set_len(1), || rb = b.set_len(1));
+        ra?;
+        rb?;
+        assert_eq!(fs.stored_bytes(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hole_punched_during_an_overwrite_stays_counted_as_its_bytes_read() -> io::Result<()> {
+    // An overwrite and a punch of the same byte run at once. Whichever comes
+    // last decides both what the byte reads and what the disk counts as
+    // stored: a zero is a hole and frees its byte, the written value stores
+    // one. A punch never stays in the bytes while the overwrite's bookkeeping
+    // drops it from the count, or the other way round. Its window is narrow,
+    // so it runs more rounds.
+    for _ in 0..RACE_ROUNDS * 25 {
+        let fs = MemFs::with_capacity(1);
+        let path = Path::new("/f");
+        let opts = FsOpenOptions::new().write(true).read(true).create(true);
+        let mut file = fs.open(path, &opts)?;
+        file.write_all(&[0xCD])?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let (mut written, mut punched) = (Ok(()), Ok(()));
+        race(
+            || written = file.write_all(&[0xAB]),
+            || punched = fs.punch_hole(path, 0, 1),
+        );
+        written?;
+        punched?;
+        let mut byte = [0u8; 1];
+        fs.open(path, &FsOpenOptions::new().read(true))?
+            .read_exact(&mut byte)?;
+        assert_eq!(
+            fs.stored_bytes(),
+            u64::from(byte[0] != 0),
+            "the byte reads {:#x}",
+            byte[0]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_write_ending_past_addressable_memory_is_refused() -> io::Result<()> {
+    // A seek may go anywhere, but a write whose last byte lies past what
+    // memory can address fails as invalid input and stores nothing, rather
+    // than wrapping around or growing the buffer.
+    let fs = MemFs::new();
+    let path = Path::new("/f");
+    let mut file = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    file.seek(std::io::SeekFrom::Start(u64::MAX))?;
+    let refused = file.write(&[0xAB]);
+    assert!(
+        matches!(&refused, Err(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "{refused:?}"
+    );
+    assert_eq!(fs.metadata(path)?.len, 0);
+    Ok(())
+}
+
+#[test]
+fn full_disk_refuses_growing_a_file_by_set_len() -> io::Result<()> {
+    // Extending a file stores the new bytes: a full disk refuses the growth
+    // and leaves the length as it was, while shrinking still goes through.
+    let fs = MemFs::with_capacity(4);
+    fs.set_full_refuses_growth(true);
+    let path = Path::new("/f");
+    let file = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    file.set_len(4)?;
+
+    let Err(refused) = file.set_len(5) else {
+        panic!("growth past a full disk is refused");
+    };
+    assert_eq!(refused.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(
+        fs.metadata(path)?.len,
+        4,
+        "the refused growth stored nothing"
+    );
+
+    file.set_len(2)?;
+    assert_eq!(fs.metadata(path)?.len, 2);
+    Ok(())
+}
+
+#[test]
+fn growth_refusal_without_a_capacity_admits_every_write() -> io::Result<()> {
+    // A disk with no capacity set is never full, so refusing growth once
+    // full refuses nothing.
+    let fs = MemFs::new();
+    fs.set_full_refuses_growth(true);
+    let path = Path::new("/f");
+    let mut file = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    file.write_all(&[7; 64])?;
+    file.set_len(128)?;
+    assert_eq!(fs.metadata(path)?.len, 128);
     Ok(())
 }
 

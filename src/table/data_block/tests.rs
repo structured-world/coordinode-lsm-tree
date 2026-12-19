@@ -811,7 +811,25 @@ fn point_read_at_slot_positions_by_restart_and_matches_point_read() -> crate::Re
             expected,
             "out-of-range-slot read mismatch at key {idx}",
         );
+        // The value-only read at the slot takes what the value read finds.
+        assert_eq!(
+            block.point_read_value_at_slot(restart_idx, false, key, crate::SeqNo::MAX, &cmp)?,
+            block.point_read_value(key, crate::SeqNo::MAX, &cmp)?,
+            "value read at the slot mismatch at key {idx}",
+        );
     }
+    // A key past the block's last one is found nowhere in it: the seek lands
+    // past the end and no entry is read.
+    assert!(
+        block
+            .point_read(b"key9999", crate::SeqNo::MAX, &cmp)?
+            .is_none()
+    );
+    assert!(
+        block
+            .point_read_value(b"key9999", crate::SeqNo::MAX, &cmp)?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1149,6 +1167,54 @@ fn data_block_mvcc_read_first() -> crate::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn point_reads_refuse_a_block_of_another_role() -> crate::Result<()> {
+    // Data and Meta blocks share the data block's encoding; a block of any
+    // other role read as one is refused by every point read entry, the
+    // trailer read for a batch included, instead of being decoded.
+    let items = [InternalValue::from_components(
+        "key",
+        "value",
+        0,
+        crate::ValueType::Value,
+    )];
+    let bytes = DataBlock::encode_into_vec(&items, 16, 0.0)?;
+    let block_of = |block_type| {
+        DataBlock::new(Block {
+            data: bytes.clone().into(),
+            header: Header::test_dummy(block_type),
+        })
+    };
+    let comparator = default_comparator();
+
+    let index = block_of(BlockType::Index);
+    assert!(matches!(
+        index.point_read(b"key", SeqNo::MAX, &comparator),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+    assert!(matches!(
+        index.point_read_value(b"key", SeqNo::MAX, &comparator),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+    assert!(matches!(
+        index.layout(),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+
+    let meta = block_of(BlockType::Meta);
+    let Some((value_type, seqno, value)) =
+        meta.point_read_value(b"key", SeqNo::MAX, &comparator)?
+    else {
+        panic!("a meta block is read as a data block");
+    };
+    assert_eq!(
+        (value_type, seqno, &*value),
+        (crate::ValueType::Value, 0, &b"value"[..])
+    );
+    meta.layout()?;
     Ok(())
 }
 

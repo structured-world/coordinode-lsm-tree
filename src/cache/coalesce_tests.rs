@@ -844,6 +844,87 @@ fn page_loads_under_a_cached_directory_are_timed() -> crate::Result<()> {
     Ok(())
 }
 
+/// Reads that miss the same pages of a group whose directory is cached read
+/// each page once: one loads it, the other waits for that load and takes its
+/// page, so two readers read no more than one alone does, and both answer
+/// right.
+#[cfg(feature = "columnar")]
+#[test]
+fn simultaneous_cold_reads_of_one_page_under_a_cached_directory_read_it_once() -> crate::Result<()>
+{
+    use crate::config::BlockSizePolicy;
+    let key = |i: u16| i.to_be_bytes();
+    let value = [b'v'; 4_096];
+    let folder = tempfile::tempdir()?;
+    {
+        let crate::AnyTree::Standard(tree) = config(folder.path())
+            .filter_policy(crate::config::FilterPolicy::disabled())
+            .columnar_row_group_size_policy(BlockSizePolicy::all(128 * 1_024))
+            .columnar_page_size_policy(BlockSizePolicy::all(4 * 1_024))
+            .open()?
+        else {
+            unreachable!("standard tree configured");
+        };
+        tree.update_runtime_config(|cfg| cfg.columnar = true)?;
+        for i in 0..200u16 {
+            tree.insert(key(i), [b'v'; 4_096], u64::from(i));
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    // A cold tree whose directory, index and first key's page are cached.
+    let warm_directory = || -> crate::Result<_> {
+        let fs = FaultFs::new(StdFs);
+        let injector = fs.injector();
+        let cache = sharing_cache(64 << 20);
+        let tree = reopen_cold(folder.path(), fs, &cache, false)?;
+        assert_eq!(tree.get(key(7), SeqNo::MAX)?.as_deref(), Some(&value[..]));
+        let (path, _) = first_data_block(&tree);
+        Ok((tree, injector, cache, path))
+    };
+
+    // What one reader alone reads for the key.
+    let (alone, injector, _, path) = warm_directory()?;
+    let alone_reads = Arc::new(AtomicUsize::new(0));
+    injector.hook_reads(path, {
+        let reads = Arc::clone(&alone_reads);
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    assert_eq!(alone.get(key(20), SeqNo::MAX)?.as_deref(), Some(&value[..]));
+    let alone_reads = alone_reads.load(Ordering::SeqCst);
+    assert!(
+        alone_reads > 0,
+        "self-check: the key's pages were not cached"
+    );
+    drop(alone);
+
+    let (tree, injector, cache, path) = warm_directory()?;
+    let (reads, hook) = hold_until_joined(&cache, 1);
+    injector.hook_reads(path, hook);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let (tree, barrier) = (tree.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                tree.get(key(20), SeqNo::MAX)
+            })
+        })
+        .collect();
+    for reader in readers {
+        assert_eq!(reader.join().expect("reader")?.as_deref(), Some(&value[..]));
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        alone_reads,
+        "each page is read once"
+    );
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    Ok(())
+}
+
 /// A maintenance read paced by a rate budget may wait on it in the middle of
 /// its read: it leads no load a foreground miss of the same block would wait
 /// behind, and the wait feeds no load-time estimate.

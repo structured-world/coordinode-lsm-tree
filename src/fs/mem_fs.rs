@@ -96,6 +96,36 @@ pub struct MemFs {
     /// Independent of `punch_hole_supported`: a mount can punch and still not
     /// report extent allocation. Shared across clones.
     hole_probe_supported: Arc<portable_atomic::AtomicBool>,
+    /// Whether a write or `set_len` that would grow the bytes stored past
+    /// `capacity` fails with `StorageFull`, as on a real disk of that size
+    /// (default `false`: the capacity only drives `available_space`). Set via
+    /// [`MemFs::set_full_refuses_growth`]. Shared across clones.
+    full_refuses_growth: Arc<portable_atomic::AtomicBool>,
+}
+
+/// Total bytes stored across the files of `state`: each file's logical length
+/// minus the bytes punched out of it (clipped to the current length).
+/// Per-file accounting means a removed or truncated file stops subtracting
+/// stale reclaim. The sum is bounded by the simulated capacity, so it cannot
+/// overflow u64. Locks each file's buffer in turn, so the caller holds none.
+fn stored_in(state: &RwLock<State>) -> u64 {
+    stored_of(&state.read())
+}
+
+/// [`stored_in`] for a caller already holding the state.
+fn stored_of(state: &State) -> u64 {
+    state
+        .files
+        .iter()
+        .map(|(path, data)| {
+            let len = data.lock().len() as u64;
+            let punched = state
+                .punched
+                .get(path)
+                .map_or(0, |ranges| clipped_punched_len(ranges, len));
+            len - punched
+        })
+        .sum()
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +140,27 @@ struct State {
     /// correct when a punched file is removed, renamed, truncated, or overwritten,
     /// and merging ranges keeps overlapping/cumulative punches from double-counting.
     punched: HashMap<PathBuf, Vec<(u64, u64)>>,
+}
+
+/// Punched bytes of `ranges` inside `[start, end)`: what a write over that
+/// span stores again.
+fn punched_in(ranges: &[(u64, u64)], start: u64, end: u64) -> u64 {
+    ranges
+        .iter()
+        .map(|&(s, e)| (s.max(start), e.min(end)))
+        .filter(|&(s, e)| s < e)
+        .map(|(s, e)| e - s)
+        .sum()
+}
+
+/// Stores `buf` at `pos..end` of `data`, growing it with zeros to `end`.
+fn store_at(data: &mut Vec<u8>, pos: usize, end: usize, buf: &[u8]) {
+    if end > data.len() {
+        data.resize(end, 0);
+    }
+    if let Some(dst) = data.get_mut(pos..end) {
+        dst.copy_from_slice(buf);
+    }
 }
 
 /// Merges `[start, end)` into a sorted, non-overlapping range set. Overlapping
@@ -179,7 +230,22 @@ impl MemFs {
             has_punches: Arc::new(portable_atomic::AtomicBool::new(false)),
             punch_hole_supported: Arc::new(portable_atomic::AtomicBool::new(true)),
             hole_probe_supported: Arc::new(portable_atomic::AtomicBool::new(true)),
+            full_refuses_growth: Arc::new(portable_atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Toggles whether a full disk refuses to grow a file: with it set, a
+    /// write or `set_len` that would take the bytes stored past the capacity
+    /// fails with [`io::ErrorKind::StorageFull`] and changes nothing, as on a
+    /// real disk of that size; removing a file frees its room again. Off by
+    /// default, where the capacity only drives [`Fs::available_space`].
+    ///
+    /// Concurrent writers are checked one at a time against the bytes stored
+    /// when each asks, not reserved, so two racing writes may together pass
+    /// the capacity: enough for a test that fills a disk from one writer.
+    pub fn set_full_refuses_growth(&self, refuses: bool) {
+        self.full_refuses_growth
+            .store(refuses, portable_atomic::Ordering::Relaxed);
     }
 
     /// Toggles whether [`Fs::capabilities`] advertises `punch_hole`. Lets a test
@@ -223,23 +289,7 @@ impl MemFs {
     /// Total bytes currently stored across all files (the simulated disk
     /// usage). Sums every file's length under the state read lock.
     fn stored_bytes(&self) -> u64 {
-        let state = self.state.read();
-        // Each file contributes its logical length minus the bytes punched out of
-        // it (clipped to the current length). Per-file accounting means a removed
-        // or truncated file stops subtracting stale reclaim. The sum is bounded by
-        // the simulated capacity, so it cannot overflow u64.
-        state
-            .files
-            .iter()
-            .map(|(path, data)| {
-                let len = data.lock().len() as u64;
-                let punched = state
-                    .punched
-                    .get(path)
-                    .map_or(0, |ranges| clipped_punched_len(ranges, len));
-                len - punched
-            })
-            .sum()
+        stored_in(&self.state)
     }
 
     /// LIFETIME total of distinct bytes reclaimed by [`Fs::punch_hole`] on this
@@ -293,6 +343,10 @@ struct MemFile {
     state: Arc<RwLock<State>>,
     path: PathBuf,
     has_punches: Arc<portable_atomic::AtomicBool>,
+    /// The disk's capacity and whether a full disk refuses growth, shared with
+    /// the [`MemFs`] that opened the file.
+    capacity: Arc<portable_atomic::AtomicU64>,
+    full_refuses_growth: Arc<portable_atomic::AtomicBool>,
 }
 
 /// Copies bytes from `data[pos..]` into `memory`, returning byte count. It
@@ -370,33 +424,103 @@ impl MemFile {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut data = lock(&self.data)?;
+        let refuses = self
+            .full_refuses_growth
+            .load(portable_atomic::Ordering::Relaxed);
+        // A punch zeroes bytes and records its hole under the state's
+        // exclusive lock. A write holds the state from before it reads
+        // whether any hole exists until its bytes are stored, so a punch falls
+        // wholly before or wholly after it, in the bytes and the count alike.
+        {
+            let state = self.state.read();
+            if !refuses && !self.has_punches.load(portable_atomic::Ordering::Relaxed) {
+                let mut data = lock(&self.data)?;
+                let (pos, end) = self.write_span(data.len(), buf.len())?;
+                store_at(&mut data, pos, end, buf);
+                drop(data);
+                drop(state);
+                self.cursor = end as u64;
+                return Ok(buf.len());
+            }
+        }
+        // Holes to refill or a disk that refuses growth: the write runs under
+        // the exclusive lock, so the growth it checks and the holes it fills
+        // are those of the bytes it stores over, whatever other handles do.
+        let mut state = self.state.write();
+        let len = lock(&self.data)?.len();
+        let (pos, end) = self.write_span(len, buf.len())?;
+        let path = self.current_path(&state);
+        if refuses {
+            // A full disk refuses both the growth past the end and the
+            // punched bytes the write stores again.
+            let extension = if end > len { (end - len) as u64 } else { 0 };
+            let restored = path
+                .as_ref()
+                .and_then(|path| state.punched.get(path))
+                .map_or(0, |ranges| {
+                    punched_in(ranges, pos as u64, end.min(len) as u64)
+                });
+            self.admit_growth(&state, extension + restored)?;
+        }
+        store_at(&mut *lock(&self.data)?, pos, end, buf);
+        // The written span re-materializes any punched bytes it overlaps.
+        if let Some(path) = path
+            && let Some(ranges) = state.punched.get_mut(&path)
+        {
+            subtract_punched_range(ranges, pos as u64, end as u64);
+            if ranges.is_empty() {
+                state.punched.remove(&path);
+            }
+        }
+        drop(state);
+        self.cursor = end as u64;
+        Ok(buf.len())
+    }
 
-        let pos = if self.is_append {
-            data.len()
+    /// Where a write of `n` bytes lands in a file of `len` bytes: at the end
+    /// for an append, at the cursor otherwise.
+    fn write_span(&self, len: usize, n: usize) -> io::Result<(usize, usize)> {
+        let start = if self.is_append {
+            len as u64
         } else {
-            usize::try_from(self.cursor).map_err(|_| {
+            self.cursor
+        };
+        // The write's end bounds its start, so one check covers both.
+        let end = start
+            .checked_add(n as u64)
+            .and_then(|end| usize::try_from(end).ok())
+            .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "write position exceeds addressable memory",
                 )
-            })?
-        };
+            })?;
+        Ok((end - n, end))
+    }
 
-        let end = pos.checked_add(buf.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
-        })?;
-        if end > data.len() {
-            data.resize(end, 0);
+    /// Refuses `growth` more stored bytes when they do not fit the capacity
+    /// of a disk that refuses growth once full. Storing nothing new always
+    /// fits, however far a lowered capacity sits below what is stored. The
+    /// caller holds `state` and no file's buffer.
+    fn admit_growth(&self, state: &State, growth: u64) -> io::Result<()> {
+        if growth == 0 {
+            return Ok(());
         }
-        if let Some(dst) = data.get_mut(pos..end) {
-            dst.copy_from_slice(buf);
+        let capacity = self.capacity.load(portable_atomic::Ordering::Relaxed);
+        if capacity == u64::MAX {
+            return Ok(());
         }
-        drop(data);
-        // The written span re-materializes any punched bytes it overlaps.
-        self.drop_punched_overlap(pos as u64, end as u64);
-        self.cursor = end as u64;
-        Ok(buf.len())
+        let stored = stored_of(state);
+        if stored
+            .checked_add(growth)
+            .is_none_or(|after| after > capacity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "the in-memory disk is full",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves the path this handle's backing buffer lives under RIGHT NOW.
@@ -418,35 +542,11 @@ impl MemFile {
             .map(|(path, _)| path.clone())
     }
 
-    /// Drops `[start, end)` from this file's punched ranges (a write re-wrote
-    /// those bytes, so they are no longer reclaimed). Lock-free no-op until some
-    /// punch has happened. Acquired AFTER the data lock is released to keep the
-    /// state→data lock order one-directional with `punch_hole`.
-    fn drop_punched_overlap(&self, start: u64, end: u64) {
-        if !self.has_punches.load(portable_atomic::Ordering::Relaxed) {
-            return;
-        }
-        let mut state = self.state.write();
-        let Some(path) = self.current_path(&state) else {
-            return;
-        };
-        if let Some(ranges) = state.punched.get_mut(&path) {
-            subtract_punched_range(ranges, start, end);
-            if ranges.is_empty() {
-                state.punched.remove(&path);
-            }
-        }
-    }
-
-    /// Clips this file's punched ranges to `new_len` after a `set_len`, so a
-    /// shrink permanently removes past-end reclaim (it cannot resurrect on a
-    /// later grow).
-    fn clip_punched_to(&self, new_len: u64) {
-        if !self.has_punches.load(portable_atomic::Ordering::Relaxed) {
-            return;
-        }
-        let mut state = self.state.write();
-        let Some(path) = self.current_path(&state) else {
+    /// Clips this file's punched ranges in `state` to `new_len` after a
+    /// `set_len`, so a shrink permanently removes past-end reclaim (it cannot
+    /// resurrect on a later grow).
+    fn clip_punched_to(&self, state: &mut State, new_len: u64) {
+        let Some(path) = self.current_path(state) else {
             return;
         };
         if let Some(ranges) = state.punched.get_mut(&path) {
@@ -579,10 +679,26 @@ impl FsFile for MemFile {
                 "set_len size exceeds usize::MAX",
             )
         })?;
+        // Under the state's exclusive lock, as a write that checks growth or
+        // fills holes: the growth checked is that of the length it sets, and
+        // a punch falls wholly before or after it.
+        let mut state = self.state.write();
+        if self
+            .full_refuses_growth
+            .load(portable_atomic::Ordering::Relaxed)
+        {
+            let len = lock(&self.data)?.len();
+            if new_len > len {
+                self.admit_growth(&state, (new_len - len) as u64)?;
+            }
+        }
         lock(&self.data)?.resize(new_len, 0);
         // A shrink permanently removes past-end reclaim; a grow keeps the
         // in-bounds ranges (they stay valid).
-        self.clip_punched_to(size);
+        if self.has_punches.load(portable_atomic::Ordering::Relaxed) {
+            self.clip_punched_to(&mut state, size);
+        }
+        drop(state);
         Ok(())
     }
 
@@ -729,6 +845,8 @@ impl Fs for MemFs {
                 state: Arc::clone(&self.state),
                 path,
                 has_punches: Arc::clone(&self.has_punches),
+                capacity: Arc::clone(&self.capacity),
+                full_refuses_growth: Arc::clone(&self.full_refuses_growth),
             }));
         }
 
@@ -760,6 +878,8 @@ impl Fs for MemFs {
                 state: Arc::clone(&self.state),
                 path,
                 has_punches: Arc::clone(&self.has_punches),
+                capacity: Arc::clone(&self.capacity),
+                full_refuses_growth: Arc::clone(&self.full_refuses_growth),
             }))
         } else if opts.create {
             let data = Arc::new(Mutex::new(Vec::new()));
@@ -773,6 +893,8 @@ impl Fs for MemFs {
                 state: Arc::clone(&self.state),
                 path,
                 has_punches: Arc::clone(&self.has_punches),
+                capacity: Arc::clone(&self.capacity),
+                full_refuses_growth: Arc::clone(&self.full_refuses_growth),
             }))
         } else {
             Err(io::Error::new(

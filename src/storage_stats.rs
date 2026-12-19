@@ -743,8 +743,11 @@ pub struct SegmentStats {
     /// read-rate / EMA from the delta between successive polls. `0` when never
     /// read.
     pub reads: u64,
-    /// Unix seconds of the segment's most recent data-consulting read, or `0` if
-    /// never read (or on a no-std build, which keeps no clock).
+    /// When the segment's data was last read, to the resolution of these
+    /// polls: the Unix seconds of the first statistics poll that saw
+    /// [`Self::reads`] move since the poll before, or `0` if never read (or
+    /// on a no-std build without a registered clock). Reads only count; the
+    /// poll dates them, so a lookup never reads a clock.
     pub last_access_secs: u64,
     /// Blob files the segment references, and how many of them a scan through
     /// it interleaves where their key spans overlap most.
@@ -774,8 +777,8 @@ pub struct LevelStats {
     pub item_count: u64,
     /// Cumulative point-read probes summed across the level's segments.
     pub reads: u64,
-    /// Most recent point-read probe across the level's segments, in unix
-    /// seconds, or `0` if none was ever read.
+    /// The latest [`SegmentStats::last_access_secs`] across the level's
+    /// segments, or `0` if none was ever read.
     pub last_access_secs: u64,
     /// Blob files the level's segments reference, and how many of them a scan
     /// through the level interleaves where their key spans overlap most.
@@ -1228,6 +1231,9 @@ pub(crate) fn compute_storage_stats(
 /// section cannot be read.
 pub(crate) fn compute_level_segment_stats(version: &Version) -> crate::Result<Vec<LevelStats>> {
     use core::sync::atomic::Ordering::Relaxed;
+    // One clock read for the whole poll: it dates the reads each table
+    // counted since the poll before.
+    let now = crate::time::unix_timestamp().as_secs();
     let mut levels = Vec::with_capacity(version.level_count());
     for (level, run_group) in version.iter_levels().enumerate() {
         let mut segments = Vec::new();
@@ -1260,7 +1266,7 @@ pub(crate) fn compute_level_segment_stats(version: &Version) -> crate::Result<Ve
                 // superseding output owns.
                 let items = table.live_item_count(crate::table::util::ReadCharge::Untraced)?;
                 let seg_reads = table.read_count.load(Relaxed);
-                let seg_access = table.last_access_secs.load(Relaxed);
+                let seg_access = table.last_access_secs(seg_reads, now);
                 used_bytes += on_disk;
                 item_count += items;
                 reads = reads.saturating_add(seg_reads);

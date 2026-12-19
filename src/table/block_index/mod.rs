@@ -3,23 +3,25 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 mod full;
-pub mod iter;
+pub(crate) mod iter;
 mod two_level;
 mod volatile;
 
-pub use full::FullBlockIndex;
-pub use two_level::TwoLevelBlockIndex;
-pub use volatile::VolatileBlockIndex;
+pub(crate) use full::FullBlockIndex;
+pub(crate) use two_level::TwoLevelBlockIndex;
+pub(crate) use volatile::VolatileBlockIndex;
 
 use super::KeyedBlockHandle;
 use crate::SeqNo;
 
-pub trait BlockIndex {
+pub(crate) trait BlockIndex {
     fn forward_reader(&self, needle: &[u8], seqno: SeqNo) -> Option<BlockIndexIterImpl>;
     fn iter(&self) -> BlockIndexIterImpl;
 }
 
-pub trait BlockIndexIter: DoubleEndedIterator<Item = crate::Result<KeyedBlockHandle>> {
+pub(crate) trait BlockIndexIter:
+    DoubleEndedIterator<Item = crate::Result<KeyedBlockHandle>>
+{
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool;
     fn seek_upper(&mut self, key: &[u8], seqno: SeqNo) -> bool;
 }
@@ -125,47 +127,79 @@ impl DoubleEndedIterator for BlockIndexIterImpl {
     }
 }
 
-/// Borrowing point-read iterator over block handles.
-///
-/// Returned by [`BlockIndexImpl::point_read_reader`]. For the common
-/// fully-pinned [`FullBlockIndex`] it borrows the index block (no per-lookup
-/// `Arc`/`Bytes` clone) and reuses the trailer metadata parsed at table
-/// open (no per-lookup trailer parse). The volatile / two-level variants
-/// keep the owned [`BlockIndexIterImpl`] path.
-pub enum PointReadIterImpl<'a> {
-    Full(self::full::PointReadIter<'a>),
-    Owned(BlockIndexIterImpl),
-}
-
-impl PointReadIterImpl<'_> {
-    /// The next block handle, an index block read from the file taken through
-    /// `fd`, which the lookup's other block reads share.
-    pub(crate) fn next_with(
-        &mut self,
-        fd: &crate::table::util::LookupFd,
-    ) -> Option<crate::Result<KeyedBlockHandle>> {
-        match self {
-            Self::Full(i) => i.next(),
-            Self::Owned(i) => i.next_with(fd),
-        }
-    }
-}
-
 impl BlockIndexImpl {
-    /// Point-read seek that avoids the owned-iterator overhead where
-    /// possible. For [`Self::Full`] it returns a borrowing iterator (no
-    /// block clone, no trailer re-parse); other variants fall back to the
-    /// owned [`BlockIndex::forward_reader`].
-    pub fn point_read_reader(&self, needle: &[u8], seqno: SeqNo) -> Option<PointReadIterImpl<'_>> {
-        match self {
-            Self::Full(index) => index
-                .point_read_reader(needle, seqno)
-                .map(PointReadIterImpl::Full),
-            Self::VolatileFull(_) | Self::TwoLevel(_) => self
-                .forward_reader(needle, seqno)
-                .map(PointReadIterImpl::Owned),
-            Self::Closed => None,
-        }
+    /// Visits, in order, the data blocks a point read of `needle` at `seqno`
+    /// may find it in, until `visit` finds it (returned) or a block ending
+    /// past `needle` was visited (`None`). An index block read from the file
+    /// is read through `fd`, which the lookup's other block reads share.
+    ///
+    /// The index blocks are read where they lie: a pinned index in the
+    /// table, an unpinned one or a partition held in place in the cache. A
+    /// point read so changes no count on an index block's buffer, which
+    /// every reader of the table shares, and copies out no end key.
+    pub(crate) fn point_read_walk<T>(
+        &self,
+        needle: &[u8],
+        seqno: SeqNo,
+        fd: &crate::table::util::LookupFd,
+        mut visit: impl FnMut(&super::BlockHandle) -> crate::Result<Option<T>>,
+    ) -> crate::Result<Option<T>> {
+        use self::full::{Walk, seek_index_block, walk_index_block};
+        use crate::table::block::Decoder;
+        use crate::table::index_block::IndexBlockParsedItem;
+
+        let walk = match self {
+            Self::Full(index) => index.point_read_walk(needle, seqno, &mut visit)?,
+            Self::VolatileFull(index) => {
+                let block = index.point_read_block(fd)?;
+                walk_index_block(
+                    block.decoder()?,
+                    &block.data,
+                    needle,
+                    seqno,
+                    &index.comparator,
+                    &mut visit,
+                )?
+            }
+            Self::TwoLevel(index) => {
+                let top = &index.top_level_index.inner;
+                let mut partitions = Decoder::from_meta(
+                    top,
+                    index
+                        .top_level_layout
+                        .of::<KeyedBlockHandle, IndexBlockParsedItem>(top)?,
+                );
+                // A seek that lands nowhere leaves the decoder exhausted, so
+                // the key past every partition is told by the next one alone.
+                let _landed = seek_index_block(&mut partitions, needle, seqno, &index.comparator);
+                // The partition the seek lands on is the only one walked. It
+                // ends at the first (key, seqno) at or past the needle that the
+                // snapshot sees, so it holds a block ending there: that block
+                // holds the newest version the read sees, or ends past the key.
+                // The walk ends in it, found or past, and no later partition
+                // can hold what this one did not.
+                let Some(item) = partitions.next() else {
+                    return Ok(None);
+                };
+                let handle = super::BlockHandle::new(item.offset, item.size);
+                let block = index.point_read_partition(&handle, fd)?;
+                let walk = walk_index_block(
+                    block.decoder()?,
+                    &block.data,
+                    needle,
+                    seqno,
+                    &index.comparator,
+                    &mut visit,
+                )?;
+                debug_assert!(
+                    !matches!(walk, Walk::Exhausted),
+                    "a point read's walk ends in the partition its seek lands on"
+                );
+                walk
+            }
+            Self::Closed => Walk::Exhausted,
+        };
+        Ok(walk.found())
     }
 }
 

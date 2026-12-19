@@ -3044,6 +3044,10 @@ impl AbstractTree for BlobTree {
         self.index.rotate_memtable()
     }
 
+    fn seal_active_memtable(&self, min_bytes: u64) -> Option<crate::MemtableId> {
+        self.index.seal_active_memtable(min_bytes)
+    }
+
     fn table_count(&self) -> usize {
         self.index.table_count()
     }

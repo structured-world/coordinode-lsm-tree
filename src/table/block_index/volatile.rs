@@ -12,7 +12,7 @@ use crate::{
         BlockHandle, IndexBlock,
         block::BlockType,
         block_index::{BlockIndexIter, iter::OwnedIndexBlockIter},
-        util::{LookupFd, ReadCharge, load_block_paced},
+        util::{BlockRef, LookupFd, ReadCharge, load_block_held, load_block_paced},
     },
 };
 use alloc::sync::Arc;
@@ -51,6 +51,32 @@ impl VolatileBlockIndex {
 
     pub fn iter(&self) -> Iter {
         Iter::new(self)
+    }
+
+    /// The index block for a point read, held in place in the cache when it
+    /// is there, read through `fd` when not.
+    pub(super) fn point_read_block(&self, fd: &LookupFd) -> crate::Result<BlockRef<'_>> {
+        load_block_held(
+            self.table_id,
+            &self.path,
+            &self.file_accessor,
+            &self.cache,
+            &self.handle,
+            BlockType::Index,
+            self.compression,
+            self.encryption.as_deref(),
+            self.ecc,
+            #[cfg(zstd_any)]
+            None,
+            // As for `Iter::init_inner`: index-block ECC corrections are
+            // healed on read, not scheduled for recompaction.
+            None,
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+            None,
+            fd,
+        )
     }
 }
 

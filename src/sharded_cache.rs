@@ -776,6 +776,19 @@ pub(crate) struct ShardedCache<K, V, W, S> {
     resizing: spin::Mutex<()>,
 }
 
+/// A value held in the cache: the entry's slot stays held, and the value in
+/// it, until this is dropped. A hit that hands one out costs the exchange on
+/// the entry's word a clone already costs, and no clone of the value.
+pub(crate) struct Held<'a, K, V>(table::Pinned<'a, K, V, Policy>);
+
+impl<K, V> core::ops::Deref for Held<'_, K, V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        self.0.value()
+    }
+}
+
 impl<K, V, W, S> ShardedCache<K, V, W, S>
 where
     K: Eq + Hash,
@@ -1211,6 +1224,19 @@ where
             .table
             .pin(h, key, true)
             .map(|held| held.value().clone())
+    }
+
+    /// Holds the value for `key` in place, counting the access as a hit: for
+    /// a reader that only looks at it, which then costs no clone.
+    pub(crate) fn get_held(&self, key: &K) -> Option<Held<'_, K, V>> {
+        let (h, shard) = self.locate(key);
+        shard.table.pin(h, key, true).map(Held)
+    }
+
+    /// [`Self::get_held`] without counting a hit.
+    pub(crate) fn peek_held(&self, key: &K) -> Option<Held<'_, K, V>> {
+        let (h, shard) = self.locate(key);
+        shard.table.pin(h, key, false).map(Held)
     }
 
     /// Returns the value for `key` WITHOUT counting it as a hit (no promotion).

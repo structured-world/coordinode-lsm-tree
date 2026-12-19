@@ -183,7 +183,7 @@ use lsm_tree::{
 };
 
 /// In-block index strategy overlaid as a separate `point_read` series.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum IndexStrategy {
     /// Binary search over the restart array (the engine default).
     Binary,
@@ -810,6 +810,29 @@ fn cache_bytes_or(group: u64) -> u64 {
     })
 }
 
+/// Our cache as the run asks for it: `COMPARE_LOAD_COALESCING_US` sets how long
+/// cold loads must take before concurrent misses of one block share a load
+/// (`never` turns sharing off), and `COMPARE_ROWS_ADAPTIVE=off` sends every
+/// key of a row-cache arm through the row cache instead of the tree's chosen
+/// share. Both are for studying run-to-run behaviour; no published group sets
+/// them. A value neither form names stops the run.
+fn studied_cache(cache: lsm_tree::Cache) -> lsm_tree::Cache {
+    let cache = match std::env::var("COMPARE_LOAD_COALESCING_US") {
+        Ok(v) if v == "never" => cache.with_load_coalescing_after(std::time::Duration::MAX),
+        Ok(v) => cache.with_load_coalescing_after(std::time::Duration::from_micros(
+            v.parse().unwrap_or_else(|_| {
+                panic!("COMPARE_LOAD_COALESCING_US: not microseconds or `never`: {v}")
+            }),
+        )),
+        Err(_) => cache,
+    };
+    match std::env::var("COMPARE_ROWS_ADAPTIVE") {
+        Ok(v) if v == "off" => cache.with_adaptive_row_cache(false),
+        Ok(v) => panic!("COMPARE_ROWS_ADAPTIVE: only `off` is known: {v}"),
+        Err(_) => cache,
+    }
+}
+
 /// [`rocksdb_options`] with a block cache of `cache_bytes`.
 fn rocksdb_options_cached(
     compression: Compression,
@@ -988,11 +1011,11 @@ fn ours_config_cached(
     // the share of its keys that goes through the row cache; beside it one arm
     // sends every key through and one keeps no rows, so a run shows what the
     // tree's own choice costs or saves against both.
-    let config = config.use_cache(std::sync::Arc::new(
+    let config = config.use_cache(std::sync::Arc::new(studied_cache(
         lsm_tree::Cache::with_capacity_bytes(cache_bytes_or(cache_bytes))
             .with_row_cache(rows != Rows::Off)
             .with_adaptive_row_cache(rows != Rows::All),
-    ));
+    )));
     // Data-block hash index: a point get resolves a key to its in-block offset
     // by hash instead of binary-searching the restart array. 1.33 buckets/entry
     // is the rough equal of RocksDB's 0.75 utilization for the hash-index
@@ -1025,34 +1048,51 @@ fn ours_config_cached(
     separate_values(config, kv_separated)
 }
 
+/// The blob layout overrides under study, `None` for each one left unset.
+struct BlobLayout {
+    /// Blob block size: `COMPARE_BLOB_BLOCK` bytes.
+    block: Option<u32>,
+    /// A dictionary of each zstd blob file's own: `COMPARE_BLOB_DICT` bytes,
+    /// `0` for none.
+    dict: Option<u32>,
+}
+
+impl BlobLayout {
+    fn from_env() -> Self {
+        // A byte count from `name`, `None` without it. A value that is not
+        // one stops the run, as `COMPARE_SIZES` does: a typo would otherwise
+        // measure the default under the name of the setting.
+        let byte_count = |name: &str| {
+            std::env::var(name).ok().map(|v| {
+                v.trim()
+                    .parse::<u32>()
+                    .unwrap_or_else(|_| panic!("{name}: not a byte count: {v}"))
+            })
+        };
+        Self {
+            block: byte_count("COMPARE_BLOB_BLOCK"),
+            dict: byte_count("COMPARE_BLOB_DICT"),
+        }
+    }
+}
+
 /// `config` with values at or above [`BLOB_SEPARATION_THRESHOLD`] in blob files
 /// compressed as `blobs` says, or unchanged without it.
 fn separate_values(config: Config, blobs: Option<BlobCodec>) -> Config {
     match blobs {
         Some(codec) => {
-            // A byte count from `name`, `None` without it. A value that is
-            // not one stops the run, as `COMPARE_SIZES` does: a typo would
-            // otherwise measure the default under the name of the setting.
-            let byte_count = |name: &str| {
-                std::env::var(name).ok().map(|v| {
-                    v.trim()
-                        .parse::<u32>()
-                        .unwrap_or_else(|_| panic!("{name}: not a byte count: {v}"))
-                })
-            };
+            let layout = BlobLayout::from_env();
             let mut opts =
                 KvSeparationOptions::default().separation_threshold(BLOB_SEPARATION_THRESHOLD);
-            // Blob block size under study: `COMPARE_BLOB_BLOCK` bytes, the
-            // library default without it.
-            if let Some(bytes) = byte_count("COMPARE_BLOB_BLOCK") {
+            // Blob block size under study, the library default without it.
+            if let Some(bytes) = layout.block {
                 opts = opts.block_size(bytes);
             }
-            // A dictionary of each zstd blob file's own: `COMPARE_BLOB_DICT`
-            // bytes, `0` for none, the library default (64 KiB) without it.
-            // The zstd blob arms therefore run our default layout, a file's
-            // own dictionary included, against RocksDB's blob files, which
-            // have none: the comparison is of the two engines' defaults.
-            if let Some(bytes) = byte_count("COMPARE_BLOB_DICT") {
+            // The file's own dictionary, the library default (64 KiB) without
+            // it. The zstd blob arms therefore run our default layout, a
+            // file's own dictionary included, against RocksDB's blob files,
+            // which have none: the comparison is of the two engines' defaults.
+            if let Some(bytes) = layout.dict {
                 opts = opts.file_dictionary(bytes);
             }
             config
@@ -1529,6 +1569,112 @@ fn point_read_drawn(run: &mut Run, draw: Draw, seeds: &mut SeedStates) {
             })
             .collect();
         run.measure(group_name, n, arms);
+    }
+}
+
+/// Reader threads of the threaded Zipf reads.
+const READ_THREADS: &[usize] = &[1, 4, 8];
+
+/// Workload: the reads of [`Draw::Zipf`] at 70,000 keys, a pass split over
+/// T threads (`point_read_zipf_t<T>`): every thread reads every T-th draw,
+/// so the threads miss the cache and fill it at once, each fill evicting.
+/// The time is the pass's over its reads: time per read across the threads.
+/// The arms are ours, choosing its row cache share, and RocksDB.
+fn point_read_zipf_threads(run: &mut Run, seeds: &mut SeedStates) {
+    let none = Compression::None;
+    let series: Vec<(&str, Engine, Rows)> = [
+        ("ours", Engine::Ours, Rows::Chosen),
+        ("rocksdb", Engine::RocksDb, Rows::Off),
+    ]
+    .into_iter()
+    .filter(|&(label, ..)| run.wants_engine(label))
+    .collect();
+    for &threads in READ_THREADS {
+        let group_name = format!("point_read_zipf_t{threads}");
+        if !run.wants(&group_name) {
+            continue;
+        }
+        for n in run.sizes_of(&[70_000]) {
+            let inputs = WorkloadInputs::of(n, Values::Pool);
+            let order = Draw::Zipf.order(n);
+            let warm: Vec<(&'static str, WarmEngine)> = series
+                .iter()
+                .map(|&(label, engine, rows)| {
+                    let warm = WarmEngine::build(
+                        engine,
+                        none,
+                        IndexStrategy::Binary,
+                        rows,
+                        CACHE_BYTES,
+                        &inputs,
+                        seeds,
+                    );
+                    verify_point_reads(&warm, &inputs);
+                    (label, warm)
+                })
+                .collect();
+            let arms = warm
+                .iter()
+                .map(|(label, warm)| paired::Arm {
+                    label,
+                    routine: threaded_read_routine(warm, &inputs, &order, threads),
+                    metrics: None,
+                })
+                .collect();
+            run.measure(&group_name, n, arms);
+        }
+    }
+}
+
+/// One `get` per index of `order`, the indices dealt to `threads` threads in
+/// turn, timed from the threads' start to the last one's end.
+fn threaded_read_routine<'a>(
+    warm: &'a WarmEngine,
+    inputs: &'a WorkloadInputs,
+    order: &'a [u32],
+    threads: usize,
+) -> paired::Routine<'a> {
+    let key = move |at: u32| &inputs.keys[usize::try_from(at).expect("an index fits usize")];
+    let pass = move |read: &(dyn Fn(&[u8]) + Sync)| {
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                scope.spawn(move || {
+                    for &at in order.iter().skip(thread).step_by(threads) {
+                        read(key(at));
+                    }
+                });
+            }
+        });
+    };
+    match warm {
+        WarmEngine::Ours { tree, .. } => Box::new(move |iters| {
+            let read = |key: &[u8]| {
+                let got = tree
+                    .get(key, MAX_SEQNO)
+                    .unwrap_or_else(|e| panic!("ours: get {key:?}: {e}"));
+                std::hint::black_box(got);
+            };
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                pass(&read);
+            }
+            start.elapsed()
+        }),
+        WarmEngine::RocksDb { db, .. } => Box::new(move |iters| {
+            let read_opts = rocksdb_read_options();
+            let read = |key: &[u8]| {
+                let got = db
+                    .get_pinned_opt(key, &read_opts)
+                    .unwrap_or_else(|e| panic!("rocksdb: get {key:?}: {e}"));
+                std::hint::black_box(got);
+            };
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                pass(&read);
+            }
+            start.elapsed()
+        }),
+        WarmEngine::SurrealKv { .. } => unreachable!("the threaded reads run ours and RocksDB"),
     }
 }
 
@@ -2077,9 +2223,66 @@ struct SeedKey {
 /// writing the key set takes a fraction of a second, and a reopened SurrealKV
 /// starts from whatever its recovery rebuilds rather than from the state its
 /// writer left, which would change what its arms measure.
+///
+/// With `COMPARE_SEED_DIR` set, every state lives in that folder under
+/// [`SeedKey::name`] and outlives the run: a state already there is read as
+/// it is, and one missing is written there. Both sides of an A/B then read
+/// the same files, whatever each side's writer would make of the key set, and
+/// a state a run found slow can be kept and measured again. Each state a run
+/// uses is reported with [`report_seed`], so two runs can tell whether they
+/// started from the same files.
 #[derive(Default)]
 struct SeedStates {
-    dirs: HashMap<SeedKey, tempfile::TempDir>,
+    dirs: HashMap<SeedKey, SeedDir>,
+}
+
+/// Where a seeded state lives: written for this run, or kept across runs in
+/// `COMPARE_SEED_DIR`.
+enum SeedDir {
+    Run(tempfile::TempDir),
+    Kept(PathBuf),
+}
+
+impl SeedDir {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Run(dir) => dir.path(),
+            Self::Kept(path) => path,
+        }
+    }
+}
+
+impl SeedKey {
+    /// The folder name of this state in `COMPARE_SEED_DIR`. Our engine's
+    /// files, plain or KV-separated, carry what the active [`Preset`] turns
+    /// on (per-KV checksums, page ECC), which reopening does not rewrite, so
+    /// their states are kept apart per preset; the other engines' do not
+    /// depend on the preset. Our blob files are likewise written with the
+    /// [`BlobLayout`] overrides set, so each override set gets its own state;
+    /// RocksDB's blob files do not read them.
+    fn name(self) -> String {
+        let mut layout = match self.engine {
+            Engine::Ours | Engine::BlobTree(_) => format!("-{}", active_preset().label()),
+            Engine::RocksDb | Engine::RocksDbBlob(_) | Engine::SurrealKv => String::new(),
+        };
+        if let Engine::BlobTree(_) = self.engine {
+            let blobs = BlobLayout::from_env();
+            if let Some(bytes) = blobs.block {
+                layout.push_str(&format!("-blk{bytes}"));
+            }
+            if let Some(bytes) = blobs.dict {
+                layout.push_str(&format!("-dict{bytes}"));
+            }
+        }
+        format!(
+            "{}{layout}-{:?}-{:?}-{}-{:?}",
+            self.engine.label(),
+            self.compression,
+            self.strategy,
+            self.n,
+            self.values
+        )
+    }
 }
 
 impl SeedStates {
@@ -2102,9 +2305,111 @@ impl SeedStates {
         };
         self.dirs
             .entry(key)
-            .or_insert_with(|| write_seed(key, inputs))
+            .or_insert_with(|| match std::env::var_os("COMPARE_SEED_DIR") {
+                Some(root) => SeedDir::Kept(kept_seed(Path::new(&root), key, inputs)),
+                None => {
+                    let dir = write_seed(key, inputs);
+                    report_seed(&key.name(), "written", dir.path());
+                    SeedDir::Run(dir)
+                }
+            })
             .path()
     }
+}
+
+/// The state for `key` in the folder `root`, written there first when it is
+/// missing. A state is written beside its final name, in a folder of this
+/// process's own, and renamed into it, so neither a run cut short nor a run
+/// writing the same state at once leaves a half-written state another run
+/// would read. When another run put its state in place first, that one is
+/// used.
+fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
+    let path = root.join(key.name());
+    if path.is_dir() {
+        report_seed(&key.name(), "loaded", &path);
+        return path;
+    }
+    std::fs::create_dir_all(root)
+        .unwrap_or_else(|e| panic!("COMPARE_SEED_DIR {}: {e}", root.display()));
+    let staged = root.join(format!("{}.partial.{}", key.name(), std::process::id()));
+    if staged.exists() {
+        std::fs::remove_dir_all(&staged)
+            .unwrap_or_else(|e| panic!("remove {}: {e}", staged.display()));
+    }
+    let written = write_seed(key, inputs);
+    copy_dir(written.path(), &staged)
+        .unwrap_or_else(|e| panic!("keep the state in {}: {e}", staged.display()));
+    drop(written);
+    // On disk before its name says it is whole: a later run takes a state
+    // under that name as it finds it.
+    sync_tree(&staged).unwrap_or_else(|e| panic!("sync the state {}: {e}", staged.display()));
+    if let Err(e) = std::fs::rename(&staged, &path) {
+        // A folder is not renamed over a folder that holds files: another
+        // run published the same state meanwhile, so use it.
+        if !path.is_dir() {
+            panic!("rename {} into place: {e}", staged.display());
+        }
+        std::fs::remove_dir_all(&staged)
+            .unwrap_or_else(|e| panic!("remove {}: {e}", staged.display()));
+        report_seed(&key.name(), "loaded", &path);
+        return path;
+    }
+    sync_folder(root).unwrap_or_else(|e| panic!("sync the folder {}: {e}", root.display()));
+    report_seed(&key.name(), "written", &path);
+    path
+}
+
+/// Prints what the state at `path` holds: each file with its size and a
+/// hash of its bytes, and a hash over all of them, so runs can be compared
+/// by the files they started from. A file that cannot be read ends the run,
+/// as every I/O failure of the harness does.
+fn report_seed(name: &str, origin: &str, path: &Path) {
+    use std::hash::{Hash as _, Hasher as _};
+
+    fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, files);
+            } else {
+                let bytes =
+                    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("a file under the state")
+                    .display()
+                    .to_string();
+                files.push((rel, bytes));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(path, path, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    // `DefaultHasher::new` has fixed keys: the same bytes hash the same in
+    // every process.
+    let mut all = std::collections::hash_map::DefaultHasher::new();
+    let total: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+    eprintln!(
+        "compare-rocksdb: seed {name} {origin} at {}: {} files, {total} bytes",
+        path.display(),
+        files.len()
+    );
+    for (rel, bytes) in &files {
+        let mut one = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut one);
+        (rel, bytes).hash(&mut all);
+        eprintln!(
+            "compare-rocksdb: seed {name}   {rel} {} {:016x}",
+            bytes.len(),
+            one.finish()
+        );
+    }
+    eprintln!("compare-rocksdb: seed {name} hash {:016x}", all.finish());
 }
 
 /// A fresh directory holding a copy of the state at `seed`, on disk before it
@@ -2278,6 +2583,7 @@ fn bench_seeded(run: &mut Run) {
     for draw in Draw::ALL {
         point_read_drawn(run, draw, &mut seeds);
     }
+    point_read_zipf_threads(run, &mut seeds);
     // The cold reads run the head-to-head arms on both table codecs: a cold
     // read is where blob files and tables meet the device.
     let cold = Spec {
@@ -4672,6 +4978,10 @@ const GROUP_NOTES: &[(&str, &str)] = &[
     (
         "point_read_zipf",
         "As point_read_uniform, the keys drawn by Zipf(0.99).",
+    ),
+    (
+        "point_read_zipf_t",
+        "As point_read_zipf at 70,000 keys, a pass split over T threads, each reading every T-th draw: the threads miss the cache and fill it at once. _t<T>: T = 1, 4 or 8. Time per read across all threads.",
     ),
     (
         "point_read_hot",
