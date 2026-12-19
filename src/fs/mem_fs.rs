@@ -96,6 +96,32 @@ pub struct MemFs {
     /// Independent of `punch_hole_supported`: a mount can punch and still not
     /// report extent allocation. Shared across clones.
     hole_probe_supported: Arc<portable_atomic::AtomicBool>,
+    /// Whether a write or `set_len` that would grow the bytes stored past
+    /// `capacity` fails with `StorageFull`, as on a real disk of that size
+    /// (default `false`: the capacity only drives `available_space`). Set via
+    /// [`MemFs::set_full_refuses_growth`]. Shared across clones.
+    full_refuses_growth: Arc<portable_atomic::AtomicBool>,
+}
+
+/// Total bytes stored across the files of `state`: each file's logical length
+/// minus the bytes punched out of it (clipped to the current length).
+/// Per-file accounting means a removed or truncated file stops subtracting
+/// stale reclaim. The sum is bounded by the simulated capacity, so it cannot
+/// overflow u64. Locks each file's buffer in turn, so the caller holds none.
+fn stored_in(state: &RwLock<State>) -> u64 {
+    let state = state.read();
+    state
+        .files
+        .iter()
+        .map(|(path, data)| {
+            let len = data.lock().len() as u64;
+            let punched = state
+                .punched
+                .get(path)
+                .map_or(0, |ranges| clipped_punched_len(ranges, len));
+            len - punched
+        })
+        .sum()
 }
 
 #[derive(Debug, Default)]
@@ -179,7 +205,22 @@ impl MemFs {
             has_punches: Arc::new(portable_atomic::AtomicBool::new(false)),
             punch_hole_supported: Arc::new(portable_atomic::AtomicBool::new(true)),
             hole_probe_supported: Arc::new(portable_atomic::AtomicBool::new(true)),
+            full_refuses_growth: Arc::new(portable_atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Toggles whether a full disk refuses to grow a file: with it set, a
+    /// write or `set_len` that would take the bytes stored past the capacity
+    /// fails with [`io::ErrorKind::StorageFull`] and changes nothing, as on a
+    /// real disk of that size; removing a file frees its room again. Off by
+    /// default, where the capacity only drives [`Fs::available_space`].
+    ///
+    /// Concurrent writers are checked one at a time against the bytes stored
+    /// when each asks, not reserved, so two racing writes may together pass
+    /// the capacity: enough for a test that fills a disk from one writer.
+    pub fn set_full_refuses_growth(&self, refuses: bool) {
+        self.full_refuses_growth
+            .store(refuses, portable_atomic::Ordering::Relaxed);
     }
 
     /// Toggles whether [`Fs::capabilities`] advertises `punch_hole`. Lets a test
@@ -223,23 +264,7 @@ impl MemFs {
     /// Total bytes currently stored across all files (the simulated disk
     /// usage). Sums every file's length under the state read lock.
     fn stored_bytes(&self) -> u64 {
-        let state = self.state.read();
-        // Each file contributes its logical length minus the bytes punched out of
-        // it (clipped to the current length). Per-file accounting means a removed
-        // or truncated file stops subtracting stale reclaim. The sum is bounded by
-        // the simulated capacity, so it cannot overflow u64.
-        state
-            .files
-            .iter()
-            .map(|(path, data)| {
-                let len = data.lock().len() as u64;
-                let punched = state
-                    .punched
-                    .get(path)
-                    .map_or(0, |ranges| clipped_punched_len(ranges, len));
-                len - punched
-            })
-            .sum()
+        stored_in(&self.state)
     }
 
     /// LIFETIME total of distinct bytes reclaimed by [`Fs::punch_hole`] on this
@@ -293,6 +318,10 @@ struct MemFile {
     state: Arc<RwLock<State>>,
     path: PathBuf,
     has_punches: Arc<portable_atomic::AtomicBool>,
+    /// The disk's capacity and whether a full disk refuses growth, shared with
+    /// the [`MemFs`] that opened the file.
+    capacity: Arc<portable_atomic::AtomicU64>,
+    full_refuses_growth: Arc<portable_atomic::AtomicBool>,
 }
 
 /// Copies bytes from `data[pos..]` into `memory`, returning byte count. It
@@ -386,6 +415,17 @@ impl MemFile {
         let end = pos.checked_add(buf.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
         })?;
+        if end > data.len()
+            && self
+                .full_refuses_growth
+                .load(portable_atomic::Ordering::Relaxed)
+        {
+            // The stored total locks every file's buffer, this one's included.
+            let growth = (end - data.len()) as u64;
+            drop(data);
+            self.admit_growth(growth)?;
+            data = lock(&self.data)?;
+        }
         if end > data.len() {
             data.resize(end, 0);
         }
@@ -397,6 +437,27 @@ impl MemFile {
         self.drop_punched_overlap(pos as u64, end as u64);
         self.cursor = end as u64;
         Ok(buf.len())
+    }
+
+    /// Refuses `growth` more stored bytes when they do not fit the capacity
+    /// of a disk that refuses growth once full. The caller holds no file's
+    /// buffer.
+    fn admit_growth(&self, growth: u64) -> io::Result<()> {
+        let capacity = self.capacity.load(portable_atomic::Ordering::Relaxed);
+        if capacity == u64::MAX {
+            return Ok(());
+        }
+        let stored = stored_in(&self.state);
+        if stored
+            .checked_add(growth)
+            .is_none_or(|after| after > capacity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "the in-memory disk is full",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves the path this handle's backing buffer lives under RIGHT NOW.
@@ -579,6 +640,15 @@ impl FsFile for MemFile {
                 "set_len size exceeds usize::MAX",
             )
         })?;
+        if self
+            .full_refuses_growth
+            .load(portable_atomic::Ordering::Relaxed)
+        {
+            let len = lock(&self.data)?.len();
+            if new_len > len {
+                self.admit_growth((new_len - len) as u64)?;
+            }
+        }
         lock(&self.data)?.resize(new_len, 0);
         // A shrink permanently removes past-end reclaim; a grow keeps the
         // in-bounds ranges (they stay valid).
@@ -729,6 +799,8 @@ impl Fs for MemFs {
                 state: Arc::clone(&self.state),
                 path,
                 has_punches: Arc::clone(&self.has_punches),
+                capacity: Arc::clone(&self.capacity),
+                full_refuses_growth: Arc::clone(&self.full_refuses_growth),
             }));
         }
 
@@ -760,6 +832,8 @@ impl Fs for MemFs {
                 state: Arc::clone(&self.state),
                 path,
                 has_punches: Arc::clone(&self.has_punches),
+                capacity: Arc::clone(&self.capacity),
+                full_refuses_growth: Arc::clone(&self.full_refuses_growth),
             }))
         } else if opts.create {
             let data = Arc::new(Mutex::new(Vec::new()));
@@ -773,6 +847,8 @@ impl Fs for MemFs {
                 state: Arc::clone(&self.state),
                 path,
                 has_punches: Arc::clone(&self.has_punches),
+                capacity: Arc::clone(&self.capacity),
+                full_refuses_growth: Arc::clone(&self.full_refuses_growth),
             }))
         } else {
             Err(io::Error::new(

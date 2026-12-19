@@ -545,6 +545,64 @@ fn a_flush_collecting_all_history_keeps_later_snapshots_after_a_power_loss() -> 
     Ok(())
 }
 
+/// Flushes of the oldest sealed memtables describe themselves as full
+/// flushes do: after a power loss the open finds every partial flush that
+/// returned, restores the retention floor the live install raised, and loses
+/// only the memtable still sealed. Guards against a partial flush taking a
+/// flush number or a floor that the open reads as a flush that never
+/// returned.
+#[test]
+fn partial_flushes_that_returned_survive_a_power_loss() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let tree = config(disk.fs()).open()?;
+    tree.insert("a", "1", 0);
+    tree.insert("a", "2", 1);
+    tree.rotate_memtable();
+    tree.insert("b", "1", 2);
+    tree.rotate_memtable();
+    tree.insert("c", "1", 3);
+    let through = tree.seal_active_memtable(1).expect("three are sealed");
+
+    let lock = tree.get_flush_lock();
+    // The oldest, collecting the history below its watermark.
+    assert!(
+        tree.flush_oldest_within(&lock, u64::MAX, 1, through)?
+            .is_some()
+    );
+    // The next one, collecting nothing.
+    assert!(tree.flush_oldest_within(&lock, 0, 1, through)?.is_some());
+    drop(lock);
+    assert_eq!(tree.sealed_memtable_count(), 1, "c stays sealed");
+    let live = tree.oldest_retained_seqno();
+    assert!(
+        live < 5,
+        "self-check: the live floor is bounded, got {live:?}"
+    );
+    let crash = disk.power_loss(tree);
+
+    let disk = Disk::over(crash);
+    let tree = config(disk.fs()).open()?;
+    assert_eq!(value(&tree, "a")?.as_deref(), Some("2"));
+    assert_eq!(value(&tree, "b")?.as_deref(), Some("1"));
+    assert_eq!(value(&tree, "c")?, None, "only flushed memtables survive");
+    assert_eq!(tree.table_count(), 2);
+    assert_eq!(tree.oldest_retained_seqno(), live);
+
+    // The open recorded them: a further partial flush and power loss keep all.
+    tree.insert("c", "2", 4);
+    let through = tree.seal_active_memtable(1).expect("one is sealed");
+    let lock = tree.get_flush_lock();
+    assert!(tree.flush_oldest_within(&lock, 0, 1, through)?.is_some());
+    drop(lock);
+    let crash = disk.power_loss(tree);
+    let tree = config(Arc::new(crash)).open()?;
+    assert_eq!(value(&tree, "a")?.as_deref(), Some("2"));
+    assert_eq!(value(&tree, "b")?.as_deref(), Some("1"));
+    assert_eq!(value(&tree, "c")?.as_deref(), Some("2"));
+    assert_eq!(tree.table_count(), 3);
+    Ok(())
+}
+
 /// A flush survives a reopen that routes level 0 elsewhere: its tables are
 /// found in the folder they were written to. Guards against an open that
 /// looks for self-described flushes in the current level-0 folder only and

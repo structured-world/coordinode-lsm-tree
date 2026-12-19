@@ -1863,6 +1863,16 @@ impl AbstractTree for Tree {
         self.rotate_memtable_locked(&mut self.version_history.write())
     }
 
+    fn seal_active_memtable(&self, min_bytes: u64) -> Option<crate::MemtableId> {
+        let mut history = self.version_history.write();
+        // Checked under the lock that seals: a rotation in between left a
+        // new, smaller active memtable, which this sees and leaves alone.
+        if history.latest_version_ref().active_memtable.size() >= min_bytes {
+            self.rotate_memtable_locked(&mut history);
+        }
+        history.latest_version_ref().sealed_memtables.newest_id()
+    }
+
     fn table_count(&self) -> usize {
         self.current_version().table_count()
     }
@@ -8994,6 +9004,10 @@ mod staged_fault_tests;
 #[cfg(all(test, feature = "std"))]
 #[expect(clippy::expect_used, reason = "test code")]
 mod clear_race_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[expect(clippy::expect_used, reason = "test code")]
+mod seal_by_size_tests;
 
 #[cfg(all(test, feature = "std"))]
 #[expect(clippy::expect_used, reason = "test code")]
