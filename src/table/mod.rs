@@ -3072,16 +3072,20 @@ impl Table {
     }
 
     /// When this table's data was last read, as the statistics poll at `now`
-    /// (Unix seconds) settles it: the time of the first poll to see its point
-    /// reads move since the poll before, `0` while it was never read. The
-    /// reads themselves only count, so the answer is as fine as the polls.
+    /// (Unix seconds) that observed `reads` point reads settles it: the time
+    /// of the first poll to see them move since the poll before, `0` while
+    /// it was never read. The reads themselves only count, so the answer is
+    /// as fine as the polls, and a poll dates only the reads it reports.
     /// Polls may overlap: both values only move forward, so a poll that
-    /// publishes after a newer one never takes the time or the count back.
-    pub(crate) fn last_access_secs(&self, now: u64) -> u64 {
-        use core::sync::atomic::Ordering::Relaxed;
-        let reads = self.read_count.load(Relaxed);
-        if self.access_seen.fetch_max(reads, Relaxed) < reads {
-            return self.last_access_secs.fetch_max(now, Relaxed).max(now);
+    /// publishes after a newer one never takes the time or the count back,
+    /// and the time is published before the count, so a poll that finds the
+    /// count already seen also finds its time.
+    pub(crate) fn last_access_secs(&self, reads: u64, now: u64) -> u64 {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.access_seen.load(Acquire) < reads {
+            let at = self.last_access_secs.fetch_max(now, Relaxed).max(now);
+            self.access_seen.fetch_max(reads, Release);
+            return at;
         }
         self.last_access_secs.load(Relaxed)
     }

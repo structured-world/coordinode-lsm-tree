@@ -1266,7 +1266,7 @@ pub(crate) fn compute_level_segment_stats(version: &Version) -> crate::Result<Ve
                 // superseding output owns.
                 let items = table.live_item_count(crate::table::util::ReadCharge::Untraced)?;
                 let seg_reads = table.read_count.load(Relaxed);
-                let seg_access = table.last_access_secs(now);
+                let seg_access = table.last_access_secs(seg_reads, now);
                 used_bytes += on_disk;
                 item_count += items;
                 reads = reads.saturating_add(seg_reads);

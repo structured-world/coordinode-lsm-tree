@@ -451,9 +451,13 @@ impl MemFile {
     }
 
     /// Refuses `growth` more stored bytes when they do not fit the capacity
-    /// of a disk that refuses growth once full. The caller holds no file's
-    /// buffer.
+    /// of a disk that refuses growth once full. Storing nothing new always
+    /// fits, however far a lowered capacity sits below what is stored. The
+    /// caller holds no file's buffer.
     fn admit_growth(&self, growth: u64) -> io::Result<()> {
+        if growth == 0 {
+            return Ok(());
+        }
         let capacity = self.capacity.load(portable_atomic::Ordering::Relaxed);
         if capacity == u64::MAX {
             return Ok(());

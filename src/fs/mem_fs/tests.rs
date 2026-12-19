@@ -567,6 +567,27 @@ fn full_disk_refuses_refilling_a_punched_hole() -> io::Result<()> {
 }
 
 #[test]
+fn full_disk_admits_an_overwrite_that_stores_nothing_new() -> io::Result<()> {
+    // A file that once had a hole, refilled since, holds more than a capacity
+    // lowered afterwards: overwriting bytes still stored adds nothing, so a
+    // full disk lets it through, as it does for a file that never had a hole.
+    let fs = MemFs::with_capacity(2);
+    let path = Path::new("/f");
+    let mut file = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    file.write_all(&[0xAB; 2])?;
+    fs.punch_hole(path, 0, 1)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(&[0xCD])?;
+    fs.set_capacity(1);
+    fs.set_full_refuses_growth(true);
+
+    file.seek(std::io::SeekFrom::Start(1))?;
+    file.write_all(&[0xEF])?;
+    assert_eq!(fs.metadata(path)?.len, 2);
+    Ok(())
+}
+
+#[test]
 fn full_disk_refuses_growing_a_file_by_set_len() -> io::Result<()> {
     // Extending a file stores the new bytes: a full disk refuses the growth
     // and leaves the length as it was, while shrinking still goes through.

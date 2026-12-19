@@ -1632,7 +1632,9 @@ fn threaded_read_routine<'a>(
     match warm {
         WarmEngine::Ours { tree, .. } => Box::new(move |iters| {
             let read = |key: &[u8]| {
-                let got = tree.get(key, MAX_SEQNO).expect("ours: get");
+                let got = tree
+                    .get(key, MAX_SEQNO)
+                    .unwrap_or_else(|e| panic!("ours: get {key:?}: {e}"));
                 std::hint::black_box(got);
             };
             let start = std::time::Instant::now();
@@ -1644,7 +1646,9 @@ fn threaded_read_routine<'a>(
         WarmEngine::RocksDb { db, .. } => Box::new(move |iters| {
             let read_opts = rocksdb_read_options();
             let read = |key: &[u8]| {
-                let got = db.get_pinned_opt(key, &read_opts).expect("rocksdb: get");
+                let got = db
+                    .get_pinned_opt(key, &read_opts)
+                    .unwrap_or_else(|e| panic!("rocksdb: get {key:?}: {e}"));
                 std::hint::black_box(got);
             };
             let start = std::time::Instant::now();
@@ -2278,8 +2282,11 @@ impl SeedStates {
 }
 
 /// The state for `key` in the folder `root`, written there first when it is
-/// missing. A state is written beside its final name and renamed into it, so
-/// a run cut short leaves no half-written state another run would read.
+/// missing. A state is written beside its final name, in a folder of this
+/// process's own, and renamed into it, so neither a run cut short nor a run
+/// writing the same state at once leaves a half-written state another run
+/// would read. When another run put its state in place first, that one is
+/// used.
 fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
     let path = root.join(key.name());
     if path.is_dir() {
@@ -2288,7 +2295,7 @@ fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
     }
     std::fs::create_dir_all(root)
         .unwrap_or_else(|e| panic!("COMPARE_SEED_DIR {}: {e}", root.display()));
-    let staged = root.join(format!("{}.partial", key.name()));
+    let staged = root.join(format!("{}.partial.{}", key.name(), std::process::id()));
     if staged.exists() {
         std::fs::remove_dir_all(&staged)
             .unwrap_or_else(|e| panic!("remove {}: {e}", staged.display()));
@@ -2297,8 +2304,17 @@ fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
     copy_dir(written.path(), &staged)
         .unwrap_or_else(|e| panic!("keep the state in {}: {e}", staged.display()));
     drop(written);
-    std::fs::rename(&staged, &path)
-        .unwrap_or_else(|e| panic!("rename {} into place: {e}", staged.display()));
+    if let Err(e) = std::fs::rename(&staged, &path) {
+        // A folder is not renamed over a folder that holds files: another
+        // run published the same state meanwhile, so use it.
+        if !path.is_dir() {
+            panic!("rename {} into place: {e}", staged.display());
+        }
+        std::fs::remove_dir_all(&staged)
+            .unwrap_or_else(|e| panic!("remove {}: {e}", staged.display()));
+        report_seed(&key.name(), "loaded", &path);
+        return path;
+    }
     report_seed(&key.name(), "written", &path);
     path
 }
