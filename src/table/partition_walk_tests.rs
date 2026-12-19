@@ -54,7 +54,8 @@ fn table(dir: &std::path::Path) -> crate::Result<Table> {
 }
 
 /// A version in a later index partition than the key's newest is found: the
-/// walk goes on into the next partition when one ends inside the key.
+/// seek by seqno lands on the partition that holds it, past the ones holding
+/// only newer versions.
 #[test]
 fn a_version_in_a_later_partition_is_found() -> crate::Result<()> {
     let dir = tempdir()?;

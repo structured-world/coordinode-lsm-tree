@@ -169,26 +169,33 @@ impl BlockIndexImpl {
                         .top_level_layout
                         .of::<KeyedBlockHandle, IndexBlockParsedItem>(top)?,
                 );
-                if !seek_index_block(&mut partitions, needle, seqno, &index.comparator) {
+                // A seek that lands nowhere leaves the decoder exhausted, so
+                // the key past every partition is told by the next one alone.
+                let _landed = seek_index_block(&mut partitions, needle, seqno, &index.comparator);
+                // The partition the seek lands on is the only one walked. It
+                // ends at the first (key, seqno) at or past the needle that the
+                // snapshot sees, so it holds a block ending there: that block
+                // holds the newest version the read sees, or ends past the key.
+                // The walk ends in it, found or past, and no later partition
+                // can hold what this one did not.
+                let Some(item) = partitions.next() else {
                     return Ok(None);
-                }
-                for item in partitions {
-                    let handle = super::BlockHandle::new(item.offset, item.size);
-                    let block = index.point_read_partition(&handle, fd)?;
-                    match walk_index_block(
-                        block.decoder()?,
-                        &block.data,
-                        needle,
-                        seqno,
-                        &index.comparator,
-                        &mut visit,
-                    )? {
-                        // The key may go on in the next partition.
-                        Walk::Exhausted => {}
-                        ended => return Ok(ended.found()),
-                    }
-                }
-                Walk::Exhausted
+                };
+                let handle = super::BlockHandle::new(item.offset, item.size);
+                let block = index.point_read_partition(&handle, fd)?;
+                let walk = walk_index_block(
+                    block.decoder()?,
+                    &block.data,
+                    needle,
+                    seqno,
+                    &index.comparator,
+                    &mut visit,
+                )?;
+                debug_assert!(
+                    !matches!(walk, Walk::Exhausted),
+                    "a point read's walk ends in the partition its seek lands on"
+                );
+                walk
             }
             Self::Closed => Walk::Exhausted,
         };
