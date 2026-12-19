@@ -22,7 +22,7 @@ mod r#type;
 /// API.
 #[doc(hidden)]
 pub use decoder::ParsedItem;
-pub(crate) use decoder::{Decodable, Decoder, DecoderMeta};
+pub(crate) use decoder::{Decodable, Decoder, DecoderMeta, TrailerLayout};
 pub(crate) use encoder::{Encodable, Encoder};
 pub use header::{ChecksumAt, Header};
 pub use identity::BlockIdentity;

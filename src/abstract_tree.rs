@@ -902,211 +902,77 @@ pub trait AbstractTree: sealed::Sealed {
     /// [`crate::Error::MemtableKvChecksumCorruptAlgorithm`], or
     /// [`crate::Error::InvalidTag`] (corrupt `value_type`).
     fn flush(&self, _lock: &FlushGuard<'_>, gc_watermark: SeqNo) -> crate::Result<Option<u64>> {
-        use crate::{
-            compaction::stream::CompactionStream, merge::Merger, range_tombstone::RangeTombstone,
-        };
+        flush_sealed(self, gc_watermark, SealedToFlush::All)
+    }
 
-        let version_history = self.get_version_history_lock();
-        let latest = version_history.latest_version();
-
-        if latest.sealed_memtables.len() == 0 {
-            return Ok(None);
-        }
-
-        // A synced flush's tables describe themselves under the number it
-        // takes here, so it writes no manifest edit of its own. Taken under
-        // the history's lock, with the memtables it writes: a clear that drops
-        // them installs under that lock and decides every number taken. The
-        // number is given back however the flush ends: installed, failed or
-        // declined.
-        struct GiveBack<F: FnMut()>(F);
-        impl<F: FnMut()> Drop for GiveBack<F> {
-            fn drop(&mut self) {
-                (self.0)();
-            }
-        }
-        // With the number, the last flush installed before this one: its
-        // tables name it, and an open counts as returned only a flush some
-        // table names, so a number a failed flush took never counts.
-        let flush_seq = self.begin_synced_flush();
-        let _give_back = flush_seq.map(|(seq, _)| GiveBack(move || self.end_synced_flush(seq)));
-        // The flush's L0 recency, taken under the history's lock too, with
-        // the memtables it writes: a clear installs under that lock and takes
-        // the recency below which everything it dropped lies, so a flush that
-        // chose its memtables before the clear carries a lower one, whenever
-        // it writes them.
-        let recency = self.take_flush_recency();
-
-        let sealed_ids = latest
-            .sealed_memtables
-            .iter()
-            .map(|mt| mt.id)
-            .collect::<Vec<_>>();
-
-        let flushed_size = latest.sealed_memtables.iter().map(|mt| mt.size()).sum();
-        // The keys the flush's filters cover and the hashes they hold, which
-        // the filter plan keeps room for: counted only when a filter budget
-        // plans them, over the merge the flush writes, so a key in several
-        // memtables counts once.
-        let flushed = if self.tree_config().filter_advisor.is_some() {
-            // Full and partitioned filters alike hold the prefixes; a prefix
-            // a partition's end splits counts once, as a full filter's would.
-            let prefixes = self.tree_config().prefix_extractor.as_deref();
-            let merged = Merger::new(
-                latest
-                    .sealed_memtables
-                    .iter()
-                    .map(|mt| mt.iter().map(Ok))
-                    .collect::<Vec<_>>(),
-                self.tree_config().comparator.clone(),
-            );
-            // Memtable entries read without I/O: the merge yields no error.
-            crate::memtable::filter_count(
-                merged.filter_map(|item| item.ok().map(|item| item.key.user_key)),
-                prefixes,
-            )
-        } else {
-            crate::filter_budget::FilterCount::default()
-        };
-
-        // AtInsert residence check: verify each sealed memtable's insert-time
-        // per-KV digests against a recompute over the entries' current bytes
-        // before writing them out. A divergence means an entry was corrupted
-        // (a RAM bit-flip) while it sat in the memtable. Memtables with no
-        // insert digests (the default) return immediately without walking.
-        //
-        // This is a SEPARATE pass over the as-inserted memtable entries, not
-        // fused into the writer's per-KV footer encode, and deliberately so:
-        // the footer digest is computed over POST-merge / post-seqno-filter
-        // bytes (the CompactionStream below applies the merge operator), so a
-        // merge operator's combined value differs from any single inserted
-        // value. Comparing the carried insert digest against the footer digest
-        // would false-positive on every legitimate merge. Residence corruption
-        // is a property of what was inserted (pre-merge); it must be checked
-        // here, against the raw memtable entries.
-        for mt in latest.sealed_memtables.iter() {
-            mt.verify_kv_residence()?;
-        }
-
-        // Collect range tombstones from sealed memtables
-        let mut range_tombstones: Vec<RangeTombstone> = Vec::new();
-        for mt in latest.sealed_memtables.iter() {
-            range_tombstones.extend(mt.range_tombstones_sorted());
-        }
-        range_tombstones
-            .sort_by(|a, b| a.cmp_with_comparator(b, self.tree_config().comparator.as_ref()));
-        range_tombstones.dedup();
-
-        let merger = Merger::new(
-            latest
-                .sealed_memtables
-                .iter()
-                .map(|mt| mt.iter().map(Ok))
-                .collect::<Vec<_>>(),
-            self.tree_config().comparator.clone(),
-        );
-        // Observed under the stream, which drops the versions that show a key
-        // was overwritten; only a blob tree that groups values by lifetime
-        // asks.
-        let overwritten = crate::blob_tree::overwritten::OverwrittenKeys::default();
-        let marks = self
-            .tree_config()
-            .kv_separation_opts
-            .as_ref()
-            .is_some_and(|kv| kv.lifetime_classifier().is_grouping())
-            .then_some(&overwritten);
-        let merger = crate::blob_tree::overwritten::MarkOverwritten::new(merger, marks);
-        // RT suppression is not needed here: flush writes both entries and RTs
-        // to the output tables. Suppression happens at read time, not write time.
-        let stream = CompactionStream::new(merger, gc_watermark)
-            .with_merge_operator(self.tree_config().merge_operator.clone())
-            // A flush reads no blob object, so a chain the cell operator
-            // folds waits for a compaction.
-            .with_cell_merge(self.tree_config().merges_cells());
-        // Versions that go in and do not come out, so the install can tell a
-        // flush that collected history from one that collected none and only
-        // raise the retention floor for the former. Read once the stream is
-        // drained, below.
-        let gc_balance = stream.gc_balance();
-
-        drop(version_history);
-
-        // The floor is bounded by the counter, read once: every version the
-        // sealed memtables hold lies below it, so a snapshot above it sees
-        // the flush's complete data. The table describes this floor and the
-        // install raises the live one to it, never to a later reading, so an
-        // open after a power loss restores the floor the live tree held.
-        let counter = self.tree_config().seqno.get();
-        let self_described = flush_seq.map(|(seq, returned_through)| FlushSelf {
-            seq,
-            returned_through,
-            floor: gc_watermark
-                .checked_sub(1)
-                .map(|floor| (floor.min(counter), Arc::clone(&gc_balance))),
-        });
-        // The install's floor is the watermark less one, bounded by its own
-        // counter reading, which is at least this one: a watermark bounded
-        // here makes it the table's. The counter stays below `SeqNo::MAX`.
-        let install_watermark = gc_watermark.min(counter + 1);
-
-        let has_range_tombstones = !range_tombstones.is_empty();
-        if let Some((tables, blob_files, write_pin, kept)) = self.flush_to_tables_with_rt(
-            stream,
-            range_tombstones,
-            flushed.keys,
-            flushed.hashes,
-            marks,
-            self_described.as_ref(),
-            Some(recency),
-        )? {
-            // A writer given range tombstones and no key writes a table around
-            // them, so a flush that acknowledges a deletion has put it on disk.
-            debug_assert!(
-                !tables.is_empty() || !has_range_tombstones,
-                "a flush of range tombstones wrote no table"
-            );
-
-            let registered = self.register_tables(
-                &tables,
-                blob_files.as_deref(),
-                None,
-                &sealed_ids,
-                install_watermark,
-                gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0,
-                &kept,
-            );
-            // Synced or failed: the handles have served the sync.
-            drop(kept);
-            if let Err(e) = registered {
-                let outputs = crate::compaction::output_ledger::OutputLedger::of(
-                    &tables,
-                    blob_files.as_deref().unwrap_or(&[]),
-                );
-                // A retry writes the memtables to new files, so these are
-                // nobody's once their handles go.
-                drop(tables);
-                drop(blob_files);
-                if matches!(e, crate::Error::InstallOutcomeUnknown(_)) {
-                    // A power loss may still make the install the one a
-                    // reopen finds: they stay until an install supersedes it.
-                    let kept = outputs
-                        .keep_uninstalled(self.id(), self.tree_config().descriptor_table.clone());
-                    self.get_version_history_lock().keep_outputs(kept);
-                } else {
-                    // Removed now, not by the handles' deferred retirement,
-                    // so the room they take is free when the flush returns.
-                    outputs.remove_uninstalled(
-                        self.id(),
-                        self.tree_config().descriptor_table.as_deref(),
-                    );
-                }
-                return Err(e);
-            }
-            // The installed files name their dictionaries from here on.
-            drop(write_pin);
-        }
-
-        Ok(Some(flushed_size))
+    /// Synchronously flushes the oldest sealed memtables, as one flush, and
+    /// leaves the newer ones sealed.
+    ///
+    /// Takes the sealed memtables with an id at most `through`, oldest first,
+    /// while the sum of their in-memory sizes stays within `max_bytes`, and
+    /// always at least one: a budget below the oldest memtable's size flushes
+    /// that memtable alone. Returns the sum of the flushed memtables' sizes,
+    /// or `None` when no sealed memtable with an id at most `through` is left,
+    /// so a caller that repeats the call until `None` flushes exactly the
+    /// memtables sealed up to `through` and none sealed after it. Every call
+    /// that returns `Some` has made progress.
+    ///
+    /// Use it where the output of a full [`flush`](Self::flush) may not fit
+    /// the device of level 0: memtables that fit one at a time reach the disk
+    /// in turn. `max_bytes` is compared with in-memory size, so it estimates
+    /// the output; a device that is still too small fails the call with its
+    /// error and the memtables stay sealed for a retry.
+    ///
+    /// Only an oldest prefix can be flushed: the new level-0 tables are newer
+    /// than every installed one, and the memtables left sealed are newer
+    /// still. [`seal_active_memtable`](Self::seal_active_memtable) gives the
+    /// bound of a fixed set to flush.
+    ///
+    /// `gc_watermark` has the meaning documented at [`flush`](Self::flush).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`flush`](Self::flush).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Config, SequenceNumberCounter};
+    ///
+    /// let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(
+    ///     folder.path(),
+    ///     SequenceNumberCounter::default(),
+    ///     SequenceNumberCounter::default(),
+    /// )
+    /// .open()?;
+    /// tree.insert("a", "1", 0);
+    /// tree.rotate_memtable();
+    /// tree.insert("b", "2", 1);
+    /// let through = tree.seal_active_memtable(1).expect("two are sealed");
+    ///
+    /// let lock = tree.get_flush_lock();
+    /// let mut flushes = 0;
+    /// // A budget of one byte flushes one memtable per call.
+    /// while tree.flush_oldest_within(&lock, 0, 1, through)?.is_some() {
+    ///     flushes += 1;
+    /// }
+    /// assert_eq!(flushes, 2);
+    /// assert_eq!(tree.sealed_memtable_count(), 0);
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    fn flush_oldest_within(
+        &self,
+        _lock: &FlushGuard<'_>,
+        gc_watermark: SeqNo,
+        max_bytes: u64,
+        through: crate::MemtableId,
+    ) -> crate::Result<Option<u64>> {
+        flush_sealed(
+            self,
+            gc_watermark,
+            SealedToFlush::OldestWithin { max_bytes, through },
+        )
     }
 
     /// Returns an iterator that scans through the entire tree.
@@ -1542,6 +1408,42 @@ pub trait AbstractTree: sealed::Sealed {
 
     /// Seals the active memtable.
     fn rotate_memtable(&self) -> Option<Arc<Memtable>>;
+
+    /// Seals the active memtable when it holds at least `min_bytes`, and
+    /// returns the id of the newest sealed memtable, `None` when none is
+    /// sealed.
+    ///
+    /// The size is checked and the memtable sealed under one lock, without
+    /// I/O and without the flush lock, so a memtable another caller sealed in
+    /// between is never followed by sealing the next, smaller one: an empty
+    /// active memtable, or one below `min_bytes`, stays active. A writer
+    /// passes its memtable size threshold; a caller that wants a fixed set to
+    /// flush passes `1` and hands the returned id to
+    /// [`flush_oldest_within`](Self::flush_oldest_within) as its bound.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Config, SequenceNumberCounter};
+    ///
+    /// let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(
+    ///     folder.path(),
+    ///     SequenceNumberCounter::default(),
+    ///     SequenceNumberCounter::default(),
+    /// )
+    /// .open()?;
+    /// assert_eq!(tree.seal_active_memtable(1), None, "nothing to seal");
+    ///
+    /// tree.insert("a", "1", 0);
+    /// // Below the threshold: stays active.
+    /// assert_eq!(tree.seal_active_memtable(1 << 20), None);
+    /// let sealed = tree.seal_active_memtable(1).expect("sealed");
+    /// // Nothing new to seal: the same newest id.
+    /// assert_eq!(tree.seal_active_memtable(1), Some(sealed));
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    fn seal_active_memtable(&self, min_bytes: u64) -> Option<crate::MemtableId>;
 
     /// Returns the number of tables currently in the tree.
     fn table_count(&self) -> usize;
@@ -2448,4 +2350,232 @@ pub trait AbstractTree: sealed::Sealed {
 
         self.remove_range(start, end, seqno)
     }
+}
+
+/// Which sealed memtables a flush writes.
+#[derive(Clone, Copy)]
+enum SealedToFlush {
+    /// Every sealed memtable.
+    All,
+    /// The oldest ones with an id at most `through` whose sizes fit
+    /// `max_bytes`, and at least one; see
+    /// [`AbstractTree::flush_oldest_within`].
+    OldestWithin {
+        max_bytes: u64,
+        through: crate::MemtableId,
+    },
+}
+
+/// Writes the sealed memtables `which` names into level-0 tables and installs
+/// them as one flush, releasing only those memtables. The caller holds the
+/// flush lock.
+fn flush_sealed<T: AbstractTree + ?Sized>(
+    tree: &T,
+    gc_watermark: SeqNo,
+    which: SealedToFlush,
+) -> crate::Result<Option<u64>> {
+    use crate::{
+        compaction::stream::CompactionStream, merge::Merger, range_tombstone::RangeTombstone,
+    };
+
+    let version_history = tree.get_version_history_lock();
+    let latest = version_history.latest_version();
+
+    let chosen = match which {
+        SealedToFlush::All => latest.sealed_memtables.as_slice(),
+        SealedToFlush::OldestWithin { max_bytes, through } => {
+            latest.sealed_memtables.oldest_within(max_bytes, through)
+        }
+    };
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+
+    // A synced flush's tables describe themselves under the number it
+    // takes here, so it writes no manifest edit of its own. Taken under
+    // the history's lock, with the memtables it writes: a clear that drops
+    // them installs under that lock and decides every number taken. The
+    // number is given back however the flush ends: installed, failed or
+    // declined.
+    struct GiveBack<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for GiveBack<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    // With the number, the last flush installed before this one: its
+    // tables name it, and an open counts as returned only a flush some
+    // table names, so a number a failed flush took never counts.
+    let flush_seq = tree.begin_synced_flush();
+    let _give_back = flush_seq.map(|(seq, _)| GiveBack(move || tree.end_synced_flush(seq)));
+    // The flush's L0 recency, taken under the history's lock too, with
+    // the memtables it writes: a clear installs under that lock and takes
+    // the recency below which everything it dropped lies, so a flush that
+    // chose its memtables before the clear carries a lower one, whenever
+    // it writes them. The memtables left sealed are newer than the chosen
+    // ones and flush later, with a higher recency.
+    let recency = tree.take_flush_recency();
+
+    let sealed_ids = chosen.iter().map(|mt| mt.id).collect::<Vec<_>>();
+
+    let flushed_size = chosen.iter().map(|mt| mt.size()).sum();
+    // The keys the flush's filters cover and the hashes they hold, which
+    // the filter plan keeps room for: counted only when a filter budget
+    // plans them, over the merge the flush writes, so a key in several
+    // memtables counts once.
+    let flushed = if tree.tree_config().filter_advisor.is_some() {
+        // Full and partitioned filters alike hold the prefixes; a prefix
+        // a partition's end splits counts once, as a full filter's would.
+        let prefixes = tree.tree_config().prefix_extractor.as_deref();
+        let merged = Merger::new(
+            chosen
+                .iter()
+                .map(|mt| mt.iter().map(Ok))
+                .collect::<Vec<_>>(),
+            tree.tree_config().comparator.clone(),
+        );
+        // Memtable entries read without I/O: the merge yields no error.
+        crate::memtable::filter_count(
+            merged.filter_map(|item| item.ok().map(|item| item.key.user_key)),
+            prefixes,
+        )
+    } else {
+        crate::filter_budget::FilterCount::default()
+    };
+
+    // AtInsert residence check: verify each sealed memtable's insert-time
+    // per-KV digests against a recompute over the entries' current bytes
+    // before writing them out. A divergence means an entry was corrupted
+    // (a RAM bit-flip) while it sat in the memtable. Memtables with no
+    // insert digests (the default) return immediately without walking.
+    //
+    // This is a SEPARATE pass over the as-inserted memtable entries, not
+    // fused into the writer's per-KV footer encode, and deliberately so:
+    // the footer digest is computed over POST-merge / post-seqno-filter
+    // bytes (the CompactionStream below applies the merge operator), so a
+    // merge operator's combined value differs from any single inserted
+    // value. Comparing the carried insert digest against the footer digest
+    // would false-positive on every legitimate merge. Residence corruption
+    // is a property of what was inserted (pre-merge); it must be checked
+    // here, against the raw memtable entries.
+    for mt in chosen {
+        mt.verify_kv_residence()?;
+    }
+
+    // Collect range tombstones from the chosen memtables
+    let mut range_tombstones: Vec<RangeTombstone> = Vec::new();
+    for mt in chosen {
+        range_tombstones.extend(mt.range_tombstones_sorted());
+    }
+    range_tombstones
+        .sort_by(|a, b| a.cmp_with_comparator(b, tree.tree_config().comparator.as_ref()));
+    range_tombstones.dedup();
+
+    let merger = Merger::new(
+        chosen
+            .iter()
+            .map(|mt| mt.iter().map(Ok))
+            .collect::<Vec<_>>(),
+        tree.tree_config().comparator.clone(),
+    );
+    // Observed under the stream, which drops the versions that show a key
+    // was overwritten; only a blob tree that groups values by lifetime
+    // asks.
+    let overwritten = crate::blob_tree::overwritten::OverwrittenKeys::default();
+    let marks = tree
+        .tree_config()
+        .kv_separation_opts
+        .as_ref()
+        .is_some_and(|kv| kv.lifetime_classifier().is_grouping())
+        .then_some(&overwritten);
+    let merger = crate::blob_tree::overwritten::MarkOverwritten::new(merger, marks);
+    // RT suppression is not needed here: flush writes both entries and RTs
+    // to the output tables. Suppression happens at read time, not write time.
+    let stream = CompactionStream::new(merger, gc_watermark)
+        .with_merge_operator(tree.tree_config().merge_operator.clone())
+        // A flush reads no blob object, so a chain the cell operator
+        // folds waits for a compaction.
+        .with_cell_merge(tree.tree_config().merges_cells());
+    // Versions that go in and do not come out, so the install can tell a
+    // flush that collected history from one that collected none and only
+    // raise the retention floor for the former. Read once the stream is
+    // drained, below.
+    let gc_balance = stream.gc_balance();
+
+    drop(version_history);
+
+    // The floor is bounded by the counter, read once: every version the
+    // sealed memtables hold lies below it, so a snapshot above it sees
+    // the flush's complete data. The table describes this floor and the
+    // install raises the live one to it, never to a later reading, so an
+    // open after a power loss restores the floor the live tree held.
+    let counter = tree.tree_config().seqno.get();
+    let self_described = flush_seq.map(|(seq, returned_through)| FlushSelf {
+        seq,
+        returned_through,
+        floor: gc_watermark
+            .checked_sub(1)
+            .map(|floor| (floor.min(counter), Arc::clone(&gc_balance))),
+    });
+    // The install's floor is the watermark less one, bounded by its own
+    // counter reading, which is at least this one: a watermark bounded
+    // here makes it the table's. The counter stays below `SeqNo::MAX`.
+    let install_watermark = gc_watermark.min(counter + 1);
+
+    let has_range_tombstones = !range_tombstones.is_empty();
+    if let Some((tables, blob_files, write_pin, kept)) = tree.flush_to_tables_with_rt(
+        stream,
+        range_tombstones,
+        flushed.keys,
+        flushed.hashes,
+        marks,
+        self_described.as_ref(),
+        Some(recency),
+    )? {
+        // A writer given range tombstones and no key writes a table around
+        // them, so a flush that acknowledges a deletion has put it on disk.
+        debug_assert!(
+            !tables.is_empty() || !has_range_tombstones,
+            "a flush of range tombstones wrote no table"
+        );
+
+        let registered = tree.register_tables(
+            &tables,
+            blob_files.as_deref(),
+            None,
+            &sealed_ids,
+            install_watermark,
+            gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0,
+            &kept,
+        );
+        // Synced or failed: the handles have served the sync.
+        drop(kept);
+        if let Err(e) = registered {
+            let outputs = crate::compaction::output_ledger::OutputLedger::of(
+                &tables,
+                blob_files.as_deref().unwrap_or(&[]),
+            );
+            // A retry writes the memtables to new files, so these are
+            // nobody's once their handles go.
+            drop(tables);
+            drop(blob_files);
+            if matches!(e, crate::Error::InstallOutcomeUnknown(_)) {
+                // A power loss may still make the install the one a
+                // reopen finds: they stay until an install supersedes it.
+                let kept = outputs
+                    .keep_uninstalled(tree.id(), tree.tree_config().descriptor_table.clone());
+                tree.get_version_history_lock().keep_outputs(kept);
+            } else {
+                // Removed now, not by the handles' deferred retirement,
+                // so the room they take is free when the flush returns.
+                outputs
+                    .remove_uninstalled(tree.id(), tree.tree_config().descriptor_table.as_deref());
+            }
+            return Err(e);
+        }
+        // The installed files name their dictionaries from here on.
+        drop(write_pin);
+    }
+
+    Ok(Some(flushed_size))
 }

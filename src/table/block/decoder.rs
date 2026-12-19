@@ -234,6 +234,41 @@ pub struct DecoderMeta {
     cached_entries_end: usize,
 }
 
+/// A block's trailer as [`DecoderMeta`], parsed by the first read that asks
+/// for it and kept for the reads after it, which then build their decoder
+/// with [`Decoder::from_meta`]. A trailer that does not parse keeps nothing:
+/// every read that asks gets the error [`Decoder::try_new`] gives.
+pub(crate) struct TrailerLayout(spin::Once<DecoderMeta>);
+
+impl TrailerLayout {
+    pub(crate) const fn unparsed() -> Self {
+        Self(spin::Once::new())
+    }
+
+    /// The trailer of `block`, which this layout is kept for.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::try_new`] on a malformed trailer.
+    #[inline]
+    pub(crate) fn of<Item: Decodable<Parsed>, Parsed: ParsedItem<Item>>(
+        &self,
+        block: &Block,
+    ) -> crate::Result<DecoderMeta> {
+        self.0
+            .try_call_once(|| Ok(Decoder::<Item, Parsed>::try_new(block)?.meta()))
+            .copied()
+    }
+}
+
+impl Clone for TrailerLayout {
+    fn clone(&self) -> Self {
+        self.0
+            .get()
+            .map_or_else(Self::unparsed, |meta| Self(spin::Once::initialized(*meta)))
+    }
+}
+
 // Test-only: the binary-index forge patches pointer bytes in place and needs
 // the trailer-derived layout; production readers go through the decoder.
 /// Read-only views used by the on-disk forgery helpers, which need a block's
@@ -545,6 +580,9 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         (restart_offsets, item_count, last_complete_end)
     }
 
+    // Inlined into each seek: out of line, the decoder's fields are reloaded
+    // through its pointer at every probe of the block search.
+    #[inline]
     fn binary_index_bounds(&self) -> Option<(usize, usize)> {
         let step_size = match self.binary_index_step_size {
             2 | 4 => usize::from(self.binary_index_step_size),
@@ -588,9 +626,13 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         Some((binary_index_offset, binary_index_end))
     }
 
+    // The layout is checked once, where the decoder is built: `try_new` fails
+    // on a block without a valid binary index, `from_meta` takes the fields of
+    // a decoder `try_new` built, and the headerless decoder has none (length
+    // 0). Checking it again here repeated that work at every seek.
+    #[inline]
     fn get_binary_index_reader(&self) -> Option<BinaryIndexReader<'_>> {
-        let (binary_index_offset, _) = self.binary_index_bounds()?;
-        if self.block.data.get(binary_index_offset - 1).copied()? != TRAILER_START_MARKER {
+        if self.binary_index_len == 0 {
             return None;
         }
 
@@ -688,6 +730,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         Some(Cursor::new(data.get(offset..)?))
     }
 
+    #[inline]
     fn get_key_at(&self, pos: usize, entries_end: usize) -> Option<(&[u8], SeqNo)> {
         if pos >= entries_end {
             return None;
@@ -986,6 +1029,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         )
     }
 
+    #[inline]
     fn compute_entries_end(&self) -> Option<usize> {
         let (binary_index_offset, _) = self.binary_index_bounds()?;
         if self.block.data.get(binary_index_offset - 1).copied()? != TRAILER_START_MARKER {

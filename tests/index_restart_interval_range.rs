@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-//! Range reads through every index shape and index restart interval: an upper
-//! bound covers every block that may hold a key up to it.
+//! Range and point reads through every index shape and index restart
+//! interval: an upper bound covers every block that may hold a key up to it,
+//! and a point read finds the version its snapshot sees wherever it lies.
 
 use lsm_tree::config::{BlockSizePolicy, PinningPolicy, RestartIntervalPolicy};
 use lsm_tree::{AbstractTree, Config, Guard, SeqNo, SequenceNumberCounter, get_tmp_folder};
@@ -96,6 +97,78 @@ fn a_range_ending_at_a_key_reads_its_versions_in_the_next_block() -> lsm_tree::R
                 vec![want],
                 got_rev,
                 "interval {interval}, {shape:?}: reverse, snapshot {snapshot}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The versions of one key span several data blocks and, partitioned, several
+/// index partitions. A point read at each snapshot finds the version it sees
+/// in whichever block and partition holds it, the first time from the file
+/// and again from the cache, where the index and filter blocks are read in
+/// place; keys around it, absent, read as absent. The filter is left unpinned
+/// so that it, too, is read from the cache.
+#[test]
+fn a_point_read_finds_its_version_in_any_block_and_partition() -> lsm_tree::Result<()> {
+    for (interval, shape) in [1u8, 4].into_iter().flat_map(|i| SHAPES.map(|s| (i, s))) {
+        let dir = get_tmp_folder();
+        let tree = configure(
+            Config::new(
+                dir.path(),
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .data_block_size_policy(BlockSizePolicy::all(256))
+            .index_block_partition_size_policy(BlockSizePolicy::all(256))
+            .filter_block_pinning_policy(PinningPolicy::all(false)),
+            interval,
+            shape,
+        )
+        .open()?;
+        tree.insert("a", "v", 0);
+        for seqno in 1..=300u64 {
+            tree.insert("k", format!("{seqno:0>40}"), seqno);
+        }
+        tree.insert("z", "v", 301);
+        // GC watermark 0: every version of "k" is kept on flush.
+        tree.flush_active_memtable(0)?;
+
+        for pass in ["from the file", "from the cache"] {
+            for (snapshot, want) in [(2u64, 1u64), (100, 99), (150, 149), (250, 249), (302, 300)] {
+                let want = format!("{want:0>40}").into_bytes();
+                assert_eq!(
+                    Some(want.as_slice()),
+                    tree.get("k", snapshot)?.as_deref(),
+                    "interval {interval}, {shape:?}, {pass}: get at snapshot {snapshot}"
+                );
+                assert_eq!(
+                    Some(want.as_slice()),
+                    tree.get_pinned("k", snapshot)?.as_ref().map(AsRef::as_ref),
+                    "interval {interval}, {shape:?}, {pass}: get_pinned at snapshot {snapshot}"
+                );
+            }
+            // Before any version of "k" was written.
+            assert_eq!(
+                None,
+                tree.get("k", 1)?,
+                "interval {interval}, {shape:?}, {pass}: get before the first version"
+            );
+            for absent in ["0", "j", "ka", "l", "zz"] {
+                assert_eq!(
+                    None,
+                    tree.get(absent, SeqNo::MAX)?,
+                    "interval {interval}, {shape:?}, {pass}: get {absent}"
+                );
+                assert!(
+                    tree.get_pinned(absent, SeqNo::MAX)?.is_none(),
+                    "interval {interval}, {shape:?}, {pass}: get_pinned {absent}"
+                );
+            }
+            assert_eq!(
+                Some(b"v".as_slice()),
+                tree.get("z", SeqNo::MAX)?.as_deref(),
+                "interval {interval}, {shape:?}, {pass}: get z"
             );
         }
     }

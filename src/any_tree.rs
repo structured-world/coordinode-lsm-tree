@@ -299,6 +299,17 @@ impl AbstractTree for AnyTree {
     }
 
     #[inline]
+    fn flush_oldest_within(
+        &self,
+        lock: &FlushGuard<'_>,
+        gc_watermark: SeqNo,
+        max_bytes: u64,
+        through: crate::MemtableId,
+    ) -> crate::Result<Option<u64>> {
+        forward!(self.flush_oldest_within(lock, gc_watermark, max_bytes, through))
+    }
+
+    #[inline]
     fn iter(
         &self,
         seqno: SeqNo,
@@ -540,6 +551,11 @@ impl AbstractTree for AnyTree {
     #[inline]
     fn rotate_memtable(&self) -> Option<Arc<Memtable>> {
         forward!(self.rotate_memtable())
+    }
+
+    #[inline]
+    fn seal_active_memtable(&self, min_bytes: u64) -> Option<crate::MemtableId> {
+        forward!(self.seal_active_memtable(min_bytes))
     }
 
     #[inline]

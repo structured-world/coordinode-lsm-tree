@@ -163,11 +163,13 @@ pub struct Inner {
     /// [`Self::scan_count`] are reads since then, which a rate divides by.
     pub(crate) counting_since_secs: u64,
 
-    /// Unix seconds of the most recent data-consulting read (same gating as
-    /// [`Self::read_count`]), or `0` if never read. Maintained only on `std`
-    /// builds (system clock); a no-std build leaves it at `0`. The recency
-    /// signal for demotion / tiering decisions.
+    /// Unix seconds of the statistics poll that last saw [`Self::read_count`]
+    /// move, or `0` if never read: the recency signal for demotion / tiering
+    /// decisions, settled by the poll so a read never reads a clock.
     pub(crate) last_access_secs: AtomicU64,
+
+    /// [`Self::read_count`] as the last statistics poll saw it.
+    pub(crate) access_seen: AtomicU64,
 
     /// This table's filter probes, installed when its tree allocates filter
     /// memory by probe load and absent otherwise, so a tree that does not

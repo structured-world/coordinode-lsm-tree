@@ -777,6 +777,108 @@ pub fn load_block(
     )
 }
 
+/// A block a read only looks into: held in place in the cache on a hit, or
+/// the block read from the file (and cached) on a miss.
+pub(crate) enum BlockRef<'a> {
+    Held(crate::cache::HeldBlock<'a>),
+    Read(Block),
+}
+
+impl BlockRef<'_> {
+    /// A decoder over the block: from the trailer the cache keeps with a held
+    /// block once a read parsed it, from the trailer parsed here for a block
+    /// just read.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::table::block::Decoder::try_new`] on a malformed trailer.
+    #[inline]
+    pub(crate) fn decoder<
+        Item: crate::table::block::Decodable<Parsed>,
+        Parsed: crate::table::block::ParsedItem<Item>,
+    >(
+        &self,
+    ) -> crate::Result<crate::table::block::Decoder<'_, Item, Parsed>> {
+        match self {
+            Self::Held(held) => Ok(crate::table::block::Decoder::from_meta(
+                held,
+                held.layout::<Item, Parsed>()?,
+            )),
+            Self::Read(block) => crate::table::block::Decoder::try_new(block),
+        }
+    }
+}
+
+impl core::ops::Deref for BlockRef<'_> {
+    type Target = Block;
+
+    fn deref(&self) -> &Block {
+        match self {
+            Self::Held(held) => held,
+            Self::Read(block) => block,
+        }
+    }
+}
+
+/// [`load_block_paced`] for a read that only looks into the block: a cached
+/// block is held in place rather than cloned out, so the hit changes no
+/// count on the block's buffer, which every reader of the block shares.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block loading requires table id, path, file accessor, cache, handle, block type, compression, and heal context"
+)]
+#[inline]
+pub(crate) fn load_block_held<'a>(
+    table_id: GlobalTableId,
+    path: &Path,
+    file_accessor: &FileAccessor,
+    cache: &'a Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    compression: CompressionType,
+    encryption: Option<&dyn EncryptionProvider>,
+    ecc: Option<crate::table::block::EccParams>,
+    #[cfg(zstd_any)] zstd_dict: Option<&crate::compression::ZstdDictionary>,
+    heal_hints: Option<&crate::heal_hints::HealHints>,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+    pace: Option<&dyn ReadPacer>,
+    fd: &LookupFd,
+) -> crate::Result<BlockRef<'a>> {
+    if let Some(held) = cached_held_block(
+        table_id,
+        cache,
+        handle,
+        block_type,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+    )? {
+        return Ok(BlockRef::Held(held));
+    }
+    missed_block(
+        table_id,
+        path,
+        file_accessor,
+        cache,
+        handle,
+        block_type,
+        compression,
+        encryption,
+        ecc,
+        #[cfg(zstd_any)]
+        zstd_dict,
+        heal_hints,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+        pace,
+        fd,
+        None,
+    )
+    .map(BlockRef::Read)
+}
+
 /// [`load_block`], with `pace`, when given, told the offset and length of
 /// each portion of the read just before that portion is read from the file,
 /// and the file taken through `fd`, which the read's other blocks share.
@@ -903,6 +1005,33 @@ pub(crate) fn cached_block(
     #[cfg(feature = "metrics")] metrics: &Metrics,
     charge: ReadCharge,
 ) -> crate::Result<Option<Block>> {
+    Ok(cached_held_block(
+        table_id,
+        cache,
+        handle,
+        block_type,
+        #[cfg(feature = "metrics")]
+        metrics,
+        charge,
+    )?
+    .map(|held| (*held).clone()))
+}
+
+/// [`cached_block`] holding the block in place in the cache instead of
+/// cloning it out, for a reader that only looks into it.
+#[expect(
+    clippy::inline_always,
+    reason = "every block load starts here: a point read's, an index walk's, a scan's"
+)]
+#[inline(always)]
+pub(crate) fn cached_held_block<'a>(
+    table_id: GlobalTableId,
+    cache: &'a Cache,
+    handle: &BlockHandle,
+    block_type: BlockType,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+) -> crate::Result<Option<crate::cache::HeldBlock<'a>>> {
     log::trace!("load {block_type:?} block {handle:?}");
 
     // Invariant: manifest Blocks have their own reader path and
@@ -915,12 +1044,7 @@ pub(crate) fn cached_block(
         return Err(crate::Error::InvalidTag(("BlockType", block_type.into())));
     }
 
-    let cached = if charge.touches_cache() {
-        cache.get_block(table_id, handle.offset())
-    } else {
-        cache.peek_block(table_id, handle.offset())
-    };
-    if let Some(block) = cached {
+    if let Some(block) = cache.held_block(table_id, handle.offset(), charge.touches_cache()) {
         // Per-KV checking is a header flag, not a block type, so a data
         // block is always BlockType::Data on disk — an exact role match is
         // the right swap-defence check here.
