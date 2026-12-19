@@ -2340,6 +2340,9 @@ fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
     copy_dir(written.path(), &staged)
         .unwrap_or_else(|e| panic!("keep the state in {}: {e}", staged.display()));
     drop(written);
+    // On disk before its name says it is whole: a later run takes a state
+    // under that name as it finds it.
+    sync_tree(&staged).unwrap_or_else(|e| panic!("sync the state {}: {e}", staged.display()));
     if let Err(e) = std::fs::rename(&staged, &path) {
         // A folder is not renamed over a folder that holds files: another
         // run published the same state meanwhile, so use it.
@@ -2351,6 +2354,7 @@ fn kept_seed(root: &Path, key: SeedKey, inputs: &WorkloadInputs) -> PathBuf {
         report_seed(&key.name(), "loaded", &path);
         return path;
     }
+    sync_folder(root).unwrap_or_else(|e| panic!("sync the folder {}: {e}", root.display()));
     report_seed(&key.name(), "written", &path);
     path
 }

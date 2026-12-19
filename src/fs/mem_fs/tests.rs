@@ -559,7 +559,13 @@ fn full_disk_refuses_refilling_a_punched_hole() -> io::Result<()> {
         panic!("the hole does not fit a full disk");
     };
     assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull);
-    assert_eq!(fs.available_space(path)?, 0, "nothing was stored");
+    // The hole is untouched, in its bytes and in the count: free space alone
+    // reads zero both at the capacity and past it.
+    assert_eq!(fs.stored_bytes(), 1, "the hole still frees its byte");
+    let mut byte = [0xFFu8; 1];
+    fs.open(path, &FsOpenOptions::new().read(true))?
+        .read_exact(&mut byte)?;
+    assert_eq!(byte, [0], "the hole still reads as zeros");
 
     file.seek(std::io::SeekFrom::Start(1))?;
     file.write_all(&[0xEF])?;
@@ -584,6 +590,97 @@ fn full_disk_admits_an_overwrite_that_stores_nothing_new() -> io::Result<()> {
     file.seek(std::io::SeekFrom::Start(1))?;
     file.write_all(&[0xEF])?;
     assert_eq!(fs.metadata(path)?.len, 2);
+    Ok(())
+}
+
+/// Rounds of each race below: enough for the threads' steps to interleave
+/// every way the scheduler offers, on any host.
+const RACE_ROUNDS: usize = 2_000;
+
+/// Runs `a` and `b` at once, released together.
+fn race<A: FnOnce() + Send, B: FnOnce() + Send>(a: A, b: B) {
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            a();
+        });
+        barrier.wait();
+        b();
+    });
+}
+
+#[test]
+fn two_writes_of_the_same_byte_both_fit_a_disk_of_one() -> io::Result<()> {
+    // Two handles store the same byte of an empty file on a one-byte disk
+    // that refuses growth: together they store one byte, so neither may be
+    // refused, in whatever order their steps run.
+    for _ in 0..RACE_ROUNDS {
+        let fs = MemFs::with_capacity(1);
+        fs.set_full_refuses_growth(true);
+        let path = Path::new("/f");
+        let opts = FsOpenOptions::new().write(true).create(true);
+        let (mut a, mut b) = (fs.open(path, &opts)?, fs.open(path, &opts)?);
+        let (mut ra, mut rb) = (Ok(()), Ok(()));
+        race(|| ra = a.write_all(&[0xAB]), || rb = b.write_all(&[0xAB]));
+        ra?;
+        rb?;
+        assert_eq!(fs.stored_bytes(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn two_equal_extensions_both_fit_a_disk_of_one() -> io::Result<()> {
+    // As for two writes: two handles extending an empty file to one byte
+    // store one byte between them, so neither is refused.
+    for _ in 0..RACE_ROUNDS {
+        let fs = MemFs::with_capacity(1);
+        fs.set_full_refuses_growth(true);
+        let path = Path::new("/f");
+        let opts = FsOpenOptions::new().write(true).create(true);
+        let (a, b) = (fs.open(path, &opts)?, fs.open(path, &opts)?);
+        let (mut ra, mut rb) = (Ok(()), Ok(()));
+        race(|| ra = a.set_len(1), || rb = b.set_len(1));
+        ra?;
+        rb?;
+        assert_eq!(fs.stored_bytes(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hole_punched_during_an_overwrite_stays_counted_as_its_bytes_read() -> io::Result<()> {
+    // An overwrite and a punch of the same byte run at once. Whichever comes
+    // last decides both what the byte reads and what the disk counts as
+    // stored: a zero is a hole and frees its byte, the written value stores
+    // one. A punch never stays in the bytes while the overwrite's bookkeeping
+    // drops it from the count, or the other way round. Its window is narrow,
+    // so it runs more rounds.
+    for _ in 0..RACE_ROUNDS * 25 {
+        let fs = MemFs::with_capacity(1);
+        let path = Path::new("/f");
+        let opts = FsOpenOptions::new().write(true).read(true).create(true);
+        let mut file = fs.open(path, &opts)?;
+        file.write_all(&[0xCD])?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let (mut written, mut punched) = (Ok(()), Ok(()));
+        race(
+            || written = file.write_all(&[0xAB]),
+            || punched = fs.punch_hole(path, 0, 1),
+        );
+        written?;
+        punched?;
+        let mut byte = [0u8; 1];
+        fs.open(path, &FsOpenOptions::new().read(true))?
+            .read_exact(&mut byte)?;
+        assert_eq!(
+            fs.stored_bytes(),
+            u64::from(byte[0] != 0),
+            "the byte reads {:#x}",
+            byte[0]
+        );
+    }
     Ok(())
 }
 
