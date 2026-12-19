@@ -1153,6 +1153,54 @@ fn data_block_mvcc_read_first() -> crate::Result<()> {
 }
 
 #[test]
+fn point_reads_refuse_a_block_of_another_role() -> crate::Result<()> {
+    // Data and Meta blocks share the data block's encoding; a block of any
+    // other role read as one is refused by every point read entry, the
+    // trailer read for a batch included, instead of being decoded.
+    let items = [InternalValue::from_components(
+        "key",
+        "value",
+        0,
+        crate::ValueType::Value,
+    )];
+    let bytes = DataBlock::encode_into_vec(&items, 16, 0.0)?;
+    let block_of = |block_type| {
+        DataBlock::new(Block {
+            data: bytes.clone().into(),
+            header: Header::test_dummy(block_type),
+        })
+    };
+    let comparator = default_comparator();
+
+    let index = block_of(BlockType::Index);
+    assert!(matches!(
+        index.point_read(b"key", SeqNo::MAX, &comparator),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+    assert!(matches!(
+        index.point_read_value(b"key", SeqNo::MAX, &comparator),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+    assert!(matches!(
+        index.layout(),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+
+    let meta = block_of(BlockType::Meta);
+    let Some((value_type, seqno, value)) =
+        meta.point_read_value(b"key", SeqNo::MAX, &comparator)?
+    else {
+        panic!("a meta block is read as a data block");
+    };
+    assert_eq!(
+        (value_type, seqno, &*value),
+        (crate::ValueType::Value, 0, &b"value"[..])
+    );
+    meta.layout()?;
+    Ok(())
+}
+
+#[test]
 fn data_block_point_read_fuzz_1() -> crate::Result<()> {
     let items = [
         InternalValue::from_components([0], b"", 23_523_531_241_241_242, Value),

@@ -75,6 +75,10 @@ mod lookup_fd_tests;
 #[expect(clippy::expect_used, reason = "test code")]
 mod prefix_partition_tests;
 
+#[cfg(all(test, feature = "std"))]
+#[expect(clippy::expect_used, reason = "test code")]
+mod partition_walk_tests;
+
 pub use block::{Block, BlockOffset};
 pub use data_block::DataBlock;
 pub use id::{GlobalTableId, TableId};
@@ -1290,6 +1294,39 @@ impl Table {
         )
     }
 
+    /// [`Self::load_block`] for a block the read only looks into, held in
+    /// place in the cache when it is there (see
+    /// [`crate::table::util::load_block_held`]). Not for data blocks, whose
+    /// reads note the block on `fd`.
+    fn load_block_held(
+        &self,
+        handle: &BlockHandle,
+        block_type: BlockType,
+        compression: CompressionType,
+        fd: &LookupFd,
+    ) -> crate::Result<crate::table::util::BlockRef<'_>> {
+        debug_assert_ne!(block_type, BlockType::Data);
+        crate::table::util::load_block_held(
+            self.global_id(),
+            &self.path,
+            &self.file_accessor,
+            &self.cache,
+            handle,
+            block_type,
+            compression,
+            self.encryption.as_deref(),
+            self.metadata.ecc_params,
+            #[cfg(zstd_any)]
+            None,
+            self.heal_hints.get().map(AsRef::as_ref),
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+            None,
+            fd,
+        )
+    }
+
     /// [`Self::load_block`] charged as `charge` says, for a read that is not a
     /// caller's, and told to `pace` when given.
     #[cfg_attr(
@@ -1613,6 +1650,44 @@ impl Table {
         fd: &LookupFd,
     ) -> crate::Result<Option<DataBlock>> {
         self.load_data_block_paced(handle, ReadCharge::Foreground, None, fd)
+    }
+
+    /// [`Self::load_data_block`] for a row block the cache was just looked in
+    /// for and did not hold: read from the file without looking again. Not
+    /// for columnar tables or blocks with a per-KV footer, which load their
+    /// own way.
+    fn load_missed_row_block(
+        &self,
+        handle: &BlockHandle,
+        fd: &LookupFd,
+    ) -> crate::Result<DataBlock> {
+        debug_assert!(self.metadata.kv_checksum_algo.is_none());
+        let block = crate::table::util::load_block_missed(
+            self.global_id(),
+            &self.path,
+            &self.file_accessor,
+            &self.cache,
+            handle,
+            BlockType::Data,
+            self.metadata.data_block_compression,
+            self.encryption.as_deref(),
+            self.metadata.ecc_params,
+            #[cfg(zstd_any)]
+            self.zstd_dictionary.as_deref(),
+            self.heal_hints.get().map(AsRef::as_ref),
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+            None,
+            fd,
+            None,
+        )
+        .and_then(|block| {
+            fd.note_data_block(*handle.offset(), block.data.len() as u64);
+            DataBlock::from_loaded(block, false)
+        })
+        .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?;
+        Ok(block)
     }
 
     /// [`Self::load_data_block`] for maintenance that sizes a rewrite of the
@@ -2792,17 +2867,100 @@ impl Table {
                 .columnar_point_version(handle, key, seqno, fd)?
                 .map(|version| (version.value_type, version.seqno, version.value)));
         }
-        let Some(data_block) = self.load_data_block(handle, fd)? else {
-            return Ok(None);
+        self.row_block_point_read(
+            handle,
+            key,
+            key_hash,
+            seqno,
+            hint,
+            fd,
+            crate::table::data_block::value_of,
+        )
+    }
+
+    /// The point read of a row block, returning what `extract` takes of the
+    /// version found. A block the cache holds is searched where it lies: what
+    /// is found is a slice of it, and the block itself is not cloned out and
+    /// dropped again around the search. A block with a per-KV footer is
+    /// stripped of it on load, which takes a block of its own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the point read's own arguments, plus what it takes of the version found"
+    )]
+    #[inline]
+    fn row_block_point_read<R>(
+        &self,
+        handle: &BlockHandle,
+        key: &[u8],
+        key_hash: u64,
+        seqno: SeqNo,
+        hint: Option<(u64, bool)>,
+        fd: &LookupFd,
+        extract: fn(&crate::table::data_block::DataBlockParsedItem, &crate::Slice) -> R,
+    ) -> crate::Result<Option<R>> {
+        let search = |data_block: &DataBlock| {
+            data_block.point_read_found(key, Some(key_hash), seqno, &self.comparator, hint, extract)
         };
-        match hint {
-            Some((slot, is_entry)) => {
-                data_block.point_read_value_at_slot(slot, is_entry, key, seqno, &self.comparator)
-            }
-            None => {
-                data_block.point_read_value_hashed(key, Some(key_hash), seqno, &self.comparator)
-            }
+        if self.metadata.kv_checksum_algo.is_some() {
+            let Some(data_block) = self.load_data_block(handle, fd)? else {
+                return Ok(None);
+            };
+            return search(&data_block);
         }
+        if let Some(held) = crate::table::util::cached_held_block(
+            self.global_id(),
+            &self.cache,
+            handle,
+            BlockType::Data,
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+            ReadCharge::Foreground,
+        )
+        .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?
+        {
+            fd.note_data_block(*handle.offset(), held.data.len() as u64);
+            // Its role was checked on the lookup, and its trailer is parsed
+            // once for every read of it while it stays cached.
+            let layout =
+                held.layout::<InternalValue, crate::table::data_block::DataBlockParsedItem>()?;
+            return Ok(DataBlock::view(&held).point_read_in_layout(
+                layout,
+                key,
+                Some(key_hash),
+                seqno,
+                &self.comparator,
+                hint,
+                extract,
+            ));
+        }
+        // Missed: read from the file, the cache already looked in once.
+        search(&self.load_missed_row_block(handle, fd)?)
+    }
+
+    /// [`Self::block_point_value`] for a read that wants the entry and not
+    /// the block it lies in. A columnar group's entry key is a copy of `key`.
+    fn block_point_entry_only(
+        &self,
+        handle: &BlockHandle,
+        key: &[u8],
+        key_hash: u64,
+        seqno: SeqNo,
+        hint: Option<(u64, bool)>,
+        fd: &LookupFd,
+    ) -> crate::Result<Option<InternalValue>> {
+        #[cfg(feature = "columnar")]
+        if self.metadata.columnar {
+            return self.columnar_point_entry(handle, key, seqno, fd);
+        }
+        self.row_block_point_read(
+            handle,
+            key,
+            key_hash,
+            seqno,
+            hint,
+            fd,
+            crate::table::data_block::DataBlockParsedItem::materialize,
+        )
     }
 
     /// [`Self::block_point_value`] for a read that wants the entry: the entry,
@@ -2911,6 +3069,25 @@ impl Table {
         let per_kilosecond = u128::from(self.reads()) * 1_000 / u128::from(age);
         // Below `reads() * 1000`, far within `u64` for any count of reads.
         u64::try_from(per_kilosecond).unwrap_or(u64::MAX)
+    }
+
+    /// When this table's data was last read, as the statistics poll at `now`
+    /// (Unix seconds) that observed `reads` point reads settles it: the time
+    /// of the first poll to see them move since the poll before, `0` while
+    /// it was never read. The reads themselves only count, so the answer is
+    /// as fine as the polls, and a poll dates only the reads it reports.
+    /// Polls may overlap: both values only move forward, so a poll that
+    /// publishes after a newer one never takes the time or the count back,
+    /// and the time is published before the count, so a poll that finds the
+    /// count already seen also finds its time.
+    pub(crate) fn last_access_secs(&self, reads: u64, now: u64) -> u64 {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.access_seen.load(Acquire) < reads {
+            let at = self.last_access_secs.fetch_max(now, Relaxed).max(now);
+            self.access_seen.fetch_max(reads, Release);
+            return at;
+        }
+        self.last_access_secs.load(Relaxed)
     }
 
     /// The point reads that passed this table's filter since it was written.
@@ -7486,15 +7663,12 @@ impl Table {
             FilterSource::None => Self::answer_bloom(None, key_hash),
             FilterSource::Pinned(block) => Self::answer_bloom(Some(block), key_hash),
             FilterSource::Block(handle) => {
-                let block = self.load_block(
-                    &handle,
-                    BlockType::Filter,
-                    CompressionType::None,
-                    #[cfg(zstd_any)]
-                    None,
-                    fd,
-                )?;
-                Self::answer_bloom(Some(&FilterBlock::new(block)), key_hash)
+                // Probed where the cache holds it: every reader of the level
+                // probes this block, so a clone's count change would be a
+                // write to one line many cores read.
+                let block =
+                    self.load_block_held(&handle, BlockType::Filter, CompressionType::None, fd)?;
+                Self::answer_bloom(Some(FilterBlock::view(&block)), key_hash)
             }
             FilterSource::PastPartitions => Ok(BloomResult::PastPartitions),
         }
@@ -7572,13 +7746,11 @@ impl Table {
     /// [`Self::record_access`] records one: what a batched read let through
     /// its gates.
     pub(crate) fn record_accesses(&self, reads: u64) {
+        // The read is only counted: when it happened is settled by the
+        // statistics poll that sees the count move (see
+        // `Self::last_access_secs`), not by a clock read on every lookup.
         self.read_count
             .fetch_add(reads, core::sync::atomic::Ordering::Relaxed);
-        #[cfg(feature = "std")]
-        self.last_access_secs.store(
-            crate::time::unix_timestamp().as_secs(),
-            core::sync::atomic::Ordering::Relaxed,
-        );
     }
 
     pub fn get(
@@ -7823,30 +7995,11 @@ impl Table {
             return Ok(Some(found));
         }
 
-        let Some(mut iter) = self.block_index.point_read_reader(key, seqno) else {
-            return Ok(None);
-        };
-
-        while let Some(block_handle) = iter.next_with(fd) {
-            let block_handle = block_handle?;
-
-            if let Some(found) =
-                self.block_point_value(block_handle.as_ref(), key, key_hash, seqno, None, fd)?
-            {
-                return Ok(Some(found));
-            }
-
-            // A block holding no version the read sees (the key absent from
-            // it, wholly deleted, or newer in every row) still ends the walk
-            // when its end key is past ours: an absent key stops there
-            // instead of probing every later candidate block.
-            if self.comparator.compare(block_handle.end_key(), key) == core::cmp::Ordering::Greater
-            {
-                return Ok(None);
-            }
-        }
-
-        Ok(None)
+        // The walk stops at the first block ending past the key, found or
+        // not: an absent key does not probe every later candidate block.
+        self.block_index.point_read_walk(key, seqno, fd, |handle| {
+            self.block_point_value(handle, key, key_hash, seqno, None, fd)
+        })
     }
 
     /// Like [`Table::get`], but also returns the [`Block`] containing the value.
@@ -7948,34 +8101,17 @@ impl Table {
             return Ok(Some(found));
         }
 
-        // Borrowing point-read seek: avoids cloning the index block + reuses
-        // the trailer metadata parsed at table open (see
-        // `BlockIndexImpl::point_read_reader`).
-        let Some(mut iter) = self.block_index.point_read_reader(key, seqno) else {
-            return Ok(None);
-        };
-
-        while let Some(block_handle) = iter.next_with(fd) {
-            let block_handle = block_handle?;
-
-            if let Some(found) =
-                self.block_point_entry(block_handle.as_ref(), key, key_hash, seqno, None, fd)?
-            {
-                return Ok(Some(found));
-            }
-
-            // A block holding no version the read sees still ends the walk
-            // when its end key is past ours: our key cannot be in the next
-            // block.
-            if self.comparator.compare(block_handle.end_key(), key) == core::cmp::Ordering::Greater
-            {
-                return Ok(None);
-            }
-        }
-
-        Ok(None)
+        // The index blocks are read in place (see
+        // `BlockIndexImpl::point_read_walk`), and the walk stops at the first
+        // block ending past the key.
+        self.block_index.point_read_walk(key, seqno, fd, |handle| {
+            self.block_point_entry(handle, key, key_hash, seqno, None, fd)
+        })
     }
 
+    /// [`Self::point_read_inner`] for a read that wants the entry only: the
+    /// blocks are searched where the cache holds them, none is cloned out to
+    /// be returned.
     fn point_read(
         &self,
         key: &[u8],
@@ -7983,8 +8119,15 @@ impl Table {
         key_hash: u64,
         fd: &LookupFd,
     ) -> crate::Result<Option<InternalValue>> {
-        self.point_read_inner(key, seqno, key_hash, fd)
-            .map(|opt| opt.map(|(iv, _)| iv))
+        if let Some((handle, hint)) = self.locator_block(key_hash)?
+            && let Some(found) =
+                self.block_point_entry_only(&handle, key, key_hash, seqno, hint, fd)?
+        {
+            return Ok(Some(found));
+        }
+        self.block_index.point_read_walk(key, seqno, fd, |handle| {
+            self.block_point_entry_only(handle, key, key_hash, seqno, None, fd)
+        })
     }
 
     /// Like [`Table::point_read`], but also returns the underlying [`Block`].
@@ -8310,8 +8453,23 @@ impl Table {
             let Some(data_block) = self.load_data_block(block_handle.as_ref(), &fd)? else {
                 continue;
             };
-            let read = |key: &[u8], key_hash: u64| -> crate::Result<Option<InternalValue>> {
-                data_block.point_read_hashed(key, Some(key_hash), table_seqno, &self.comparator)
+            // The block's trailer, parsed by the first key read in it and
+            // taken as parsed by the rest.
+            let mut layout = None;
+            let mut read = |key: &[u8], key_hash: u64| -> crate::Result<Option<InternalValue>> {
+                let layout = match layout {
+                    Some(layout) => layout,
+                    None => *layout.insert(data_block.layout()?),
+                };
+                Ok(data_block.point_read_in_layout(
+                    layout,
+                    key,
+                    Some(key_hash),
+                    table_seqno,
+                    &self.comparator,
+                    None,
+                    crate::table::data_block::DataBlockParsedItem::materialize,
+                ))
             };
 
             // Drain passing keys that fall inside [..end_key].
@@ -8969,27 +9127,34 @@ impl Table {
         Ok(block)
     }
 
-    /// Point-reads `key` in an already-decoded `block`, translating the
-    /// table-local seqno of any hit back to the global coordinate (matching
-    /// [`Table::batch_get`]'s contract).
-    ///
-    /// # Errors
-    ///
-    /// Propagates a decode / corruption error from the point read.
+    /// Point-reads `key` in an already-decoded `block` whose trailer was
+    /// parsed into `layout` ([`DataBlock::layout`], once for all the keys a
+    /// read looks for in it), translating the table-local seqno of any hit
+    /// back to the global coordinate (matching [`Table::batch_get`]'s
+    /// contract).
     pub(crate) fn point_read_translated(
         &self,
         block: &DataBlock,
+        layout: crate::table::block::DecoderMeta,
         key: &[u8],
         key_hash: u64,
         table_seqno: SeqNo,
-    ) -> crate::Result<Option<InternalValue>> {
+    ) -> Option<InternalValue> {
         let global_seqno = self.global_seqno();
-        Ok(block
-            .point_read_hashed(key, Some(key_hash), table_seqno, &self.comparator)?
+        block
+            .point_read_in_layout(
+                layout,
+                key,
+                Some(key_hash),
+                table_seqno,
+                &self.comparator,
+                None,
+                crate::table::data_block::DataBlockParsedItem::materialize,
+            )
             .map(|mut item| {
                 item.key.seqno = apply_global_seqno(item.key.seqno, global_seqno);
                 item
-            }))
+            })
     }
 
     /// Whether a batch reads its keys in one data block of this table through
@@ -9967,6 +10132,7 @@ impl Table {
 
             BlockIndexImpl::TwoLevel(TwoLevelBlockIndex {
                 top_level_index: block,
+                top_level_layout: crate::table::block::TrailerLayout::unparsed(),
                 cache: cache.clone(),
                 compression: metadata.index_block_compression,
                 path: Arc::clone(&file_path),
@@ -10774,6 +10940,7 @@ impl Table {
                 scan_count: AtomicU64::new(0),
                 counting_since_secs: crate::time::unix_timestamp().as_secs(),
                 last_access_secs: AtomicU64::new(0),
+                access_seen: AtomicU64::new(0),
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
                 range_tombstones_end,

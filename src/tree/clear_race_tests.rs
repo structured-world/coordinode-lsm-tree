@@ -102,6 +102,29 @@ fn a_flush_after_a_clear_installs_nothing() -> crate::Result<()> {
     Ok(())
 }
 
+/// A flush of the oldest sealed memtables, whose memtables `clear` dropped
+/// between its choice and its install, installs nothing, as a full flush.
+/// Guards against a partial flush bringing cleared keys back.
+#[test]
+fn a_partial_flush_after_a_clear_installs_nothing() -> crate::Result<()> {
+    for blob in [false, true] {
+        let folder = tempfile::tempdir()?;
+        let tree = open(folder.path(), blob)?;
+        write_keys(&tree, 1);
+        tree.rotate_memtable();
+        write_keys(&tree, 1_000);
+        let through = tree.seal_active_memtable(1).expect("two are sealed");
+        clear_before_install(&tree);
+        let lock = tree.get_flush_lock();
+        assert!(tree.flush_oldest_within(&lock, 0, 1, through)?.is_some());
+        assert_eq!(tree.flush_oldest_within(&lock, 0, 1, through)?, None);
+        drop(lock);
+        assert_eq!(tree.sealed_memtable_count(), 0, "the clear dropped both");
+        assert_cleared(folder.path(), tree, blob)?;
+    }
+    Ok(())
+}
+
 /// The tables of a flush a clear declined do not come back after a power loss
 /// that left them on disk: they describe themselves, and the clear's manifest
 /// decides that flush. Guards against cleared keys returning through an open

@@ -182,8 +182,10 @@ arc-swap = { version = "1.9", optional = true }
 log = "0.4.32"
 # `spin` provides a no_std-compatible Mutex. Used by
 # `deletion_pause` so that module's only std footprint comes from the
-# `Fs` trait it interacts with, not from its own synchronisation.
-spin = { version = "0.12", default-features = false, features = ["mutex", "spin_mutex", "rwlock"] }
+# `Fs` trait it interacts with, not from its own synchronisation. `Once`
+# keeps a cached block's parsed trailer beside it, inline and lock-free once
+# set.
+spin = { version = "0.12", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once"] }
 # In-tree sharded block cache (#429): `hashbrown` is the no_std-capable hash map
 # backing each shard (alloc-only, no std dependency), replacing quick_cache's
 # std-bound map. `parking_lot::RwLock` is the per-shard lock under `std` (small,

@@ -7213,6 +7213,41 @@ fn batch_get_empty_input_returns_empty_results() -> crate::Result<()> {
     )
 }
 
+/// A poll dates the point reads it reports, and only those: a read counted
+/// after the poll took its count waits for the next poll, which reports it
+/// and gives it that poll's time.
+#[test]
+fn a_poll_dates_only_the_reads_it_reports() -> crate::Result<()> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let items = [crate::InternalValue::from_components(
+        b"a",
+        b"v",
+        0,
+        crate::ValueType::Value,
+    )];
+    test_with_table(
+        &items,
+        |table| {
+            let observed = table.point_reads();
+            table.read_count.fetch_add(1, Relaxed);
+            assert_eq!(
+                table.last_access_secs(observed, 100),
+                0,
+                "the poll reported no read, so it dates none"
+            );
+            assert_eq!(
+                table.last_access_secs(table.point_reads(), 200),
+                200,
+                "the next poll reports the read and dates it"
+            );
+            assert_eq!(table.last_access_secs(table.point_reads(), 300), 200);
+            Ok(())
+        },
+        None,
+        Some(|x| x),
+    )
+}
+
 /// A batched read counts each key the gates let through as a point read of
 /// the table, as a single read does: the read mix sees batched traffic.
 #[test]

@@ -6,7 +6,7 @@ use crate::GlobalTableId;
 #[cfg(feature = "zstd")]
 use crate::UserKey;
 use crate::sharded_cache::{Priority, ShardedCache, Weighter};
-use crate::table::block::{BlockType, Header};
+use crate::table::block::{BlockType, Decodable, DecoderMeta, Header, ParsedItem, TrailerLayout};
 use crate::table::{Block, BlockOffset};
 use crate::value::InternalValue;
 
@@ -26,9 +26,47 @@ const TAG_DIRECTORY: u8 = 4;
 /// by its frame and its record's offset in it.
 const TAG_BLOB_RECORD: u8 = 5;
 
+/// A block held in place in the cache (see [`Cache::held_block`]).
+pub(crate) struct HeldBlock<'a>(crate::sharded_cache::Held<'a, CacheKey, Item>);
+
+impl HeldBlock<'_> {
+    fn entry(&self) -> (&Block, &TrailerLayout) {
+        match &*self.0 {
+            Item::Block(block, layout) => (block, layout),
+            // `Cache::held_block` hands out a block entry only.
+            _ => unreachable!("a held block is a block entry"),
+        }
+    }
+
+    /// The block's trailer, kept with the cached block: parsed by the first
+    /// point read of it, taken as parsed by the reads after it.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::table::block::Decoder::try_new`] on a malformed trailer.
+    #[inline]
+    pub(crate) fn layout<Item: Decodable<Parsed>, Parsed: ParsedItem<Item>>(
+        &self,
+    ) -> crate::Result<DecoderMeta> {
+        let (block, layout) = self.entry();
+        layout.of::<Item, Parsed>(block)
+    }
+}
+
+impl core::ops::Deref for HeldBlock<'_> {
+    type Target = Block;
+
+    fn deref(&self) -> &Block {
+        self.entry().0
+    }
+}
+
 #[derive(Clone)]
 enum Item {
-    Block(Block),
+    /// A block, with its trailer once a point read parsed it (see
+    /// [`HeldBlock::layout`]). Left unparsed where the block is cached: a
+    /// scan, which never asks for it, parses nothing more.
+    Block(Block, TrailerLayout),
     /// A blob file frame, checked and decoded, under its file and frame number.
     ///
     /// The frame lists the key of every value it holds, so a reader that finds
@@ -161,7 +199,7 @@ impl Weighter<CacheKey, Item> for BlockWeighter {
         use Item::{BlobFrame, Block};
 
         match item {
-            Block(b) => block_weight(b),
+            Block(b, _) => block_weight(b),
             // What it decoded and its entries. The prefetch's admission budget
             // charges itself the same way, so the two agree.
             BlobFrame(frame) => frame.weight(),
@@ -322,7 +360,7 @@ impl BlockLead<'_> {
     /// cache first, so a miss after this sees it there.
     pub(crate) fn publish(self, block: &Block) {
         let Self(lead, _batch) = self;
-        lead.publish_with(|| Item::Block(block.clone()));
+        lead.publish_with(|| Item::Block(block.clone(), TrailerLayout::unparsed()));
     }
 }
 
@@ -550,7 +588,7 @@ impl Cache {
                     join.try_take()
                 };
                 match shared {
-                    Some(Item::Block(block)) => BlockClaim::Shared(block),
+                    Some(Item::Block(block, _)) => BlockClaim::Shared(block),
                     _ => BlockClaim::Alone,
                 }
             }
@@ -618,7 +656,7 @@ impl Cache {
             }
             crate::inflight::Claim::Join(join) if crate::inflight::may_wait() => {
                 match join.wait() {
-                    Some(Item::Block(block)) => BlockClaim::Shared(block),
+                    Some(Item::Block(block, _)) => BlockClaim::Shared(block),
                     _ => BlockClaim::Alone,
                 }
             }
@@ -1023,8 +1061,8 @@ impl Cache {
     pub fn get_block(&self, id: GlobalTableId, offset: BlockOffset) -> Option<Block> {
         let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
 
-        Some(match self.data.get(&key)? {
-            Item::Block(block) => block,
+        self.take(&key, true, |item| match item {
+            Item::Block(block, _) => Some(block.clone()),
             Item::BlobFrame(_) | Item::BlobRecord(_) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
@@ -1039,11 +1077,12 @@ impl Cache {
     /// statistics as they were, for a reader that must not change what a later
     /// read finds cached.
     #[must_use]
+    #[cfg(feature = "columnar")]
     pub(crate) fn peek_block(&self, id: GlobalTableId, offset: BlockOffset) -> Option<Block> {
         let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
 
-        Some(match self.data.peek(&key)? {
-            Item::Block(block) => block,
+        self.take(&key, false, |item| match item {
+            Item::Block(block, _) => Some(block.clone()),
             Item::BlobFrame(_) | Item::BlobRecord(_) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
@@ -1052,6 +1091,29 @@ impl Cache {
             #[cfg(feature = "columnar")]
             Item::Directory(..) => unreachable!("invalid cache item"),
         })
+    }
+
+    /// The block at `offset` of table `id`, held in place in the cache rather
+    /// than cloned out: for a reader that only looks into it, which then costs
+    /// no change to the count of the block's buffer. `touch` promotes the
+    /// entry as [`Self::get_block`] does; without it the entry is left as
+    /// [`Self::peek_block`] leaves it. The cache cannot drop the block while
+    /// this is held.
+    #[must_use]
+    pub(crate) fn held_block(
+        &self,
+        id: GlobalTableId,
+        offset: BlockOffset,
+        touch: bool,
+    ) -> Option<HeldBlock<'_>> {
+        let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
+        let held = if touch {
+            self.data.get_held(&key)?
+        } else {
+            self.data.peek_held(&key)?
+        };
+        // The tag in the key says what the entry holds.
+        matches!(*held, Item::Block(..)).then_some(HeldBlock(held))
     }
 
     /// The decoded directory of the row group at `offset`, with its block's
@@ -1070,15 +1132,10 @@ impl Cache {
         u32,
     )> {
         let key: CacheKey = (TAG_DIRECTORY, id.tree_id(), id.table_id(), *offset).into();
-        let item = if touch {
-            self.data.get(&key)
-        } else {
-            self.data.peek(&key)
-        };
-        match item? {
-            Item::Directory(directory, len) => Some((directory, len)),
+        self.take(&key, touch, |item| match item {
+            Item::Directory(directory, len) => Some((alloc::sync::Arc::clone(directory), *len)),
             _ => unreachable!("invalid cache item"),
-        }
+        })
     }
 
     /// Caches the decoded directory of the row group at `offset`, with its
@@ -1132,10 +1189,10 @@ impl Cache {
         offset: BlockOffset,
     ) -> Option<PartialBlockEntry> {
         let key: CacheKey = (TAG_PARTIAL_BLOCK, id.tree_id(), id.table_id(), *offset).into();
-        match self.data.peek(&key) {
-            Some(Item::PartialBlock(entry)) => Some(entry),
+        self.take(&key, false, |item| match item {
+            Item::PartialBlock(entry) => Some(entry.clone()),
             _ => None,
-        }
+        })
     }
 
     /// Records the partial-tier entry for `offset`, never letting its decoded
@@ -1265,7 +1322,7 @@ impl Cache {
         };
         self.data.insert_with_priority(
             (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into(),
-            Item::Block(block),
+            Item::Block(block, TrailerLayout::unparsed()),
             priority,
         );
     }
@@ -1287,14 +1344,14 @@ impl Cache {
             return None;
         }
         let key: CacheKey = (TAG_ROW, id.tree_id(), id.table_id(), key_hash).into();
-        match self.data.get(&key)? {
+        self.take(&key, true, |item| match item {
             Item::Row(iv) if crate::comparator::same_user_key(&iv.key.user_key, user_key) => {
-                Some(iv)
+                Some(iv.clone())
             }
             // Hash collision (a different key hashed to this slot) or a foreign
             // item kind: treat as a miss so the caller does the real lookup.
             _ => None,
-        }
+        })
     }
 
     /// Caches the resolved point-read result (`user_key`, `seqno`,
@@ -1497,32 +1554,54 @@ impl Cache {
         at: BlobFrameAt,
         index: u16,
     ) -> Option<crate::Slice> {
-        match self.data.get(&blob_record_key(vlog_id, at, index))? {
-            Item::BlobRecord(record) => Some(record),
-            Item::BlobFrame(_) | Item::Block(_) | Item::Row(_) => {
-                unreachable!("invalid cache item")
-            }
-            #[cfg(feature = "zstd")]
-            Item::PartialBlock(_) => unreachable!("invalid cache item"),
-            #[cfg(feature = "columnar")]
-            Item::Directory(..) => unreachable!("invalid cache item"),
-        }
+        self.take(
+            &blob_record_key(vlog_id, at, index),
+            true,
+            |item| match item {
+                Item::BlobRecord(record) => Some(record.clone()),
+                Item::BlobFrame(_) | Item::Block(..) | Item::Row(_) => {
+                    unreachable!("invalid cache item")
+                }
+                #[cfg(feature = "zstd")]
+                Item::PartialBlock(_) => unreachable!("invalid cache item"),
+                #[cfg(feature = "columnar")]
+                Item::Directory(..) => unreachable!("invalid cache item"),
+            },
+        )
     }
 
     fn blob_item(
         &self,
         key: &CacheKey,
     ) -> Option<alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>> {
-        match self.data.get(key)? {
-            Item::BlobFrame(frame) => Some(frame),
-            Item::BlobRecord(_) | Item::Block(_) | Item::Row(_) => {
+        self.take(key, true, |item| match item {
+            Item::BlobFrame(frame) => Some(alloc::sync::Arc::clone(frame)),
+            Item::BlobRecord(_) | Item::Block(..) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
             #[cfg(feature = "zstd")]
             Item::PartialBlock(_) => unreachable!("invalid cache item"),
             #[cfg(feature = "columnar")]
             Item::Directory(..) => unreachable!("invalid cache item"),
-        }
+        })
+    }
+
+    /// What `take` makes of the item cached under `key`, read where the cache
+    /// holds it: only the part taken is cloned, never the whole item. `touch`
+    /// counts the access as a hit and promotes the entry, as a get does.
+    #[inline]
+    fn take<R>(
+        &self,
+        key: &CacheKey,
+        touch: bool,
+        take: impl FnOnce(&Item) -> Option<R>,
+    ) -> Option<R> {
+        let held = if touch {
+            self.data.get_held(key)?
+        } else {
+            self.data.peek_held(key)?
+        };
+        take(&held)
     }
 }
 
