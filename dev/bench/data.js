@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797696580894,
+  "lastUpdate": 1797723463255,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106750,6 +106750,90 @@ window.BENCHMARK_DATA = {
             "value": 373639.01917209255,
             "unit": "ops/sec",
             "extra": "P50: 2.4us | P99: 7.5us | P99.9: 43.3us\nthreads: 1 | elapsed: 0.54s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ed8b6678876850a4047e20f40ddb30f26a655437",
+          "message": "perf(read): read cached blocks in place instead of cloning them (#1161)\n\n## Summary\n\n- A point read, an index walk or a filter probe that finds its block in\nthe cache reads it where the cache holds it, through a hold on the\nentry's slot, instead of cloning it out: a hit no longer raises and\ndrops the count of the block's buffer, a cache line every reader of a\nhot block shares.\n- A cached block keeps its parsed trailer beside it, so a point read\nbuilds its decoder without parsing the trailer again, and a batched read\nparses a block's trailer once for all its keys.\n- A point read only counts itself: when a table was last read is settled\nby the statistics poll that sees the count move, not by a clock read on\nevery lookup.\n- A caller can flush the oldest sealed memtables in portions\n(`flush_oldest_within`) and seal the active memtable only once it holds\nenough (`seal_active_memtable`), so memtables that fit level 0's device\none at a time reach the disk in turn where one full flush does not fit.\n- The cache's write path stays as released: one lock per shard and plain\nqueues.\n\n## Changes\n\n- `ShardedCache::get_held` / `peek_held` hand out a `Held` value: the\nslot stays held until it drops. `get` and `peek` still clone. `Cache`'s\ntyped lookups look at the item in place and clone only the part they\nreturn.\n- `Cache::held_block` and `table::util::cached_held_block` /\n`load_block_held` give a block held in place on a hit and the read block\non a miss; `cached_block` is the held lookup with a clone.\n- `Item::Block` carries a `TrailerLayout`, set by the first point read\nof the block (`HeldBlock::layout`); a trailer that fails to parse is not\nkept. `DataBlock::layout` and `point_read_in_layout` search a block from\na parsed layout.\n- Data block point reads (value and entry), index block walks (full,\ntwo-level, volatile) and filter probes read the held block; an index\nblock is searched inside its walk. A missed row data block goes straight\nto the file read (`Table::load_missed_row_block`).\n- `Table::batch_get` and the multi-get block tasks parse each data\nblock's trailer once.\n- `Table::record_accesses` only counts; `Table::last_access_secs(reads,\nnow)` dates the table at the statistics poll, for the point reads that\npoll reports. `SegmentStats::last_access_secs` is as fine as the polls.\n- The data block search keeps `Decoder::binary_index_bounds` and the\ndata block's `parse_restart_key` inline.\n- `Cache::peek_block` is built only with the `columnar` feature, its\nlast caller.\n- `AbstractTree::flush_oldest_within(lock, gc_watermark, max_bytes,\nthrough)`: flushes, as one flush, the sealed memtables with an id at\nmost `through`, oldest first, while their in-memory sizes fit\n`max_bytes`, and always at least one; `None` once none is left. `flush`\nis the same flush over every sealed memtable. A flush whose memtables a\n`clear` dropped installs nothing.\n- `AbstractTree::seal_active_memtable(min_bytes)`: seals the active\nmemtable under the version lock only when it holds at least `min_bytes`,\nand returns the newest sealed id, the bound for `flush_oldest_within`.\n- `MemFs::set_full_refuses_growth`: a capped in-memory file system can\nrefuse writes and `set_len` growth past its capacity, refilled punched\nholes included, with `StorageFull`, as a full disk does, for tests of\nwhat a full device does to a flush; an overwrite that stores nothing new\nis admitted.\n- `compare` bench: Zipf point reads over 1, 4 and 8 threads;\n`COMPARE_SEED_DIR` keeps each seeded state across runs and prints its\nfile hashes, so both sides of an A/B read the same bytes; our engine's\nstates are kept apart per preset, our blob tree's also per\n`COMPARE_BLOB_BLOCK` / `COMPARE_BLOB_DICT` override;\n`COMPARE_LOAD_COALESCING_US` and `COMPARE_ROWS_ADAPTIVE` set the cache's\nadaptive choices for a study run. The compare page classifies every read\ngroup, cold and threaded ones included, as a read.\n- nextest: the four longest tests run with the heavy-test timeout.\n\n## Measurements\n\nAgainst v8.1.1 on the benchmark hosts. Every process times ours and\nRocksDB in turn, so the host's slow periods fall on both arms; the ratio\nis head / v8.1.1 of the median ours/RocksDB over the processes (raw\nmedian ns/op in brackets where it was taken on one kept seeded state).\n\n| case | processes per side | head / v8.1.1 |\n|---|---|---|\n| point_read_zipf_t8/70000 | 8 | 0.896 (raw 0.944) |\n| point_read_zipf_t1/70000 | 8 | 0.936 (raw 0.957) |\n| point_read/1000 (one seed, ours only) | 7 | 0.871 |\n| point_read/10000 (one seed, ours only) | 7 | 0.873 |\n| point_read/70000 (one seed, ours only) | 7 | 0.983 |\n| write_throughput/1000 | 12 | 1.007 |\n| write_throughput/10000 | 12 | 0.955 |\n| write_throughput/70000 | 12 | 1.003 |\n| overwrite/1000 | 5 | 0.983 |\n| overwrite/10000 | 5 | 0.994 |\n| overwrite/70000 | 5 | 0.973 |\n| overwrite_sustained/300000 | 12 | 0.997 (raw 0.951) |\n\nThe write groups sit within run-to-run spread, and callgrind confirms\nthe write path does the same work: `write_throughput/70000` takes\n1,452.7M instructions on v8.1.1 and 1,453.3M on head (+0.04%, all in the\nallocator), with every writer, memtable, filter and flush function at\nthe same count; the engine's write-path symbols are byte-identical in\nsize. `point_read_zipf_t8` on the 8-core virtual host switches between a\nfast and a slow period within one process and across neighbouring\nprocesses, on both sides and for RocksDB alike; within each period head\nis 8-10% faster.\n\nInstructions for reads (callgrind, without the allocator):\n\n| case | v8.1.1 | head | change |\n|---|---|---|---|\n| point_read (1000, 10000) | 112.2M | 111.8M | -0.4% |\n| multi_get (1000, 10000) | 282.9M | 273.0M | -3.5% |\n| point_read_hot/70000 | 691.2M | 653.4M | -5.5% |\n| point_read_blobs_1mib/64 | 99.1M | 99.1M | 0.0% |\n\n## Testing\n\nGates: formatting, clippy (all features and default features), the\nno-std check, docs, the full nextest suite (all features and default\nfeatures) and doc tests, on the CI platform matrix.\n\nReplaces #1160 and #1158 (each closed to carry one squashed commit) and\nsupersedes #1156.\n\nCloses #1098\nCloses #1159\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added controls for flushing older data in bounded batches and sealing\nactive data once it reaches a size threshold.\n* Added optional capacity limits to the in-memory filesystem; growth\nbeyond the configured limit is refused.\n* **Performance Improvements**\n* Improved point-read and batch-read handling, including reuse of\ndecoded block information and reduced cache-value copying.\n  * Improved handling of concurrent reads to the same uncached page.\n* **Bug Fixes**\n* Access timestamps now reflect when statistics polling observes new\nreads, rather than individual read timing.\n  * Improved recovery behavior after partial flushes and power loss.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-19T23:52:07+02:00",
+          "tree_id": "c5814c05b41aa534d082cdec40a7bc317a4d9345",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/ed8b6678876850a4047e20f40ddb30f26a655437"
+        },
+        "date": 1797723462005,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 154410.67771449967,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.9us | P99.9: 27.5us\nthreads: 1 | elapsed: 3.47s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3244297.4820942353,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 923483.0055485814,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.8us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 458558.4264813383,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 6.9us | P99.9: 25.0us\nthreads: 1 | elapsed: 0.44s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3615417.223666883,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.6us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 325804.88279933354,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.2us | P99.9: 15.7us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 198221.86503170733,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.4us | P99.9: 20.1us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 996436.0769765604,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 11.4us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1060610.7658610945,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.3us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 357058.67354691593,
+            "unit": "ops/sec",
+            "extra": "P50: 2.5us | P99: 11.5us | P99.9: 33.2us\nthreads: 1 | elapsed: 0.56s | num: 200000 | iterations: 3"
           }
         ]
       }
