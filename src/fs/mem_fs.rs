@@ -405,19 +405,22 @@ impl MemFile {
         let (mut data, pos, end) = loop {
             let data = lock(&self.data)?;
             let len = data.len();
-            let pos = if self.is_append {
-                len
+            let start = if self.is_append {
+                len as u64
             } else {
-                usize::try_from(self.cursor).map_err(|_| {
+                self.cursor
+            };
+            // The write's end bounds its start, so one check covers both.
+            let end = start
+                .checked_add(buf.len() as u64)
+                .and_then(|end| usize::try_from(end).ok())
+                .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "write position exceeds addressable memory",
                     )
-                })?
-            };
-            let end = pos.checked_add(buf.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
-            })?;
+                })?;
+            let pos = end - buf.len();
             let punched = self.has_punches.load(portable_atomic::Ordering::Relaxed);
             if !refuses || (end <= len && !punched) {
                 break (data, pos, end);

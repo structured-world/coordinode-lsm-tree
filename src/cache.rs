@@ -33,8 +33,8 @@ impl HeldBlock<'_> {
     fn entry(&self) -> (&Block, &TrailerLayout) {
         match &*self.0 {
             Item::Block(block, layout) => (block, layout),
-            // `Cache::held_block` hands out a block entry only.
-            _ => unreachable!("a held block is a block entry"),
+            // `Cache::held_block` holds an entry under a block key only.
+            _ => unreachable!("invalid cache item"),
         }
     }
 
@@ -1112,8 +1112,9 @@ impl Cache {
         } else {
             self.data.peek_held(&key)?
         };
-        // The tag in the key says what the entry holds.
-        matches!(*held, Item::Block(..)).then_some(HeldBlock(held))
+        // The tag in the key says what the entry holds: a block, which
+        // `HeldBlock` reads it as, as every typed lookup reads its own tag.
+        Some(HeldBlock(held))
     }
 
     /// The decoded directory of the row group at `offset`, with its block's
@@ -1559,13 +1560,7 @@ impl Cache {
             true,
             |item| match item {
                 Item::BlobRecord(record) => Some(record.clone()),
-                Item::BlobFrame(_) | Item::Block(..) | Item::Row(_) => {
-                    unreachable!("invalid cache item")
-                }
-                #[cfg(feature = "zstd")]
-                Item::PartialBlock(_) => unreachable!("invalid cache item"),
-                #[cfg(feature = "columnar")]
-                Item::Directory(..) => unreachable!("invalid cache item"),
+                _ => unreachable!("invalid cache item"),
             },
         )
     }

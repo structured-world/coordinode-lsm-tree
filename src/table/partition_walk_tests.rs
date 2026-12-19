@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-//! Point reads of a key whose versions span several partitions of a
-//! two-level block index.
+//! Point reads through a two-level block index, of a key whose versions
+//! span several of its partitions among others.
 
 use super::{Table, Writer};
 use crate::table::RecoverParams;
@@ -87,6 +87,73 @@ fn a_key_unseen_through_the_last_partition_is_not_found() -> crate::Result<()> {
     assert_eq!(
         &*table.get(b"z", SeqNo::MAX, hash64(b"z"))?.expect("z").value,
         b"vz"
+    );
+    Ok(())
+}
+
+/// A cached block of another role at a data block's offset is refused by the
+/// point read that reaches it, rather than searched as data.
+#[test]
+fn a_cached_block_of_another_role_fails_the_read() -> crate::Result<()> {
+    use crate::table::block::{BlockType, Header};
+    use crate::table::block_index::BlockIndex as _;
+
+    let dir = tempdir()?;
+    let table = table(dir.path())?;
+    let last = table
+        .block_index
+        .iter()
+        .filter_map(Result::ok)
+        .last()
+        .expect("the table has data blocks");
+    table.cache.insert_block(
+        table.global_id(),
+        last.offset(),
+        crate::table::Block {
+            header: Header::test_dummy(BlockType::Index),
+            data: crate::Slice::from(&[0u8; 64][..]),
+        },
+    );
+    assert!(matches!(
+        table.get(b"z", SeqNo::MAX, hash64(b"z")),
+        Err(crate::Error::InvalidTag(("BlockType", _)))
+    ));
+    Ok(())
+}
+
+/// A data block that fails its checksum under a partition fails the point
+/// read that walks into it, rather than reading as a key not found.
+#[test]
+fn a_damaged_block_under_a_partition_fails_the_read() -> crate::Result<()> {
+    use crate::table::block_index::BlockIndex as _;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let dir = tempdir()?;
+    let table = table(dir.path())?;
+    let last = table
+        .block_index
+        .iter()
+        .filter_map(Result::ok)
+        .last()
+        .expect("the table has data blocks");
+    let (offset, size) = (*last.offset(), u64::from(last.size()));
+
+    // Damaged under the open table: no read has cached the block yet.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("table"))?;
+    let mut bytes = [0u8; 4];
+    file.seek(SeekFrom::Start(offset + size / 2))?;
+    file.read_exact(&mut bytes)?;
+    file.seek(SeekFrom::Start(offset + size / 2))?;
+    file.write_all(&bytes.map(|b| !b))?;
+    file.sync_all()?;
+    drop(file);
+
+    assert!(
+        table.get(b"z", SeqNo::MAX, hash64(b"z")).is_err(),
+        "a damaged block is not read as an absent key"
     );
     Ok(())
 }

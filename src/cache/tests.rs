@@ -660,3 +660,61 @@ fn a_grown_cache_has_its_trees_sample_again() {
     cache.set_capacity(64 << 20);
     assert!(sampled(&gate));
 }
+
+/// A peek finds the block a get would, and nothing where none is cached.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_peek_returns_the_cached_block() {
+    use crate::table::block::BlockType;
+
+    let cache = Cache::with_capacity_bytes(1 << 20);
+    let id = crate::table::GlobalTableId::from((0, 7));
+    let at = crate::table::BlockOffset(4_096);
+    cache.insert_block(id, at, kib_block(BlockType::Data));
+    let peeked = cache.peek_block(id, at).expect("the block is cached");
+    assert_eq!(peeked.header.block_type, BlockType::Data);
+    assert_eq!(peeked.data.len(), 1_024);
+    assert!(
+        cache
+            .peek_block(id, crate::table::BlockOffset(8_192))
+            .is_none()
+    );
+}
+
+/// An entry under a block key that is not a block breaks the cache's own
+/// invariant, the key's tag naming what it holds: a held read of it stops
+/// instead of reading other bytes as a block.
+#[test]
+#[should_panic(expected = "invalid cache item")]
+fn a_held_block_over_an_entry_of_another_kind_stops() {
+    let cache = Cache::with_capacity_bytes(1 << 20);
+    let id = crate::table::GlobalTableId::from((0, 7));
+    cache.data.insert(
+        (super::TAG_BLOCK, id.tree_id(), id.table_id(), 0).into(),
+        super::Item::BlobRecord(crate::Slice::from(&b"value"[..])),
+    );
+    let held = cache
+        .held_block(id, crate::table::BlockOffset(0), false)
+        .expect("an entry under the key");
+    std::hint::black_box(held.data.len());
+}
+
+/// As for a held block: an entry under a packed value's key that is not a
+/// record stops the read.
+#[test]
+#[should_panic(expected = "invalid cache item")]
+fn a_record_read_over_an_entry_of_another_kind_stops() {
+    let cache = Cache::with_capacity_bytes(1 << 20);
+    let at = super::BlobFrameAt {
+        blob_file_id: 7,
+        frame: 40,
+    };
+    cache.data.insert(
+        super::blob_record_key(0, at, 1),
+        super::Item::Block(
+            kib_block(crate::table::block::BlockType::Data),
+            crate::table::block::TrailerLayout::unparsed(),
+        ),
+    );
+    std::hint::black_box(cache.get_blob_record(0, at, 1));
+}

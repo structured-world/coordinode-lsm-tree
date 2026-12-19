@@ -1731,10 +1731,22 @@ impl Table {
         if self.metadata.columnar {
             return self.load_columnar_data_block(handle, charge, pace, fd);
         }
+        self.load_row_block(handle, charge, pace, fd).map(Some)
+    }
+
+    /// The row data block at `handle`, from the cache or the file: a row
+    /// table's block always loads, so there is no absent case to report.
+    fn load_row_block(
+        &self,
+        handle: &BlockHandle,
+        charge: ReadCharge,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
+        fd: &LookupFd,
+    ) -> crate::Result<DataBlock> {
         // `from_loaded` transparently strips the per-KV checksum footer when
         // this SST carries one. Footer presence is a per-SST property
-        // (`kv_checksum_algo`), not a per-block header flag — data blocks omit
-        // the block_flags byte — so the descriptor supplies it here.
+        // (`kv_checksum_algo`), not a per-block header flag (data blocks omit
+        // the block_flags byte), so the descriptor supplies it here.
         let has_kv_footer = self.metadata.kv_checksum_algo.is_some();
         self.load_block_charged(
             handle,
@@ -1747,7 +1759,6 @@ impl Table {
             fd,
         )
         .and_then(|block| DataBlock::from_loaded(block, has_kv_footer))
-        .map(Some)
         .map_err(|e| self.classify_excised(handle, e, charge))
     }
 
@@ -2902,10 +2913,7 @@ impl Table {
             data_block.point_read_found(key, Some(key_hash), seqno, &self.comparator, hint, extract)
         };
         if self.metadata.kv_checksum_algo.is_some() {
-            let Some(data_block) = self.load_data_block(handle, fd)? else {
-                return Ok(None);
-            };
-            return search(&data_block);
+            return search(&self.load_row_block(handle, ReadCharge::Foreground, None, fd)?);
         }
         if let Some(held) = crate::table::util::cached_held_block(
             self.global_id(),

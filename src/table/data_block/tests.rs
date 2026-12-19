@@ -811,7 +811,25 @@ fn point_read_at_slot_positions_by_restart_and_matches_point_read() -> crate::Re
             expected,
             "out-of-range-slot read mismatch at key {idx}",
         );
+        // The value-only read at the slot takes what the value read finds.
+        assert_eq!(
+            block.point_read_value_at_slot(restart_idx, false, key, crate::SeqNo::MAX, &cmp)?,
+            block.point_read_value(key, crate::SeqNo::MAX, &cmp)?,
+            "value read at the slot mismatch at key {idx}",
+        );
     }
+    // A key past the block's last one is found nowhere in it: the seek lands
+    // past the end and no entry is read.
+    assert!(
+        block
+            .point_read(b"key9999", crate::SeqNo::MAX, &cmp)?
+            .is_none()
+    );
+    assert!(
+        block
+            .point_read_value(b"key9999", crate::SeqNo::MAX, &cmp)?
+            .is_none()
+    );
     Ok(())
 }
 

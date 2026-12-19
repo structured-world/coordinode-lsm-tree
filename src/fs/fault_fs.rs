@@ -359,11 +359,12 @@ pub struct FaultInjector {
     /// How many more syncs pass before the power is off, when set: see
     /// [`Self::power_off_after_syncs`].
     power: spin::Mutex<Option<usize>>,
-    /// Called on a positional read at the paired offset of a file whose path
-    /// contains the paired text, before the read is served, so a test can
-    /// hold a read in flight while other readers run.
+    /// Called on a positional read at the paired offset (any offset for
+    /// `None`) of a file whose path contains the paired text, before the
+    /// read is served, so a test can hold a read in flight while other
+    /// readers run.
     #[cfg(test)]
-    read_hooks: spin::Mutex<Vec<(String, u64, ReadHook)>>,
+    read_hooks: spin::Mutex<Vec<(String, Option<u64>, ReadHook)>>,
     /// Called on a removal of a path containing the paired text, before the
     /// removal is done, so a test can see the state the removal happens in.
     #[cfg(test)]
@@ -704,7 +705,16 @@ impl FaultInjector {
     /// path contains `path`, before the read is served.
     #[cfg(test)]
     pub(crate) fn hook_read_at(&self, path: impl Into<String>, offset: u64, hook: ReadHook) {
-        self.read_hooks.lock().push((path.into(), offset, hook));
+        self.read_hooks
+            .lock()
+            .push((path.into(), Some(offset), hook));
+    }
+
+    /// Runs `hook` inside every positional read of a file whose path contains
+    /// `path`, at any offset, before the read is served.
+    #[cfg(all(test, feature = "columnar"))]
+    pub(crate) fn hook_reads(&self, path: impl Into<String>, hook: ReadHook) {
+        self.read_hooks.lock().push((path.into(), None, hook));
     }
 
     /// Runs `hook` before every removal (of a file, a folder, or a folder and
@@ -740,7 +750,9 @@ impl FaultInjector {
             .read_hooks
             .lock()
             .iter()
-            .filter(|(within, at, _)| *at == offset && path.contains(within.as_str()))
+            .filter(|(within, at, _)| {
+                at.is_none_or(|at| at == offset) && path.contains(within.as_str())
+            })
             .map(|(_, _, hook)| Arc::clone(hook))
             .collect();
         for hook in hooks {

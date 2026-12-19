@@ -588,6 +588,24 @@ fn full_disk_admits_an_overwrite_that_stores_nothing_new() -> io::Result<()> {
 }
 
 #[test]
+fn a_write_ending_past_addressable_memory_is_refused() -> io::Result<()> {
+    // A seek may go anywhere, but a write whose last byte lies past what
+    // memory can address fails as invalid input and stores nothing, rather
+    // than wrapping around or growing the buffer.
+    let fs = MemFs::new();
+    let path = Path::new("/f");
+    let mut file = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    file.seek(std::io::SeekFrom::Start(u64::MAX))?;
+    let refused = file.write(&[0xAB]);
+    assert!(
+        matches!(&refused, Err(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "{refused:?}"
+    );
+    assert_eq!(fs.metadata(path)?.len, 0);
+    Ok(())
+}
+
+#[test]
 fn full_disk_refuses_growing_a_file_by_set_len() -> io::Result<()> {
     // Extending a file stores the new bytes: a full disk refuses the growth
     // and leaves the length as it was, while shrinking still goes through.

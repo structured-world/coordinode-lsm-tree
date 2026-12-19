@@ -653,14 +653,16 @@ pub struct DataBlock {
 /// seqno at least the snapshot boundary). Borrows the comparator: the lex fast
 /// path is statically dispatched and inlinable, the custom-comparator branch
 /// keeps the `dyn UserComparator::compare` call. Mirrors
-/// [`Iter::seek_to_key_seqno`] but drives the decoder directly.
+/// [`Iter::seek_to_key_seqno`] but drives the decoder directly. A seek that
+/// lands nowhere leaves the decoder exhausted, so the scan after it reads no
+/// entry and finds nothing: the caller needs no outcome of its own.
 fn seek_data_block(
     decoder: &mut Decoder<'_, InternalValue, DataBlockParsedItem>,
     needle: &[u8],
     seqno: SeqNo,
     comparator: &crate::comparator::SharedComparator,
-) -> bool {
-    if comparator.is_lexicographic() {
+) {
+    let _landed = if comparator.is_lexicographic() {
         decoder.seek(
             |head_key, head_seqno| match head_key.cmp(needle) {
                 core::cmp::Ordering::Less => true,
@@ -678,7 +680,7 @@ fn seek_data_block(
             },
             false,
         )
-    }
+    };
 }
 
 impl DataBlock {
@@ -1226,7 +1228,7 @@ impl DataBlock {
         slot_hint: Option<(u64, bool)>,
         extract: impl FnOnce(&DataBlockParsedItem, &Slice) -> R,
     ) -> Option<R> {
-        let positioned = if let Some((slot, is_entry)) = slot_hint {
+        if let Some((slot, is_entry)) = slot_hint {
             // Retrieval-ribbon positioning: jump straight to the restart head the
             // key's newest version lives in, skipping the binary search. For
             // Entry precision the slot is an exact entry index, mapped to its
@@ -1242,7 +1244,6 @@ impl DataBlock {
                 Some(binary_index_reader) if restart_idx < binary_index_reader.len() => {
                     let offset: usize = binary_index_reader.get(restart_idx);
                     decoder.set_lo_offset(offset);
-                    true
                 }
                 // No binary index, or a stale/out-of-range restart (corruption /
                 // format drift): fall back to the seqno-aware seek so the hint
@@ -1262,7 +1263,6 @@ impl DataBlock {
                     Some(binary_index_reader) => {
                         let offset: usize = binary_index_reader.get(usize::from(idx));
                         decoder.set_lo_offset(offset);
-                        true
                     }
                     None => seek_data_block(&mut decoder, needle, seqno, comparator),
                 },
@@ -1270,11 +1270,7 @@ impl DataBlock {
         } else {
             // NOTE: Seqno-aware binary search reduces linear scanning by skipping most
             // restart intervals that contain only versions newer than the target seqno
-            seek_data_block(&mut decoder, needle, seqno, comparator)
-        };
-
-        if !positioned {
-            return None;
+            seek_data_block(&mut decoder, needle, seqno, comparator);
         }
 
         // Linear scan (forward-only; the decoder is its own Iterator).
