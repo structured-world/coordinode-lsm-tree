@@ -854,6 +854,72 @@ fn try_new_zero_restart_interval_returns_invalid_trailer() {
     );
 }
 
+/// A layout kept beside a block must give each read what `try_new` gives:
+/// the same entries for a sound trailer, from the first read and from the
+/// reads after it, and the same error for a malformed one on every read, a
+/// failed parse keeping nothing a later read would take as parsed.
+#[test]
+fn trailer_layout_parses_once_and_never_keeps_a_failed_parse() {
+    use super::TrailerLayout;
+    let handles = make_handles(9);
+    let bytes = IndexBlock::encode_into_vec_with_restart_interval(&handles, 2).unwrap();
+    let block = Block {
+        data: bytes.clone().into(),
+        header: Header::test_dummy(BlockType::Index),
+    };
+
+    let layout = TrailerLayout::unparsed();
+    let expected: Vec<_> = Decoder::<KeyedBlockHandle, IndexBlockParsedItem>::try_new(&block)
+        .unwrap()
+        .map(|item| item.offset)
+        .collect();
+    assert_eq!(expected.len(), handles.len());
+    // The first read parses; the second and a clone take the kept layout.
+    for layout in [&layout, &layout, &layout.clone()] {
+        let meta = layout
+            .of::<KeyedBlockHandle, IndexBlockParsedItem>(&block)
+            .unwrap();
+        let got: Vec<_> =
+            Decoder::<KeyedBlockHandle, IndexBlockParsedItem>::from_meta(&block, meta)
+                .map(|item| item.offset)
+                .collect();
+        assert_eq!(got, expected);
+    }
+
+    let mut corrupt = bytes;
+    let trailer_offset = Trailer::new(&block).trailer_offset();
+    corrupt[trailer_offset] = 0;
+    let corrupt_block = Block {
+        data: corrupt.into(),
+        header: Header::test_dummy(BlockType::Index),
+    };
+    let layout = TrailerLayout::unparsed();
+    // A clone taken after a failed parse, then the original once more: each
+    // read fails as the first did.
+    let mut cloned = None;
+    for round in 0..3 {
+        let layout = if round == 2 {
+            cloned.insert(layout.clone())
+        } else {
+            &layout
+        };
+        assert!(
+            matches!(
+                layout.of::<KeyedBlockHandle, IndexBlockParsedItem>(&corrupt_block),
+                Err(crate::Error::InvalidTrailer)
+            ),
+            "a malformed trailer fails every read that asks (round {round})",
+        );
+    }
+    assert!(
+        matches!(
+            layout.of::<KeyedBlockHandle, IndexBlockParsedItem>(&corrupt_block),
+            Err(crate::Error::InvalidTrailer)
+        ),
+        "the original stays unparsed after it was cloned",
+    );
+}
+
 #[test]
 fn try_new_invalid_binary_index_step_size_returns_invalid_trailer() {
     let handles = make_handles(4);

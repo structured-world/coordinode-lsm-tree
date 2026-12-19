@@ -2893,7 +2893,18 @@ impl Table {
         .map_err(|e| self.classify_excised(handle, e, ReadCharge::Foreground))?
         {
             fd.note_data_block(*handle.offset(), held.data.len() as u64);
-            return search(DataBlock::view(&held));
+            // Its role was checked on the lookup, and its trailer is parsed
+            // once for every read of it while it stays cached.
+            let layout =
+                held.layout::<InternalValue, crate::table::data_block::DataBlockParsedItem>()?;
+            return Ok(DataBlock::view(&held).point_read_value_in_layout(
+                layout,
+                key,
+                Some(key_hash),
+                seqno,
+                &self.comparator,
+                hint,
+            ));
         }
         // Missed: read from the file, the cache already looked in once.
         search(&self.load_missed_row_block(handle, fd)?)
@@ -10019,6 +10030,7 @@ impl Table {
 
             BlockIndexImpl::TwoLevel(TwoLevelBlockIndex {
                 top_level_index: block,
+                top_level_layout: crate::table::block::TrailerLayout::unparsed(),
                 cache: cache.clone(),
                 compression: metadata.index_block_compression,
                 path: Arc::clone(&file_path),

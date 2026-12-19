@@ -27,6 +27,10 @@ use crate::Metrics;
 /// Only the top-level index is loaded into memory.
 pub struct TwoLevelBlockIndex {
     pub(crate) top_level_index: IndexBlock,
+    /// The top-level index's trailer, parsed by the first point read and
+    /// kept for the rest. Not at open, where a malformed trailer would fail
+    /// the open rather than the read.
+    pub(crate) top_level_layout: crate::table::block::TrailerLayout,
     pub(crate) table_id: GlobalTableId,
     pub(crate) path: Arc<PathBuf>,
     pub(crate) file_accessor: FileAccessor,

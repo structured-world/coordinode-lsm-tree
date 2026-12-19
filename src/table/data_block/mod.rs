@@ -10,8 +10,8 @@ mod iter_test;
 pub use iter::Iter;
 
 use super::block::{
-    Block, Decodable, Decoder, Encodable, Encoder, ParsedItem, TRAILER_START_MARKER, Trailer,
-    decoder::read_leb128, hash_index::Reader as HashIndexReader,
+    Block, Decodable, Decoder, DecoderMeta, Encodable, Encoder, ParsedItem, TRAILER_START_MARKER,
+    Trailer, decoder::read_leb128, hash_index::Reader as HashIndexReader,
 };
 use crate::io::Cursor;
 use crate::io::{LittleEndian, ReadBytesExt};
@@ -21,6 +21,16 @@ use crate::table::util::{SliceIndexes, compare_prefixed_slice};
 use crate::{InternalValue, SeqNo, Slice, ValueType};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+
+/// The value-only result of a point read: the matched entry's value type,
+/// seqno and value, the value a slice of the block's bytes.
+fn value_of(item: &DataBlockParsedItem, bytes: &Slice) -> (ValueType, SeqNo, Slice) {
+    let value = item
+        .value
+        .as_ref()
+        .map_or_else(Slice::empty, |v| bytes.slice(v.0..v.1));
+    (item.value_type, item.seqno, value)
+}
 
 impl Decodable<DataBlockParsedItem> for InternalValue {
     // Called once per probe of a data block's binary search: kept inline in
@@ -1059,13 +1069,31 @@ impl DataBlock {
         seqno: SeqNo,
         comparator: &crate::comparator::SharedComparator,
     ) -> crate::Result<Option<(ValueType, SeqNo, Slice)>> {
-        self.point_read_with(needle, key_hash, seqno, comparator, None, |item, bytes| {
-            let value = item
-                .value
-                .as_ref()
-                .map_or_else(Slice::empty, |v| bytes.slice(v.0..v.1));
-            (item.value_type, item.seqno, value)
-        })
+        self.point_read_with(needle, key_hash, seqno, comparator, None, value_of)
+    }
+
+    /// [`Self::point_read_value_hashed`], or [`Self::point_read_value_at_slot`]
+    /// when `slot_hint` is given, on a data block whose role was checked and
+    /// whose trailer was parsed into `layout` before: the cached block's own
+    /// (see [`crate::cache::HeldBlock::layout`]). Neither is done again here.
+    pub(crate) fn point_read_value_in_layout(
+        &self,
+        layout: DecoderMeta,
+        needle: &[u8],
+        key_hash: Option<u64>,
+        seqno: SeqNo,
+        comparator: &crate::comparator::SharedComparator,
+        slot_hint: Option<(u64, bool)>,
+    ) -> Option<(ValueType, SeqNo, Slice)> {
+        self.search(
+            Decoder::from_meta(&self.inner, layout),
+            needle,
+            key_hash,
+            seqno,
+            comparator,
+            slot_hint,
+            value_of,
+        )
     }
 
     /// Value-only counterpart of [`Self::point_read_at_slot`]: positioned by a
@@ -1089,13 +1117,7 @@ impl DataBlock {
             seqno,
             comparator,
             Some((slot, is_entry)),
-            |item, bytes| {
-                let value = item
-                    .value
-                    .as_ref()
-                    .map_or_else(Slice::empty, |v| bytes.slice(v.0..v.1));
-                (item.value_type, item.seqno, value)
-            },
+            value_of,
         )
     }
 
@@ -1138,8 +1160,29 @@ impl DataBlock {
         }
 
         // try_new validates + caches all trailer fields once.
-        let mut decoder = Decoder::<InternalValue, DataBlockParsedItem>::try_new(&self.inner)?;
+        let decoder = Decoder::<InternalValue, DataBlockParsedItem>::try_new(&self.inner)?;
+        Ok(self.search(
+            decoder, needle, key_hash, seqno, comparator, slot_hint, extract,
+        ))
+    }
 
+    /// The seek and scan of [`Self::point_read_with`], from a decoder already
+    /// built over this block.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the point read's own arguments, plus the decoder it searches with"
+    )]
+    #[inline]
+    fn search<R>(
+        &self,
+        mut decoder: Decoder<'_, InternalValue, DataBlockParsedItem>,
+        needle: &[u8],
+        key_hash: Option<u64>,
+        seqno: SeqNo,
+        comparator: &crate::comparator::SharedComparator,
+        slot_hint: Option<(u64, bool)>,
+        extract: impl FnOnce(&DataBlockParsedItem, &Slice) -> R,
+    ) -> Option<R> {
         let positioned = if let Some((slot, is_entry)) = slot_hint {
             // Retrieval-ribbon positioning: jump straight to the restart head the
             // key's newest version lives in, skipping the binary search. For
@@ -1169,7 +1212,7 @@ impl DataBlock {
                 "the hash of the needle"
             );
             match hash_index_reader.get(key_hash.unwrap_or_else(|| crate::hash::hash64(needle))) {
-                MARKER_FREE => return Ok(None),
+                MARKER_FREE => return None,
                 // NOTE: Fallback to seqno-aware binary search on a hash conflict.
                 MARKER_CONFLICT => seek_data_block(&mut decoder, needle, seqno, comparator),
                 idx => match decoder.cached_binary_index_reader() {
@@ -1188,7 +1231,7 @@ impl DataBlock {
         };
 
         if !positioned {
-            return Ok(None);
+            return None;
         }
 
         // Linear scan (forward-only; the decoder is its own Iterator).
@@ -1196,7 +1239,7 @@ impl DataBlock {
             match item.compare_key(needle, &self.inner.data, comparator.as_ref()) {
                 core::cmp::Ordering::Greater => {
                     // We are past our searched key
-                    return Ok(None);
+                    return None;
                 }
                 core::cmp::Ordering::Equal => {
                     // If key is same as needle, check sequence number
@@ -1211,10 +1254,10 @@ impl DataBlock {
                 continue;
             }
 
-            return Ok(Some(extract(&item, &self.inner.data)));
+            return Some(extract(&item, &self.inner.data));
         }
 
-        Ok(None)
+        None
     }
 
     /// Creates a fallible iterator over the data block.

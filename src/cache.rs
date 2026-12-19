@@ -6,7 +6,7 @@ use crate::GlobalTableId;
 #[cfg(feature = "zstd")]
 use crate::UserKey;
 use crate::sharded_cache::{Priority, ShardedCache, Weighter};
-use crate::table::block::{BlockType, Header};
+use crate::table::block::{BlockType, Decodable, DecoderMeta, Header, ParsedItem, TrailerLayout};
 use crate::table::{Block, BlockOffset};
 use crate::value::InternalValue;
 
@@ -29,21 +29,44 @@ const TAG_BLOB_RECORD: u8 = 5;
 /// A block held in place in the cache (see [`Cache::held_block`]).
 pub(crate) struct HeldBlock<'a>(crate::sharded_cache::Held<'a, CacheKey, Item>);
 
+impl HeldBlock<'_> {
+    fn entry(&self) -> (&Block, &TrailerLayout) {
+        match &*self.0 {
+            Item::Block(block, layout) => (block, layout),
+            // `Cache::held_block` hands out a block entry only.
+            _ => unreachable!("a held block is a block entry"),
+        }
+    }
+
+    /// The block's trailer, kept with the cached block: parsed by the first
+    /// point read of it, taken as parsed by the reads after it.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::table::block::Decoder::try_new`] on a malformed trailer.
+    #[inline]
+    pub(crate) fn layout<Item: Decodable<Parsed>, Parsed: ParsedItem<Item>>(
+        &self,
+    ) -> crate::Result<DecoderMeta> {
+        let (block, layout) = self.entry();
+        layout.of::<Item, Parsed>(block)
+    }
+}
+
 impl core::ops::Deref for HeldBlock<'_> {
     type Target = Block;
 
     fn deref(&self) -> &Block {
-        match &*self.0 {
-            Item::Block(block) => block,
-            // `Cache::held_block` hands out a block entry only.
-            _ => unreachable!("a held block is a block entry"),
-        }
+        self.entry().0
     }
 }
 
 #[derive(Clone)]
 enum Item {
-    Block(Block),
+    /// A block, with its trailer once a point read parsed it (see
+    /// [`HeldBlock::layout`]). Left unparsed where the block is cached: a
+    /// scan, which never asks for it, parses nothing more.
+    Block(Block, TrailerLayout),
     /// A blob file frame, checked and decoded, under its file and frame number.
     ///
     /// The frame lists the key of every value it holds, so a reader that finds
@@ -176,7 +199,7 @@ impl Weighter<CacheKey, Item> for BlockWeighter {
         use Item::{BlobFrame, Block};
 
         match item {
-            Block(b) => block_weight(b),
+            Block(b, _) => block_weight(b),
             // What it decoded and its entries. The prefetch's admission budget
             // charges itself the same way, so the two agree.
             BlobFrame(frame) => frame.weight(),
@@ -337,7 +360,7 @@ impl BlockLead<'_> {
     /// cache first, so a miss after this sees it there.
     pub(crate) fn publish(self, block: &Block) {
         let Self(lead, _batch) = self;
-        lead.publish_with(|| Item::Block(block.clone()));
+        lead.publish_with(|| Item::Block(block.clone(), TrailerLayout::unparsed()));
     }
 }
 
@@ -565,7 +588,7 @@ impl Cache {
                     join.try_take()
                 };
                 match shared {
-                    Some(Item::Block(block)) => BlockClaim::Shared(block),
+                    Some(Item::Block(block, _)) => BlockClaim::Shared(block),
                     _ => BlockClaim::Alone,
                 }
             }
@@ -633,7 +656,7 @@ impl Cache {
             }
             crate::inflight::Claim::Join(join) if crate::inflight::may_wait() => {
                 match join.wait() {
-                    Some(Item::Block(block)) => BlockClaim::Shared(block),
+                    Some(Item::Block(block, _)) => BlockClaim::Shared(block),
                     _ => BlockClaim::Alone,
                 }
             }
@@ -1039,7 +1062,7 @@ impl Cache {
         let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
 
         Some(match self.data.get(&key)? {
-            Item::Block(block) => block,
+            Item::Block(block, _) => block,
             Item::BlobFrame(_) | Item::BlobRecord(_) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
@@ -1059,7 +1082,7 @@ impl Cache {
         let key: CacheKey = (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into();
 
         Some(match self.data.peek(&key)? {
-            Item::Block(block) => block,
+            Item::Block(block, _) => block,
             Item::BlobFrame(_) | Item::BlobRecord(_) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
@@ -1090,7 +1113,7 @@ impl Cache {
             self.data.peek_held(&key)?
         };
         // The tag in the key says what the entry holds.
-        matches!(*held, Item::Block(_)).then_some(HeldBlock(held))
+        matches!(*held, Item::Block(..)).then_some(HeldBlock(held))
     }
 
     /// The decoded directory of the row group at `offset`, with its block's
@@ -1304,7 +1327,7 @@ impl Cache {
         };
         self.data.insert_with_priority(
             (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into(),
-            Item::Block(block),
+            Item::Block(block, TrailerLayout::unparsed()),
             priority,
         );
     }
@@ -1538,7 +1561,7 @@ impl Cache {
     ) -> Option<crate::Slice> {
         match self.data.get(&blob_record_key(vlog_id, at, index))? {
             Item::BlobRecord(record) => Some(record),
-            Item::BlobFrame(_) | Item::Block(_) | Item::Row(_) => {
+            Item::BlobFrame(_) | Item::Block(..) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
             #[cfg(feature = "zstd")]
@@ -1554,7 +1577,7 @@ impl Cache {
     ) -> Option<alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>> {
         match self.data.get(key)? {
             Item::BlobFrame(frame) => Some(frame),
-            Item::BlobRecord(_) | Item::Block(_) | Item::Row(_) => {
+            Item::BlobRecord(_) | Item::Block(..) | Item::Row(_) => {
                 unreachable!("invalid cache item")
             }
             #[cfg(feature = "zstd")]

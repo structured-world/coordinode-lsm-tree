@@ -784,6 +784,31 @@ pub(crate) enum BlockRef<'a> {
     Read(Block),
 }
 
+impl BlockRef<'_> {
+    /// A decoder over the block: from the trailer the cache keeps with a held
+    /// block once a read parsed it, from the trailer parsed here for a block
+    /// just read.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::table::block::Decoder::try_new`] on a malformed trailer.
+    #[inline]
+    pub(crate) fn decoder<
+        Item: crate::table::block::Decodable<Parsed>,
+        Parsed: crate::table::block::ParsedItem<Item>,
+    >(
+        &self,
+    ) -> crate::Result<crate::table::block::Decoder<'_, Item, Parsed>> {
+        match self {
+            Self::Held(held) => Ok(crate::table::block::Decoder::from_meta(
+                held,
+                held.layout::<Item, Parsed>()?,
+            )),
+            Self::Read(block) => crate::table::block::Decoder::try_new(block),
+        }
+    }
+}
+
 impl core::ops::Deref for BlockRef<'_> {
     type Target = Block;
 

@@ -153,7 +153,7 @@ impl BlockIndexImpl {
             Self::VolatileFull(index) => {
                 let block = index.point_read_block(fd)?;
                 walk_index_block(
-                    Decoder::try_new(&block)?,
+                    block.decoder()?,
                     &block.data,
                     needle,
                     seqno,
@@ -163,8 +163,12 @@ impl BlockIndexImpl {
             }
             Self::TwoLevel(index) => {
                 let top = &index.top_level_index.inner;
-                let mut partitions =
-                    Decoder::<KeyedBlockHandle, IndexBlockParsedItem>::try_new(top)?;
+                let mut partitions = Decoder::from_meta(
+                    top,
+                    index
+                        .top_level_layout
+                        .of::<KeyedBlockHandle, IndexBlockParsedItem>(top)?,
+                );
                 if !seek_index_block(&mut partitions, needle, seqno, &index.comparator) {
                     return Ok(None);
                 }
@@ -172,7 +176,7 @@ impl BlockIndexImpl {
                     let handle = super::BlockHandle::new(item.offset, item.size);
                     let block = index.point_read_partition(&handle, fd)?;
                     match walk_index_block(
-                        Decoder::try_new(&block)?,
+                        block.decoder()?,
                         &block.data,
                         needle,
                         seqno,
