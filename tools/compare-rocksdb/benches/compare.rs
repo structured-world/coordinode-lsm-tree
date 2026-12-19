@@ -2237,13 +2237,14 @@ impl SeedDir {
 
 impl SeedKey {
     /// The folder name of this state in `COMPARE_SEED_DIR`. Our engine's
-    /// tables carry what the active [`Preset`] turns on (per-KV checksums,
-    /// page ECC), which reopening does not rewrite, so its states are kept
-    /// apart per preset; RocksDB's do not depend on the preset.
+    /// files, plain or KV-separated, carry what the active [`Preset`] turns
+    /// on (per-KV checksums, page ECC), which reopening does not rewrite, so
+    /// their states are kept apart per preset; the other engines' do not
+    /// depend on the preset.
     fn name(self) -> String {
         let preset = match self.engine {
-            Engine::Ours => format!("-{}", active_preset().label()),
-            _ => String::new(),
+            Engine::Ours | Engine::BlobTree(_) => format!("-{}", active_preset().label()),
+            Engine::RocksDb | Engine::RocksDbBlob(_) | Engine::SurrealKv => String::new(),
         };
         format!(
             "{}{preset}-{:?}-{:?}-{}-{:?}",

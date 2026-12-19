@@ -92,7 +92,10 @@
   };
   const KIND = {
     write_throughput: "write", overwrite: "write", overwrite_sustained: "write",
-    point_read: "read", multi_get: "read", range_scan: "read", seek_random: "read",
+    point_read: "read", point_read_uniform: "read", point_read_zipf: "read", point_read_zipf_t: "read",
+    point_read_hot: "read", point_read_phase: "read", point_read_cold: "read", open_cold: "read",
+    multi_get: "read", range_scan: "read", seek_random: "read",
+    prefix_scan: "read", prefix_scan_absent: "read", prefix_get: "read", prefix_get_absent: "read",
     major_compact_zstd3: "compaction", subcompaction_zstd3: "compaction",
     overwrite_skew: "write", concurrent_mixed: "mixed",
   };
@@ -149,7 +152,9 @@
     const base = function (group) { return group.replace(/_zstd22$/, "").replace(/_blobs_\d+mib$/, ""); };
     // The scenario a group's kind and note belong to: its base without an
     // axis suffix (key draw, threads, read share).
-    const scenario = function (group) { return base(group).replace(/^(overwrite_skew|concurrent_mixed)_.+$/, "$1"); };
+    const scenario = function (group) {
+      return base(group).replace(/^(overwrite_skew|concurrent_mixed)_.+$/, "$1").replace(/^(point_read_zipf_t)\d+$/, "$1");
+    };
     const codecOf = function (group) { return /_zstd22$/.test(group) ? "zstd22" : "none"; };
     const blobsOf = function (group) {
       const m = /_blobs_(\d+)mib$/.exec(group);
