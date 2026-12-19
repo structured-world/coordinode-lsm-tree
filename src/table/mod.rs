@@ -2863,18 +2863,40 @@ impl Table {
                 .columnar_point_version(handle, key, seqno, fd)?
                 .map(|version| (version.value_type, version.seqno, version.value)));
         }
-        let search = |data_block: &DataBlock| match hint {
-            Some((slot, is_entry)) => {
-                data_block.point_read_value_at_slot(slot, is_entry, key, seqno, &self.comparator)
-            }
-            None => {
-                data_block.point_read_value_hashed(key, Some(key_hash), seqno, &self.comparator)
-            }
+        self.row_block_point_read(
+            handle,
+            key,
+            key_hash,
+            seqno,
+            hint,
+            fd,
+            crate::table::data_block::value_of,
+        )
+    }
+
+    /// The point read of a row block, returning what `extract` takes of the
+    /// version found. A block the cache holds is searched where it lies: what
+    /// is found is a slice of it, and the block itself is not cloned out and
+    /// dropped again around the search. A block with a per-KV footer is
+    /// stripped of it on load, which takes a block of its own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the point read's own arguments, plus what it takes of the version found"
+    )]
+    #[inline]
+    fn row_block_point_read<R>(
+        &self,
+        handle: &BlockHandle,
+        key: &[u8],
+        key_hash: u64,
+        seqno: SeqNo,
+        hint: Option<(u64, bool)>,
+        fd: &LookupFd,
+        extract: fn(&crate::table::data_block::DataBlockParsedItem, &crate::Slice) -> R,
+    ) -> crate::Result<Option<R>> {
+        let search = |data_block: &DataBlock| {
+            data_block.point_read_found(key, Some(key_hash), seqno, &self.comparator, hint, extract)
         };
-        // A block the cache holds is searched where it lies: the value found
-        // is a slice of it, and the block itself is not cloned out and
-        // dropped again around the search. A block with a per-KV footer is
-        // stripped of it on load, which takes a block of its own.
         if self.metadata.kv_checksum_algo.is_some() {
             let Some(data_block) = self.load_data_block(handle, fd)? else {
                 return Ok(None);
@@ -2897,17 +2919,44 @@ impl Table {
             // once for every read of it while it stays cached.
             let layout =
                 held.layout::<InternalValue, crate::table::data_block::DataBlockParsedItem>()?;
-            return Ok(DataBlock::view(&held).point_read_value_in_layout(
+            return Ok(DataBlock::view(&held).point_read_in_layout(
                 layout,
                 key,
                 Some(key_hash),
                 seqno,
                 &self.comparator,
                 hint,
+                extract,
             ));
         }
         // Missed: read from the file, the cache already looked in once.
         search(&self.load_missed_row_block(handle, fd)?)
+    }
+
+    /// [`Self::block_point_value`] for a read that wants the entry and not
+    /// the block it lies in. A columnar group's entry key is a copy of `key`.
+    fn block_point_entry_only(
+        &self,
+        handle: &BlockHandle,
+        key: &[u8],
+        key_hash: u64,
+        seqno: SeqNo,
+        hint: Option<(u64, bool)>,
+        fd: &LookupFd,
+    ) -> crate::Result<Option<InternalValue>> {
+        #[cfg(feature = "columnar")]
+        if self.metadata.columnar {
+            return self.columnar_point_entry(handle, key, seqno, fd);
+        }
+        self.row_block_point_read(
+            handle,
+            key,
+            key_hash,
+            seqno,
+            hint,
+            fd,
+            crate::table::data_block::DataBlockParsedItem::materialize,
+        )
     }
 
     /// [`Self::block_point_value`] for a read that wants the entry: the entry,
@@ -8039,6 +8088,9 @@ impl Table {
         })
     }
 
+    /// [`Self::point_read_inner`] for a read that wants the entry only: the
+    /// blocks are searched where the cache holds them, none is cloned out to
+    /// be returned.
     fn point_read(
         &self,
         key: &[u8],
@@ -8046,8 +8098,15 @@ impl Table {
         key_hash: u64,
         fd: &LookupFd,
     ) -> crate::Result<Option<InternalValue>> {
-        self.point_read_inner(key, seqno, key_hash, fd)
-            .map(|opt| opt.map(|(iv, _)| iv))
+        if let Some((handle, hint)) = self.locator_block(key_hash)?
+            && let Some(found) =
+                self.block_point_entry_only(&handle, key, key_hash, seqno, hint, fd)?
+        {
+            return Ok(Some(found));
+        }
+        self.block_index.point_read_walk(key, seqno, fd, |handle| {
+            self.block_point_entry_only(handle, key, key_hash, seqno, None, fd)
+        })
     }
 
     /// Like [`Table::point_read`], but also returns the underlying [`Block`].
@@ -8373,8 +8432,23 @@ impl Table {
             let Some(data_block) = self.load_data_block(block_handle.as_ref(), &fd)? else {
                 continue;
             };
-            let read = |key: &[u8], key_hash: u64| -> crate::Result<Option<InternalValue>> {
-                data_block.point_read_hashed(key, Some(key_hash), table_seqno, &self.comparator)
+            // The block's trailer, parsed by the first key read in it and
+            // taken as parsed by the rest.
+            let mut layout = None;
+            let mut read = |key: &[u8], key_hash: u64| -> crate::Result<Option<InternalValue>> {
+                let layout = match layout {
+                    Some(layout) => layout,
+                    None => *layout.insert(data_block.layout()?),
+                };
+                Ok(data_block.point_read_in_layout(
+                    layout,
+                    key,
+                    Some(key_hash),
+                    table_seqno,
+                    &self.comparator,
+                    None,
+                    crate::table::data_block::DataBlockParsedItem::materialize,
+                ))
             };
 
             // Drain passing keys that fall inside [..end_key].
@@ -9032,27 +9106,34 @@ impl Table {
         Ok(block)
     }
 
-    /// Point-reads `key` in an already-decoded `block`, translating the
-    /// table-local seqno of any hit back to the global coordinate (matching
-    /// [`Table::batch_get`]'s contract).
-    ///
-    /// # Errors
-    ///
-    /// Propagates a decode / corruption error from the point read.
+    /// Point-reads `key` in an already-decoded `block` whose trailer was
+    /// parsed into `layout` ([`DataBlock::layout`], once for all the keys a
+    /// read looks for in it), translating the table-local seqno of any hit
+    /// back to the global coordinate (matching [`Table::batch_get`]'s
+    /// contract).
     pub(crate) fn point_read_translated(
         &self,
         block: &DataBlock,
+        layout: crate::table::block::DecoderMeta,
         key: &[u8],
         key_hash: u64,
         table_seqno: SeqNo,
-    ) -> crate::Result<Option<InternalValue>> {
+    ) -> Option<InternalValue> {
         let global_seqno = self.global_seqno();
-        Ok(block
-            .point_read_hashed(key, Some(key_hash), table_seqno, &self.comparator)?
+        block
+            .point_read_in_layout(
+                layout,
+                key,
+                Some(key_hash),
+                table_seqno,
+                &self.comparator,
+                None,
+                crate::table::data_block::DataBlockParsedItem::materialize,
+            )
             .map(|mut item| {
                 item.key.seqno = apply_global_seqno(item.key.seqno, global_seqno);
                 item
-            }))
+            })
     }
 
     /// Whether a batch reads its keys in one data block of this table through

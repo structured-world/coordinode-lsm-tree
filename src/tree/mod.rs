@@ -4934,13 +4934,20 @@ impl Tree {
         keys: &[K],
         hits: &mut Vec<(usize, usize, InternalValue)>,
     ) -> crate::Result<()> {
-        for &(kidx, key_hash) in task.keys(level_keys) {
+        let task_keys = task.keys(level_keys);
+        if task_keys.is_empty() {
+            return Ok(());
+        }
+        // The block's trailer, parsed once for all the keys read in it.
+        let layout = block.layout()?;
+        for &(kidx, key_hash) in task_keys {
             if let Some(item) = task.table.point_read_translated(
                 block,
+                layout,
                 keys[kidx].as_ref(),
                 key_hash,
                 task.table_seqno,
-            )? {
+            ) {
                 hits.push((index, kidx, item));
             }
         }
