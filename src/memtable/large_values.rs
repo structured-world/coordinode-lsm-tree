@@ -11,6 +11,7 @@
 
 use crate::byteview::ByteView;
 use crate::value::UserValue;
+use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, VecDeque};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -135,10 +136,17 @@ impl BufferPool {
         held.next_number += 1;
         for buffer in unviewed {
             let size = buffer.size;
-            held.by_size
-                .entry(size)
-                .or_default()
-                .push_back((number, buffer));
+            // A new size's queue holds its buffer before the map sees it: a
+            // push that unwinds then leaves no empty queue behind, which the
+            // eviction below would take for the oldest and stop at.
+            match held.by_size.entry(size) {
+                Entry::Occupied(mut queue) => queue.get_mut().push_back((number, buffer)),
+                Entry::Vacant(slot) => {
+                    let mut queue = VecDeque::new();
+                    queue.push_back((number, buffer));
+                    slot.insert(queue);
+                }
+            }
             held.bytes += size as usize;
         }
         // The buffers handed back longest ago go first: once memtables take
