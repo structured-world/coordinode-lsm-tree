@@ -2646,8 +2646,22 @@ fn bench_seeded(run: &mut Run) {
         Spec::writes(zstd),
         &mut seeds,
     );
-    overwrite_parts_variant(run, "overwrite_parts", none, &mut seeds);
-    overwrite_parts_variant(run, "overwrite_parts_zstd22", zstd, &mut seeds);
+    overwrite_parts_variant(
+        run,
+        "overwrite_parts",
+        none,
+        Spec::writes(none),
+        Engine::Ours,
+        &mut seeds,
+    );
+    overwrite_parts_variant(
+        run,
+        "overwrite_parts_zstd22",
+        zstd,
+        Spec::writes(zstd),
+        Engine::Ours,
+        &mut seeds,
+    );
     // Blobs: tables uncompressed, as random bytes give a codec nothing to do;
     // the compressed blob arms show what each engine stores and reads for a
     // value its codec cannot shrink. No seek group: with one key per blob it
@@ -2672,6 +2686,20 @@ fn bench_seeded(run: &mut Run) {
         );
         range_scan_variant(run, &format!("range_scan{suffix}"), none, spec, &mut seeds);
         overwrite_variant(run, &format!("overwrite{suffix}"), none, spec, &mut seeds);
+        for engine in [
+            Engine::Ours,
+            Engine::BlobTree(BlobCodec::Off),
+            Engine::BlobTree(BlobCodec::Zstd),
+        ] {
+            overwrite_parts_variant(
+                run,
+                &format!("overwrite_parts{suffix}_{}", engine.label()),
+                none,
+                spec,
+                engine,
+                &mut seeds,
+            );
+        }
     }
 }
 
@@ -3381,90 +3409,110 @@ fn overwrite_variant(
 /// What one arm of the `overwrite_parts` groups leaves out of the timed body.
 #[derive(Clone, Copy)]
 enum Part {
-    /// The inserts and the flush, with the syncs `skip` names left out and
-    /// the filter built or not.
-    Flush { skip: Skip, filter: bool },
+    /// The inserts and the flush, with the syncs `skip` names left out, the
+    /// filter built or not, and the flush's sync policy chosen for a
+    /// scheduler that idles between queues (`Some(true)`), one that does not
+    /// (`Some(false)`), or the device's own (`None`).
+    Flush {
+        skip: Skip,
+        filter: bool,
+        idles: Option<bool>,
+    },
     /// The inserts alone: the memtable's share.
     Memtable,
+}
+
+impl Part {
+    /// The inserts and the flush with the syncs `skip` names left out, the
+    /// filter built and the device's own sync policy.
+    const fn skipping(skip: Skip) -> Self {
+        Self::Flush {
+            skip,
+            filter: true,
+            idles: None,
+        }
+    }
+
+    /// The whole flush under the sync policy of a scheduler that idles
+    /// between queues, or of one that does not.
+    const fn scheduler(idles: bool) -> Self {
+        Self::Flush {
+            skip: Skip::NONE,
+            filter: true,
+            idles: Some(idles),
+        }
+    }
 }
 
 /// The arms of the `overwrite_parts` groups. Each differs from `full` in one
 /// part, or from `no-sync` in one, so a part's cost is the difference of two
 /// arms' times measured in the same rounds. A sync left out shows what it adds
-/// beside the syncs that overlap it, not what it takes alone.
+/// beside the syncs that overlap it, not what it takes alone. `sched-idles`
+/// and `sched-plain` run the whole flush under the sync policy of each kind
+/// of scheduler, whatever the host's device runs.
 const PARTS: &[(&str, Part)] = &[
-    (
-        "full",
-        Part::Flush {
-            skip: Skip::NONE,
-            filter: true,
-        },
-    ),
+    ("full", Part::skipping(Skip::NONE)),
     (
         "no-table-sync",
-        Part::Flush {
-            skip: Skip {
-                flush_files: true,
-                ..Skip::NONE
-            },
-            filter: true,
-        },
+        Part::skipping(Skip {
+            flush_tables: true,
+            ..Skip::NONE
+        }),
+    ),
+    (
+        "no-blob-sync",
+        Part::skipping(Skip {
+            flush_blobs: true,
+            ..Skip::NONE
+        }),
     ),
     (
         "no-manifest-sync",
-        Part::Flush {
-            skip: Skip {
-                manifest: true,
-                ..Skip::NONE
-            },
-            filter: true,
-        },
+        Part::skipping(Skip {
+            manifest: true,
+            ..Skip::NONE
+        }),
     ),
     (
         "no-dir-sync",
-        Part::Flush {
-            skip: Skip {
-                directories: true,
-                ..Skip::NONE
-            },
-            filter: true,
-        },
+        Part::skipping(Skip {
+            directories: true,
+            ..Skip::NONE
+        }),
     ),
-    (
-        "no-sync",
-        Part::Flush {
-            skip: Skip::ALL,
-            filter: true,
-        },
-    ),
+    ("no-sync", Part::skipping(Skip::ALL)),
     (
         "no-sync-no-filter",
         Part::Flush {
             skip: Skip::ALL,
             filter: false,
+            idles: None,
         },
     ),
+    ("sched-idles", Part::scheduler(true)),
+    ("sched-plain", Part::scheduler(false)),
     ("memtable", Part::Memtable),
 ];
 
-/// Where the time of an `overwrite` goes in our engine: the timed body of
-/// [`overwrite_variant`] with one part left out per arm (see [`PARTS`]). Runs
-/// only when the filter names it (contains `parts`), so the published
-/// head-to-head run does not pay for it.
+/// Where the time of an `overwrite` goes in our engine, as `engine` keeps its
+/// values: the timed body of [`overwrite_variant`] with one part left out per
+/// arm (see [`PARTS`]). Runs only when the filter names it (contains
+/// `parts`), so the published head-to-head run does not pay for it.
 fn overwrite_parts_variant(
     run: &mut Run,
     group_name: &str,
     compression: Compression,
+    spec: Spec,
+    engine: Engine,
     seeds: &mut SeedStates,
 ) {
     if !run.filter.as_deref().is_some_and(|f| f.contains("parts")) || !run.wants(group_name) {
         return;
     }
-    let spec = Spec::writes(compression);
     for n in run.sizes_of(spec.sizes) {
         let inputs = WorkloadInputs::of(n, spec.values);
         let seed = seeds
-            .seed(Engine::Ours, compression, IndexStrategy::Binary, &inputs)
+            .seed(engine, compression, IndexStrategy::Binary, &inputs)
             .to_path_buf();
         let arms = PARTS
             .iter()
@@ -3477,15 +3525,24 @@ fn overwrite_parts_variant(
                         let config = ours_config(
                             dir.path(),
                             compression,
-                            None,
+                            engine.kv_separated(),
                             IndexStrategy::Binary,
                             false,
                         );
-                        let (skip, filter) = match part {
-                            Part::Flush { skip, filter } => (skip, filter),
-                            Part::Memtable => (Skip::NONE, true),
+                        let (skip, filter, idles) = match part {
+                            Part::Flush {
+                                skip,
+                                filter,
+                                idles,
+                            } => (skip, filter, idles),
+                            Part::Memtable => (Skip::NONE, true, None),
                         };
-                        let fs = Arc::new(SkipSyncFs::new(Arc::clone(&config.fs), skip));
+                        // The config's own policy asks this backend, not a
+                        // process-wide one: the scheduler it reports reaches
+                        // the tree.
+                        let fs = Arc::new(
+                            SkipSyncFs::new(Arc::clone(&config.fs), skip).with_scheduler(idles),
+                        );
                         let config = config.with_shared_fs(fs);
                         let config = if filter {
                             config

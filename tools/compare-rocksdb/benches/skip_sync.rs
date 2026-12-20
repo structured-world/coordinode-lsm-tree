@@ -4,7 +4,9 @@
 //! [`SkipSyncFs`] hands every call to the backend it wraps, except a sync of a
 //! kind it is told to skip, which it answers as done without issuing it. A
 //! file whose syncs all go through is returned as the backend opened it, so
-//! the arm that skips nothing writes exactly as the bare backend does.
+//! the arm that skips nothing writes exactly as the bare backend does. It can
+//! also answer for the device's I/O scheduler, so a flush runs the sync
+//! policy of a scheduler the host does not run.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,8 +28,10 @@ const BATCH: usize = 64;
 /// The syncs a [`SkipSyncFs`] leaves out.
 #[derive(Clone, Copy)]
 pub struct Skip {
-    /// Syncs of the tables and blob files a flush writes.
-    pub flush_files: bool,
+    /// Syncs of the tables a flush writes.
+    pub flush_tables: bool,
+    /// Syncs of the blob files a flush writes.
+    pub flush_blobs: bool,
     /// Syncs of the manifest: its snapshots and its edit log.
     pub manifest: bool,
     /// Syncs of every other file written: pool files, dictionaries, compaction
@@ -40,7 +44,8 @@ pub struct Skip {
 impl Skip {
     /// No sync left out.
     pub const NONE: Self = Self {
-        flush_files: false,
+        flush_tables: false,
+        flush_blobs: false,
         manifest: false,
         other_files: false,
         directories: false,
@@ -48,7 +53,8 @@ impl Skip {
 
     /// Every sync left out.
     pub const ALL: Self = Self {
-        flush_files: true,
+        flush_tables: true,
+        flush_blobs: true,
         manifest: true,
         other_files: true,
         directories: true,
@@ -57,7 +63,8 @@ impl Skip {
     /// Whether a sync of a file written for `origin` is left out.
     fn file(self, origin: Option<WriteOrigin>) -> bool {
         match origin {
-            Some(WriteOrigin::FlushTable | WriteOrigin::FlushBlob) => self.flush_files,
+            Some(WriteOrigin::FlushTable) => self.flush_tables,
+            Some(WriteOrigin::FlushBlob) => self.flush_blobs,
             Some(WriteOrigin::Manifest) => self.manifest,
             _ => self.other_files,
         }
@@ -68,11 +75,26 @@ impl Skip {
 pub struct SkipSyncFs {
     inner: Arc<dyn Fs>,
     skip: Skip,
+    /// What the device's scheduler is reported to do (idle between queues,
+    /// as BFQ does, or not); `None` reports what it does.
+    idles: Option<bool>,
 }
 
 impl SkipSyncFs {
     pub fn new(inner: Arc<dyn Fs>, skip: Skip) -> Self {
-        Self { inner, skip }
+        Self {
+            inner,
+            skip,
+            idles: None,
+        }
+    }
+
+    /// This backend, reporting a scheduler that idles between queues when
+    /// `idles` is `Some(true)`, one that does not when `Some(false)`, and the
+    /// device's own when `None`.
+    pub fn with_scheduler(mut self, idles: Option<bool>) -> Self {
+        self.idles = idles;
+        self
     }
 }
 
@@ -216,7 +238,8 @@ impl Fs for SkipSyncFs {
     }
 
     fn idles_between_io_queues(&self, path: &Path) -> bool {
-        self.inner.idles_between_io_queues(path)
+        self.idles
+            .unwrap_or_else(|| self.inner.idles_between_io_queues(path))
     }
 
     fn exists(&self, path: &Path) -> io::Result<bool> {
