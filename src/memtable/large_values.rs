@@ -226,9 +226,10 @@ impl Drop for LargeValues {
     fn drop(&mut self) {
         let mut buffers = core::mem::take(self.buffers.get_mut());
         let mut total = 0;
-        // A buffer a reader still holds goes with its last view: `retain`
-        // drops the memtable's reference to it and keeps the unviewed ones in
-        // place for the pool.
+        // A buffer a reader still holds is freed by its last view, not pooled:
+        // handing it back from there would put a pool check in the drop of
+        // every view. `retain` drops the memtable's reference to such a buffer
+        // and keeps the unviewed ones in place for the pool.
         buffers.retain(|buffer| {
             total += buffer.size as usize;
             // SAFETY: the memtable holds a reference to every buffer it took,
