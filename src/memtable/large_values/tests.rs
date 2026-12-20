@@ -150,6 +150,30 @@ fn buffers_of_a_size_no_longer_taken_go_first() {
     assert_eq!(next.copy_in(&value(2 * MIB, 3)).unwrap().as_ptr(), at);
 }
 
+/// A buffer an unwind leaves on its way to an owner (a push that fails to
+/// allocate, which unwinds without `std`) gives its reference back: the
+/// reader's view is the region's only one afterwards.
+#[test]
+fn buffer_dropped_by_an_unwind_releases_its_reference() {
+    let size = u32::try_from(MIB).unwrap();
+    let buffer = Buffer::alloc(size);
+    // SAFETY: the buffer holds a reference and its bytes are written before
+    // the view exposes them.
+    let view = unsafe {
+        core::ptr::write_bytes(buffer.base, 5, MIB);
+        ByteView::view_of_shared(buffer.base, 0, size, size)
+    };
+    let base = buffer.base;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _owned = buffer;
+        panic!("allocation failed");
+    }));
+    assert!(unwound.is_err());
+    // SAFETY: the view holds a reference, and no new view can be taken.
+    assert!(unsafe { ByteView::shared_heap_is_unique(base) });
+    assert!(view.iter().all(|&b| b == 5));
+}
+
 /// A memtable dropped without values, as a tree's last one is, says nothing
 /// of the size memtables reach and leaves the bound alone.
 #[test]

@@ -1000,12 +1000,15 @@ fn only_borrowed_bytes_up_to_the_limit_go_into_the_arena() {
 #[cfg(not(feature = "bytes_1"))]
 #[test]
 fn a_dropped_map_hands_its_unread_large_value_buffer_to_the_pool() {
-    use crate::memtable::large_values::{BUFFERS, buffer_size};
+    use crate::memtable::large_values::{BufferPool, LargeValues, buffer_size};
+    // A pool of this test alone: the shared one changes with every map other
+    // tests in the process drop.
+    static POOL: BufferPool = BufferPool::new();
     let len = ARENA_VALUE_MAX + 1;
     let size = buffer_size(u32::try_from(len).unwrap()).unwrap() as usize;
-    let pooled_before = BUFFERS.pooled_bytes();
 
-    let map = new_map();
+    let mut map = new_map();
+    map.large_values = LargeValues::with_pool(&POOL);
     map.insert_with_kv_digest(
         &make_key(b"held", 1),
         InsertBytes::Borrowed(&vec![1u8; len]),
@@ -1019,7 +1022,7 @@ fn a_dropped_map_hands_its_unread_large_value_buffer_to_the_pool() {
     let held = map.point_get(b"held", SeqNo::MAX).unwrap().value;
     drop(map);
 
-    assert_eq!(BUFFERS.pooled_bytes(), pooled_before + size);
+    assert_eq!(POOL.pooled_bytes(), size);
     assert_eq!(held.len(), len);
     assert!(held.iter().all(|&b| b == 1));
 }

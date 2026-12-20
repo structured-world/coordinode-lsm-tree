@@ -55,12 +55,36 @@ struct Held {
     bound: usize,
 }
 
-/// The data base of a shared heap region, held by one owner.
-struct Buffer(*mut u8);
+/// One reference to a shared heap region of `size` bytes, released when it
+/// drops. Owning the reference, not a bare pointer, a buffer goes back to the
+/// allocator whichever owner (the pool, a memtable, a list on its way between
+/// them) an unwinding allocation leaves it with.
+struct Buffer {
+    base: *mut u8,
+    size: u32,
+}
 
-// SAFETY: a buffer is plain memory with one owner at a time, the pool or one
-// memtable, moved between them under a lock.
+// SAFETY: a buffer is plain memory whose reference count is atomic; each
+// `Buffer` is one owner's reference, moved between owners under a lock.
 unsafe impl Send for Buffer {}
+
+impl Buffer {
+    /// A fresh region of `size` bytes and the only reference to it.
+    fn alloc(size: u32) -> Self {
+        Self {
+            base: ByteView::alloc_shared_heap(size),
+            size,
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: `base` / `size` come from `alloc_shared_heap`, and this
+        // buffer owns the reference it releases.
+        unsafe { ByteView::shared_heap_release(self.base, self.size) };
+    }
+}
 
 /// The pool every memtable takes its large-value buffers from.
 pub(crate) static BUFFERS: BufferPool = BufferPool::new();
@@ -85,7 +109,7 @@ impl BufferPool {
 
     /// The pooled buffer of exactly `size` bytes handed back last, whose pages
     /// are the likeliest still cached.
-    fn take(&self, size: u32) -> Option<*mut u8> {
+    fn take(&self, size: u32) -> Option<Buffer> {
         let mut held = self.held.lock();
         let list = held.by_size.get_mut(&size)?;
         let (_, buffer) = list.pop_back()?;
@@ -94,12 +118,12 @@ impl BufferPool {
         }
         held.bytes -= size as usize;
         drop(held);
-        Some(buffer.0)
+        Some(buffer)
     }
 
     /// Takes back `unviewed` buffers from a memtable whose buffers came to
     /// `memtable_bytes`, `had_values` saying whether it held any value.
-    fn give(&self, unviewed: Vec<(*mut u8, u32)>, memtable_bytes: usize, had_values: bool) {
+    fn give(&self, unviewed: Vec<Buffer>, memtable_bytes: usize, had_values: bool) {
         let mut guard = self.held.lock();
         let held = &mut *guard;
         if memtable_bytes >= held.bound {
@@ -109,11 +133,12 @@ impl BufferPool {
         }
         let number = held.next_number;
         held.next_number += 1;
-        for (ptr, size) in unviewed {
+        for buffer in unviewed {
+            let size = buffer.size;
             held.by_size
                 .entry(size)
                 .or_default()
-                .push_back((number, Buffer(ptr)));
+                .push_back((number, buffer));
             held.bytes += size as usize;
         }
         // The buffers handed back longest ago go first: once memtables take
@@ -137,44 +162,24 @@ impl BufferPool {
             }
             if let Some((_, buffer)) = buffer {
                 held.bytes -= size as usize;
-                evicted.push((buffer, size));
+                evicted.push(buffer);
             }
         }
         drop(guard);
-        for (buffer, size) in evicted {
-            // SAFETY: the pool owned the only reference to every buffer it
-            // held, each a `size`-byte shared heap region.
-            unsafe { ByteView::shared_heap_release(buffer.0, size) };
-        }
-    }
-}
-
-impl Drop for BufferPool {
-    fn drop(&mut self) {
-        for (size, buffers) in core::mem::take(&mut self.held.get_mut().by_size) {
-            for (_, buffer) in buffers {
-                // SAFETY: as in `give`.
-                unsafe { ByteView::shared_heap_release(buffer.0, size) };
-            }
-        }
+        // Freed outside the lock.
+        drop(evicted);
     }
 }
 
 /// The large-value buffers of one memtable, handed to the pool when it drops.
 pub(crate) struct LargeValues {
-    /// Every buffer the memtable took, with its size; the memtable holds a
-    /// reference to each until it drops.
-    buffers: Mutex<Vec<(*mut u8, u32)>>,
+    /// Every buffer the memtable took; the memtable holds a reference to each
+    /// until it drops.
+    buffers: Mutex<Vec<Buffer>>,
     /// Whether the memtable held any value, set as it drops.
     had_values: bool,
     pool: &'static BufferPool,
 }
-
-// SAFETY: the buffers are shared heap regions whose reference counts are
-// atomic; the list is only touched under its lock or with `&mut self`.
-unsafe impl Send for LargeValues {}
-// SAFETY: as above.
-unsafe impl Sync for LargeValues {}
 
 impl LargeValues {
     /// An empty set on the shared [`BUFFERS`] pool.
@@ -196,23 +201,19 @@ impl LargeValues {
     pub(crate) fn copy_in(&self, bytes: &[u8]) -> Option<UserValue> {
         let len = u32::try_from(bytes.len()).ok()?;
         let size = buffer_size(len)?;
-        let ptr = self
-            .pool
-            .take(size)
-            .unwrap_or_else(|| ByteView::alloc_shared_heap(size));
-        // Recorded before anything else can unwind, so the memtable releases
-        // the buffer whatever happens below.
-        self.buffers.lock().push((ptr, size));
+        let buffer = self.pool.take(size).unwrap_or_else(|| Buffer::alloc(size));
         // SAFETY: the buffer is `size >= len` bytes, unique to this memtable
         // (fresh, or one the pool held with no view left), and the copy fills
         // the `len` bytes the view exposes before any view exists; nothing
         // writes them again while the memtable holds the buffer.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            Some(UserValue::from_view(ByteView::view_of_shared(
-                ptr, 0, len, size,
-            )))
-        }
+        let value = unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.base, bytes.len());
+            UserValue::from_view(ByteView::view_of_shared(buffer.base, 0, len, size))
+        };
+        // A push that unwinds drops `buffer` and `value`, releasing both
+        // references.
+        self.buffers.lock().push(buffer);
+        Some(value)
     }
 
     /// Records whether the memtable held any value, before its values drop.
@@ -223,26 +224,21 @@ impl LargeValues {
 
 impl Drop for LargeValues {
     fn drop(&mut self) {
-        let buffers = core::mem::take(self.buffers.get_mut());
+        let mut buffers = core::mem::take(self.buffers.get_mut());
         let mut total = 0;
-        let mut unviewed = Vec::new();
-        for (ptr, size) in buffers {
-            total += size as usize;
+        // A buffer a reader still holds goes with its last view: `retain`
+        // drops the memtable's reference to it and keeps the unviewed ones in
+        // place for the pool.
+        buffers.retain(|buffer| {
+            total += buffer.size as usize;
             // SAFETY: the memtable holds a reference to every buffer it took,
             // and with its values gone no view of one can be taken any more.
-            if unsafe { ByteView::shared_heap_is_unique(ptr) } {
-                unviewed.push((ptr, size));
-            } else {
-                // A reader still holds the value; the buffer goes with its
-                // last view.
-                // SAFETY: the memtable gives up the reference it owns.
-                unsafe { ByteView::shared_heap_release(ptr, size) };
-            }
-        }
-        self.pool.give(unviewed, total, self.had_values);
+            unsafe { ByteView::shared_heap_is_unique(buffer.base) }
+        });
+        self.pool.give(buffers, total, self.had_values);
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "test code")]
+#[expect(clippy::unwrap_used, reason = "test code")]
 mod tests;
