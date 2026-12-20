@@ -95,7 +95,7 @@ fn viewed_buffer_stays_with_its_reader() {
 }
 
 /// The pool keeps no more than the largest memtable's buffers: past that it
-/// releases buffers, the largest first.
+/// releases the buffers handed back longest ago.
 #[test]
 fn pool_keeps_at_most_the_largest_memtables_bytes() {
     static POOL: BufferPool = BufferPool::new();
@@ -118,12 +118,36 @@ fn pool_keeps_at_most_the_largest_memtables_bytes() {
     assert_eq!(POOL.pooled_bytes(), 10 * MIB);
 
     // A memtable of one 1 MiB value lowers the bound by an eighth, to
-    // 8.75 MiB: one 4 MiB buffer goes, the largest first.
+    // 8.75 MiB. It takes the second memtable's 1 MiB buffer handed back last
+    // and returns it; the buffers of the second memtable go first, until the
+    // pool fits: a 1 MiB one, then a 4 MiB one.
     let mut small = LargeValues::with_pool(&POOL);
     drop(small.copy_in(&value(MIB, 3)).unwrap());
     small.set_had_values(true);
     drop(small);
-    assert_eq!(POOL.pooled_bytes(), 6 * MIB);
+    assert_eq!(POOL.pooled_bytes(), 5 * MIB);
+}
+
+/// Once memtables take values of another size, the old size's buffers go
+/// before the new ones: a pool full of buffers nobody takes would hand every
+/// new memtable fresh memory.
+#[test]
+fn buffers_of_a_size_no_longer_taken_go_first() {
+    static POOL: BufferPool = BufferPool::new();
+    let mut ones = LargeValues::with_pool(&POOL);
+    drop(ones.copy_in(&value(MIB, 1)).unwrap());
+    drop(ones.copy_in(&value(MIB, 1)).unwrap());
+    ones.set_had_values(true);
+    drop(ones);
+
+    let mut two = LargeValues::with_pool(&POOL);
+    let at = two.copy_in(&value(2 * MIB, 2)).unwrap().as_ptr();
+    two.set_had_values(true);
+    drop(two);
+    assert_eq!(POOL.pooled_bytes(), 2 * MIB);
+
+    let next = LargeValues::with_pool(&POOL);
+    assert_eq!(next.copy_in(&value(2 * MIB, 3)).unwrap().as_ptr(), at);
 }
 
 /// A memtable dropped without values, as a tree's last one is, says nothing

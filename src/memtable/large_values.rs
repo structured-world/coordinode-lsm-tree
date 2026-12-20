@@ -11,7 +11,7 @@
 
 use crate::byteview::ByteView;
 use crate::value::UserValue;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 // `parking_lot::Mutex` (std: userspace fast path) / `spin::Mutex` (no_std).
@@ -45,9 +45,12 @@ pub(crate) struct BufferPool {
     held: Mutex<Held>,
 }
 
-/// What the pool holds: buffers by size, their total bytes, the most it keeps.
+/// What the pool holds: buffers by size, each list oldest first with the
+/// number of the hand-back that brought the buffer, their total bytes, the
+/// most it keeps.
 struct Held {
-    by_size: BTreeMap<u32, Vec<Buffer>>,
+    by_size: BTreeMap<u32, VecDeque<(u64, Buffer)>>,
+    next_number: u64,
     bytes: usize,
     bound: usize,
 }
@@ -67,6 +70,7 @@ impl BufferPool {
         Self {
             held: Mutex::new(Held {
                 by_size: BTreeMap::new(),
+                next_number: 0,
                 bytes: 0,
                 bound: 0,
             }),
@@ -79,11 +83,12 @@ impl BufferPool {
         self.held.lock().bytes
     }
 
-    /// A pooled buffer of exactly `size` bytes.
+    /// The pooled buffer of exactly `size` bytes handed back last, whose pages
+    /// are the likeliest still cached.
     fn take(&self, size: u32) -> Option<*mut u8> {
         let mut held = self.held.lock();
         let list = held.by_size.get_mut(&size)?;
-        let buffer = list.pop()?;
+        let (_, buffer) = list.pop_back()?;
         if list.is_empty() {
             held.by_size.remove(&size);
         }
@@ -102,22 +107,35 @@ impl BufferPool {
         } else if had_values {
             held.bound = (held.bound - held.bound.div_ceil(8)).max(memtable_bytes);
         }
+        let number = held.next_number;
+        held.next_number += 1;
         for (ptr, size) in unviewed {
-            held.by_size.entry(size).or_default().push(Buffer(ptr));
+            held.by_size
+                .entry(size)
+                .or_default()
+                .push_back((number, Buffer(ptr)));
             held.bytes += size as usize;
         }
-        // The largest buffers go first: they return the most memory each.
+        // The buffers handed back longest ago go first: once memtables take
+        // values of another size, the old size's buffers are never taken.
         let mut evicted = Vec::new();
         while held.bytes > held.bound {
-            let Some(mut largest) = held.by_size.last_entry() else {
+            let oldest = held
+                .by_size
+                .iter()
+                .filter_map(|(size, list)| list.front().map(|(n, _)| (*n, *size)))
+                .min();
+            let Some((_, size)) = oldest else {
                 break;
             };
-            let size = *largest.key();
-            let buffer = largest.get_mut().pop();
-            if largest.get().is_empty() {
-                largest.remove();
+            let Some(list) = held.by_size.get_mut(&size) else {
+                break;
+            };
+            let buffer = list.pop_front();
+            if list.is_empty() {
+                held.by_size.remove(&size);
             }
-            if let Some(buffer) = buffer {
+            if let Some((_, buffer)) = buffer {
                 held.bytes -= size as usize;
                 evicted.push((buffer, size));
             }
@@ -134,7 +152,7 @@ impl BufferPool {
 impl Drop for BufferPool {
     fn drop(&mut self) {
         for (size, buffers) in core::mem::take(&mut self.held.get_mut().by_size) {
-            for buffer in buffers {
+            for (_, buffer) in buffers {
                 // SAFETY: as in `give`.
                 unsafe { ByteView::shared_heap_release(buffer.0, size) };
             }
