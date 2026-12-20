@@ -23,14 +23,14 @@ use spin::Mutex;
 
 /// Buffer size for a value of `len` bytes: its length rounded up to an eighth
 /// of the power of two below it, so a buffer is at most 12.5% larger than its
-/// value and values of close sizes share buffers. `None` when that size does
-/// not fit `u32`.
-pub(super) fn buffer_size(len: u32) -> Option<u32> {
+/// value and values of close sizes share buffers. A length whose rounding
+/// would pass `u32` keeps its exact size.
+pub(super) fn buffer_size(len: u32) -> u32 {
     // An eighth of the highest power of two in `len`; values here exceed
     // 64 KiB, so the step is at least 8 KiB. Below 8 bytes the step is one
-    // byte: the length itself.
-    let step = 1u32 << len.checked_ilog2()?.saturating_sub(3);
-    len.checked_next_multiple_of(step)
+    // byte (the length itself): the subtraction stops at zero by design.
+    let step = 1u32 << len.checked_ilog2().unwrap_or(0).saturating_sub(3);
+    len.checked_next_multiple_of(step).unwrap_or(len)
 }
 
 /// Buffers dropped memtables hand to the next ones, of any tree.
@@ -143,27 +143,21 @@ impl BufferPool {
         }
         // The buffers handed back longest ago go first: once memtables take
         // values of another size, the old size's buffers are never taken.
+        // A list in the map is never empty, so while the pool holds more than
+        // its bound there is an oldest buffer to take.
         let mut evicted = Vec::new();
-        while held.bytes > held.bound {
-            let oldest = held
+        while held.bytes > held.bound
+            && let Some((&size, list)) = held
                 .by_size
-                .iter()
-                .filter_map(|(size, list)| list.front().map(|(n, _)| (*n, *size)))
-                .min();
-            let Some((_, size)) = oldest else {
-                break;
-            };
-            let Some(list) = held.by_size.get_mut(&size) else {
-                break;
-            };
-            let buffer = list.pop_front();
+                .iter_mut()
+                .min_by_key(|(_, list)| list.front().map(|(number, _)| *number))
+            && let Some((_, buffer)) = list.pop_front()
+        {
             if list.is_empty() {
                 held.by_size.remove(&size);
             }
-            if let Some((_, buffer)) = buffer {
-                held.bytes -= size as usize;
-                evicted.push(buffer);
-            }
+            held.bytes -= size as usize;
+            evicted.push(buffer);
         }
         drop(guard);
         // Freed outside the lock.
@@ -196,11 +190,15 @@ impl LargeValues {
         }
     }
 
-    /// `bytes` copied into a buffer the memtable keeps, or `None` when the
-    /// buffer size does not fit `u32`.
-    pub(crate) fn copy_in(&self, bytes: &[u8]) -> Option<UserValue> {
-        let len = u32::try_from(bytes.len()).ok()?;
-        let size = buffer_size(len)?;
+    /// `bytes` copied into a buffer the memtable keeps.
+    ///
+    /// # Panics
+    ///
+    /// On more than `u32::MAX` bytes, as every value constructor does.
+    pub(crate) fn copy_in(&self, bytes: &[u8]) -> UserValue {
+        #[expect(clippy::expect_used, reason = "a value is at most u32::MAX bytes")]
+        let len = u32::try_from(bytes.len()).expect("byte slice too long");
+        let size = buffer_size(len);
         let buffer = self.pool.take(size).unwrap_or_else(|| Buffer::alloc(size));
         // SAFETY: the buffer is `size >= len` bytes, unique to this memtable
         // (fresh, or one the pool held with no view left), and the copy fills
@@ -213,7 +211,7 @@ impl LargeValues {
         // A push that unwinds drops `buffer` and `value`, releasing both
         // references.
         self.buffers.lock().push(buffer);
-        Some(value)
+        value
     }
 
     /// Records whether the memtable held any value, before its values drop.

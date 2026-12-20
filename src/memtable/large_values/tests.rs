@@ -6,33 +6,42 @@ fn value(len: usize, fill: u8) -> Vec<u8> {
     vec![fill; len]
 }
 
+/// A pool of one test, built at run time and leaked for the `'static` borrow a
+/// memtable's set takes.
+fn pool() -> &'static BufferPool {
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(BufferPool::new()))
+}
+
 /// A buffer is the length rounded up to an eighth of its power of two, so it
 /// wastes at most 12.5%, and an exact power of two takes no slack.
 #[test]
 fn buffer_size_rounds_to_an_eighth_of_the_power_of_two() {
-    assert_eq!(buffer_size(64 * 1024 + 1), Some(72 * 1024));
-    assert_eq!(buffer_size(1 << 20), Some(1 << 20));
-    assert_eq!(buffer_size((1 << 20) + 1), Some((1 << 20) + (128 << 10)));
-    assert_eq!(buffer_size(4 << 20), Some(4 << 20));
-    assert_eq!(buffer_size(5), Some(5));
+    assert_eq!(buffer_size(64 * 1024 + 1), 72 * 1024);
+    assert_eq!(buffer_size(1 << 20), 1 << 20);
+    assert_eq!(buffer_size((1 << 20) + 1), (1 << 20) + (128 << 10));
+    assert_eq!(buffer_size(4 << 20), 4 << 20);
+    assert_eq!(buffer_size(5), 5);
 }
 
-/// No buffer for an empty value or one whose rounded size passes `u32`.
+/// A length whose rounding would pass `u32` keeps its exact size, as does an
+/// empty one: every length a value can have has a buffer size.
 #[test]
-fn buffer_size_refuses_empty_and_overflowing_lengths() {
-    assert_eq!(buffer_size(0), None);
-    assert_eq!(buffer_size(u32::MAX), None);
+fn buffer_size_keeps_lengths_past_the_last_step_exact() {
+    assert_eq!(buffer_size(0), 0);
+    assert_eq!(buffer_size(u32::MAX), u32::MAX);
+    let last_rounded = u32::MAX - (u32::MAX % (1 << 28));
+    assert_eq!(buffer_size(last_rounded), last_rounded);
+    assert_eq!(buffer_size(last_rounded + 1), last_rounded + 1);
 }
 
 /// The value reads back the bytes copied in, not the buffer's slack.
 #[test]
 fn copy_in_holds_the_bytes() {
-    static POOL: BufferPool = BufferPool::new();
-    let values = LargeValues::with_pool(&POOL);
+    let values = LargeValues::with_pool(pool());
     let bytes: Vec<u8> = (0..(MIB + 3))
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
-    let stored = values.copy_in(&bytes).unwrap();
+    let stored = values.copy_in(&bytes);
     assert_eq!(&*stored, &bytes[..]);
 }
 
@@ -40,53 +49,53 @@ fn copy_in_holds_the_bytes() {
 /// memtable's value of the same size lands in the same buffer.
 #[test]
 fn next_memtable_reuses_a_dropped_ones_buffer() {
-    static POOL: BufferPool = BufferPool::new();
-    let mut first = LargeValues::with_pool(&POOL);
-    let at = first.copy_in(&value(MIB, 1)).unwrap().as_ptr();
+    let pool = pool();
+    let mut first = LargeValues::with_pool(pool);
+    let at = first.copy_in(&value(MIB, 1)).as_ptr();
     first.set_had_values(true);
     drop(first);
-    assert_eq!(POOL.pooled_bytes(), MIB);
+    assert_eq!(pool.pooled_bytes(), MIB);
 
-    let second = LargeValues::with_pool(&POOL);
-    let reused = second.copy_in(&value(MIB, 2)).unwrap();
+    let second = LargeValues::with_pool(pool);
+    let reused = second.copy_in(&value(MIB, 2));
     assert_eq!(reused.as_ptr(), at);
     assert!(
         reused.iter().all(|&b| b == 2),
         "old bytes must be overwritten"
     );
-    assert_eq!(POOL.pooled_bytes(), 0);
+    assert_eq!(pool.pooled_bytes(), 0);
 }
 
 /// A buffer of another size is not handed out for a value: a value takes only
 /// a buffer of its own size.
 #[test]
 fn buffer_of_another_size_is_not_reused() {
-    static POOL: BufferPool = BufferPool::new();
-    let mut first = LargeValues::with_pool(&POOL);
-    let at = first.copy_in(&value(MIB, 1)).unwrap().as_ptr();
+    let pool = pool();
+    let mut first = LargeValues::with_pool(pool);
+    let at = first.copy_in(&value(MIB, 1)).as_ptr();
     first.set_had_values(true);
     drop(first);
 
-    let second = LargeValues::with_pool(&POOL);
-    let other = second.copy_in(&value(2 * MIB, 3)).unwrap();
+    let second = LargeValues::with_pool(pool);
+    let other = second.copy_in(&value(2 * MIB, 3));
     assert_ne!(other.as_ptr(), at);
-    assert_eq!(POOL.pooled_bytes(), MIB);
+    assert_eq!(pool.pooled_bytes(), MIB);
 }
 
 /// A value a reader still holds keeps its buffer out of the pool, readable
 /// after the memtable is gone; the pool takes only the unviewed ones.
 #[test]
 fn viewed_buffer_stays_with_its_reader() {
-    static POOL: BufferPool = BufferPool::new();
-    let mut values = LargeValues::with_pool(&POOL);
-    let held = values.copy_in(&value(MIB, 7)).unwrap();
-    let dropped = values.copy_in(&value(MIB, 8)).unwrap();
+    let pool = pool();
+    let mut values = LargeValues::with_pool(pool);
+    let held = values.copy_in(&value(MIB, 7));
+    let dropped = values.copy_in(&value(MIB, 8));
     drop(dropped);
     values.set_had_values(true);
     drop(values);
 
     assert_eq!(
-        POOL.pooled_bytes(),
+        pool.pooled_bytes(),
         MIB,
         "only the unviewed buffer is pooled"
     );
@@ -98,34 +107,34 @@ fn viewed_buffer_stays_with_its_reader() {
 /// releases the buffers handed back longest ago.
 #[test]
 fn pool_keeps_at_most_the_largest_memtables_bytes() {
-    static POOL: BufferPool = BufferPool::new();
+    let pool = pool();
     // One memtable fixes the bound at 2 MiB.
-    let mut big = LargeValues::with_pool(&POOL);
-    drop(big.copy_in(&value(MIB, 1)).unwrap());
-    drop(big.copy_in(&value(MIB, 1)).unwrap());
+    let mut big = LargeValues::with_pool(pool);
+    drop(big.copy_in(&value(MIB, 1)));
+    drop(big.copy_in(&value(MIB, 1)));
     big.set_had_values(true);
     drop(big);
-    assert_eq!(POOL.pooled_bytes(), 2 * MIB);
+    assert_eq!(pool.pooled_bytes(), 2 * MIB);
 
     // A second memtable, live while the first's buffers are pooled, takes
     // them and two fresh 4 MiB ones; its drop raises the bound to 10 MiB.
-    let mut next = LargeValues::with_pool(&POOL);
+    let mut next = LargeValues::with_pool(pool);
     for len in [MIB, MIB, 4 * MIB, 4 * MIB] {
-        drop(next.copy_in(&value(len, 2)).unwrap());
+        drop(next.copy_in(&value(len, 2)));
     }
     next.set_had_values(true);
     drop(next);
-    assert_eq!(POOL.pooled_bytes(), 10 * MIB);
+    assert_eq!(pool.pooled_bytes(), 10 * MIB);
 
     // A memtable of one 1 MiB value lowers the bound by an eighth, to
     // 8.75 MiB. It takes the second memtable's 1 MiB buffer handed back last
     // and returns it; the buffers of the second memtable go first, until the
     // pool fits: a 1 MiB one, then a 4 MiB one.
-    let mut small = LargeValues::with_pool(&POOL);
-    drop(small.copy_in(&value(MIB, 3)).unwrap());
+    let mut small = LargeValues::with_pool(pool);
+    drop(small.copy_in(&value(MIB, 3)));
     small.set_had_values(true);
     drop(small);
-    assert_eq!(POOL.pooled_bytes(), 5 * MIB);
+    assert_eq!(pool.pooled_bytes(), 5 * MIB);
 }
 
 /// Once memtables take values of another size, the old size's buffers go
@@ -133,21 +142,21 @@ fn pool_keeps_at_most_the_largest_memtables_bytes() {
 /// new memtable fresh memory.
 #[test]
 fn buffers_of_a_size_no_longer_taken_go_first() {
-    static POOL: BufferPool = BufferPool::new();
-    let mut ones = LargeValues::with_pool(&POOL);
-    drop(ones.copy_in(&value(MIB, 1)).unwrap());
-    drop(ones.copy_in(&value(MIB, 1)).unwrap());
+    let pool = pool();
+    let mut ones = LargeValues::with_pool(pool);
+    drop(ones.copy_in(&value(MIB, 1)));
+    drop(ones.copy_in(&value(MIB, 1)));
     ones.set_had_values(true);
     drop(ones);
 
-    let mut two = LargeValues::with_pool(&POOL);
-    let at = two.copy_in(&value(2 * MIB, 2)).unwrap().as_ptr();
+    let mut two = LargeValues::with_pool(pool);
+    let at = two.copy_in(&value(2 * MIB, 2)).as_ptr();
     two.set_had_values(true);
     drop(two);
-    assert_eq!(POOL.pooled_bytes(), 2 * MIB);
+    assert_eq!(pool.pooled_bytes(), 2 * MIB);
 
-    let next = LargeValues::with_pool(&POOL);
-    assert_eq!(next.copy_in(&value(2 * MIB, 3)).unwrap().as_ptr(), at);
+    let next = LargeValues::with_pool(pool);
+    assert_eq!(next.copy_in(&value(2 * MIB, 3)).as_ptr(), at);
 }
 
 /// A buffer an unwind leaves on its way to an owner (a push that fails to
@@ -178,21 +187,21 @@ fn buffer_dropped_by_an_unwind_releases_its_reference() {
 /// of the size memtables reach and leaves the bound alone.
 #[test]
 fn memtable_without_values_keeps_the_bound() {
-    static POOL: BufferPool = BufferPool::new();
-    let mut big = LargeValues::with_pool(&POOL);
-    drop(big.copy_in(&value(MIB, 1)).unwrap());
-    drop(big.copy_in(&value(MIB, 1)).unwrap());
+    let pool = pool();
+    let mut big = LargeValues::with_pool(pool);
+    drop(big.copy_in(&value(MIB, 1)));
+    drop(big.copy_in(&value(MIB, 1)));
     big.set_had_values(true);
     drop(big);
 
-    let mut empty = LargeValues::with_pool(&POOL);
+    let mut empty = LargeValues::with_pool(pool);
     empty.set_had_values(false);
     drop(empty);
-    assert_eq!(POOL.pooled_bytes(), 2 * MIB);
+    assert_eq!(pool.pooled_bytes(), 2 * MIB);
 
     // Small values only: the bound comes down an eighth, a buffer goes.
-    let mut small_values = LargeValues::with_pool(&POOL);
+    let mut small_values = LargeValues::with_pool(pool);
     small_values.set_had_values(true);
     drop(small_values);
-    assert_eq!(POOL.pooled_bytes(), MIB);
+    assert_eq!(pool.pooled_bytes(), MIB);
 }

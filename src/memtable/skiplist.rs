@@ -445,10 +445,9 @@ impl SkipMap {
                 // Bytes past the arena go into a buffer a dropped memtable
                 // left, whose pages are already mapped.
                 #[cfg(not(feature = "bytes_1"))]
-                InsertBytes::Borrowed(bytes) if bytes.len() > ARENA_VALUE_MAX => self
-                    .large_values
-                    .copy_in(bytes)
-                    .unwrap_or_else(|| UserValue::from(bytes)),
+                InsertBytes::Borrowed(bytes) if bytes.len() > ARENA_VALUE_MAX => {
+                    self.large_values.copy_in(bytes)
+                }
                 InsertBytes::Borrowed(bytes) => UserValue::from(bytes),
                 InsertBytes::Shared(value) => value,
             };
