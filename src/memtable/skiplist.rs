@@ -150,6 +150,11 @@ pub(crate) struct SkipMap {
     /// cache locality during comparisons; values live here so large blobs
     /// don't exhaust the arena.  Indexed by `value_idx` stored in each node.
     values: ValueStore,
+    /// The buffers of the values too large for `value_arena`. Declared after
+    /// `values`, so the store's references to them are gone when it drops and
+    /// the buffers no reader holds go back to the pool.
+    #[cfg(not(feature = "bytes_1"))]
+    large_values: super::large_values::LargeValues,
     /// User key comparator for ordering entries.
     comparator: SharedComparator,
     /// Cached `comparator.is_lexicographic()`, read once at construction.
@@ -194,6 +199,14 @@ pub(crate) struct SkipMap {
     /// and writing it, as a failed allocation there does without `std`.
     #[cfg(test)]
     unwind_before_value_write: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(not(feature = "bytes_1"))]
+impl Drop for SkipMap {
+    fn drop(&mut self) {
+        // The buffer pool sizes itself by the memtables that held values.
+        self.large_values.set_had_values(self.values.len() > 0);
+    }
 }
 
 /// What [`SkipMap::seek_hook`] runs.
@@ -253,6 +266,8 @@ impl SkipMap {
             arena,
             value_arena: Arena::new(),
             values: ValueStore::new(),
+            #[cfg(not(feature = "bytes_1"))]
+            large_values: super::large_values::LargeValues::new(),
             comparator,
             is_lexicographic,
             head,
@@ -427,6 +442,13 @@ impl SkipMap {
             node
         } else {
             let value = match value {
+                // Bytes past the arena go into a buffer a dropped memtable
+                // left, whose pages are already mapped.
+                #[cfg(not(feature = "bytes_1"))]
+                InsertBytes::Borrowed(bytes) if bytes.len() > ARENA_VALUE_MAX => self
+                    .large_values
+                    .copy_in(bytes)
+                    .unwrap_or_else(|| UserValue::from(bytes)),
                 InsertBytes::Borrowed(bytes) => UserValue::from(bytes),
                 InsertBytes::Shared(value) => value,
             };
