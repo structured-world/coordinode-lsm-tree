@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797723472412,
+  "lastUpdate": 1797729814467,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106834,6 +106834,90 @@ window.BENCHMARK_DATA = {
             "value": 357058.67354691593,
             "unit": "ops/sec",
             "extra": "P50: 2.5us | P99: 11.5us | P99.9: 33.2us\nthreads: 1 | elapsed: 0.56s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "255865126+sw-release-bot[bot]@users.noreply.github.com",
+            "name": "sw-release-bot[bot]",
+            "username": "sw-release-bot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b966c9753532848f7127bf8f59f28fadd90f49f2",
+          "message": "chore: release v8.1.2 (#1162)\n\n## 🤖 New release\n\n* `coordinode-lsm-tree`: 8.1.1 -> 8.1.2\n\n<details><summary><i><b>Changelog</b></i></summary><p>\n\n<blockquote>\n\n##\n[8.1.2](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.1...v8.1.2)\n- 2026-12-19\n\n### Performance\n\n- *(read)* read cached blocks in place instead of cloning them\n([#1161](https://github.com/structured-world/coordinode-lsm-tree/pull/1161))\n</blockquote>\n\n\n</p></details>\n\n---\nThis PR was generated with\n[release-plz](https://github.com/release-plz/release-plz/).\n\nCo-authored-by: sw-release-bot[bot] <255865126+sw-release-bot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-19T22:16:40Z",
+          "tree_id": "1fcaba6b1e903c7d104edb9e13866bd294639e85",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/b966c9753532848f7127bf8f59f28fadd90f49f2"
+        },
+        "date": 1797729813242,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 157045.74524788815,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.6us | P99.9: 26.0us\nthreads: 1 | elapsed: 3.41s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3132336.5684992913,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 965091.8881117052,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 483084.8013799375,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 6.9us | P99.9: 25.1us\nthreads: 1 | elapsed: 0.41s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3641396.907583732,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.6us | P99.9: 10.9us\nthreads: 1 | elapsed: 0.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 329952.2004021441,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.3us | P99.9: 14.9us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 204517.9591975014,
+            "unit": "ops/sec",
+            "extra": "P50: 4.2us | P99: 9.2us | P99.9: 20.1us\nthreads: 1 | elapsed: 0.98s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 1003565.8249286744,
+            "unit": "ops/sec",
+            "extra": "P50: 0.8us | P99: 2.0us | P99.9: 11.1us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1058210.0333898598,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 2.0us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 424675.47186949785,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.6us | P99.9: 26.3us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
           }
         ]
       }
