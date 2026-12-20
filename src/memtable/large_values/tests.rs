@@ -159,6 +159,66 @@ fn buffers_of_a_size_no_longer_taken_go_first() {
     assert_eq!(next.copy_in(&value(2 * MIB, 3)).as_ptr(), at);
 }
 
+/// Taking a size's last pooled buffer keeps the size's list, so the memtable
+/// that hands the buffer back puts it in the same list instead of a new one.
+#[test]
+fn a_size_list_stays_when_its_last_buffer_is_taken() {
+    let pool = pool();
+    let mut first = LargeValues::with_pool(pool);
+    drop(first.copy_in(&value(MIB, 1)));
+    first.set_had_values(true);
+    drop(first);
+
+    let mut second = LargeValues::with_pool(pool);
+    drop(second.copy_in(&value(MIB, 2)));
+    let size = u32::try_from(MIB).unwrap();
+    let list = |pool: &BufferPool| {
+        pool.held
+            .lock()
+            .by_size
+            .get(&size)
+            .map(|list| (list.len(), core::ptr::from_ref(list)))
+            .unwrap()
+    };
+    let (emptied_len, list_at) = list(pool);
+    assert_eq!(emptied_len, 0);
+    second.set_had_values(true);
+    drop(second);
+
+    assert_eq!(list(pool), (1, list_at));
+}
+
+/// An emptied list does not stop eviction: with the 1 MiB list empty, a
+/// shrinking bound still evicts the 2 MiB buffer behind it.
+#[test]
+fn eviction_passes_over_an_empty_size_list() {
+    let pool = pool();
+    let mut first = LargeValues::with_pool(pool);
+    drop(first.copy_in(&value(MIB, 1)));
+    drop(first.copy_in(&value(2 * MIB, 1)));
+    first.set_had_values(true);
+    drop(first);
+    assert_eq!(pool.pooled_bytes(), 3 * MIB);
+
+    // A reader keeps the 1 MiB value past its memtable, so its buffer stays
+    // out of the pool and the 1 MiB list is left empty.
+    let mut reader_held = LargeValues::with_pool(pool);
+    let held = reader_held.copy_in(&value(MIB, 2));
+    reader_held.set_had_values(true);
+    drop(reader_held);
+    assert_eq!(pool.pooled_bytes(), 2 * MIB);
+
+    // Memtables of small values lower the bound an eighth each, from
+    // 2.625 MiB to below 2 MiB on the fourth.
+    for _ in 0..4 {
+        let mut small_values = LargeValues::with_pool(pool);
+        small_values.set_had_values(true);
+        drop(small_values);
+    }
+    assert_eq!(pool.pooled_bytes(), 0);
+    assert!(held.iter().all(|&b| b == 2));
+}
+
 /// A buffer an unwind leaves on its way to an owner (a push that fails to
 /// allocate, which unwinds without `std`) gives its reference back: the
 /// reader's view is the region's only one afterwards.

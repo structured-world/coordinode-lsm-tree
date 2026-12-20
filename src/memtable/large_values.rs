@@ -11,7 +11,6 @@
 
 use crate::byteview::ByteView;
 use crate::value::UserValue;
-use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, VecDeque};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -48,7 +47,9 @@ pub(crate) struct BufferPool {
 
 /// What the pool holds: buffers by size, each list oldest first with the
 /// number of the hand-back that brought the buffer, their total bytes, the
-/// most it keeps.
+/// most it keeps. A size's list stays when it empties, so memtables taking and
+/// returning one size allocate no list storage; up to 3.75 GiB sizes are an
+/// eighth of an octave apart, so those take at most 128 lists.
 struct Held {
     by_size: BTreeMap<u32, VecDeque<(u64, Buffer)>>,
     next_number: u64,
@@ -112,11 +113,7 @@ impl BufferPool {
     /// are the likeliest still cached.
     fn take(&self, size: u32) -> Option<Buffer> {
         let mut held = self.held.lock();
-        let list = held.by_size.get_mut(&size)?;
-        let (_, buffer) = list.pop_back()?;
-        if list.is_empty() {
-            held.by_size.remove(&size);
-        }
+        let (_, buffer) = held.by_size.get_mut(&size)?.pop_back()?;
         held.bytes -= size as usize;
         drop(held);
         Some(buffer)
@@ -136,35 +133,26 @@ impl BufferPool {
         held.next_number += 1;
         for buffer in unviewed {
             let size = buffer.size;
-            // A new size's queue holds its buffer before the map sees it: a
-            // push that unwinds then leaves no empty queue behind, which the
-            // eviction below would take for the oldest and stop at.
-            match held.by_size.entry(size) {
-                Entry::Occupied(mut queue) => queue.get_mut().push_back((number, buffer)),
-                Entry::Vacant(slot) => {
-                    let mut queue = VecDeque::new();
-                    queue.push_back((number, buffer));
-                    slot.insert(queue);
-                }
-            }
+            held.by_size
+                .entry(size)
+                .or_default()
+                .push_back((number, buffer));
             held.bytes += size as usize;
         }
         // The buffers handed back longest ago go first: once memtables take
         // values of another size, the old size's buffers are never taken.
-        // A list in the map is never empty, so while the pool holds more than
-        // its bound there is an oldest buffer to take.
+        // Empty lists have no oldest buffer and are passed over; while the
+        // pool holds more than its bound, some list holds one.
         let mut evicted = Vec::new();
         while held.bytes > held.bound
-            && let Some((&size, list)) = held
+            && let Some((_, list)) = held
                 .by_size
-                .iter_mut()
-                .min_by_key(|(_, list)| list.front().map(|(number, _)| *number))
+                .values_mut()
+                .filter_map(|list| Some((list.front()?.0, list)))
+                .min_by_key(|(number, _)| *number)
             && let Some((_, buffer)) = list.pop_front()
         {
-            if list.is_empty() {
-                held.by_size.remove(&size);
-            }
-            held.bytes -= size as usize;
+            held.bytes -= buffer.size as usize;
             evicted.push(buffer);
         }
         drop(guard);
