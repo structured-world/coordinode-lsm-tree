@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797818522206,
+  "lastUpdate": 1797825042290,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -107002,6 +107002,90 @@ window.BENCHMARK_DATA = {
             "value": 414791.3827272747,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.5us | P99.9: 28.8us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "73ae11aaa90def3520a13cea9275b80d55864e9e",
+          "message": "test(compaction): prove the outside-table spans of range tombstone GC (#1165)\n\n## Summary\n- Range tombstone GC already answers \"does a table outside this\ncompaction overlap this tombstone\" from disjoint key spans built once\nper compaction (`OutsideSpans`), a binary search per tombstone instead\nof a walk of the version. This PR adds the proof the task asked for.\n\n## Changes\n- `merged_spans_follow_a_caller_comparator`: under a comparator ordering\nkeys backwards, every half-open tombstone over a mirrored table set gets\nthe answer a scan under that comparator gives, and the forward answer.\n- `spans_answer_many_tombstones_with_few_comparisons`: 1000 tombstones\nagainst 1000 outside tables take 13997 comparator calls, against at\nleast 1000000 for a scan per tombstone; bounded under a twentieth of\nthat.\n\n## Testing\nfmt and clippy (default and all features) pass locally, and the\n`outside_spans` tests pass; CI runs the full matrix.\n\nCloses #952\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Tests**\n* Added coverage for overlap results with reverse-order comparisons and\nlarge inputs, including a check that comparisons stay well below a full\nscan.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-21T03:36:32+02:00",
+          "tree_id": "cae614128b5a0c0be75f063fdcd603db7bce9b9a",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/73ae11aaa90def3520a13cea9275b80d55864e9e"
+        },
+        "date": 1797825041028,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 143244.5776363403,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.1us | P99.9: 27.7us\nthreads: 1 | elapsed: 3.74s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3092112.4370621773,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 2.0us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 966484.7959739724,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 11.4us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 460984.2733371214,
+            "unit": "ops/sec",
+            "extra": "P50: 2.0us | P99: 7.2us | P99.9: 26.7us\nthreads: 1 | elapsed: 0.43s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3622197.747836973,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.2us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 320225.0669860805,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.4us | P99.9: 15.2us\nthreads: 1 | elapsed: 0.62s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 198941.21337675783,
+            "unit": "ops/sec",
+            "extra": "P50: 4.3us | P99: 10.9us | P99.9: 24.5us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 975269.9102144578,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.6us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1025995.741307137,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.7us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 421154.3248321824,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.5us | P99.9: 31.7us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
           }
         ]
       }
