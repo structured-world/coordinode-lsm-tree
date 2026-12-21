@@ -639,11 +639,25 @@ impl<K: Eq, V> Shard<K, V> {
     /// were let in on, and they are the ones to give way.
     fn release(
         &self,
+        write: Write<'_, K, V, Policy>,
+        evicted: Evicted<V>,
+        large: &AtomicU64,
+        shards: usize,
+    ) -> bool {
+        self.release_holding(write, evicted, large, shards, None).0
+    }
+
+    /// [`Self::release`] for a writer that put the entry of `node` in, and
+    /// that entry's node still where the release left it: the share taken
+    /// up here may evict it.
+    fn release_holding(
+        &self,
         mut write: Write<'_, K, V, Policy>,
         mut evicted: Evicted<V>,
         large: &AtomicU64,
         shards: usize,
-    ) -> bool {
+        mut node: Option<Node>,
+    ) -> (bool, Option<Node>) {
         let released = core::mem::take(&mut write.policy_mut().large_released);
         if released > 0 {
             large.fetch_sub(released, Ordering::Relaxed);
@@ -664,6 +678,7 @@ impl<K: Eq, V> Shard<K, V> {
         if lent > write.policy().lent {
             write.policy_mut().lent = lent;
             write.evict_to_capacity(&mut evicted);
+            node = node.filter(|&node| write.is_live(node));
         }
         let policy = write.policy();
         let over = policy.lent > 0
@@ -676,7 +691,7 @@ impl<K: Eq, V> Shard<K, V> {
         self.len.store(write.len(), Ordering::Relaxed);
         drop(write);
         drop(evicted);
-        over
+        (over, node)
     }
 }
 
@@ -982,9 +997,11 @@ where
     }
 
     /// [`Self::release`] after an insert that left `node` in `shard` (`None`:
-    /// not held), and whether the entry is held still: the take-back a shard
-    /// grown past its share brings on reclaims its main queue, where the
-    /// entry just taken in has no credit yet. Looked up again only then.
+    /// not held), and whether the entry is held once the work the insert
+    /// brought on is done: the share a release takes up after a large entry
+    /// went in, and the take-back a shard grown past its share brings on,
+    /// both evict from its queues, where the entry just taken in has no
+    /// credit yet. Looked up again only after either.
     fn release_insert(
         &self,
         shard: &Shard<K, V>,
@@ -993,7 +1010,14 @@ where
         node: Option<Node>,
         wait: bool,
     ) -> bool {
-        if !shard.release(write, evicted, &self.large_resident, self.shards.len()) {
+        let (over, node) = shard.release_holding(
+            write,
+            evicted,
+            &self.large_resident,
+            self.shards.len(),
+            node,
+        );
+        if !over {
             return node.is_some();
         }
         self.take_back();

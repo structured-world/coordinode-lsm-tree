@@ -672,6 +672,44 @@ fn an_insert_its_shards_take_back_evicts_is_reported_refused() {
     assert!(c.weight() <= 8 << 20, "{} bytes resident", c.weight());
 }
 
+/// A large entry that goes in while an insert holds its shard's lock leaves
+/// that shard to give up its share at the release, and the eviction there
+/// can take out the entry just inserted: the insert reports what the
+/// release left.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the lock is held across the large insert on purpose; `release_insert` drops it"
+)]
+fn an_insert_its_release_evicts_for_a_large_entrys_share_is_reported_refused() {
+    // Two shards of 1 MiB, 512 KiB of pinned entries in the first.
+    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    for k in keys_of_shard(&c, 0, 0).take(32) {
+        c.insert_with_priority(k, vec![0u8; 16 << 10], Priority::High);
+    }
+
+    let k = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    let shard = &c.shards[0].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    let node = write.insert_entry(
+        c.hasher.hash_one(k),
+        k,
+        vec![0u8; 16 << 10],
+        16 << 10,
+        Priority::Normal,
+        &mut evicted,
+    );
+    assert!(node.is_some(), "self-check: kept by its own insert");
+    // A large entry of 1 MiB goes into the second shard meanwhile.
+    let large = keys_of_shard(&c, 1, 9_000_000).next().unwrap();
+    assert!(c.insert(large, vec![7u8; 1 << 20]));
+    let kept = c.release_insert(shard, write, evicted, node, true);
+
+    assert!(!c.contains(&k), "self-check: the release took it");
+    assert_eq!(kept, c.contains(&k));
+}
+
 /// A large entry on probation (a packed value read alone) does not take its
 /// room from the main queues on its repeat miss: it reaches them only by
 /// being read again, so a stream of such values cannot push out the blocks
