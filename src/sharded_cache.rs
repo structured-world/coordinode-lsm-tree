@@ -440,6 +440,11 @@ impl<K: Eq, V> Write<'_, K, V, Policy> {
     fn evict_to_share(&mut self, evicted: &mut Evicted<V>) {
         let policy = self.policy();
         let share = policy.capacity.saturating_sub(policy.lent);
+        // Evicting to stay within its share is evicting to stay within
+        // capacity, as in `evict_to_capacity`.
+        if policy.resident_bytes() > share {
+            self.policy_mut().filled = true;
+        }
         self.policy_mut().spared = 0;
         // A shard over its share holds a live entry to evict.
         while self.policy().resident_bytes() > share && self.evict_one(evicted) {}
@@ -774,10 +779,20 @@ impl Large {
     }
 }
 
-/// One shard's part of `capacity` spread over `shards`, rounded up so the
-/// shards together never hold less than asked.
-fn shard_capacity(capacity: u64, shards: usize) -> u64 {
-    capacity.div_ceil(shards as u64)
+/// Shard `index`'s part of `capacity` spread over `shards`: the remainder of
+/// the division goes a byte to each of the first shards, so the shards
+/// together hold exactly `capacity`. Rounded up each, they held up to
+/// `shards - 1` bytes more, the cache stood over its capacity once they
+/// filled, and the take-back that brought on aged the large entries for it.
+fn shard_capacity(capacity: u64, shards: usize, index: usize) -> u64 {
+    let shards = shards as u64;
+    capacity / shards + u64::from((index as u64) < capacity % shards)
+}
+
+/// The least any shard of `capacity` spread over `shards` holds: the
+/// heaviest entry every shard can take.
+fn least_shard_capacity(capacity: u64, shards: usize) -> u64 {
+    capacity / shards as u64
 }
 
 /// The least a shard holds where the cache is split at all. Keys fall on
@@ -894,14 +909,17 @@ where
         hasher: S,
     ) -> Self {
         let shard_count = shard_count_hint.next_power_of_two().clamp(1, 256);
-        let per_shard_cap = shard_capacity(capacity, shard_count);
+        let per_shard_cap = least_shard_capacity(capacity, shard_count);
         // Ghost queue holds roughly as many fingerprints as the shard is
         // expected to hold live entries (S3-FIFO sizes the ghost ~ main).
         let ghost_capacity = (est_items / shard_count).max(16);
 
         let mut shards = Vec::with_capacity(shard_count);
-        for _ in 0..shard_count {
-            shards.push(Padded(Shard::new(per_shard_cap, ghost_capacity)));
+        for index in 0..shard_count {
+            shards.push(Padded(Shard::new(
+                shard_capacity(capacity, shard_count, index),
+                ghost_capacity,
+            )));
         }
 
         Self {
@@ -935,9 +953,10 @@ where
         self.census.offered(weight, kept);
     }
 
-    /// The heaviest entry one shard's own queues take: one shard's capacity.
-    /// An entry within it costs the other shards nothing; writers cut their
-    /// blocks to it where they can.
+    /// The heaviest entry every shard's own queues take: the least shard's
+    /// capacity (the shards differ by a byte where the capacity does not
+    /// divide evenly). An entry within it costs the other shards nothing;
+    /// writers cut their blocks to it where they can.
     pub(crate) fn shard_capacity(&self) -> u64 {
         self.per_shard_capacity.load(Ordering::Relaxed)
     }
@@ -1199,15 +1218,17 @@ where
     /// in its own S3-FIFO order before its lock is released; growing evicts
     /// nothing.
     pub(crate) fn set_capacity(&self, capacity: u64) {
-        let per_shard = shard_capacity(capacity, self.shards.len());
+        let shards = self.shards.len();
         let _resizing = self.resizing.lock();
         self.capacity.store(capacity, Ordering::Relaxed);
-        self.per_shard_capacity.store(per_shard, Ordering::Relaxed);
+        self.per_shard_capacity
+            .store(least_shard_capacity(capacity, shards), Ordering::Relaxed);
         // The large entries first, so each shard then evicts against the
         // share it still lends.
         let mut large = self.large.lock();
         self.trim_large(&mut large, 0, true, false, true);
-        for shard in &self.shards {
+        for (index, shard) in self.shards.iter().enumerate() {
+            let per_shard = shard_capacity(capacity, shards, index);
             let mut evicted = Evicted::new();
             let mut write = self.lock(&shard.0);
             let policy = write.policy_mut();

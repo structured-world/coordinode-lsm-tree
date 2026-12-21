@@ -641,6 +641,59 @@ fn a_large_entry_the_main_queues_leave_no_room_for_is_taken_on_its_repeat() {
     assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
 }
 
+/// The shards' capacities add up to the cache's, not past it: rounded up
+/// each, eight shards of a cache of 801 held 808, a cache filled with small
+/// entries stood over its capacity, and the take-back that brought on turned
+/// the clock over the large entries for the remainder of a division, a read
+/// one losing its credit and then its place to a few bytes.
+#[test]
+fn shards_filled_to_their_capacities_keep_the_cache_within_its_own() {
+    let c = byte_cache(801);
+    assert!(c.insert(9_000_000, vec![7u8; 400]));
+    for round in 0..4 {
+        assert!(
+            c.get(&9_000_000).is_some(),
+            "the large entry, round {round}"
+        );
+        for k in 0..3_000 {
+            c.insert(k, vec![0u8; 1]);
+        }
+        assert!(c.weight() <= 801, "{} bytes resident", c.weight());
+    }
+    assert!(c.get(&9_000_000).is_some(), "read every round, and kept");
+}
+
+/// A shard whose main queue gives up entries to a large one has evicted to
+/// stay within capacity, and has filled: left unfilled, it admitted no packed
+/// value on a repeated miss (`admit_once_filled`), nor remembered its first,
+/// until an insert of its own evicted.
+#[test]
+fn a_shard_whose_main_queue_gives_way_to_a_large_entry_has_filled() {
+    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    let held: alloc::vec::Vec<u64> = keys_of_shard(&c, 1, 0).take(64).collect();
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+    let probe = keys_of_shard(&c, 1, 2_000_000).next().unwrap();
+    assert!(
+        !c.has_filled(&probe),
+        "self-check: the second shard has evicted nothing"
+    );
+
+    assert!(!c.insert(9_000_000, vec![7u8; 1 << 20]));
+    assert!(c.insert(9_000_000, vec![7u8; 1 << 20]));
+    assert!(
+        held.iter().any(|k| !c.contains(k)),
+        "self-check: the second shard's main queue gave up entries"
+    );
+    assert!(c.has_filled(&probe));
+}
+
 /// An insert that pushes its shard past the share it lends brings on a
 /// take-back that reclaims the main queue, where the entry just taken in has
 /// no credit and goes first: the insert reports what the take-back left.
