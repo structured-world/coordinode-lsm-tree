@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797818517644,
+  "lastUpdate": 1797818522206,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -155586,6 +155586,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.399990542,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6679ac5f211744acae91cf8554fcd0848637e945",
+          "message": "perf(memtable): reuse large-value buffers across memtables (#1163)\n\n## Summary\n\n- A memtable value over the 64 KiB arena limit is copied into a heap\nbuffer reused across memtables instead of a fresh allocation, so a\nlarge-value overwrite no longer faults its pages in on every insert.\n- The overwrite harness splits the 1 MiB and 4 MiB value overwrites into\nmemtable, flush CPU and each kind of sync.\n\n## Changes\n\n- `src/memtable/large_values.rs`: process-wide pool of shared heap\nbuffers, sized to the value rounded up to an eighth of its power of two;\na dropped memtable gives back the buffers no reader views; the pool is\nbounded by the buffer bytes of the largest memtable dropped lately and\nevicts the least recently returned buffer.\n- `SkipMap` copies borrowed values over the arena limit into a pooled\nbuffer and reports on drop whether it held values.\n- `tools/compare-rocksdb`: `overwrite_parts` on the `_blobs_1mib` /\n`_blobs_4mib` groups for the tree, blob tree and blob tree zstd, with\n`no-table-sync`, `no-blob-sync`, `sched-idles` and `sched-plain` arms.\n\n## Testing\n\nfmt, clippy (all features, default features, `tools/sst-dump`), the full\nnextest suite, doc tests, the doc build with `-D warnings` and the\nno-std check pass locally; CI runs the full matrix. Measurements (Linux\nA/B against the previous commit, ratios to RocksDB, Windows against\n`main`) are in #943.\n\nCloses #943\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Large values can use reusable buffers, reducing repeated allocation\nduring storage operations.\n* Buffers are retained within a managed limit, while values still in use\nremain readable.\n* **Benchmarks**\n* Added comparisons across storage formats, compression settings,\nsynchronization options, and scheduler configurations.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-21T02:13:44+02:00",
+          "tree_id": "4a6150c265d30e874090680b676ac4e1ceb11a28",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/6679ac5f211744acae91cf8554fcd0848637e945"
+        },
+        "date": 1797818520885,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 721.366,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 180.618227ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 271.195,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 231.079435ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1370.474,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 280.887905ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 7608.19,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21557.15,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 25.279,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 56.360959,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.414280453,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 24.783,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 56.950783,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.415723559,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
