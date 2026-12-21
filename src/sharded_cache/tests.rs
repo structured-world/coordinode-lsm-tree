@@ -494,6 +494,36 @@ fn an_insert_reports_a_large_entry_refused_for_room() {
     assert!(c.insert(4, vec![4u8; 10]));
 }
 
+/// An entry the eviction its own insert brings on takes out again is
+/// reported refused: a fresh entry enters the small queue with no credit,
+/// and a shard whose main queue fills it evicts that entry first. Reported
+/// kept, it was missed by the refusal counts it is the subject of.
+#[test]
+fn an_insert_evicted_by_its_own_eviction_is_reported_refused() {
+    let c = ShardedCache::with_weighter(100, 1, 1024, LenWeighter, FxBuildHasher);
+    assert!(c.insert_with_priority(1, vec![1u8; 100], Priority::High));
+    assert!(!c.insert(2, vec![2u8; 20]), "evicted at once");
+    assert!(!c.contains(&2));
+}
+
+/// A large entry a writer that does not wait drops because its shard's lock
+/// is taken is not offered, as an ordinary entry dropped so is not: counted
+/// refused, the census told a busy lock from a full cache by entry size.
+#[cfg(feature = "metrics")]
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shard's lock is held across the insert on purpose"
+)]
+fn a_large_entry_dropped_for_a_taken_lock_is_not_offered() {
+    let c = byte_cache(800);
+    let shard = &c.shards[c.index_of(c.hasher.hash_one(1u64))].0;
+    let write = c.lock(shard);
+    assert!(!c.try_insert_with_priority(1, vec![1u8; 400], Priority::Normal));
+    c.release(shard, write, Evicted::new());
+    assert_eq!(c.census().offered, 0);
+}
+
 /// The census counts every entry offered and the ones refused, by weight,
 /// whether refused for weight or for room.
 #[cfg(feature = "metrics")]
@@ -601,6 +631,59 @@ fn a_large_entry_the_main_queues_leave_no_room_for_is_taken_on_its_repeat() {
     );
     assert_eq!(c.get(&9_000_000), Some(vec![7u8; 1 << 20]));
     assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
+}
+
+/// A large entry on probation (a packed value read alone) does not take its
+/// room from the main queues on its repeat miss: it reaches them only by
+/// being read again, so a stream of such values cannot push out the blocks
+/// every read walks.
+#[test]
+fn a_large_entry_on_probation_takes_no_room_from_the_main_queues() {
+    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+    let before = c.weight();
+
+    for _ in 0..2 {
+        assert!(!c.insert_with_priority(9_000_000, vec![7u8; 1 << 20], Priority::Probation));
+    }
+    assert_eq!(c.weight(), before, "nothing evicted for it");
+}
+
+/// A writer that grows its shard while another thread holds the large
+/// entries' lock cannot have them give way, and leaves that to the holder:
+/// the holder looks at the cache's weight again once it lets go. Skipped
+/// instead, the cache stayed over its capacity until that shard's next
+/// writer.
+#[test]
+fn growth_published_while_the_large_lock_is_held_is_taken_back_after() {
+    let c = byte_cache(800);
+    c.insert(1_000, vec![7u8; 400]);
+    for k in 0..400u64 {
+        let shard = c.index_of(c.hasher.hash_one(k));
+        if c.shard_state(shard)
+            .is_some_and(|(_, resident)| resident == 0)
+        {
+            c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+        }
+    }
+    assert_eq!(c.weight(), 800);
+
+    let large = c.large.lock();
+    c.insert_with_priority(5_000, vec![0u8; 50], Priority::High);
+    assert!(
+        c.weight() > 800,
+        "self-check: the writer could not take back"
+    );
+    drop(large);
+    c.handed_back();
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
 }
 
 /// A large entry that goes in while another shard's writer holds its lock

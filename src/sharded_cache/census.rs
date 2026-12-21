@@ -77,9 +77,12 @@ impl Tally {
 /// was created, from [`Cache::admission_census`](crate::Cache::admission_census).
 ///
 /// An entry is refused when the cache does not hold it after the insert: too
-/// heavy for it, or a large entry (heavier than half a shard) for which the
-/// large entries read since leave no room. Entries a caller did not build
-/// because they would be too heavy count as offered and refused.
+/// heavy for it, a large entry (heavier than half a shard) it has no room
+/// for, or one its own insert's eviction takes out again. Entries a caller
+/// did not build because they would be too heavy count as offered and
+/// refused. An entry the admission policy leaves to its second miss, and
+/// one a caller that does not wait drops for a shard's lock taken, is not
+/// offered: the cache was not asked to hold it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionCensus {
     /// Entries offered.

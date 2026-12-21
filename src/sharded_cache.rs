@@ -243,7 +243,9 @@ impl Policy {
 /// What a shard's writer does to it, with the shard's lock held.
 impl<K: Eq, V> Write<'_, K, V, Policy> {
     /// Inserts or replaces `key`, evicting to stay within capacity. Returns
-    /// false where the entry is refused for weighing more than the shard.
+    /// false where the entry is refused for weighing more than the shard, or
+    /// taken out again by the eviction its own insert brings on: a fresh
+    /// entry enters the small queue with no credit and goes first there.
     fn insert_entry(
         &mut self,
         hash: u64,
@@ -262,7 +264,7 @@ impl<K: Eq, V> Write<'_, K, V, Policy> {
             evicted.push(value);
             return false;
         }
-        if let Some(old) = self.find(hash, &key) {
+        let node = if let Some(old) = self.find(hash, &key) {
             let (old_weight, old_queue, old_freq) =
                 (self.weight(old), self.queue(old), self.freq(old));
             // Honor a High-priority refresh of a probationary (small) entry:
@@ -285,6 +287,7 @@ impl<K: Eq, V> Write<'_, K, V, Policy> {
             policy.discount(old_queue, old_weight);
             policy.enqueue(node, queue, weight);
             self.sweep_queues();
+            node
         } else {
             // Fresh entry. High-priority entries (pinned metadata) go straight to
             // main with a full frequency credit so churn through the small queue
@@ -303,10 +306,11 @@ impl<K: Eq, V> Write<'_, K, V, Policy> {
             };
             let node = self.insert(hash, key, value, weight, freq, queue);
             self.policy_mut().enqueue(node, queue, weight);
-        }
+            node
+        };
 
         self.evict_to_capacity(evicted);
-        true
+        self.is_live(node)
     }
 
     /// Inserts or replaces `key` as a large entry: in the shard's table, in
@@ -675,6 +679,19 @@ impl<K: Eq, V> Shard<K, V> {
     }
 }
 
+/// What became of a large entry offered to the cache.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admission {
+    /// Held after the insert.
+    Kept,
+    /// Not held: the cache had no room for it, or another large insert was
+    /// under way.
+    Refused,
+    /// Dropped by a writer that does not wait, a shard's lock it needed
+    /// being taken: not offered, as an ordinary entry dropped so is not.
+    LockTaken,
+}
+
 /// What a turn of the clock over the large entries did at one node.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
@@ -798,6 +815,10 @@ pub(crate) struct ShardedCache<K, V, W, S> {
     /// The large entries' queue, held by an insert or an eviction of one and
     /// by nothing else. Taken before any shard's lock.
     large: spin::Mutex<Large>,
+    /// Set by a writer that found `large` taken when its shard had grown past
+    /// what it lends: the holder looks at the cache's weight again once it
+    /// lets go (see [`Self::handed_back`]).
+    take_back_pending: AtomicBool,
     /// Held by a resize from its first store to its last shard, so the total,
     /// the per-shard capacity and every shard end at the same resize's values
     /// when two race.
@@ -862,6 +883,7 @@ where
                 aged_at: 0,
                 tenure: TENURE_MIN,
             }),
+            take_back_pending: AtomicBool::new(false),
             resizing: spin::Mutex::new(()),
             #[cfg(feature = "metrics")]
             census: census::Tally::default(),
@@ -967,15 +989,39 @@ where
     /// large entries and then with blocks read again held both, up to nearly
     /// twice its capacity.
     ///
-    /// Called with no shard's lock held; skipped where the large entries'
-    /// lock is taken, by a writer that has them give way itself.
+    /// Called with no shard's lock held. Where the large entries' lock is
+    /// taken, the writer leaves the work to its holder, which looks again
+    /// once it lets go ([`Self::handed_back`]): skipped instead, a shard
+    /// published past its share while a holder had already passed it kept
+    /// the cache over its capacity until that shard's next writer.
     #[cold]
     fn take_back(&self) {
-        if self.weight() <= self.capacity() {
-            return;
+        while self.weight() > self.capacity() {
+            let mut large = if let Some(large) = self.large.try_lock() {
+                large
+            } else {
+                // Sequentially consistent with the holder's swap: either it
+                // sees the flag after letting go, or this try finds the lock
+                // let go.
+                self.take_back_pending.store(true, Ordering::SeqCst);
+                let Some(large) = self.large.try_lock() else {
+                    return;
+                };
+                large
+            };
+            self.give_way(&mut large, false, None);
+            drop(large);
+            if !self.take_back_pending.swap(false, Ordering::SeqCst) {
+                return;
+            }
         }
-        if let Some(mut large) = self.large.try_lock() {
-            self.give_way(&mut large, false);
+    }
+
+    /// Run by a holder of the large entries' lock once it has let go: takes
+    /// back what a writer that found the lock taken left to it.
+    fn handed_back(&self) {
+        if self.take_back_pending.swap(false, Ordering::SeqCst) {
+            self.take_back();
         }
     }
 
@@ -988,21 +1034,23 @@ where
     /// twice, and was evicted for each of them, then refused on its way back.
     /// A large entry read less often than the main queues grow runs out of
     /// credit and goes at a later turn. A writer that does not `wait` leaves
-    /// the shards whose locks are taken.
-    fn give_way(&self, large: &mut Large, wait: bool) {
+    /// the shards whose locks are taken. Returns false where the large entry
+    /// `watch` names (its shard and node) was one the turn took out.
+    fn give_way(&self, large: &mut Large, wait: bool, watch: Option<(usize, Node)>) -> bool {
         let over = self.weight().saturating_sub(self.capacity());
         if over == 0 {
-            return;
+            return true;
         }
         let keep = self
             .large_resident
             .load(Ordering::Relaxed)
             .saturating_sub(over);
         let room = self.large_limit().saturating_sub(keep);
-        self.age_large(large, room, wait);
+        let kept = self.age_large(large, room, wait, watch);
         if self.weight() > self.capacity() {
             self.reclaim_main(self.large_resident.load(Ordering::Relaxed), wait);
         }
+        kept
     }
 
     /// Remembers the key hashed to `h` in its shard's ghost queue: a large
@@ -1021,18 +1069,26 @@ where
 
     /// Turns the clock over each large entry once, until `weight` more fits
     /// what they may weigh together: an entry read since its last turn
-    /// stays for one frequency credit, an unread one is taken out.
+    /// stays for one frequency credit, an unread one is taken out. Returns
+    /// false where the entry `watch` names was taken out.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "`release` takes the shard's lock and drops it, which the lint does not follow"
     )]
-    fn age_large(&self, large: &mut Large, weight: u64, wait: bool) {
+    fn age_large(
+        &self,
+        large: &mut Large,
+        weight: u64,
+        wait: bool,
+        watch: Option<(usize, Node)>,
+    ) -> bool {
         let limit = self.large_limit();
         let mut turns = large.queue.len();
+        let mut kept = true;
         while turns > 0 && self.large_resident.load(Ordering::Relaxed) + weight > limit {
             turns -= 1;
             let Some((at, node, stamp, pinned)) = large.queue.pop_front() else {
-                return;
+                return kept;
             };
             let Some(shard) = self.shards.get(at) else {
                 continue;
@@ -1050,8 +1106,11 @@ where
             self.release(&shard.0, write, evicted);
             if turn == Turn::Kept {
                 large.queue.push_back((at, node, stamp, pinned));
+            } else if watch == Some((at, node)) {
+                kept = false;
             }
         }
+        kept
     }
 
     /// Has every shard holding more than its capacity less its share of
@@ -1104,7 +1163,9 @@ where
         // and the large entries that fit their own limit can together weigh
         // more than the new capacity: the unread large entries go first, then
         // the main queues give up the rest.
-        self.give_way(&mut large, true);
+        self.give_way(&mut large, true, None);
+        drop(large);
+        self.handed_back();
     }
 
     /// Evicts large entries, oldest unread first, until `weight` more fits
@@ -1187,21 +1248,45 @@ where
     /// cannot make room, and when another large insert is under way: a miss
     /// never waits to be cached, and where nearly every block is a large one
     /// (a cache far too small for its blocks) the misses of many threads
-    /// would otherwise all queue here. Returns whether the entry was taken.
+    /// would otherwise all queue here. A writer that does not `wait` drops
+    /// the entry where a shard's lock it needs is taken.
+    fn insert_large(
+        &self,
+        key: K,
+        value: V,
+        weight: u64,
+        priority: Priority,
+        wait: bool,
+    ) -> Admission {
+        let Some(mut large) = self.large.try_lock() else {
+            return Admission::Refused;
+        };
+        let admission = self.insert_large_held(&mut large, key, value, weight, priority, wait);
+        drop(large);
+        self.handed_back();
+        admission
+    }
+
+    /// [`Self::insert_large`] with the large entries' lock held.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "`release` takes the shard's lock and drops it, which the lint does not follow"
     )]
-    fn insert_large(&self, key: K, value: V, weight: u64, priority: Priority, wait: bool) -> bool {
+    fn insert_large_held(
+        &self,
+        large: &mut Large,
+        key: K,
+        value: V,
+        weight: u64,
+        priority: Priority,
+        wait: bool,
+    ) -> Admission {
         let h = self.hasher.hash_one(&key);
         let at = self.index_of(h);
         let Some(shard) = self.shards.get(at) else {
-            return false;
+            return Admission::Refused;
         };
         {
-            let Some(mut large) = self.large.try_lock() else {
-                return false;
-            };
             // What the key holds now as a large entry gives its bytes back
             // when replaced, so only the difference needs room. Looked up
             // under the shard's lock and let go before any eviction, which
@@ -1218,7 +1303,7 @@ where
                 } else if let Some(write) = shard.0.table.try_lock() {
                     write
                 } else {
-                    return false;
+                    return Admission::LockTaken;
                 };
                 (held_now(&write), write.policy().in_ghost(h))
             };
@@ -1226,10 +1311,14 @@ where
             let limit = self.large_limit();
             if self.large_resident.load(Ordering::Relaxed) + more > limit {
                 large.crowd(back);
-                self.trim_large(&mut large, more, false, priority == Priority::High, wait);
+                self.trim_large(large, more, false, priority == Priority::High, wait);
             }
+            // Refused for the large entries' own room: those read since, or
+            // in for less than their tenure, stay. The key is not remembered:
+            // it was not evicted, and a key taken for one coming back would
+            // lengthen the tenure that refused it.
             if self.large_resident.load(Ordering::Relaxed) + more > limit {
-                return false;
+                return Admission::Refused;
             }
             // An entry seen for the first time takes its room from the
             // shards' small queues alone, as a block seen first goes to a
@@ -1241,8 +1330,12 @@ where
             // their own order, as a block back goes straight to a main
             // queue. Refused every time instead, the filter or index of a
             // table first read once the main queues had filled was read from
-            // the file on every lookup.
-            if !back {
+            // the file on every lookup. An entry on probation does not, back
+            // or not: like one in a shard's small queue, it reaches the main
+            // queues only by being read again, so a stream of values read
+            // twice each cannot push out the blocks every read walks.
+            let reclaims = back && priority != Priority::Probation;
+            if !reclaims {
                 let main: u64 = self
                     .shards
                     .iter()
@@ -1250,19 +1343,19 @@ where
                     .sum();
                 if main + self.large_resident.load(Ordering::Relaxed) + more > self.capacity() {
                     Self::remember(&shard.0, h, wait);
-                    return false;
+                    return Admission::Refused;
                 }
             }
             let lent = self.large_resident.load(Ordering::Relaxed) + more;
             self.lend(lent);
-            if back && self.weight() + more > self.capacity() {
+            if reclaims && self.weight() + more > self.capacity() {
                 self.reclaim_main(lent, wait);
             }
             if self.weight() + more > self.capacity() {
-                if !back {
+                if !reclaims {
                     Self::remember(&shard.0, h, wait);
                 }
-                return false;
+                return Admission::Refused;
             }
             let mut evicted = Evicted::new();
             let mut write = if wait {
@@ -1270,7 +1363,7 @@ where
             } else if let Some(write) = self.try_lock(&shard.0) {
                 write
             } else {
-                return false;
+                return Admission::LockTaken;
             };
             // What the key held may have gone since it was looked up: the
             // trim above evicts it like any other, and a sweep of a deleted
@@ -1279,9 +1372,9 @@ where
             let more_now = weight.saturating_sub(held_now(&write));
             if more_now > more && self.large_resident.load(Ordering::Relaxed) + more_now > limit {
                 self.release(&shard.0, write, evicted);
-                return false;
+                return Admission::Refused;
             }
-            let node = write.insert_large(h, key, value, weight, priority, back, &mut evicted);
+            let node = write.insert_large(h, key, value, weight, priority, reclaims, &mut evicted);
             // Counted before the lock is released, so the shard publishes a
             // weight the cache's total already holds.
             self.large_resident.fetch_add(weight, Ordering::Relaxed);
@@ -1290,14 +1383,18 @@ where
             large
                 .queue
                 .push_back((at, node, stamp, priority == Priority::High));
-            self.sweep_large(&mut large, wait);
+            self.sweep_large(large, wait);
             // Writers of other shards may have filled their main queues
             // between the look at the cache's weight and the insert, and a
             // shard released meanwhile found this lock taken: what the cache
-            // now weighs past its capacity is taken back here.
-            self.give_way(&mut large, wait);
+            // now weighs past its capacity is taken back here, the entry just
+            // taken in among the ones that may go.
+            if self.give_way(large, wait, Some((at, node))) {
+                Admission::Kept
+            } else {
+                Admission::Refused
+            }
         }
-        true
     }
 
     /// Drops the queue nodes of large entries that are gone, once they
@@ -1494,7 +1591,8 @@ where
         let kept = if weight > self.max_entry_weight() {
             false
         } else if self.is_large(weight) {
-            self.insert_large(key, value, weight, priority, true)
+            // A writer that waits takes every shard lock it needs.
+            self.insert_large(key, value, weight, priority, true) == Admission::Kept
         } else {
             let (h, shard) = self.locate(&key);
             let mut evicted = Evicted::new();
@@ -1517,7 +1615,11 @@ where
         let kept = if weight > self.max_entry_weight() {
             false
         } else if self.is_large(weight) {
-            self.insert_large(key, value, weight, priority, false)
+            match self.insert_large(key, value, weight, priority, false) {
+                Admission::Kept => true,
+                Admission::Refused => false,
+                Admission::LockTaken => return false,
+            }
         } else {
             let (h, shard) = self.locate(&key);
             let Some(mut write) = self.try_lock(shard) else {
