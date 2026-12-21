@@ -1065,6 +1065,12 @@ where
     /// back what a writer that found the lock taken left to it. Returns
     /// whether there was any.
     fn handed_back(&self) -> bool {
+        // A load orders against the writer's store as the swap does: a flag
+        // stored after it comes with a second try that finds the lock let go.
+        // Only a set flag needs clearing, so the common case writes nothing.
+        if !self.take_back_pending.load(Ordering::SeqCst) {
+            return false;
+        }
         let pending = self.take_back_pending.swap(false, Ordering::SeqCst);
         if pending {
             self.take_back();
