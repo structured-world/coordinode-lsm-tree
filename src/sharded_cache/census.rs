@@ -24,7 +24,7 @@ fn bucket(value: u64) -> usize {
 
 /// The counts of one cache, added to by its inserts.
 #[derive(Default)]
-pub(super) struct Tally {
+pub(crate) struct Tally {
     offered: AtomicU64,
     offered_bytes: AtomicU64,
     refused: AtomicU64,

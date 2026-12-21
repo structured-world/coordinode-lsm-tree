@@ -218,6 +218,15 @@ impl Weighter<CacheKey, Item> for BlockWeighter {
     }
 }
 
+/// What the block cache counts of its admissions, for
+/// [`Cache::admission_census`]: nothing without `metrics`. The other sharded
+/// caches (descriptors, the row gate's shadows) count nothing, as nothing
+/// reads their census.
+#[cfg(feature = "metrics")]
+type DataCensus = crate::sharded_cache::census::Tally;
+#[cfg(not(feature = "metrics"))]
+type DataCensus = ();
+
 /// Cache, in which blocks or blobs are cached in-memory
 /// after being retrieved from disk
 ///
@@ -244,7 +253,7 @@ impl Weighter<CacheKey, Item> for BlockWeighter {
 /// ```
 pub struct Cache {
     // NOTE: rustc_hash performed best: https://fjall-rs.github.io/post/fjall-2-1
-    data: ShardedCache<CacheKey, Item, BlockWeighter, rustc_hash::FxBuildHasher>,
+    data: ShardedCache<CacheKey, Item, BlockWeighter, rustc_hash::FxBuildHasher, DataCensus>,
     /// When false, the row cache (decoded point-read results) is off, so
     /// `get_row` always misses and `insert_row` is a no-op. Blocks / blobs are
     /// cached regardless.
@@ -538,7 +547,7 @@ impl Cache {
     #[must_use]
     pub fn with_capacity_bytes(bytes: u64) -> Self {
         Self {
-            data: ShardedCache::with_weighter(
+            data: ShardedCache::with_census(
                 bytes,
                 crate::sharded_cache::shards_for(bytes, BLOCK_CACHE_SHARDS),
                 ghost_fingerprints(bytes),
@@ -1066,14 +1075,9 @@ impl Cache {
 
     /// Counts an entry of `weight` a caller did not build because the cache
     /// would refuse it.
-    #[cfg(feature = "metrics")]
     pub(crate) fn refuse(&self, weight: u64) {
         self.data.refuse(weight);
     }
-
-    #[cfg(not(feature = "metrics"))]
-    #[expect(clippy::unused_self, reason = "the counting build reads the cache")]
-    pub(crate) const fn refuse(&self, _weight: u64) {}
 
     /// The largest payload of a block of `block_type` one shard of this cache
     /// keeps by itself: what a writer cuts a block to where it can. A heavier

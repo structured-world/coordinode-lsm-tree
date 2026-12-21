@@ -14,6 +14,14 @@ fn byte_cache(capacity: u64) -> ShardedCache<u64, alloc::vec::Vec<u8>, LenWeight
     ShardedCache::with_weighter(capacity, 8, 1024, LenWeighter, FxBuildHasher)
 }
 
+/// [`byte_cache`] that counts its admissions.
+#[cfg(feature = "metrics")]
+fn counting_cache(
+    capacity: u64,
+) -> ShardedCache<u64, alloc::vec::Vec<u8>, LenWeighter, FxBuildHasher, census::Tally> {
+    ShardedCache::with_census(capacity, 8, 1024, LenWeighter, FxBuildHasher)
+}
+
 #[test]
 fn insert_get_roundtrip() {
     let c = byte_cache(10_000);
@@ -516,7 +524,7 @@ fn an_insert_evicted_by_its_own_eviction_is_reported_refused() {
     reason = "the shard's lock is held across the insert on purpose"
 )]
 fn a_large_entry_dropped_for_a_taken_lock_is_not_offered() {
-    let c = byte_cache(800);
+    let c = counting_cache(800);
     let shard = &c.shards[c.index_of(c.hasher.hash_one(1u64))].0;
     let write = c.lock(shard);
     assert!(!c.try_insert_with_priority(1, vec![1u8; 400], Priority::Normal));
@@ -529,7 +537,7 @@ fn a_large_entry_dropped_for_a_taken_lock_is_not_offered() {
 #[cfg(feature = "metrics")]
 #[test]
 fn the_census_counts_entries_refused_for_room_and_for_weight() {
-    let c = byte_cache(800);
+    let c = counting_cache(800);
     c.insert_with_priority(1, vec![1u8; 400], Priority::High);
     c.insert(2, vec![2u8; 400]);
     c.insert(3, vec![3u8; 500]);
@@ -631,6 +639,37 @@ fn a_large_entry_the_main_queues_leave_no_room_for_is_taken_on_its_repeat() {
     );
     assert_eq!(c.get(&9_000_000), Some(vec![7u8; 1 << 20]));
     assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
+}
+
+/// An insert that pushes its shard past the share it lends brings on a
+/// take-back that reclaims the main queue, where the entry just taken in has
+/// no credit and goes first: the insert reports what the take-back left.
+/// Reported kept, it was missed by the refusal counts.
+#[test]
+fn an_insert_its_shards_take_back_evicts_is_reported_refused() {
+    // Eight shards of 1 MiB lending 384 KiB each to a large entry of 3 MiB
+    // that was read, and 640 KiB of pinned entries in each main queue.
+    let c = ShardedCache::with_weighter(8 << 20, 8, 1024, LenWeighter, FxBuildHasher);
+    assert!(c.insert(9_000_000, vec![7u8; 3 << 20]));
+    for shard in 0..8 {
+        for k in keys_of_shard(&c, shard, 0).take(5) {
+            assert!(c.insert_with_priority(k, vec![0u8; 128 << 10], Priority::High));
+        }
+    }
+    assert!(c.get(&9_000_000).is_some());
+
+    // A key back from the ghost queue goes straight to its main queue.
+    let k = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    c.shards[0]
+        .0
+        .table
+        .lock()
+        .policy_mut()
+        .push_ghost(c.hasher.hash_one(k));
+    let kept = c.insert(k, vec![0u8; 128 << 10]);
+    assert!(!c.contains(&k), "self-check: the take-back took it");
+    assert_eq!(kept, c.contains(&k));
+    assert!(c.weight() <= 8 << 20, "{} bytes resident", c.weight());
 }
 
 /// A large entry on probation (a packed value read alone) does not take its
