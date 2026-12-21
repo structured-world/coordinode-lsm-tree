@@ -694,6 +694,12 @@ harness = false
 path = "benches/large_block_admission.rs"
 required-features = ["std", "metrics"]
 
+[[bench]]
+name = "cache_census"
+harness = false
+path = "benches/cache_census.rs"
+required-features = ["std", "metrics", "columnar"]
+
 # Deterministic code layout for anything measured: with the default 16
 # codegen units and no LTO, ANY code change reshuffles function placement and
 # moves hot loops across cache lines, stepping macro-benchmarks by several

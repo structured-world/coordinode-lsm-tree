@@ -472,9 +472,11 @@ impl Metrics {
         self.block_load_shared.load(Relaxed)
     }
 
-    /// Blocks read from disk too heavy for any block cache shard, so every
-    /// read of one reads the file again. A steady rise points at tables
-    /// written for a larger cache, or at blocks written whole by policy.
+    /// Blocks read from disk that the block cache did not keep, so every read
+    /// of one reads the file again: heavier than half the cache, or heavier
+    /// than half a shard with no room among the large entries read since. A
+    /// steady rise points at tables written for a larger cache, or at blocks
+    /// written whole by policy.
     pub fn block_cache_refused_count(&self) -> usize {
         self.block_cache_refused.load(Relaxed)
     }

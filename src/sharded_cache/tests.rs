@@ -459,6 +459,46 @@ fn a_large_entry_does_not_take_a_pinned_ones_room() {
     assert!(!c.contains(&2));
 }
 
+/// An insert says whether the cache kept the entry: a large one it had no
+/// room for is reported refused, as is one heavier than the cache keeps at
+/// all, and an ordinary one kept. A caller counting refusals by weight alone
+/// saw only the second.
+#[test]
+fn an_insert_reports_a_large_entry_refused_for_room() {
+    let c = byte_cache(800);
+    assert!(c.insert_with_priority(1, vec![1u8; 400], Priority::High));
+    assert!(
+        !c.insert(2, vec![2u8; 400]),
+        "no room beside the pinned entry"
+    );
+    assert!(!c.insert(3, vec![3u8; 500]), "heavier than half the cache");
+    assert!(c.insert(4, vec![4u8; 10]));
+}
+
+/// The census counts every entry offered and the ones refused, by weight,
+/// whether refused for weight or for room.
+#[cfg(feature = "metrics")]
+#[test]
+fn the_census_counts_entries_refused_for_room_and_for_weight() {
+    let c = byte_cache(800);
+    c.insert_with_priority(1, vec![1u8; 400], Priority::High);
+    c.insert(2, vec![2u8; 400]);
+    c.insert(3, vec![3u8; 500]);
+    c.insert(4, vec![4u8; 10]);
+    c.refuse(600);
+    let census = c.census();
+    assert_eq!(census.offered, 5);
+    assert_eq!(census.offered_bytes, 400 + 400 + 500 + 10 + 600);
+    assert_eq!(census.refused, 3);
+    assert_eq!(census.refused_bytes, 400 + 500 + 600);
+    // 400 and 500 are 9 bits long, 600 is 10.
+    assert_eq!(census.refused_sizes[9], 2);
+    assert_eq!(census.refused_sizes[10], 1);
+    assert_eq!(census.large_bytes, 400);
+    assert_eq!(census.shards.len(), 8);
+    assert_eq!(census.shards.iter().sum::<u64>(), 10);
+}
+
 /// A large entry that only just went in gives way too when a main queue
 /// grows into what its shard lends. Spared for its tenure, it left the cache
 /// over its capacity for as long as no further write came.
@@ -942,7 +982,9 @@ fn concurrent_stress_keeps_invariants() {
                     match i % 4 {
                         // Payload byte value is irrelevant (all entries are
                         // 64 B); a constant avoids a u64→u8 cast lint.
-                        0 => cache.insert(key, vec![0u8; 64]),
+                        0 => {
+                            cache.insert(key, vec![0u8; 64]);
+                        }
                         1 => {
                             let _ = cache.get(&key);
                         }
