@@ -45,6 +45,101 @@ mod outside_spans {
             }
         }
     }
+
+    /// Orders keys backwards, as a caller's comparator may.
+    struct Reverse;
+
+    impl crate::comparator::UserComparator for Reverse {
+        fn name(&self) -> &'static str {
+            "outside-spans-reverse"
+        }
+
+        fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+            b.cmp(a)
+        }
+    }
+
+    /// Under a comparator that orders keys backwards the spans answer as a
+    /// scan under that comparator does, and as the forward case mirrored:
+    /// table bounds and tombstone ends follow the caller's order, not bytes.
+    #[test]
+    fn merged_spans_follow_a_caller_comparator() {
+        let forward = crate::comparator::default_comparator();
+        let reverse: crate::comparator::SharedComparator = std::sync::Arc::new(Reverse);
+        let mirror = |i: u8| key(100 - i);
+        let ranges = [(40, 45), (10, 20), (15, 18), (20, 25), (60, 60), (18, 30)];
+        let forward_spans = OutsideSpans::from_ranges(
+            ranges.iter().map(|&(a, b)| (key(a), key(b))).collect(),
+            forward.as_ref(),
+        );
+        let mirrored: Vec<_> = ranges
+            .iter()
+            .map(|&(a, b)| (mirror(a), mirror(b)))
+            .collect();
+        let spans = OutsideSpans::from_ranges(mirrored.clone(), reverse.as_ref());
+        assert_eq!(spans.0.len(), 3);
+        for start in 0..70 {
+            for end in start + 1..=70 {
+                let rt = RangeTombstone::new(mirror(start), mirror(end), 1);
+                let scanned = mirrored.iter().any(|(min, max)| {
+                    reverse.compare(&rt.start, max).is_le() && reverse.compare(min, &rt.end).is_lt()
+                });
+                let answer = spans.overlaps(&rt, reverse.as_ref());
+                assert_eq!(answer, scanned, "[{start}, {end})");
+                let forward_rt = RangeTombstone::new(key(start), key(end), 1);
+                assert_eq!(
+                    answer,
+                    forward_spans.overlaps(&forward_rt, forward.as_ref()),
+                    "[{start}, {end}) mirrored"
+                );
+            }
+        }
+    }
+
+    /// Comparator calls the spans make, for the probe below.
+    static CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// Byte order, counting its calls.
+    struct Counting;
+
+    impl crate::comparator::UserComparator for Counting {
+        fn name(&self) -> &'static str {
+            "outside-spans-counting"
+        }
+
+        fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+            CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            a.cmp(b)
+        }
+    }
+
+    /// A thousand tombstones against a thousand tables outside the compaction
+    /// cost a sort and a binary search each, not the million table probes a
+    /// scan per tombstone makes.
+    #[test]
+    fn spans_answer_many_tombstones_with_few_comparisons() {
+        const TABLES: u16 = 1000;
+        const TOMBSTONES: u16 = 1000;
+        let wide = |i: u16| UserKey::from(i.to_be_bytes().as_slice());
+        // Disjoint tables, given in reverse so the sort does real work.
+        let ranges = (0..TABLES)
+            .rev()
+            .map(|t| (wide(t * 4), wide(t * 4 + 1)))
+            .collect();
+        CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
+        let spans = OutsideSpans::from_ranges(ranges, &Counting);
+        let mut overlapping = 0;
+        for r in 0..TOMBSTONES {
+            // Every other tombstone sits in a gap between two tables.
+            let start = r * 4 + 1 + (r % 2);
+            let rt = RangeTombstone::new(wide(start), wide(start + 1), 1);
+            overlapping += usize::from(spans.overlaps(&rt, &Counting));
+        }
+        let calls = CALLS.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(overlapping, usize::from(TOMBSTONES / 2));
+        let scan = usize::from(TABLES) * usize::from(TOMBSTONES);
+        assert!(calls * 20 < scan, "{calls} comparisons against {scan}");
+    }
 }
 
 mod chain_completeness {
