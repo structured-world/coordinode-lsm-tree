@@ -1342,6 +1342,7 @@ impl<'a> Accessor<'a> {
             // the decoded frame, not what was read.
             let weight = frame.weight();
             if matches!(into, PrefetchInto::Cache) && weight > cache.max_entry_weight() {
+                cache.refuse(weight);
                 continue;
             }
             if weight > *admit_budget {

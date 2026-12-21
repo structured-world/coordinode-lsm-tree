@@ -42,7 +42,8 @@ pub struct Metrics {
     /// read of the file.
     pub(crate) block_load_shared: AtomicUsize,
 
-    /// Blocks read from disk that no shard of the block cache can hold.
+    /// Blocks read from disk that the block cache did not keep (see
+    /// [`Metrics::block_cache_refused_count`] for the reasons).
     pub(crate) block_cache_refused: AtomicUsize,
 
     /// Bytes of the blocks counted by `block_cache_refused`.
@@ -472,9 +473,16 @@ impl Metrics {
         self.block_load_shared.load(Relaxed)
     }
 
-    /// Blocks read from disk too heavy for any block cache shard, so every
-    /// read of one reads the file again. A steady rise points at tables
-    /// written for a larger cache, or at blocks written whole by policy.
+    /// Blocks read from disk that the block cache did not keep, so the next
+    /// read of one reads the file again unless a later read's block is kept:
+    /// heavier than half the cache; heavier than half a shard with no room
+    /// among the large entries read since, or seen for the first time while
+    /// the shards' main queues leave it none; offered while another large
+    /// block was being taken in, which a miss does not wait for; or taken
+    /// out again by the eviction its own insert set off. A steady rise points
+    /// at tables written for a larger cache, or at blocks written whole by
+    /// policy; a few under concurrent misses of large blocks are the ones
+    /// that found another being taken in.
     pub fn block_cache_refused_count(&self) -> usize {
         self.block_cache_refused.load(Relaxed)
     }
