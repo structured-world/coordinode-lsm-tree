@@ -954,6 +954,37 @@ fn a_take_back_passes_over_the_shards_whose_locks_are_taken() {
     assert!(c.weight() <= 800, "{} bytes resident", c.weight());
 }
 
+/// An admission probe holds its shard's lock without the release that takes
+/// the cache back: a take-back that passed over the shard while the probe
+/// held it left the cache over its capacity, and nothing took it back until
+/// a later write. The probe, letting go of a shard past its share, takes
+/// the cache back itself.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shards' locks are held across the insert on purpose"
+)]
+fn a_probe_that_held_a_shard_past_its_share_takes_the_cache_back() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let grown = (at + 1) % 8;
+    grow_with_the_large_lock_held(&c, grown);
+
+    // The probe's hold of the grown shard (the raw lock, as `admit_where`
+    // takes it), and the large entry's shard held so the take-back cannot
+    // turn the large entry out instead.
+    let held_large = c.lock(&c.shards[at].0);
+    let probe = c.shards[grown].0.table.lock();
+    let k = keys_of_shard(&c, (at + 2) % 8, 10_000).next().unwrap();
+    c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+    drop(probe);
+    c.release(&c.shards[at].0, held_large, Evicted::new());
+    assert!(c.weight() > 800, "self-check: the take-back passed over");
+
+    let probed = keys_of_shard(&c, grown, 20_000).next().unwrap();
+    assert!(!c.admit(&probed, 50), "self-check: no room in the shard");
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
 /// A large insert that runs the take-back another writer left to it looks its
 /// entry up after: one the take-back left is reported kept.
 #[test]

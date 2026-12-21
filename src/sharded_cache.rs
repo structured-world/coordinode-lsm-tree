@@ -1035,6 +1035,11 @@ where
         if !over {
             return node.is_some();
         }
+        // A take-back handed to the holder of the large entries' lock (see
+        // `take_back`) runs after this insert returns, and what it evicts
+        // counts as a later eviction, not a refusal: reporting it here would
+        // have the miss wait on that lock, which no miss does. Only the
+        // refusal counts read this answer, and they undercount by those.
         self.take_back();
         node.is_some_and(|node| Self::still_held(shard, node))
     }
@@ -1649,11 +1654,23 @@ where
             return false;
         };
         let policy = write.policy_mut();
-        if policy.in_ghost(h) {
-            return true;
+        let admitted = policy.in_ghost(h);
+        if !admitted {
+            policy.push_ghost(h);
         }
-        policy.push_ghost(h);
-        false
+        drop(write);
+        // This lock is let go without a release: a take-back that passed
+        // over the shard while it was held here left it past its share, and
+        // the cache over its capacity, to the shard's next writer. A shard
+        // lends nothing while no large entry is held, the common case.
+        let large = self.large_resident.load(Ordering::Relaxed);
+        if large > 0 {
+            let lent = large.div_ceil(self.shards.len() as u64);
+            if shard.resident.load(Ordering::Relaxed) > self.shard_capacity().saturating_sub(lent) {
+                self.take_back();
+            }
+        }
+        admitted
     }
 
     /// Whether `key`'s shard has ever had to evict to stay within capacity,
