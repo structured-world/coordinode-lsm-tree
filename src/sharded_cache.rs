@@ -1044,10 +1044,12 @@ where
     fn take_back(&self) {
         while self.weight() > self.capacity() {
             let large = self.large.try_lock().or_else(|| {
-                // Sequentially consistent with the holder's swap: either it
-                // sees the flag after letting go, or this try finds the lock
-                // let go.
-                self.take_back_pending.store(true, Ordering::SeqCst);
+                // A swap, not a store: the flag's writes are all swaps, so
+                // they fall in one order. Ahead of the holder's, it sees the
+                // flag; after it, this swap reads the holder's write, which
+                // it made once it let go of the lock, and this try finds the
+                // lock let go.
+                self.take_back_pending.swap(true, Ordering::AcqRel);
                 self.large.try_lock()
             });
             let Some(mut large) = large else {
@@ -1055,7 +1057,7 @@ where
             };
             self.give_way(&mut large, false, None);
             drop(large);
-            if !self.take_back_pending.swap(false, Ordering::SeqCst) {
+            if !self.take_back_pending.swap(false, Ordering::AcqRel) {
                 return;
             }
         }
@@ -1065,13 +1067,11 @@ where
     /// back what a writer that found the lock taken left to it. Returns
     /// whether there was any.
     fn handed_back(&self) -> bool {
-        // A load orders against the writer's store as the swap does: a flag
-        // stored after it comes with a second try that finds the lock let go.
-        // Only a set flag needs clearing, so the common case writes nothing.
-        if !self.take_back_pending.load(Ordering::SeqCst) {
-            return false;
-        }
-        let pending = self.take_back_pending.swap(false, Ordering::SeqCst);
+        // A swap even where nothing is pending: a load first would read the
+        // flag outside the swaps' order, and a writer that set it after
+        // could still miss the lock this holder just let go, leaving the
+        // take-back to no one (see `take_back`).
+        let pending = self.take_back_pending.swap(false, Ordering::AcqRel);
         if pending {
             self.take_back();
         }
