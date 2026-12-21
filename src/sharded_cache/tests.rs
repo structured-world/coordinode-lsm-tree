@@ -459,6 +459,25 @@ fn a_large_entry_does_not_take_a_pinned_ones_room() {
     assert!(!c.contains(&2));
 }
 
+/// A large entry read between every insert stays while blocks read twice
+/// fill the main queues: what was read again outranks a large entry only
+/// while that one is not read too. Taken out for every block promoted, an
+/// index of a table a small cache reads was read from the file on most
+/// lookups and refused each time it came back.
+#[test]
+fn a_large_entry_read_on_every_lookup_outlasts_blocks_read_twice() {
+    // Two passes over the same blocks, as two passes of point reads load
+    // them: the second finds each in the ghost queue and takes it straight
+    // into the main queue.
+    let c = byte_cache(800);
+    assert!(c.insert(1_000, vec![7u8; 300]));
+    for (n, k) in (0..200u64).chain(0..200).enumerate() {
+        c.insert(k, vec![0u8; 20]);
+        assert!(c.get(&1_000).is_some(), "the read entry left at insert {n}");
+        assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+    }
+}
+
 /// An insert says whether the cache kept the entry: a large one it had no
 /// room for is reported refused, as is one heavier than the cache keeps at
 /// all, and an ordinary one kept. A caller counting refusals by weight alone
@@ -554,6 +573,34 @@ fn a_large_entry_the_main_queues_leave_no_room_for_evicts_nothing() {
     assert_eq!(c.get(&9_000_000), None, "no room beside the main queues");
     assert_eq!(c.weight(), before, "nothing evicted for it");
     assert!(small.iter().all(|k| c.contains(k)));
+}
+
+/// The same entry missed again is taken, the main queues giving up what it
+/// needs in their own order: refused at every miss, the filter or index of
+/// a table first read once the main queues had filled was read from the
+/// file on every lookup.
+#[test]
+fn a_large_entry_the_main_queues_leave_no_room_for_is_taken_on_its_repeat() {
+    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+
+    assert!(
+        !c.insert(9_000_000, vec![7u8; 1 << 20]),
+        "self-check: first miss refused"
+    );
+    assert!(
+        c.insert(9_000_000, vec![7u8; 1 << 20]),
+        "its repeat is taken"
+    );
+    assert_eq!(c.get(&9_000_000), Some(vec![7u8; 1 << 20]));
+    assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
 }
 
 /// A large entry that goes in while another shard's writer holds its lock
