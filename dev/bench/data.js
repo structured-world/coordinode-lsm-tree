@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797729823433,
+  "lastUpdate": 1797818512957,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -106918,6 +106918,90 @@ window.BENCHMARK_DATA = {
             "value": 424675.47186949785,
             "unit": "ops/sec",
             "extra": "P50: 2.2us | P99: 7.6us | P99.9: 26.3us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6679ac5f211744acae91cf8554fcd0848637e945",
+          "message": "perf(memtable): reuse large-value buffers across memtables (#1163)\n\n## Summary\n\n- A memtable value over the 64 KiB arena limit is copied into a heap\nbuffer reused across memtables instead of a fresh allocation, so a\nlarge-value overwrite no longer faults its pages in on every insert.\n- The overwrite harness splits the 1 MiB and 4 MiB value overwrites into\nmemtable, flush CPU and each kind of sync.\n\n## Changes\n\n- `src/memtable/large_values.rs`: process-wide pool of shared heap\nbuffers, sized to the value rounded up to an eighth of its power of two;\na dropped memtable gives back the buffers no reader views; the pool is\nbounded by the buffer bytes of the largest memtable dropped lately and\nevicts the least recently returned buffer.\n- `SkipMap` copies borrowed values over the arena limit into a pooled\nbuffer and reports on drop whether it held values.\n- `tools/compare-rocksdb`: `overwrite_parts` on the `_blobs_1mib` /\n`_blobs_4mib` groups for the tree, blob tree and blob tree zstd, with\n`no-table-sync`, `no-blob-sync`, `sched-idles` and `sched-plain` arms.\n\n## Testing\n\nfmt, clippy (all features, default features, `tools/sst-dump`), the full\nnextest suite, doc tests, the doc build with `-D warnings` and the\nno-std check pass locally; CI runs the full matrix. Measurements (Linux\nA/B against the previous commit, ratios to RocksDB, Windows against\n`main`) are in #943.\n\nCloses #943\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Performance**\n* Large values can use reusable buffers, reducing repeated allocation\nduring storage operations.\n* Buffers are retained within a managed limit, while values still in use\nremain readable.\n* **Benchmarks**\n* Added comparisons across storage formats, compression settings,\nsynchronization options, and scheduler configurations.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-21T02:13:44+02:00",
+          "tree_id": "4a6150c265d30e874090680b676ac4e1ceb11a28",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/6679ac5f211744acae91cf8554fcd0848637e945"
+        },
+        "date": 1797818511630,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 152582.70365962115,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.9us | P99.9: 27.6us\nthreads: 1 | elapsed: 3.51s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3152547.551608622,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.9us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 969155.3751302684,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 11.5us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 466835.17704829125,
+            "unit": "ops/sec",
+            "extra": "P50: 2.0us | P99: 7.0us | P99.9: 25.9us\nthreads: 1 | elapsed: 0.43s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3534704.943774421,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 330492.93821527716,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.4us | P99.9: 15.5us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 204634.4164047398,
+            "unit": "ops/sec",
+            "extra": "P50: 4.2us | P99: 9.4us | P99.9: 19.8us\nthreads: 1 | elapsed: 0.98s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 1009617.8671589334,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.7us | P99.9: 11.1us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1065741.540486021,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 414791.3827272747,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.5us | P99.9: 28.8us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
           }
         ]
       }
