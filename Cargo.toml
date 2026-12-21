@@ -698,7 +698,7 @@ required-features = ["std", "metrics"]
 name = "cache_census"
 harness = false
 path = "benches/cache_census.rs"
-required-features = ["std", "metrics", "columnar"]
+required-features = ["std", "metrics", "columnar", "zstd"]
 
 # Deterministic code layout for anything measured: with the default 16
 # codegen units and no LTO, ANY code change reshuffles function placement and
