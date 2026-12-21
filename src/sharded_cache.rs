@@ -441,11 +441,8 @@ impl<K: Eq, V> Write<'_, K, V, Policy> {
         let policy = self.policy();
         let share = policy.capacity.saturating_sub(policy.lent);
         self.policy_mut().spared = 0;
-        while self.policy().resident_bytes() > share {
-            if !self.evict_one(evicted) {
-                break;
-            }
-        }
+        // A shard over its share holds a live entry to evict.
+        while self.policy().resident_bytes() > share && self.evict_one(evicted) {}
     }
 
     /// Frees (or migrates) one live entry. Returns `false` only when both queues
@@ -1008,7 +1005,6 @@ where
         write: Write<'_, K, V, Policy>,
         evicted: Evicted<V>,
         node: Option<Node>,
-        wait: bool,
     ) -> bool {
         let (over, node) = shard.release_holding(
             write,
@@ -1021,19 +1017,14 @@ where
             return node.is_some();
         }
         self.take_back();
-        node.is_some_and(|node| Self::still_held(shard, node, wait))
+        node.is_some_and(|node| Self::still_held(shard, node))
     }
 
-    /// Whether `node` still holds its entry in `shard`. A writer that does
-    /// not `wait` and finds the lock taken takes it as held: the cache did not
-    /// take it out on this writer's account.
-    fn still_held(shard: &Shard<K, V>, node: Node, wait: bool) -> bool {
-        let write = if wait {
-            Some(shard.table.lock())
-        } else {
-            shard.table.try_lock()
-        };
-        write.is_none_or(|write| write.is_live(node))
+    /// Whether `node` still holds its entry in `shard`, read without the
+    /// shard's lock: a writer that finds it taken still learns whether the
+    /// take-back its insert brought on evicted the entry.
+    fn still_held(shard: &Shard<K, V>, node: Node) -> bool {
+        shard.table.holds(node)
     }
 
     /// Takes the cache back within its capacity where the shards' main
@@ -1052,17 +1043,15 @@ where
     #[cold]
     fn take_back(&self) {
         while self.weight() > self.capacity() {
-            let mut large = if let Some(large) = self.large.try_lock() {
-                large
-            } else {
+            let large = self.large.try_lock().or_else(|| {
                 // Sequentially consistent with the holder's swap: either it
                 // sees the flag after letting go, or this try finds the lock
                 // let go.
                 self.take_back_pending.store(true, Ordering::SeqCst);
-                let Some(large) = self.large.try_lock() else {
-                    return;
-                };
-                large
+                self.large.try_lock()
+            });
+            let Some(mut large) = large else {
+                return;
             };
             self.give_way(&mut large, false, None);
             drop(large);
@@ -1133,6 +1122,10 @@ where
         clippy::significant_drop_tightening,
         reason = "`release` takes the shard's lock and drops it, which the lint does not follow"
     )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a queued entry's shard number came from `index_of`"
+    )]
     fn age_large(
         &self,
         large: &mut Large,
@@ -1141,16 +1134,16 @@ where
         watch: Option<(usize, Node)>,
     ) -> bool {
         let limit = self.large_limit();
+        // Each entry is turned once: an entry pushed back is one already
+        // counted, so the queue never runs out before the turns do.
         let mut turns = large.queue.len();
         let mut kept = true;
-        while turns > 0 && self.large_resident.load(Ordering::Relaxed) + weight > limit {
+        while turns > 0
+            && self.large_resident.load(Ordering::Relaxed) + weight > limit
+            && let Some((at, node, stamp, pinned)) = large.queue.pop_front()
+        {
             turns -= 1;
-            let Some((at, node, stamp, pinned)) = large.queue.pop_front() else {
-                return kept;
-            };
-            let Some(shard) = self.shards.get(at) else {
-                continue;
-            };
+            let shard = &self.shards[at];
             let mut evicted = Evicted::new();
             let mut write = if wait {
                 self.lock(&shard.0)
@@ -1308,6 +1301,10 @@ where
     /// (a cache far too small for its blocks) the misses of many threads
     /// would otherwise all queue here. A writer that does not `wait` drops
     /// the entry where a shard's lock it needs is taken.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the shard number came from `index_of`"
+    )]
     fn insert_large(
         &self,
         key: K,
@@ -1327,10 +1324,8 @@ where
         match taken {
             Err(admission) => admission,
             Ok(_) if !took_back => Admission::Kept,
-            Ok((at, node)) => match self.shards.get(at) {
-                Some(shard) if Self::still_held(&shard.0, node, wait) => Admission::Kept,
-                _ => Admission::Refused,
-            },
+            Ok((at, node)) if Self::still_held(&self.shards[at].0, node) => Admission::Kept,
+            Ok(_) => Admission::Refused,
         }
     }
 
@@ -1339,6 +1334,10 @@ where
     #[expect(
         clippy::significant_drop_tightening,
         reason = "`release` takes the shard's lock and drops it, which the lint does not follow"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`index_of` is below the shard count"
     )]
     fn insert_large_held(
         &self,
@@ -1351,9 +1350,7 @@ where
     ) -> Result<(usize, Node), Admission> {
         let h = self.hasher.hash_one(&key);
         let at = self.index_of(h);
-        let Some(shard) = self.shards.get(at) else {
-            return Err(Admission::Refused);
-        };
+        let shard = &self.shards[at];
         {
             // What the key holds now as a large entry gives its bytes back
             // when replaced, so only the difference needs room. Looked up
@@ -1666,7 +1663,7 @@ where
             let mut evicted = Evicted::new();
             let mut write = self.lock(shard);
             let node = write.insert_entry(h, key, value, weight, priority, &mut evicted);
-            self.release_insert(shard, write, evicted, node, true)
+            self.release_insert(shard, write, evicted, node)
         };
         self.count(weight, kept);
         kept
@@ -1694,7 +1691,7 @@ where
             };
             let mut evicted = Evicted::new();
             let node = write.insert_entry(h, key, value, weight, priority, &mut evicted);
-            self.release_insert(shard, write, evicted, node, false)
+            self.release_insert(shard, write, evicted, node)
         };
         self.count(weight, kept);
         kept
@@ -1720,7 +1717,7 @@ where
         let weight = self.weighter.weight(&key, &value);
         let mut evicted = Evicted::new();
         let node = write.insert_entry(h, key, value, weight, Priority::Normal, &mut evicted);
-        let kept = self.release_insert(shard, write, evicted, node, true);
+        let kept = self.release_insert(shard, write, evicted, node);
         self.count(weight, kept);
     }
 

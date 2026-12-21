@@ -371,6 +371,14 @@ impl<K, V, P> Table<K, V, P> {
             locked: self.writes.locked.try_lock()?,
         })
     }
+
+    /// [`Write::is_live`] without the lock: `node` came from this table, so
+    /// its segment is stored, and taking an entry out clears `VISIBLE` in the
+    /// same word before a reuse moves the version on.
+    pub(super) fn holds(&self, node: Node) -> bool {
+        let meta = self.slot(node.link).meta.load(Ordering::Acquire);
+        meta & STATE == VISIBLE && version_of(meta) == node.version
+    }
 }
 
 impl<K: Eq, V, P> Table<K, V, P> {
