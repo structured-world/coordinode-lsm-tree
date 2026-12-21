@@ -994,6 +994,39 @@ fn only_borrowed_bytes_up_to_the_limit_go_into_the_arena() {
     assert!(!placed(InsertBytes::Shared(make_value(b"small"))));
 }
 
+/// Bytes past the arena limit land in a pooled buffer: a value a reader holds
+/// stays readable after the map drops, and the buffer no reader holds goes to
+/// the pool the next memtable takes from.
+#[cfg(not(feature = "bytes_1"))]
+#[test]
+fn a_dropped_map_hands_its_unread_large_value_buffer_to_the_pool() {
+    use crate::memtable::large_values::{BufferPool, LargeValues, buffer_size};
+    // A pool of this test alone: the shared one changes with every map other
+    // tests in the process drop.
+    let pool: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+    let len = ARENA_VALUE_MAX + 1;
+    let size = buffer_size(u32::try_from(len).unwrap()) as usize;
+
+    let mut map = new_map();
+    map.large_values = LargeValues::with_pool(pool);
+    map.insert_with_kv_digest(
+        &make_key(b"held", 1),
+        InsertBytes::Borrowed(&vec![1u8; len]),
+        None,
+    );
+    map.insert_with_kv_digest(
+        &make_key(b"free", 1),
+        InsertBytes::Borrowed(&vec![2u8; len]),
+        None,
+    );
+    let held = map.point_get(b"held", SeqNo::MAX).unwrap().value;
+    drop(map);
+
+    assert_eq!(pool.pooled_bytes(), size);
+    assert_eq!(held.len(), len);
+    assert!(held.iter().all(|&b| b == 1));
+}
+
 /// An insert that unwinds between reserving its value slot and writing it
 /// (a failed allocation of its node or of its value's buffer, which unwinds
 /// without `std`) leaves the slot an empty value: the store drops every

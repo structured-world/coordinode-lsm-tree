@@ -4,6 +4,8 @@
 
 pub(crate) mod arena;
 pub(crate) mod interval_tree;
+#[cfg(not(feature = "bytes_1"))]
+pub(crate) mod large_values;
 pub(crate) mod own_line;
 use own_line::OwnLine;
 pub(crate) mod skiplist;
