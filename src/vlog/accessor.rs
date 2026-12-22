@@ -489,6 +489,9 @@ impl<'a> Accessor<'a> {
     /// # Errors
     ///
     /// Propagates `read`.
+    // Out of line: the callers' hits stay as short as before a miss was
+    // split off.
+    #[inline(never)]
     fn load_missed(
         &self,
         tree_id: TreeId,
@@ -1134,6 +1137,7 @@ impl<'a> Accessor<'a> {
     /// # Errors
     ///
     /// As [`Self::chunk`], and a chunk that does not fit the head's table.
+    #[inline]
     fn read_covering(
         &self,
         tree_id: TreeId,

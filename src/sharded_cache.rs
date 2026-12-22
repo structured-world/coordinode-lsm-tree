@@ -753,6 +753,10 @@ struct Large {
     /// so entries have to stay longer to be read again. Eased by one, down
     /// to [`TENURE_MIN`], by each key that was not.
     tenure: u64,
+    /// The keys refused for the large entries' room lately, by hash, each
+    /// with `crowded` at that insert, oldest first: those of the last
+    /// inserts that needed room, as many as there are entries held.
+    refused: VecDeque<(u64, u64)>,
 }
 
 /// The least and most of [`Large::tenure`].
@@ -773,23 +777,49 @@ impl Large {
     }
 
     /// Whether an unread entry that went in at `stamp` has been in long
-    /// enough to give way to a new one: for two inserts that needed room per
-    /// entry held. Without it, keys read in a round a little larger than the
+    /// enough to give way to a new one: for `tenure` inserts that needed room
+    /// per entry held. Without it, keys read in a round a little larger than the
     /// cache holds each evict the one read next, and none is ever found;
     /// with it the entries held stay for many rounds and are found in each.
-    fn tenured(&self, stamp: u64) -> bool {
-        self.crowded.wrapping_sub(stamp) >= self.tenure * (self.queue.len() as u64 + 1)
+    fn tenured(&self, stamp: u64, tenure: u64) -> bool {
+        self.crowded.wrapping_sub(stamp) >= tenure * (self.queue.len() as u64 + 1)
     }
 
-    /// Counts an insert that needed room, for a key the cache evicted not
-    /// long ago (`back`) or one it did not.
-    fn crowd(&mut self, back: bool) {
+    /// Counts an insert that needed room, for the key hashed to `hash`, one
+    /// the cache evicted not long ago (`back`) or one it did not. Returns the
+    /// tenure an unread entry has to have served to give way to it.
+    ///
+    /// That is one turn for a key refused within as many such inserts as
+    /// there are entries held: kept then, it would have been found by now,
+    /// while the unread entry was not. Held to the full tenure, a few keys
+    /// read over and over stayed out of a cache full of what nothing read,
+    /// each of their misses counted as a key back too early and so keeping
+    /// the tenure at its longest. The misses of a round larger than the cache
+    /// come back later than that, and the entries it found stay for it.
+    fn crowd(&mut self, hash: u64, back: bool) -> u64 {
         self.crowded += 1;
         self.tenure = if back {
             (self.tenure * 2).min(TENURE_MAX)
         } else {
             (self.tenure - 1).max(TENURE_MIN)
         };
+        let held = self.queue.len() as u64 + 1;
+        while let Some(&(_, at)) = self.refused.front()
+            && self.crowded.wrapping_sub(at) > held
+        {
+            self.refused.pop_front();
+        }
+        if self.refused.iter().any(|&(refused, _)| refused == hash) {
+            1
+        } else {
+            self.tenure
+        }
+    }
+
+    /// Notes that the insert `crowd` just counted, of the key hashed to
+    /// `hash`, found no room.
+    fn refuse(&mut self, hash: u64) {
+        self.refused.push_back((hash, self.crowded));
     }
 }
 
@@ -983,6 +1013,7 @@ where
                 crowded: 0,
                 aged_at: 0,
                 tenure: TENURE_MIN,
+                refused: VecDeque::new(),
             }),
             take_back_pending: AtomicBool::new(false),
             resizing: spin::Mutex::new(()),
@@ -1301,7 +1332,7 @@ where
         // The large entries first, so each shard then evicts against the
         // share it still lends.
         let mut large = self.large.lock();
-        self.trim_large(&mut large, 0, true, false, true);
+        self.trim_large(&mut large, 0, TENURE_MIN, true, false, true);
         for (index, shard) in self.shards.iter().enumerate() {
             let per_shard = shard_capacity(capacity, shards, index);
             let mut evicted = Evicted::new();
@@ -1321,8 +1352,9 @@ where
         self.handed_back();
     }
 
-    /// Evicts large entries, oldest unread first, until `weight` more fits
-    /// what they may weigh together, or none is left to give way. A resize
+    /// Evicts large entries, oldest unread first, those that served `tenure`,
+    /// until `weight` more fits what they may weigh together, or none is left
+    /// to give way. A resize
     /// is `forced`: it evicts down whatever the entries' time in the cache,
     /// the unread first and then the read.
     /// Room for a `pinned` entry (an index, a filter: what every read walks)
@@ -1332,7 +1364,15 @@ where
         clippy::significant_drop_tightening,
         reason = "`release` takes the shard's lock and drops it, which the lint does not follow"
     )]
-    fn trim_large(&self, large: &mut Large, weight: u64, forced: bool, pinned: bool, wait: bool) {
+    fn trim_large(
+        &self,
+        large: &mut Large,
+        weight: u64,
+        tenure: u64,
+        forced: bool,
+        pinned: bool,
+        wait: bool,
+    ) {
         let limit = self.large_limit();
         let ages = forced || large.ages();
         // Each entry is turned once, or once per frequency credit it holds
@@ -1366,7 +1406,7 @@ where
                 large.queue.push_back((at, node, stamp, held_pinned));
                 continue;
             }
-            let tenured = forced || large.tenured(stamp) || (pinned && !held_pinned);
+            let tenured = forced || large.tenured(stamp, tenure) || (pinned && !held_pinned);
             let mut evicted = Evicted::new();
             let mut write = if wait {
                 self.lock(&shard.0)
@@ -1477,14 +1517,16 @@ where
             let more = weight.saturating_sub(held);
             let limit = self.large_limit();
             if self.large_resident.load(Ordering::Relaxed) + more > limit {
-                large.crowd(back);
-                self.trim_large(large, more, false, priority == Priority::High, wait);
+                let tenure = large.crowd(h, back);
+                self.trim_large(large, more, tenure, false, priority == Priority::High, wait);
             }
             // Refused for the large entries' own room: those read since, or
-            // in for less than their tenure, stay. The key is not remembered:
-            // it was not evicted, and a key taken for one coming back would
-            // lengthen the tenure that refused it.
+            // in for less than their tenure, stay. The key is remembered as
+            // refused, not in the ghost queue: it was not evicted, and a key
+            // taken for one coming back would lengthen the tenure that
+            // refused it.
             if self.large_resident.load(Ordering::Relaxed) + more > limit {
+                large.refuse(h);
                 return Err(Admission::Refused);
             }
             // An entry seen for the first time takes its room from the

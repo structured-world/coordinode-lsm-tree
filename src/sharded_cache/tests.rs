@@ -1786,6 +1786,46 @@ fn a_round_of_large_keys_four_times_the_cache_keeps_a_set_in_use() {
     assert!(found >= 20 * 6, "{found} of 880 reads found their entry");
 }
 
+/// Misses of a pair of large keys read by turns, right after random reads
+/// over far more keys than the cache holds left it full of others.
+fn misses_of_a_hot_pair_after_random_reads(shards: u64) -> u64 {
+    // An entry is just heavier than a shard, so about seven eighths as many
+    // as there are shards are held.
+    let c = byte_cache_of(100 * shards, usize::try_from(shards).unwrap());
+    let read = |key: u64| {
+        let missed = c.get(&key).is_none();
+        if missed {
+            c.insert(key, vec![0u8; 101]);
+        }
+        u64::from(missed)
+    };
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    for _ in 0..64 * shards {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        read(state % (32 * shards));
+    }
+    (0..5_000).map(|n| read(n % 2)).sum()
+}
+
+/// Large keys read over and over get in after about as many misses as the
+/// cache holds large entries, however long random reads before them had
+/// taught it to spare what it holds. A key refused and missed again at once
+/// counted as one evicted too early, which kept that time at its longest: a
+/// pair of 1 MiB values was read from the file 811 times before a 16 MiB
+/// cache, full of values nothing read, took them.
+#[test]
+fn large_keys_missed_again_at_once_take_the_place_of_unread_ones() {
+    for shards in [8, 16, 64] {
+        let misses = misses_of_a_hot_pair_after_random_reads(shards);
+        assert!(
+            misses <= 4 * shards,
+            "{misses} misses of two keys in a cache of {shards} large entries"
+        );
+    }
+}
+
 /// Entries heavier than half a shard do not depend on which shard their keys
 /// fall in: a shard holds one of them at most, so kept in the shards two
 /// that share one would evict each other in a cache with room for both.
