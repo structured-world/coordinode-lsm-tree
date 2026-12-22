@@ -224,7 +224,7 @@ fn a_range_read_in_one_request_is_not_gathered() -> crate::Result<()> {
         let (tree, value, _) = tree_of_chunks(folder.path(), fill, CompressionType::None)?;
         let kept = |chunks: usize| match fill {
             BlobCacheFill::Never => 0,
-            _ => chunks * CHUNK,
+            BlobCacheFill::Always => chunks * CHUNK,
         };
         let copied = |from: usize, to: usize| -> crate::Result<u64> {
             let before = tree.metrics().bytes_copied();
