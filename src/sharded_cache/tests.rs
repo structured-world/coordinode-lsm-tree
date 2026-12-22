@@ -874,11 +874,15 @@ impl Weighter<GatedKey, u64> for GatedWeight {
 /// read before, neither took the cache back.
 #[cfg(feature = "std")]
 #[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`release` takes the lock and drops it, which the lint does not follow"
+)]
 fn a_shard_released_while_a_large_entry_goes_in_takes_the_cache_back() {
     let c: ShardedCache<GatedKey, u64, GatedWeight, FxBuildHasher, Answers> =
         ShardedCache::with_census(800, 8, 1024, GatedWeight, FxBuildHasher);
     let key = |shard: usize, from: u64| GatedKey {
-        id: (from..)
+        id: (from..from + 10_000)
             .find(|&id| c.index_of(c.hasher.hash_one(id)) == shard)
             .unwrap(),
         gate: None,
