@@ -212,3 +212,30 @@ fn a_failed_read_of_chunks_is_reported_and_leaves_nothing_behind() -> crate::Res
     assert_eq!(injector.read_count(), 1);
     Ok(())
 }
+
+/// A range over chunks one request read, stored as they are, is a view of what
+/// was read: nothing is copied but what the cache keeps. A range of little of
+/// what was read is gathered, so it does not hold the rest.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_range_read_in_one_request_is_not_gathered() -> crate::Result<()> {
+    for fill in FILLS {
+        let folder = tempfile::tempdir()?;
+        let (tree, value, _) = tree_of_chunks(folder.path(), fill, CompressionType::None)?;
+        let kept = |chunks: usize| match fill {
+            BlobCacheFill::Never => 0,
+            _ => chunks * CHUNK,
+        };
+        let copied = |from: usize, to: usize| -> crate::Result<u64> {
+            let before = tree.metrics().bytes_copied();
+            assert_eq!(*part(&tree, from, to)?, value[from..to]);
+            Ok(tree.metrics().bytes_copied() - before)
+        };
+        assert_eq!(copied(5, 4 * CHUNK - 7)?, kept(4) as u64, "{fill:?}");
+        // The value's last chunks, up to its end.
+        assert_eq!(copied(LEN - 2 * CHUNK, LEN)?, kept(2) as u64, "{fill:?}");
+        let (from, to) = (7 * CHUNK - 10, 7 * CHUNK + 10);
+        assert_eq!(copied(from, to)?, kept(2) as u64 + 20, "{fill:?}");
+    }
+    Ok(())
+}

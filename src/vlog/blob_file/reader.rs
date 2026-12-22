@@ -413,6 +413,48 @@ pub(crate) fn assemble_stored(
     Ok(unsafe { value.assume_filled() })
 }
 
+/// Bytes `range` of a chunked value as a view of `read`, the stored bytes of
+/// its `chunks`, those of `range` in one read and each checked: where all are
+/// stored as they are, they lie there as in the value. `None` where they do
+/// not, or where the range is less than half of what it would keep in memory.
+///
+/// # Errors
+///
+/// As [`assemble`].
+pub(crate) fn view_of_read<C: core::borrow::Borrow<DecodedFrame>>(
+    head: &DecodedFrame,
+    chunks: &[C],
+    range: &Range<u64>,
+    read: &Slice,
+    compression: crate::CompressionType,
+) -> crate::Result<Option<UserValue>> {
+    let (size, count) = head.chunk_table()?;
+    let total = head.list.first().map_or(0, |e| u64::from(e.value_len));
+    let (covered, skip) = covering_chunks(head, range)?;
+    let len = range.end - range.start;
+    if read.len() as u64 / 2 > len {
+        return Ok(None);
+    }
+    for at in covered.clone() {
+        if !head.chunk(at)?.is_stored_as_is(compression) {
+            return Ok(None);
+        }
+    }
+    let fits = chunks.len() == (covered.end - covered.start) as usize
+        && covered
+            .zip(chunks)
+            .all(|(at, chunk)| chunk_fits(chunk.borrow(), at, (size, count), total));
+    if !fits || skip + len > read.len() as u64 {
+        return Err(invalid_blob());
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "within the read, checked above"
+    )]
+    let part = skip as usize..(skip + len) as usize;
+    Ok(Some(read.slice(part)))
+}
+
 /// Assembles a chunked value out of its head and `chunks`, the chunks of
 /// `range` (all of them when `None`), each decoded.
 ///

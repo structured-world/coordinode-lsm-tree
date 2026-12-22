@@ -17,7 +17,7 @@ use crate::{
             packed,
             reader::{
                 Reader, assemble, assemble_stored, check_key, chunk_frames, covering_chunks,
-                value_in,
+                value_in, view_of_read,
             },
         },
     },
@@ -1262,9 +1262,15 @@ impl<'a> Accessor<'a> {
             )?;
             return assemble(head, core::slice::from_ref(&chunk), Some(&range));
         }
-        let chunks = self.chunks(
+        let (chunks, read) = self.chunks(
             tree_id, blob_file, head, head_frame, &covered, cache, streams,
         )?;
+        if let Some(read) = read
+            && let Some(value) =
+                view_of_read(head, &chunks, &range, &read, blob_file.0.meta.compression)?
+        {
+            return Ok(value);
+        }
         let value = assemble(head, &chunks, Some(&range))?;
         // A range across chunks is gathered into a buffer of its own.
         self.count_gather(value.len());
@@ -1274,7 +1280,7 @@ impl<'a> Accessor<'a> {
     /// Chunks `covered` of the value `head`, frame `head_frame` of
     /// `blob_file`, names: from the cache, or from another read of them, and
     /// each run of those left in one request to the file, where they lie back
-    /// to back.
+    /// to back. With them the bytes read, where one request read them all.
     ///
     /// # Errors
     ///
@@ -1293,7 +1299,7 @@ impl<'a> Accessor<'a> {
         covered: &Range<u32>,
         cache: Option<&Cache>,
         streams: Option<&Cache>,
-    ) -> crate::Result<Vec<HeldFrame>> {
+    ) -> crate::Result<(Vec<HeldFrame>, Option<crate::Slice>)> {
         // The run is bounded by the head's table before a buffer is sized by
         // it.
         let (_, count) = head.chunk_table()?;
@@ -1336,11 +1342,14 @@ impl<'a> Accessor<'a> {
             if !followed {
                 self.read_ahead(tree_id, blob_file, head, head_frame, covered, streams);
             }
-            self.read_run(
+            let read = self.read_run(
                 tree_id, blob_file, head, head_frame, &run, cache, &mut leads, &mut held,
             )?;
+            if run == *covered {
+                return Ok((held, Some(read)));
+            }
         }
-        Ok(held)
+        Ok((held, None))
     }
 
     /// The chunk at `place`, number `at` of its value, if the cache holds it
@@ -1379,7 +1388,7 @@ impl<'a> Accessor<'a> {
     /// Reads chunks `run`, not empty, in one request, each cached as this
     /// read caches what it reads and handed to the reads waiting on the leads
     /// of it, and adds them to `held`. `leads`, of chunks of the run alone,
-    /// are all taken.
+    /// are all taken. Returns the bytes read.
     #[expect(
         clippy::too_many_arguments,
         reason = "one request: its value's place and head, its chunks, and who takes them"
@@ -1394,7 +1403,7 @@ impl<'a> Accessor<'a> {
         cache: Option<&Cache>,
         leads: &mut Vec<(u32, crate::cache::BlobLead<'_>)>,
         held: &mut Vec<HeldFrame>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<crate::Slice> {
         let malformed = super::blob_file::reader::invalid_blob;
         let timer = Cache::time_load();
         let (start, end) = chunks_span(blob_file, head_frame, run)?;
@@ -1440,7 +1449,7 @@ impl<'a> Accessor<'a> {
             let frames = chunk_frame(head_frame, run.start)?..chunk_frame(head_frame, run.end)?;
             cache.record_blob_loads(tree_id, blob_file.id(), frames, timer);
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// The chunked value `head`, frame `head_frame` of `blob_file`, read whole
