@@ -792,6 +792,130 @@ fn a_large_insert_whose_take_back_for_another_writer_takes_its_entry_reports_it_
     assert!(c.weight() <= 800, "{} bytes resident", c.weight());
 }
 
+/// A large entry removed while the main queues give way to it asks no more
+/// of the shards not reached yet: held to the share it lent before, they
+/// evicted blocks the cache had room for again.
+#[cfg(feature = "std")]
+#[test]
+fn shards_reclaimed_after_the_large_entry_left_keep_their_blocks() {
+    let c = gated_cache();
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let large = 1_000_000;
+    assert!(c.insert(large, Gated::plain(400)));
+    // Two pinned entries in each shard, grown past what they lend while the
+    // large entries' lock is held.
+    let mut held = c.large.lock();
+    for shard in 0..8 {
+        for (n, k) in keys_of_shard(&c, shard, 0).take(2).enumerate() {
+            let value = if (shard, n) == (0, 0) {
+                Gated::at(&gate, 50)
+            } else {
+                Gated::plain(50)
+            };
+            c.insert_with_priority(k, value, Priority::High);
+        }
+    }
+    assert_eq!(c.weight(), 1_200);
+    assert!(c.get(&large).is_some(), "read, it outlasts one turn");
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| gate.during_drop(|| c.remove(&large)));
+        c.give_way(&mut held, true, None);
+    });
+    drop(held);
+    assert_eq!(c.weight(), 750, "the first shard gave up one entry of 50");
+}
+
+/// A key whose drop waits at `gate`, if it has one: an evicted key is dropped
+/// under its shard's lock, where a value waits until the lock is let go.
+#[cfg(feature = "std")]
+struct GatedKey {
+    id: u64,
+    gate: Option<alloc::sync::Arc<Gate>>,
+}
+
+#[cfg(feature = "std")]
+impl PartialEq for GatedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+#[cfg(feature = "std")]
+impl Eq for GatedKey {}
+
+#[cfg(feature = "std")]
+impl Hash for GatedKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for GatedKey {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.dropping.store(true, Ordering::Release);
+            Gate::wait(&gate.passed);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Weighter<GatedKey, u64> for GatedWeight {
+    fn weight(&self, _: &GatedKey, v: &u64) -> u64 {
+        *v
+    }
+}
+
+/// A large entry that goes in while a shard's writer is letting go, after it
+/// read what it lends and before it published what it grew by, sees the shard
+/// as it was: the writer looks again once it has let go. Settled by the share
+/// read before, neither took the cache back.
+#[cfg(feature = "std")]
+#[test]
+fn a_shard_released_while_a_large_entry_goes_in_takes_the_cache_back() {
+    let c: ShardedCache<GatedKey, u64, GatedWeight, FxBuildHasher, Answers> =
+        ShardedCache::with_census(800, 8, 1024, GatedWeight, FxBuildHasher);
+    let key = |shard: usize, from: u64| GatedKey {
+        id: (from..)
+            .find(|&id| c.index_of(c.hasher.hash_one(id)) == shard)
+            .unwrap(),
+        gate: None,
+    };
+    for shard in (0..8).filter(|&shard| shard != 1) {
+        assert!(c.insert_with_priority(key(shard, 0), 50, Priority::High));
+    }
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let shard = &c.shards[1].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    let mut cold = key(1, 0);
+    cold.gate = Some(alloc::sync::Arc::clone(&gate));
+    for (key, weight, priority) in [
+        (cold, 30, Priority::Normal),
+        (key(1, 10_000), 70, Priority::High),
+    ] {
+        let h = c.hasher.hash_one(&key);
+        write.insert_entry::<Answers>(h, key, weight, weight, priority, &mut evicted);
+    }
+    // The first large entry has the release evict for its share, which drops
+    // the gated key; the second goes in there.
+    assert!(c.try_insert_with_priority(key(0, 1_000_000), 200, Priority::Normal));
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| {
+            let mut kept = false;
+            gate.during_drop(|| {
+                kept = c.try_insert_with_priority(key(2, 1_000_000), 200, Priority::Normal);
+            });
+            kept
+        });
+        c.release(shard, write, evicted);
+        assert!(second.join().unwrap(), "self-check: it went in");
+    });
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
 /// A key refused by a writer that does not wait is left out of the ghost
 /// queue where its shard's lock is taken, and remembered where it is free.
 #[test]

@@ -29,7 +29,7 @@ mod table;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::hash::{BuildHasher, Hash};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use portable_atomic::AtomicU64;
 use table::{Node, Queue, Table, Write};
 
@@ -689,15 +689,23 @@ impl<K: Eq, V> Shard<K, V> {
             node = node.filter(|&node| write.is_live(node));
         }
         let policy = write.policy();
-        let over = policy.lent > 0
-            && policy.resident_bytes() > policy.capacity.saturating_sub(policy.lent);
+        let resident = policy.resident_bytes();
+        // Zero where a resize left the shard past its capacity: it then has
+        // nothing to lend.
+        let free = policy.capacity.saturating_sub(resident);
         self.main.store(policy.main_bytes, Ordering::Relaxed);
-        self.resident
-            .store(policy.resident_bytes(), Ordering::Relaxed);
+        self.resident.store(resident, Ordering::Relaxed);
         self.capacity.store(policy.limit(), Ordering::Relaxed);
         self.filled.store(policy.filled, Ordering::Relaxed);
         self.len.store(write.len(), Ordering::Relaxed);
         drop(write);
+        // Read once more with the lock let go: a large entry that went in
+        // since the read above saw the shard as published before, or passed
+        // over it for its lock. The fence pairs with the one in
+        // `insert_large_held`: either this read sees that entry, or its
+        // insert sees what is published here and finds the lock free.
+        fence(Ordering::SeqCst);
+        let over = large.load(Ordering::Relaxed) > free * shards as u64;
         drop(evicted);
         (over, node)
     }
@@ -1173,7 +1181,7 @@ where
         let room = self.large_limit().saturating_sub(keep);
         let kept = self.age_large(large, room, wait, watch);
         if self.weight() > self.capacity() {
-            self.reclaim_main(self.large_resident.load(Ordering::Relaxed), wait);
+            self.reclaim_main(0, wait);
         }
         kept
     }
@@ -1242,12 +1250,20 @@ where
         kept
     }
 
-    /// Has every shard holding more than its capacity less its share of
-    /// `large` bytes of large entries evict down to that, out of its main
-    /// queue too.
-    fn reclaim_main(&self, large: u64, wait: bool) {
-        let lent = large.div_ceil(self.shards.len() as u64);
-        let share = self.shard_capacity().saturating_sub(lent);
+    /// What each shard lends to the large entries held now and `coming` bytes
+    /// more.
+    fn lent_with(&self, coming: u64) -> u64 {
+        (self.large_resident.load(Ordering::Relaxed) + coming).div_ceil(self.shards.len() as u64)
+    }
+
+    /// Has every shard holding more than its capacity less its share of the
+    /// large entries, `coming` bytes more of them included, evict down to
+    /// that, out of its main queue too. The share is read again under each
+    /// shard's lock: a large entry removed meanwhile (the files a compaction
+    /// retires) gave its room back, and a shard held to the share it lent
+    /// before evicted blocks for nothing.
+    fn reclaim_main(&self, coming: u64, wait: bool) {
+        let share = self.shard_capacity().saturating_sub(self.lent_with(coming));
         for shard in &self.shards {
             if shard.0.resident.load(Ordering::Relaxed) <= share {
                 continue;
@@ -1259,7 +1275,7 @@ where
             };
             if let Some(mut write) = write {
                 let mut evicted = Evicted::new();
-                write.policy_mut().lent = lent;
+                write.policy_mut().lent = self.lent_with(coming);
                 write.evict_to_share(&mut evicted);
                 self.release(&shard.0, write, evicted);
             }
@@ -1491,8 +1507,7 @@ where
                     return Err(Admission::Refused);
                 }
             }
-            let lent = self.large_resident.load(Ordering::Relaxed) + more;
-            self.lend(lent);
+            self.lend(more);
             // An entry that reclaims is not refused once the main queues have
             // evicted for it: what they could not give up (a shard whose lock
             // a writer that does not wait found taken, or one refilled
@@ -1500,7 +1515,7 @@ where
             // back, in the policy's order, the entry itself among the ones
             // that may go. Refused here, what was evicted went for nothing.
             if reclaims && self.weight() + more > self.capacity() {
-                self.reclaim_main(lent, wait);
+                self.reclaim_main(more, wait);
             }
             let mut evicted = Evicted::new();
             let mut write = if wait {
@@ -1542,6 +1557,10 @@ where
                 .queue
                 .push_back((at, node, stamp, priority == Priority::High));
             self.sweep_large(large, wait);
+            // Pairs with the fence in `Shard::release_holding`: a writer that
+            // does not see this entry has published its shard, and let its
+            // lock go, for the look below.
+            fence(Ordering::SeqCst);
             // Writers of other shards may have filled their main queues
             // between the look at the cache's weight and the insert, a shard
             // released meanwhile found this lock taken, and the main queues
@@ -1585,20 +1604,20 @@ where
         });
     }
 
-    /// Has every shard give up its share of `large` bytes of large entries.
+    /// Has every shard give up its share of the large entries, `coming` bytes
+    /// more of them included, the share read again under its lock.
     /// Only a shard holding more than its capacity less that share has
     /// anything to give up, and one whose lock is taken gives it up at that
     /// writer's next turn: no shard is waited for.
-    fn lend(&self, large: u64) {
-        let lent = large.div_ceil(self.shards.len() as u64);
-        let limit = self.shard_capacity().saturating_sub(lent);
+    fn lend(&self, coming: u64) {
+        let limit = self.shard_capacity().saturating_sub(self.lent_with(coming));
         for shard in &self.shards {
             if shard.0.resident.load(Ordering::Relaxed) <= limit {
                 continue;
             }
             if let Some(mut write) = shard.0.table.try_lock() {
                 let mut evicted = Evicted::new();
-                write.policy_mut().lent = lent;
+                write.policy_mut().lent = self.lent_with(coming);
                 write.evict_to_capacity(&mut evicted);
                 self.release(&shard.0, write, evicted);
             }
@@ -1724,7 +1743,9 @@ where
         // This lock is let go without a release: a take-back that passed
         // over the shard while it was held here left it past its share, and
         // the cache over its capacity, to the shard's next writer. A shard
-        // lends nothing while no large entry is held, the common case.
+        // lends nothing while no large entry is held, the common case. The
+        // fence is the one of `Shard::release_holding`.
+        fence(Ordering::SeqCst);
         let large = self.large_resident.load(Ordering::Relaxed);
         if large > 0 {
             let lent = large.div_ceil(self.shards.len() as u64);
