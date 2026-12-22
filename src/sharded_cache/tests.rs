@@ -920,6 +920,22 @@ fn a_shard_released_while_a_large_entry_goes_in_takes_the_cache_back() {
     assert!(c.weight() <= 800, "{} bytes resident", c.weight());
 }
 
+/// The largest capacity there is resizes and takes entries like any other:
+/// a shard's free room times the shard count does not fit a `u64` there.
+#[test]
+fn a_cache_of_the_largest_capacity_takes_entries_of_both_kinds() {
+    let c = byte_cache(800);
+    c.set_capacity(u64::MAX);
+    assert_eq!(c.capacity(), u64::MAX);
+    assert!(c.insert(1, vec![1u8; 50]));
+    c.set_capacity(800);
+    assert!(c.insert(2, vec![2u8; 400]), "large at this capacity");
+    c.set_capacity(u64::MAX);
+    assert!(c.insert(3, vec![3u8; 50]));
+    assert!([1, 2, 3].iter().all(|k| c.contains(k)));
+    assert_eq!(c.weight(), 500);
+}
+
 /// A key refused by a writer that does not wait is left out of the ghost
 /// queue where its shard's lock is taken, and remembered where it is free.
 #[test]

@@ -705,7 +705,7 @@ impl<K: Eq, V> Shard<K, V> {
         // `insert_large_held`: either this read sees that entry, or its
         // insert sees what is published here and finds the lock free.
         fence(Ordering::SeqCst);
-        let over = large.load(Ordering::Relaxed) > free * shards as u64;
+        let over = large.load(Ordering::Relaxed).div_ceil(shards as u64) > free;
         drop(evicted);
         (over, node)
     }
@@ -1262,6 +1262,12 @@ where
     /// shard's lock: a large entry removed meanwhile (the files a compaction
     /// retires) gave its room back, and a shard held to the share it lent
     /// before evicted blocks for nothing.
+    ///
+    /// Every shard past its share gives up what it holds past it, the cache
+    /// within its capacity again or not: a pass that stopped there would
+    /// take the room from the first shards in order each time. A writer that
+    /// waits does so for shard locks alone, as when it turns the large
+    /// entries: no file is read and no value dropped with one held.
     fn reclaim_main(&self, coming: u64, wait: bool) {
         let share = self.shard_capacity().saturating_sub(self.lent_with(coming));
         for shard in &self.shards {
