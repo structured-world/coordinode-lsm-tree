@@ -248,6 +248,11 @@ pub(super) struct Table<K, V, P> {
     mask: AtomicUsize,
     /// Odd while the buckets are rebuilt, and changed by every rebuild.
     rebuilds: AtomicUsize,
+    /// Held by a writer while it rebuilds the buckets, for readers to wait
+    /// on. The writers' lock is not theirs to wait on: a writer that does not
+    /// wait would find it taken by a reader, which does none of the work a
+    /// writer letting go of it does.
+    rebuilding: Mutex<()>,
     writes: Writes<P>,
 }
 
@@ -276,6 +281,7 @@ impl<K, V, P> Table<K, V, P> {
             buckets: AtomicPtr::new(Buckets::allocate(FIRST_BUCKETS)),
             mask: AtomicUsize::new(FIRST_BUCKETS - 1),
             rebuilds: AtomicUsize::new(0),
+            rebuilding: Mutex::new(()),
             writes: Writes {
                 free: AtomicU32::new(NIL),
                 locked: Mutex::new(Locked {
@@ -387,11 +393,11 @@ impl<K: Eq, V, P> Table<K, V, P> {
         'walk: loop {
             let rebuilds = self.rebuilds.load(Ordering::Acquire);
             if rebuilds & 1 == 1 {
-                // Wait for the rebuild behind the lock its writer holds: a
-                // writer the scheduler took off its core mid-rebuild would
-                // otherwise have every reader of the shard spin through its
-                // whole time slice.
-                drop(self.writes.locked.lock());
+                // Wait for the rebuild behind the lock its writer holds for
+                // it: a writer the scheduler took off its core mid-rebuild
+                // would otherwise have every reader of the shard spin through
+                // its whole time slice.
+                drop(self.rebuilding.lock());
                 continue;
             }
             let buckets = self.buckets();
@@ -838,6 +844,9 @@ impl<K, V, P> Write<'_, K, V, P> {
         // table.
         #[expect(unsafe_code, reason = "see safety")]
         let new = unsafe { Buckets::at(new_at, len) };
+        // Taken before the counter turns odd, so a reader that sees it odd
+        // finds this held until the rebuild is over.
+        let rebuilding = self.table.rebuilding.lock();
         self.table.rebuilds.fetch_add(1, Ordering::AcqRel);
         for head in old.heads {
             let mut link = head.load(Ordering::Relaxed);
@@ -854,6 +863,7 @@ impl<K, V, P> Write<'_, K, V, P> {
         self.table.buckets.store(new_at, Ordering::Release);
         self.table.mask.store(len - 1, Ordering::Release);
         self.table.rebuilds.fetch_add(1, Ordering::Release);
+        drop(rebuilding);
         self.locked.retired.push(Retired(old_at, old.heads.len()));
     }
 }
@@ -871,3 +881,6 @@ impl<K: Eq, V, P> Write<'_, K, V, P> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests;

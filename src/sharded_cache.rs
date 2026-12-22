@@ -17,8 +17,8 @@
 //!   eviction of one shard take turns behind that shard's lock, which holds
 //!   the queues and the ghost set. A reader waits for it in one case: while
 //!   a writer rebuilds the shard's table to a new size, a read that finds the
-//!   rebuild under way waits behind the lock for it to end instead of
-//!   spinning. Each shard's
+//!   rebuild under way waits, behind a lock held for the rebuild alone, for
+//!   it to end instead of spinning. Each shard's
 //!   resident weight and entry count are atomics, so `weight()` and `len()`
 //!   take no lock either.
 
@@ -812,7 +812,13 @@ const SHARD_BYTES_MIN: u64 = 1 << 20;
 /// `most` at most, each of [`SHARD_BYTES_MIN`] or more. Shards only spread
 /// the writers of misses; a read takes no lock.
 pub(crate) fn shards_for(capacity: u64, most: usize) -> usize {
-    let fit = usize::try_from(capacity / SHARD_BYTES_MIN).unwrap_or(usize::MAX);
+    shards_of_at_least(SHARD_BYTES_MIN, capacity, most)
+}
+
+/// [`shards_for`] for a cache whose shards hold `least` or more each, in
+/// whatever unit it weighs its entries.
+pub(crate) fn shards_of_at_least(least: u64, capacity: u64, most: usize) -> usize {
+    let fit = usize::try_from(capacity / least).unwrap_or(usize::MAX);
     if fit <= 1 {
         return 1;
     }
@@ -1493,13 +1499,8 @@ where
             // meanwhile) stays over capacity until `give_way` below takes it
             // back, in the policy's order, the entry itself among the ones
             // that may go. Refused here, what was evicted went for nothing.
-            if reclaims {
-                if self.weight() + more > self.capacity() {
-                    self.reclaim_main(lent, wait);
-                }
-            } else if self.weight() + more > self.capacity() {
-                Self::remember(&shard.0, h, wait);
-                return Err(Admission::Refused);
+            if reclaims && self.weight() + more > self.capacity() {
+                self.reclaim_main(lent, wait);
             }
             let mut evicted = Evicted::new();
             let mut write = if wait {
@@ -1515,6 +1516,19 @@ where
             // an entry that now needs more than that is not taken.
             let more_now = weight.saturating_sub(held_now(&write));
             if more_now > more && self.large_resident.load(Ordering::Relaxed) + more_now > limit {
+                self.release(&shard.0, write, evicted);
+                return Err(Admission::Refused);
+            }
+            // One that does not reclaim goes in only where the cache has the
+            // room now, asked with the shard's lock in hand: asked before it
+            // was taken, what other writers grew by during the wait was made
+            // up for by `give_way`, out of the main queues where it found
+            // this entry's shard taken again. Writers that grow from here on
+            // can still have it do so: the entry may then cost the main
+            // queues its weight once, which closing would charge an atomic
+            // exchange to every miss.
+            if !reclaims && self.weight() + more_now > self.capacity() {
+                write.policy_mut().push_ghost(h);
                 self.release(&shard.0, write, evicted);
                 return Err(Admission::Refused);
             }
@@ -1808,6 +1822,9 @@ where
         let mut write = self.lock(shard);
         let held = write.find(h, &key).map(|link| write.value(link));
         let Some(value) = merge(held) else {
+            // Released as a write is: a take-back may have passed over the
+            // shard while it was held here.
+            self.release(shard, write, Evicted::new());
             return;
         };
         let weight = self.weighter.weight(&key, &value);

@@ -1042,6 +1042,35 @@ fn a_probe_that_held_a_shard_past_its_share_takes_the_cache_back() {
     assert!(c.weight() <= 800, "{} bytes resident", c.weight());
 }
 
+/// A merge that leaves its key as it is lets go of the shard as any writer
+/// does: a take-back that passed over the shard while the merge held it is
+/// done then, not left to the shard's next writer.
+#[cfg(feature = "zstd")]
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the large entry's shard is held across the insert on purpose"
+)]
+fn a_merge_that_changes_nothing_takes_the_cache_back() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let grown = (at + 1) % 8;
+    grow_with_the_large_lock_held(&c, grown);
+
+    let merged = keys_of_shard(&c, grown, 20_000).next().unwrap();
+    c.insert_merged(merged, |_| {
+        // The large entry's shard is held too, so the take-back cannot turn
+        // the large entry out instead.
+        let held_large = c.lock(&c.shards[at].0);
+        let k = keys_of_shard(&c, (at + 2) % 8, 10_000).next().unwrap();
+        c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+        c.release(&c.shards[at].0, held_large, Evicted::new());
+        assert!(c.weight() > 800, "self-check: the take-back passed over");
+        None
+    });
+    assert!(!c.contains(&merged));
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
 /// A large insert that runs the take-back another writer left to it looks its
 /// entry up after: one the take-back left is reported kept.
 #[test]
