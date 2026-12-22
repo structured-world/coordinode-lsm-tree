@@ -301,6 +301,9 @@ pub struct Cache {
     /// readers that miss the same block or blob at once share one read and
     /// one decode. Only a miss consults it.
     loads: Loads,
+    /// The chunked values being read in order by ranges, to read ahead of
+    /// those reads. Only a read that goes to the file consults it.
+    streams: crate::vlog::read_streams::ReadStreams,
 }
 
 /// The registry of cold loads in flight.
@@ -441,7 +444,7 @@ pub(crate) enum RecordClaim<'a> {
 }
 
 /// The lead of a blob frame load, as [`BlockLead`] for a block.
-pub(crate) struct BlobLead<'a>(LoadLead<'a>);
+pub(crate) struct BlobLead<'a>(LoadLead<'a>, Option<crate::inflight::BatchToken>);
 
 impl BlobLead<'_> {
     /// Hands the frame read to the waiters, caching it first when `fill` says
@@ -462,7 +465,8 @@ impl BlobLead<'_> {
         if fill {
             cache.data.insert(blob_frame_key(vlog_id, at), item.clone());
         }
-        self.0.publish(item);
+        let Self(lead, _batch) = self;
+        lead.publish(item);
     }
 
     /// Whether a read waits on this one.
@@ -579,7 +583,27 @@ impl Cache {
                 DEFAULT_LOAD_COALESCING_AFTER,
                 rustc_hash::FxBuildHasher,
             ),
+            streams: crate::vlog::read_streams::ReadStreams::new(),
         }
+    }
+
+    /// Notes that chunks `read` of the `count` chunks of `chunk_size` bytes
+    /// of the value whose head lies at `head` are about to be read from the
+    /// file; returns the chunks to ask for ahead (see
+    /// [`crate::vlog::read_streams::ReadStreams::note`]).
+    pub(crate) fn note_chunks_read(
+        &self,
+        vlog_id: crate::TreeId,
+        head: BlobFrameAt,
+        read: &core::ops::Range<u32>,
+        count: u32,
+        chunk_size: u32,
+    ) -> Option<core::ops::Range<u32>> {
+        let value = core::hash::BuildHasher::hash_one(
+            &rustc_hash::FxBuildHasher,
+            blob_frame_key(vlog_id, head),
+        );
+        self.streams.note(value, read, count, chunk_size)
     }
 
     /// Claims the cold load of the block at `offset` after a cache miss.
@@ -749,7 +773,7 @@ impl Cache {
         identity: LoadIdentity,
     ) -> BlobClaim<'_> {
         match self.loads.claim(blob_frame_key(vlog_id, at), identity) {
-            crate::inflight::Claim::Lead(lead) => BlobClaim::Lead(BlobLead(lead)),
+            crate::inflight::Claim::Lead(lead) => BlobClaim::Lead(BlobLead(lead, None)),
             crate::inflight::Claim::Join(join) => {
                 let shared = if crate::inflight::may_wait() {
                     join.wait()
@@ -762,6 +786,32 @@ impl Cache {
                 }
             }
             crate::inflight::Claim::Alone => BlobClaim::Alone,
+        }
+    }
+
+    /// Claims the cold read of the chunk at `at` for a read about to fetch it
+    /// along with others of its value. Waits for another read of it only while
+    /// this thread leads none of a batch, as [`Self::claim_page`] does for a
+    /// page: from the first chunk it leads on, others may be waiting on it,
+    /// and a chunk another read is loading is read again alone.
+    pub(crate) fn claim_chunk(&self, vlog_id: crate::TreeId, at: BlobFrameAt) -> BlobClaim<'_> {
+        if !crate::inflight::batches_may_lead() {
+            return BlobClaim::Alone;
+        }
+        match self
+            .loads
+            .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
+        {
+            crate::inflight::Claim::Lead(lead) => {
+                BlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
+            }
+            crate::inflight::Claim::Join(join) if crate::inflight::may_wait() => {
+                match join.wait() {
+                    Some(Item::BlobFrame(frame)) => BlobClaim::Shared(frame),
+                    _ => BlobClaim::Alone,
+                }
+            }
+            crate::inflight::Claim::Join(_) | crate::inflight::Claim::Alone => BlobClaim::Alone,
         }
     }
 
@@ -778,7 +828,7 @@ impl Cache {
             .loads
             .claim(blob_record_key(vlog_id, at, index), LoadIdentity::BlobFrame)
         {
-            crate::inflight::Claim::Lead(lead) => RecordClaim::Lead(BlobLead(lead)),
+            crate::inflight::Claim::Lead(lead) => RecordClaim::Lead(BlobLead(lead, None)),
             crate::inflight::Claim::Join(join) => {
                 let shared = if crate::inflight::may_wait() {
                     join.wait()

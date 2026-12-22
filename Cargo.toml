@@ -420,6 +420,12 @@ path = "benches/blob_chunked_reads.rs"
 required-features = ["std"]
 
 [[bench]]
+name = "blob_range_reads"
+harness = false
+path = "benches/blob_range_reads.rs"
+required-features = ["std"]
+
+[[bench]]
 name = "blob_packed_reads"
 harness = false
 path = "benches/blob_packed_reads.rs"

@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026-present, Dmitry Prudnikov
+
+use super::{CHUNK_BITS, MOST_BYTES, ReadStreams};
+use core::ops::Range;
+use test_log::test;
+
+const CHUNK: u32 = 64 * 1_024;
+
+fn asked(streams: &ReadStreams, value: u64, read: Range<u32>, count: u32) -> Option<Range<u32>> {
+    streams.note(value, &read, count, CHUNK)
+}
+
+/// Chunks read in order are asked for ahead of the reader, each once, up to
+/// the value's last and never further ahead than the bound.
+#[test]
+fn chunks_read_in_order_are_each_asked_for_once() {
+    let streams = ReadStreams::new();
+    let mut next = None;
+    for chunk in 0..100 {
+        let Some(ahead) = asked(&streams, 7, chunk..chunk + 1, 100) else {
+            continue;
+        };
+        assert!(ahead.start > chunk, "{ahead:?} at {chunk}");
+        assert!(ahead.end - chunk - 1 <= MOST_BYTES / CHUNK);
+        assert!(next.is_none_or(|next| next == ahead.start), "{ahead:?}");
+        next = Some(ahead.end);
+    }
+    assert_eq!(next, Some(100));
+}
+
+/// A read of the chunk read last changes nothing: small ranges of one chunk
+/// neither end the run nor ask again.
+#[test]
+fn ranges_within_a_chunk_keep_the_run() {
+    let streams = ReadStreams::new();
+    for _ in 0..3 {
+        assert_eq!(asked(&streams, 7, 0..1, 9), None);
+    }
+    assert_eq!(asked(&streams, 7, 1..2, 9), Some(2..4));
+    assert_eq!(asked(&streams, 7, 1..2, 9), None);
+    // A range from the last chunk into the next goes on too.
+    assert_eq!(asked(&streams, 7, 1..3, 9), None);
+}
+
+/// A read that lands elsewhere, back or ahead, ends the run.
+#[test]
+fn a_jump_ends_the_run() {
+    for jump in [0..1, 5..6, 8..9] {
+        let streams = ReadStreams::new();
+        assert_eq!(asked(&streams, 7, 2..3, 9), None);
+        assert_eq!(asked(&streams, 7, 3..4, 9), Some(4..6));
+        assert_eq!(asked(&streams, 7, jump.clone(), 9), None, "{jump:?}");
+        assert_eq!(asked(&streams, 7, 3..4, 9), None, "{jump:?}");
+    }
+}
+
+/// Values followed at once do not end each other's runs, and one in a slot
+/// taken over starts anew.
+#[test]
+fn each_value_has_a_run_of_its_own() {
+    let streams = ReadStreams::new();
+    let (a, b, same_slot) = (1 | 1 << 50, 2 | 1 << 50, 1 | 1 << 51);
+    assert_eq!(asked(&streams, a, 0..1, 9), None);
+    assert_eq!(asked(&streams, b, 4..5, 9), None);
+    assert_eq!(asked(&streams, a, 1..2, 9), Some(2..4));
+    assert_eq!(asked(&streams, same_slot, 2..3, 9), None);
+    assert_eq!(asked(&streams, a, 2..3, 9), None);
+}
+
+/// Neither an empty range, nor a chunk past what a slot counts, nor a chunk
+/// size out of any writer's range is followed or panics.
+#[test]
+fn what_a_slot_cannot_hold_is_not_followed() {
+    let streams = ReadStreams::new();
+    assert_eq!(asked(&streams, 7, 0..0, 9), None);
+    let far = 1 << CHUNK_BITS;
+    assert_eq!(asked(&streams, 7, far - 2..far - 1, u32::MAX), None);
+    assert_eq!(asked(&streams, 7, far - 1..far, u32::MAX), None);
+    assert_eq!(asked(&streams, 7, u32::MAX - 1..u32::MAX, u32::MAX), None);
+    for size in [0, u32::MAX] {
+        assert_eq!(streams.note(9, &(0..1), 9, size), None);
+        assert!(streams.note(9, &(1..2), 9, size).is_some());
+    }
+}
