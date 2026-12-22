@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797951450366,
+  "lastUpdate": 1797951455722,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -157626,6 +157626,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.420436823,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c1c4e9a91fdc00f8ba3a57bb766612d36b263933",
+          "message": "perf(cache): count refusals and keep large entries in use against blocks read twice (#1169)\n\nReplaces #1168 (closed), which replaced #1167: the same change, squashed\ninto one commit on top of `main`.\n\n## Summary\n- Large entries that are being read are no longer evicted when blocks\nread a second time push the cache over capacity; the room comes out of\nthe ordinary blocks. Whole filter and index blocks that were read from\nthe file on every lookup of a 4 MiB cache stay cached: 125-443 us per\nread becomes 5-6 us.\n- A large entry refused for the room the main queues leave is\nremembered, so its repeat miss admits it, as a block read twice is\nadmitted. An entry on probation (a packed value read alone) does not\ntake room from the main queues even on its repeat.\n- Under `metrics`, every block the cache refuses is counted, the large\ntier's refusals included, and `Cache::admission_census` reports refusals\nby size bucket. Without `metrics` none of this is compiled in.\n\nThe table side of #954 (a filter partitioned and the adaptive index\nspilled past one cache shard) landed in #1040, and the large tier is\nalready on `main`. This PR is the cache side that remains.\n\n## Changes\n- `src/sharded_cache.rs`:\n- `give_way` ages the large tier (unread entries go, read ones stay) and\nthen reclaims from the main queues (`reclaim_main`,\n`Write::evict_to_share`);\n- a large entry refused for main-queue room is pushed to the ghost queue\nand its repeat is admitted (not for `Priority::Probation`); once the\nmain queues have evicted for a repeat it goes in, and `give_way` takes\nback what they could not give up;\n- a writer that finds the large entries' lock taken leaves the take-back\nto its holder, through a flag both sides only ever swap, so one of them\nalways sees it;\n- an admission probe, or a merge that changes nothing, that held a\nshard's lock while a take-back passed over it takes the cache back\nitself once it lets go, if the shard is past its share;\n- a large entry that may not take room from the main queues is checked\nagainst the cache's room with its shard's lock in hand, so growth during\nthe wait for the lock refuses it;\n- a shard's writer looks at the large entries again once it has\npublished its weight and let its lock go, ordered against a large\ninsert's own look, so one of the two sees that the cache is over its\ncapacity;\n- the share a shard gives up to the large entries is read under its\nlock, so an entry removed meanwhile takes no more blocks with it;\n- the capacity is split over the shards exactly, so filled shards never\nstand the cache over its capacity;\n- a shard whose main queue gives way to a large entry counts as filled.\n- `src/sharded_cache/table.rs`: a reader that finds a shard's table\nbeing rebuilt waits on a lock of the rebuild's own, never on the\nshard's, so it cannot make a take-back pass over the shard.\n- `src/descriptor_table.rs`: the descriptor cache is split into shards\nof 16 descriptors or more (16 shards at the default 256, one below 32),\nso a small one keeps as many as its capacity.\n- `src/sharded_cache/census.rs`: per-bucket tally of refused entries and\nbytes. The census is a type parameter of the sharded cache, and only the\nblock cache under `metrics` counts. There an insert also answers whether\nits entry is still held after its own eviction and the take-back its\nrelease brings on; with the `()` census that check is not compiled and\nan insert answers nothing.\n- `src/cache.rs`, `src/table/util.rs`, `src/vlog/accessor.rs`: refusals\ncounted where blocks and values are offered; `block_cache_refused_count`\ndocuments every reason a block is refused.\n- `src/vlog/accessor.rs`: a caching read that waited on a packed value\nanother read took from the file caches it by its own policy, so a read\nthat does not cache no longer keeps it out of the cache.\n- `benches/cache_census.rs`: refusal census over row, columnar and\nseparated-value workloads at 4 MiB to 1 GiB, P50/P99/P999.\n- `tests/block_cache_refusals.rs` and unit tests for each behaviour\nabove.\n\nThe hit path is unchanged; the eviction changes are on the miss and\nrefusal paths.\n\n## Measurements\n`main` against this branch, both sides built and run on the same Linux\nbenchmark host, alternating which goes first each round.\n\n**Large filter and index blocks**, `large_block_admission`, 4 MiB cache,\nwarm pass, P50 (2 rounds):\n\n| Table | Read | main | branch | |\n|---|---|---:|---:|---:|\n| 6 MiB filter | get | 125.0 us | 5.5 us | -95.6% |\n| 6 MiB filter | seek | 132.2 us | 6.3 us | -95.2% |\n| 1.7 MiB filter, index past a shard | get | 442.9 us | 5.2 us | -98.8%\n|\n| 1.7 MiB filter, index past a shard | seek | 229.1 us | 6.2 us | -97.3%\n|\n\n**Large blocks and values**, `cache_census`, random reads over about 512\nMiB, P50 (2 rounds):\n\n| Objects | Cache | main | branch | |\n|---|---:|---:|---:|---:|\n| 256 KiB blocks | 4 MiB | 76.7 us | 57.5 us | -25.0% |\n| 256 KiB blocks | 16 MiB | 77.6 us | 59.8 us | -22.9% |\n| 256 KiB blocks | 64 MiB | 81.5 us | 62.6 us | -23.1% |\n| 256 KiB blocks | 256 MiB | 79.2 us | 62.4 us | -21.2% |\n| 1 MiB values | 4 MiB | 407.7 us | 314.3 us | -22.9% |\n| 1 MiB values | 16 MiB | 401.0 us | 321.4 us | -19.9% |\n| 1 MiB values | 64 MiB | 437.6 us | 356.8 us | -18.5% |\n| 1 MiB values | 256 MiB | 230.5 us | 211.0 us | -8.5% |\n| 1 MiB values, hot set | 1 GiB | 132.7 us | 81.3 us | -38.7% |\n\n4 KiB rows, 512 KiB zstd blocks and columnar reads stay within 3.3%\neither way.\n\n**128 KiB values**, `cache_census`, 16 processes a side, median:\n\n| Cache | P50 | P99 |\n|---:|---:|---:|\n| 4 MiB | -0.1% | +2.6% |\n| 16 MiB | +0.3% | +2.2% |\n| 64 MiB | +0.5% | +2.3% |\n| 256 MiB | +0.3% | +0.6% |\n\n**Ordinary reads** (4 rounds, median; negative time and positive reads/s\nare better):\n\n| Bench | Change |\n|---|---:|\n| `block_cache` warm point read, sequential / random | -5.6% / -4.2% |\n| `block_cache` warm point read latency, sequential / random | -4.3% /\n+1.0% |\n| `block_cache_contention` all cached, reads/s, 1 / 8 threads | -2.0 to\n+0.2% / -1.1 to -0.2% |\n| `block_cache_contention` a fifth cached, reads/s, 1 / 8 threads | 0.0\nto +0.6% / -1.8 to -1.2% |\n| `block_cache_contention` cache off, reads/s, 1 / 8 threads | -0.1 to\n+0.5% / +0.9 to +1.0% |\n| `blob_packed_reads` cold, cached / uncached | -1.6% / -2.0% |\n| `blob_chunked_reads` range / multi_get | -1.0% / -1.1% |\n\n**Instructions per point read** (callgrind, without `metrics`):\n\n| Cache | main | branch | |\n|---|---:|---:|---:|\n| Holds everything | 6412.4 | 6412.5 | +0.1 |\n| Holds a fifth, every miss inserts and evicts | 11244.7 | 11263.7 |\n+19.1 (0.17%) |\n| Off | 11511.9 | 11511.4 | -0.5 |\n\n**The memory fence of a shard's release**, the branch without it against\nthe branch with it, `block_cache_contention`, reads/s, uniform / skewed\n(6 rounds, median):\n\n| Cache | 1 thread | 8 threads |\n|---|---:|---:|\n| A fifth cached (takes the fence on a miss) | -0.3% / -0.8% | -1.2% /\n-1.5% |\n| All cached (hits, no fence) | -0.9% / -2.0% | -2.2% / -1.5% |\n\nHow far these go:\n- P50 cases of `large_block_admission` that read slower by more than 5%:\n2.4 MiB filter at 32 MiB, cold get, +31.6% (one of the two branch\nprocesses; the other matches `main`); the same table at 256 MiB, warm\nget, +7.5% (1.98 to 2.13 us); 5.9 MiB partitioned filter at 256 MiB,\nwarm seek, +5.8% (2.98 to 3.15 us). Two rounds do not tell the last two\nfrom noise.\n- P99 of `large_block_admission` and `cache_census` scatters by tens of\npercent both ways between processes. In `block_cache_contention`, P99\nwith a fifth cached, uniform, one thread, reads +29%, with the two\nsides' processes overlapping (7.3-12.1 us on `main`, 7.5-12.4 us here)\nand P50 equal.\n- During the 128 KiB and ordinary read runs the host reported CPU load\nit could not attribute, so those timings are not marked qualified.\nInstruction counts do not depend on it.\n- The instruction counts are of the branch as it stands. The timings\nagainst `main` were taken before the rebuild's own lock, the room check\nunder the shard's lock, the descriptor cache's shard count and the\nrelease's second look were added. None of the four is on the path of a\ncache hit.\n- The fence was timed with a multiplication in place of the division\nthat now follows it (about 3 instructions a miss, counted above). Its\ncost is not told from noise: the hits, which do not take it, moved as\nmuch as the misses. P99 with a fifth cached, uniform, one thread, read\n+12.5% there, the processes of the two sides overlapping (7.3-14.2 us\nwithout, 7.1-11.6 us with).\n- The large-block, `cache_census` and 128 KiB runs also predate the\nremoval of the insert's answer from builds without `metrics`; these\nbenches build with `metrics`, where the insert does the same work.\n\n## Testing\n- Cache and descriptor table tests, clippy (default and all features),\nfmt, doc build, doctests, the `alloc` no-std check and `tools/sst-dump`\npass locally on macOS; the full suite and the other platforms run in CI.\n\n## Related\n- #1166: a cached chunked value is gathered on every whole read (read\npath, not admission).\n\nCloses #954\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added cache admission metrics that report offered and refused entries,\nrefused data size, and cache occupancy across shards.\n* Cache insertion results now indicate whether an entry was retained\nwhen metrics are enabled.\n\n* **Bug Fixes**\n* Improved accounting for cache refusals, including oversized entries\nand blocks that are not retained.\n  * Improved cache handling during concurrent reads and cache updates.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-22T15:08:02+02:00",
+          "tree_id": "09aa85be7291f67f0d2a35f5261f75374cba270a",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/c1c4e9a91fdc00f8ba3a57bb766612d36b263933"
+        },
+        "date": 1797951453947,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 741.7860000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 182.923091ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 242.00400000000002,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 202.329303ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1358.847,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 314.325367ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 8002.1720000000005,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 25718.18,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 30.735,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 55.246847,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.420631315,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 29.327,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.671679,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.413173334,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
