@@ -637,6 +637,9 @@ pub use compression::{ZstdDictionaries, ZstdDictionary};
 #[cfg(feature = "metrics")]
 pub use metrics::{AcceptedWrites, CacheStats, Metrics};
 
+#[cfg(feature = "metrics")]
+pub use sharded_cache::census::{AdmissionCensus, CENSUS_BUCKETS};
+
 pub use backpressure::{Backpressure, BackpressureSignals, BackpressureThresholds};
 #[cfg(feature = "std")]
 pub use backpressure::{Unflushed, WriteBufferBudget};

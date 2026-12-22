@@ -277,3 +277,86 @@ fn a_local_read_ahead_keeps_no_part_of_the_coalesced_read() -> crate::Result<()>
     assert!(copied > 0, "some frames came out of a larger read");
     Ok(())
 }
+
+/// A frame read ahead into a cache too small to keep it is refused, and
+/// counted refused, before it takes any of the read-ahead's budget. The read
+/// is bounded by the frames' size on disk, so such a frame is one that
+/// decodes to far more than it is stored as.
+#[cfg(feature = "lz4")]
+#[test]
+fn a_frame_heavier_than_the_cache_keeps_is_refused_at_read_ahead() -> crate::Result<()> {
+    use crate::{
+        AbstractTree, Cache, Config, KvSeparationOptions, SeqNo, SequenceNumberCounter,
+        blob_tree::handle::BlobIndirection, iter_guard::IterGuard,
+    };
+    use std::sync::Arc;
+
+    const FRAME: u32 = 128 << 10;
+
+    let dir = tempfile::tempdir()?;
+    let cache = Arc::new(Cache::with_capacity_bytes(64 << 10).with_row_cache(false));
+    assert!(
+        cache.max_entry_weight() < u64::from(FRAME),
+        "self-check: a frame outweighs what the cache keeps"
+    );
+    let tree = match Config::new(
+        dir.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .use_cache(Arc::clone(&cache))
+    .blob_compression(crate::CompressionType::Lz4)
+    .with_kv_separation(Some(
+        KvSeparationOptions::default().separation_threshold(16),
+    ))
+    .open()?
+    {
+        crate::AnyTree::Blob(tree) => tree,
+        crate::AnyTree::Standard(_) => panic!("expected a blob tree"),
+    };
+    // A value up to the chunk size is a frame of its own.
+    for i in 0..4u64 {
+        tree.insert(format!("k{i:04}"), vec![b'v'; FRAME as usize], i);
+    }
+    tree.flush_active_memtable(0)?;
+
+    let rows: Vec<(Vec<u8>, ValueHandle, Stored)> = tree
+        .index
+        .iter(SeqNo::MAX, None)
+        .map(|guard| {
+            let (key, value) = guard.into_inner()?;
+            let vptr = BlobIndirection::decode_slice(&value)?;
+            Ok((key.to_vec(), vptr.vhandle, vptr.stored))
+        })
+        .collect::<crate::Result<_>>()?;
+    let mut items: Vec<(&[u8], ValueHandle, Stored)> = rows
+        .iter()
+        .map(|(key, vhandle, stored)| (key.as_slice(), *vhandle, *stored))
+        .collect();
+    let version = tree.current_version();
+    let accessor = super::Accessor::new(
+        &version.blob_files,
+        crate::config::BlobCacheFill::default(),
+        #[cfg(feature = "metrics")]
+        None,
+    );
+    accessor.prefetch(
+        tree.index.id(),
+        &mut items,
+        &cache,
+        4_096,
+        1 << 20,
+        super::PrefetchInto::Cache,
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, vhandle, _)| !cache.contains_blob_frame(tree.index.id(), vhandle.frame_at())),
+        "a frame the cache cannot keep was taken"
+    );
+    #[cfg(feature = "metrics")]
+    assert!(
+        cache.admission_census().refused > 0,
+        "the refused frames were not counted"
+    );
+    Ok(())
+}

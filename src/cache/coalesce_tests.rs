@@ -1011,10 +1011,16 @@ fn a_paced_maintenance_load_holds_up_no_foreground_miss() -> crate::Result<()> {
 #[test]
 fn a_caching_read_caches_a_value_it_took_from_a_read_that_does_not() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
+    // Stored as is, so the record's read is where the hook below waits for
+    // it, just past the frame's header, whatever codec the build defaults
+    // to: a compressed frame is read from its start instead, and a hook at
+    // one offset missed the other's read and held the test forever.
     write_keys(
-        config(folder.path()).with_kv_separation(Some(
-            crate::KvSeparationOptions::default().separation_threshold(1),
-        )),
+        config(folder.path())
+            .with_kv_separation(Some(
+                crate::KvSeparationOptions::default().separation_threshold(1),
+            ))
+            .blob_compression(crate::CompressionType::None),
         1,
     )?;
     let fs = FaultFs::new(StdFs);
@@ -1034,7 +1040,7 @@ fn a_caching_read_caches_a_value_it_took_from_a_read_that_does_not() -> crate::R
         let first = Arc::new(AtomicUsize::new(0));
         injector.hook_read_at(
             "blobs",
-            0,
+            crate::vlog::blob_file::frame::FRAME_HEADER_LEN as u64,
             Arc::new(move || {
                 if first.fetch_add(1, Ordering::SeqCst) == 0 {
                     entered.wait();

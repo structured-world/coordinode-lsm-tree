@@ -218,6 +218,22 @@ impl Weighter<CacheKey, Item> for BlockWeighter {
     }
 }
 
+/// What the block cache counts of its admissions, for
+/// [`Cache::admission_census`]: nothing without `metrics`. The other sharded
+/// caches (descriptors, the row gate's shadows) count nothing, as nothing
+/// reads their census.
+#[cfg(feature = "metrics")]
+type DataCensus = crate::sharded_cache::census::Tally;
+#[cfg(not(feature = "metrics"))]
+type DataCensus = ();
+
+/// What [`Cache::insert_block`] returns: whether the block was kept, for the
+/// refusal counts of `metrics`, and nothing without them.
+#[cfg(feature = "metrics")]
+type Kept = bool;
+#[cfg(not(feature = "metrics"))]
+type Kept = ();
+
 /// Cache, in which blocks or blobs are cached in-memory
 /// after being retrieved from disk
 ///
@@ -244,7 +260,7 @@ impl Weighter<CacheKey, Item> for BlockWeighter {
 /// ```
 pub struct Cache {
     // NOTE: rustc_hash performed best: https://fjall-rs.github.io/post/fjall-2-1
-    data: ShardedCache<CacheKey, Item, BlockWeighter, rustc_hash::FxBuildHasher>,
+    data: ShardedCache<CacheKey, Item, BlockWeighter, rustc_hash::FxBuildHasher, DataCensus>,
     /// When false, the row cache (decoded point-read results) is off, so
     /// `get_row` always misses and `insert_row` is a no-op. Blocks / blobs are
     /// cached regardless.
@@ -538,7 +554,7 @@ impl Cache {
     #[must_use]
     pub fn with_capacity_bytes(bytes: u64) -> Self {
         Self {
-            data: ShardedCache::with_weighter(
+            data: ShardedCache::with_census(
                 bytes,
                 crate::sharded_cache::shards_for(bytes, BLOCK_CACHE_SHARDS),
                 ghost_fingerprints(bytes),
@@ -1043,6 +1059,33 @@ impl Cache {
         self.data.max_entry_weight()
     }
 
+    /// What the cache did with the entries offered to it since it was
+    /// created: how many it kept and refused, the refused ones by size, and
+    /// what each shard and the large entries hold now. A lookup counts
+    /// nowhere; the counts are added by inserts, after a miss.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::Cache;
+    ///
+    /// let cache = Cache::with_capacity_bytes(64 * 1024 * 1024);
+    /// let census = cache.admission_census();
+    /// assert_eq!(census.offered, 0);
+    /// assert_eq!(census.refused_ratio(), 0.0);
+    /// ```
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn admission_census(&self) -> crate::AdmissionCensus {
+        self.data.census()
+    }
+
+    /// Counts an entry of `weight` a caller did not build because the cache
+    /// would refuse it.
+    pub(crate) fn refuse(&self, weight: u64) {
+        self.data.refuse(weight);
+    }
+
     /// The largest payload of a block of `block_type` one shard of this cache
     /// keeps by itself: what a writer cuts a block to where it can. A heavier
     /// block is still kept, up to [`Self::max_entry_weight`], by every shard
@@ -1306,8 +1349,18 @@ impl Cache {
         )
     }
 
+    /// Caches `block`. With `metrics`, returns false where the cache refused
+    /// it: too heavy for it, or a block heavier than half a shard it had no
+    /// room for.
     #[doc(hidden)]
-    pub fn insert_block(&self, id: GlobalTableId, offset: BlockOffset, block: Block) {
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(
+            clippy::semicolon_if_nothing_returned,
+            reason = "the insert's answer is returned, and is nothing without `metrics`"
+        )
+    )]
+    pub fn insert_block(&self, id: GlobalTableId, offset: BlockOffset, block: Block) -> Kept {
         // Pin index / filter / range-tombstone blocks: they are touched on every
         // seek (index descent + bloom check), so under data-block churn (working
         // set >> cache) they must outlive the data blocks that would otherwise
@@ -1325,7 +1378,7 @@ impl Cache {
             (TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into(),
             Item::Block(block, TrailerLayout::unparsed()),
             priority,
-        );
+        )
     }
 
     /// Looks up the cached point-read result for `user_key` in SST `id`. The
@@ -1385,6 +1438,7 @@ impl Cache {
         // not change the weight, so projecting it here is exact.
         let weight = row_weight(user_key.len(), value.len());
         if weight > self.data.max_entry_weight() {
+            self.refuse(weight);
             return 0;
         }
         let cache_key: CacheKey = (TAG_ROW, id.tree_id(), id.table_id(), key_hash).into();
@@ -1513,6 +1567,18 @@ impl Cache {
             Item::BlobRecord(record),
             Priority::Probation,
         );
+    }
+
+    /// Whether the value of a packed block at `at` and `index` is cached,
+    /// without counting a hit, as [`Self::contains_blob_frame`] for a frame.
+    #[must_use]
+    pub(crate) fn contains_blob_record(
+        &self,
+        vlog_id: crate::TreeId,
+        at: BlobFrameAt,
+        index: u16,
+    ) -> bool {
+        self.data.contains(&blob_record_key(vlog_id, at, index))
     }
 
     /// Whether the value of a packed block at `at` and `index`, just missed
