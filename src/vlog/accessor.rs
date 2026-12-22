@@ -606,6 +606,15 @@ impl<'a> Accessor<'a> {
         // enough for waiting to pay: the others take the record it read.
         let lead = match cache.claim_blob_record(tree_id, at, vhandle.index) {
             crate::cache::RecordClaim::Shared(record) => {
+                // The read that led may not cache what it reads (its policy
+                // is its own, taken when it began): one whose policy does
+                // caches the shared record itself, as for a shared frame.
+                if !cache.contains_blob_record(tree_id, at, vhandle.index)
+                    && (self.fill.fills()
+                        || cache.admit_blob_record(tree_id, at, vhandle.index, record.len() as u64))
+                {
+                    cache.fill_blob_record(tree_id, at, vhandle.index, record.clone());
+                }
                 return packed::cached_value(&record, key).map(Some);
             }
             crate::cache::RecordClaim::Lead(lead) => {
@@ -1342,6 +1351,7 @@ impl<'a> Accessor<'a> {
             // the decoded frame, not what was read.
             let weight = frame.weight();
             if matches!(into, PrefetchInto::Cache) && weight > cache.max_entry_weight() {
+                cache.refuse(weight);
                 continue;
             }
             if weight > *admit_budget {

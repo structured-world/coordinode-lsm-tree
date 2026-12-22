@@ -2,7 +2,7 @@
 // Copyright (c) 2025-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use crate::sharded_cache::{ShardedCache, UnitWeighter};
+use crate::sharded_cache::{ShardedCache, UnitWeighter, shards_of_at_least};
 use alloc::sync::Arc;
 
 use crate::{GlobalTableId, file_accessor::ReadAhead, fs::FsFile};
@@ -21,10 +21,16 @@ type Item = Arc<dyn FsFile>;
 #[derive(Clone, Copy, Eq, core::hash::Hash, PartialEq)]
 struct CacheKey(u8, u64, u64);
 
-/// Number of shards in the FD cache. Smaller than the block cache: the FD cache
+/// Most shards of the FD cache. Fewer than the block cache's: the FD cache
 /// holds at most a few thousand descriptors, so a large shard array would leave
 /// most shards empty.
 const FD_CACHE_SHARDS: usize = 16;
+
+/// The least descriptors a shard has room for where the cache is split at
+/// all. Descriptors fall on shards unevenly, so shards of one or two evict
+/// while others stand empty, and a cache of fewer descriptors than shards
+/// leaves some with room for none.
+const FD_SHARD_MIN: u64 = 16;
 
 /// Caches file descriptors to tables and blob files
 pub struct DescriptorTable {
@@ -44,7 +50,7 @@ impl DescriptorTable {
         // estimate.
         let inner = ShardedCache::with_weighter(
             capacity as u64,
-            FD_CACHE_SHARDS,
+            shards_of_at_least(FD_SHARD_MIN, capacity as u64, FD_CACHE_SHARDS),
             capacity,
             UnitWeighter,
             rustc_hash::FxBuildHasher,
@@ -173,3 +179,6 @@ impl DescriptorTable {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

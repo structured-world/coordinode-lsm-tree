@@ -1373,12 +1373,14 @@ fn missed_block(
         #[cfg(feature = "metrics")]
         {
             let weight = crate::cache::block_weight(&block);
-            if charge.is_counted() && weight > cache.max_entry_weight() {
+            let kept = cache.insert_block(table_id, handle.offset(), block.clone());
+            if charge.is_counted() && !kept {
                 use core::sync::atomic::Ordering::Relaxed;
                 metrics.block_cache_refused.fetch_add(1, Relaxed);
                 metrics.block_cache_refused_bytes.fetch_add(weight, Relaxed);
             }
         }
+        #[cfg(not(feature = "metrics"))]
         cache.insert_block(table_id, handle.offset(), block.clone());
     }
     if let Some(lead) = lead {

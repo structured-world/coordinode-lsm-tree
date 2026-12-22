@@ -10,8 +10,39 @@ impl Weighter<u64, alloc::vec::Vec<u8>> for LenWeighter {
     }
 }
 
-fn byte_cache(capacity: u64) -> ShardedCache<u64, alloc::vec::Vec<u8>, LenWeighter, FxBuildHasher> {
-    ShardedCache::with_weighter(capacity, 8, 1024, LenWeighter, FxBuildHasher)
+/// Has inserts answer whether the entry was kept, and counts nothing: the
+/// answer is tested without `metrics` too.
+#[derive(Default)]
+struct Answers;
+
+impl Census for Answers {
+    type Answer = bool;
+
+    const ANSWERS: bool = true;
+
+    fn offered(&self, _weight: u64, _kept: bool) {}
+
+    fn answer(kept: bool) -> bool {
+        kept
+    }
+}
+
+type ByteCache = ShardedCache<u64, alloc::vec::Vec<u8>, LenWeighter, FxBuildHasher, Answers>;
+
+fn byte_cache(capacity: u64) -> ByteCache {
+    byte_cache_of(capacity, 8)
+}
+
+fn byte_cache_of(capacity: u64, shards: usize) -> ByteCache {
+    ShardedCache::with_census(capacity, shards, 1024, LenWeighter, FxBuildHasher)
+}
+
+/// [`byte_cache`] that counts its admissions.
+#[cfg(feature = "metrics")]
+fn counting_cache(
+    capacity: u64,
+) -> ShardedCache<u64, alloc::vec::Vec<u8>, LenWeighter, FxBuildHasher, census::Tally> {
+    ShardedCache::with_census(capacity, 8, 1024, LenWeighter, FxBuildHasher)
 }
 
 #[test]
@@ -459,13 +490,103 @@ fn a_large_entry_does_not_take_a_pinned_ones_room() {
     assert!(!c.contains(&2));
 }
 
+/// A large entry read between every insert stays while blocks read twice
+/// fill the main queues: what was read again outranks a large entry only
+/// while that one is not read too. Taken out for every block promoted, an
+/// index of a table a small cache reads was read from the file on most
+/// lookups and refused each time it came back.
+#[test]
+fn a_large_entry_read_on_every_lookup_outlasts_blocks_read_twice() {
+    // Two passes over the same blocks, as two passes of point reads load
+    // them: the second finds each in the ghost queue and takes it straight
+    // into the main queue.
+    let c = byte_cache(800);
+    assert!(c.insert(1_000, vec![7u8; 300]));
+    for (n, k) in (0..200u64).chain(0..200).enumerate() {
+        c.insert(k, vec![0u8; 20]);
+        assert!(c.get(&1_000).is_some(), "the read entry left at insert {n}");
+        assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+    }
+}
+
+/// An insert says whether the cache kept the entry: a large one it had no
+/// room for is reported refused, as is one heavier than the cache keeps at
+/// all, and an ordinary one kept. A caller counting refusals by weight alone
+/// saw only the second.
+#[test]
+fn an_insert_reports_a_large_entry_refused_for_room() {
+    let c = byte_cache(800);
+    assert!(c.insert_with_priority(1, vec![1u8; 400], Priority::High));
+    assert!(
+        !c.insert(2, vec![2u8; 400]),
+        "no room beside the pinned entry"
+    );
+    assert!(!c.insert(3, vec![3u8; 500]), "heavier than half the cache");
+    assert!(c.insert(4, vec![4u8; 10]));
+}
+
+/// An entry the eviction its own insert brings on takes out again is
+/// reported refused: a fresh entry enters the small queue with no credit,
+/// and a shard whose main queue fills it evicts that entry first. Reported
+/// kept, it was missed by the refusal counts it is the subject of.
+#[test]
+fn an_insert_evicted_by_its_own_eviction_is_reported_refused() {
+    let c = byte_cache_of(100, 1);
+    assert!(c.insert_with_priority(1, vec![1u8; 100], Priority::High));
+    assert!(!c.insert(2, vec![2u8; 20]), "evicted at once");
+    assert!(!c.contains(&2));
+}
+
+/// A large entry a writer that does not wait drops because its shard's lock
+/// is taken is not offered, as an ordinary entry dropped so is not: counted
+/// refused, the census told a busy lock from a full cache by entry size.
+#[cfg(feature = "metrics")]
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shard's lock is held across the insert on purpose"
+)]
+fn a_large_entry_dropped_for_a_taken_lock_is_not_offered() {
+    let c = counting_cache(800);
+    let shard = &c.shards[c.index_of(c.hasher.hash_one(1u64))].0;
+    let write = c.lock(shard);
+    assert!(!c.try_insert_with_priority(1, vec![1u8; 400], Priority::Normal));
+    c.release(shard, write, Evicted::new());
+    assert_eq!(c.census().offered, 0);
+}
+
+/// The census counts every entry offered and the ones refused, by weight,
+/// whether refused for weight or for room.
+#[cfg(feature = "metrics")]
+#[test]
+fn the_census_counts_entries_refused_for_room_and_for_weight() {
+    let c = counting_cache(800);
+    c.insert_with_priority(1, vec![1u8; 400], Priority::High);
+    c.insert(2, vec![2u8; 400]);
+    c.insert(3, vec![3u8; 500]);
+    c.insert(4, vec![4u8; 10]);
+    c.refuse(600);
+    let census = c.census();
+    assert_eq!(census.offered, 5);
+    assert_eq!(census.offered_bytes, 400 + 400 + 500 + 10 + 600);
+    assert_eq!(census.refused, 3);
+    assert_eq!(census.refused_bytes, 400 + 500 + 600);
+    // 400 and 500 are 9 bits long, 600 is 10.
+    assert_eq!(census.refused_sizes[9], 2);
+    assert_eq!(census.refused_sizes[10], 1);
+    assert_eq!(census.large_bytes, 400);
+    assert_eq!(census.shards.len(), 8);
+    assert_eq!(census.shards.iter().sum::<u64>(), 10);
+}
+
 /// A large entry that only just went in gives way too when a main queue
 /// grows into what its shard lends. Spared for its tenure, it left the cache
-/// over its capacity for as long as no further write came.
+/// over its capacity for as long as no further write came. On a cache whose
+/// inserts answer nothing: its release takes the cache back all the same.
 #[test]
 fn a_main_queue_grown_past_what_it_lends_takes_a_young_large_entrys_place() {
     // A large entry of 400 and one entry of 50 in each shard's main queue.
-    let c = byte_cache(800);
+    let c = ShardedCache::with_weighter(800, 8, 1024, LenWeighter, FxBuildHasher);
     c.insert(1_000, vec![7u8; 400]);
     for k in 0..400u64 {
         let shard = c.index_of(c.hasher.hash_one(k));
@@ -481,9 +602,395 @@ fn a_main_queue_grown_past_what_it_lends_takes_a_young_large_entrys_place() {
     assert!(c.weight() <= 800, "{} bytes resident", c.weight());
 }
 
+/// Where a value's drop hands over to another thread: the drop says it is
+/// under way and waits until that thread has done its part, so what the
+/// thread does falls at that very point of the insert that evicts the value.
+#[cfg(feature = "std")]
+#[derive(Default)]
+struct Gate {
+    dropping: AtomicBool,
+    passed: AtomicBool,
+}
+
+#[cfg(feature = "std")]
+impl Gate {
+    /// Waits for `flag`, and fails instead of hanging where it never comes.
+    fn wait(flag: &AtomicBool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !flag.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < until, "the other side is late");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Runs `step` while the value's drop waits.
+    fn during_drop(&self, step: impl FnOnce()) {
+        Self::wait(&self.dropping);
+        step();
+        self.passed.store(true, Ordering::Release);
+    }
+}
+
+/// A value of `weight` whose drop waits at `gate`, if it has one.
+#[cfg(feature = "std")]
+struct Gated {
+    weight: u64,
+    gate: Option<alloc::sync::Arc<Gate>>,
+}
+
+#[cfg(feature = "std")]
+impl Gated {
+    fn plain(weight: u64) -> alloc::sync::Arc<Self> {
+        alloc::sync::Arc::new(Self { weight, gate: None })
+    }
+
+    fn at(gate: &alloc::sync::Arc<Gate>, weight: u64) -> alloc::sync::Arc<Self> {
+        alloc::sync::Arc::new(Self {
+            weight,
+            gate: Some(alloc::sync::Arc::clone(gate)),
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for Gated {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.dropping.store(true, Ordering::Release);
+            Gate::wait(&gate.passed);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+struct GatedWeight;
+
+#[cfg(feature = "std")]
+impl Weighter<u64, alloc::sync::Arc<Gated>> for GatedWeight {
+    fn weight(&self, _: &u64, v: &alloc::sync::Arc<Gated>) -> u64 {
+        v.weight
+    }
+}
+
+#[cfg(feature = "std")]
+type GatedCache = ShardedCache<u64, alloc::sync::Arc<Gated>, GatedWeight, FxBuildHasher, Answers>;
+
+/// 800 bytes over 8 shards.
+#[cfg(feature = "std")]
+fn gated_cache() -> GatedCache {
+    ShardedCache::with_census(800, 8, 1024, GatedWeight, FxBuildHasher)
+}
+
+/// A writer that does not wait and finds its shard's lock taken only after
+/// the other shards gave up room drops the entry for the taken lock, as it
+/// does where the lock was taken from the start: it is not refused, so the
+/// census does not take a busy lock for a full cache.
+#[cfg(feature = "std")]
+#[test]
+fn a_large_entry_whose_shard_is_taken_while_others_give_room_is_dropped_for_the_lock() {
+    let c = gated_cache();
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let done = AtomicBool::new(false);
+    let small = keys_of_shard(&c, 1, 0).next().unwrap();
+    c.insert(small, Gated::at(&gate, 90));
+    let large = keys_of_shard(&c, 0, 0).next().unwrap();
+
+    let taken = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let shard = &c.shards[0].0;
+            let mut held = None;
+            gate.during_drop(|| held = Some(c.lock(shard)));
+            Gate::wait(&done);
+            c.release(shard, held.unwrap(), Evicted::new());
+        });
+        let taken = c.insert_large(large, Gated::plain(400), 400, Priority::Normal, false);
+        done.store(true, Ordering::Release);
+        taken
+    });
+    assert_eq!(taken, Admission::LockTaken);
+    assert!(!c.contains(&small), "self-check: the other shard gave room");
+    assert!(!c.contains(&large));
+}
+
+/// A large entry seen first, that another writer's growth pushes out right
+/// after it went in, is reported refused by the insert that takes it back.
+#[cfg(feature = "std")]
+#[test]
+fn a_large_insert_overtaken_by_growth_reports_its_entry_refused() {
+    let c = gated_cache();
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let large = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    assert!(c.insert(large, Gated::at(&gate, 400)));
+    for shard in 0..8 {
+        let k = keys_of_shard(&c, shard, 0).next().unwrap();
+        assert!(c.insert_with_priority(k, Gated::plain(50), Priority::High));
+    }
+    assert_eq!(c.weight(), 800);
+    let grown = keys_of_shard(&c, 1, 10_000).next().unwrap();
+
+    // The value replaced is dropped once the new one is in.
+    let kept = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            gate.during_drop(|| {
+                c.insert_with_priority(grown, Gated::plain(50), Priority::High);
+            });
+        });
+        c.insert(large, Gated::plain(400))
+    });
+    assert!(!c.contains(&large), "self-check: the unread entry gave way");
+    assert!(!kept);
+    assert!(c.contains(&grown));
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A large insert that kept its entry runs the take-back another writer left
+/// to it, and that can take the same entry: it is reported refused then.
+#[cfg(feature = "std")]
+#[test]
+fn a_large_insert_whose_take_back_for_another_writer_takes_its_entry_reports_it_refused() {
+    let c = gated_cache();
+    let gates = [(); 2].map(|()| alloc::sync::Arc::new(Gate::default()));
+    // Two pinned entries fill each shard; the second shard's pass a gate as
+    // they are evicted.
+    for shard in 0..8 {
+        for (k, gate) in keys_of_shard(&c, shard, 0).zip(&gates) {
+            let value = if shard == 1 {
+                Gated::at(gate, 50)
+            } else {
+                Gated::plain(50)
+            };
+            assert!(c.insert_with_priority(k, value, Priority::High));
+        }
+    }
+    assert_eq!(c.weight(), 800);
+    // A key back from the ghost queue takes its room from the main queues.
+    let large = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    c.shards[0]
+        .0
+        .table
+        .lock()
+        .policy_mut()
+        .push_ghost(c.hasher.hash_one(large));
+
+    // The shard grows back each time it has given up an entry: first while
+    // room is made, which costs the large entry the credit it came with, then
+    // behind the insert's own last look at the cache's weight.
+    let grown: alloc::vec::Vec<u64> = keys_of_shard(&c, 1, 10_000).take(2).collect();
+    let kept = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (&k, gate) in grown.iter().zip(&gates) {
+                gate.during_drop(|| {
+                    c.insert_with_priority(k, Gated::plain(50), Priority::High);
+                });
+            }
+        });
+        c.insert(large, Gated::plain(400))
+    });
+    assert!(!c.contains(&large), "self-check: the take-back took it");
+    assert!(!kept);
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A large entry removed while the main queues give way to it asks no more
+/// of the shards not reached yet: held to the share it lent before, they
+/// evicted blocks the cache had room for again.
+#[cfg(feature = "std")]
+#[test]
+fn shards_reclaimed_after_the_large_entry_left_keep_their_blocks() {
+    let c = gated_cache();
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let large = 1_000_000;
+    assert!(c.insert(large, Gated::plain(400)));
+    // Two pinned entries in each shard, grown past what they lend while the
+    // large entries' lock is held.
+    let mut held = c.large.lock();
+    for shard in 0..8 {
+        for (n, k) in keys_of_shard(&c, shard, 0).take(2).enumerate() {
+            let value = if (shard, n) == (0, 0) {
+                Gated::at(&gate, 50)
+            } else {
+                Gated::plain(50)
+            };
+            c.insert_with_priority(k, value, Priority::High);
+        }
+    }
+    assert_eq!(c.weight(), 1_200);
+    assert!(c.get(&large).is_some(), "read, it outlasts one turn");
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| gate.during_drop(|| c.remove(&large)));
+        c.give_way(&mut held, true, None);
+    });
+    drop(held);
+    assert_eq!(c.weight(), 750, "the first shard gave up one entry of 50");
+}
+
+/// A key whose drop waits at `gate`, if it has one: an evicted key is dropped
+/// under its shard's lock, where a value waits until the lock is let go.
+#[cfg(feature = "std")]
+struct GatedKey {
+    id: u64,
+    gate: Option<alloc::sync::Arc<Gate>>,
+}
+
+#[cfg(feature = "std")]
+impl PartialEq for GatedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+#[cfg(feature = "std")]
+impl Eq for GatedKey {}
+
+#[cfg(feature = "std")]
+impl Hash for GatedKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for GatedKey {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.dropping.store(true, Ordering::Release);
+            Gate::wait(&gate.passed);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Weighter<GatedKey, u64> for GatedWeight {
+    fn weight(&self, _: &GatedKey, v: &u64) -> u64 {
+        *v
+    }
+}
+
+/// A large entry that goes in while a shard's writer is letting go, after it
+/// read what it lends and before it published what it grew by, sees the shard
+/// as it was: the writer looks again once it has let go. Settled by the share
+/// read before, neither took the cache back.
+#[cfg(feature = "std")]
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`release` takes the lock and drops it, which the lint does not follow"
+)]
+fn a_shard_released_while_a_large_entry_goes_in_takes_the_cache_back() {
+    let c: ShardedCache<GatedKey, u64, GatedWeight, FxBuildHasher, Answers> =
+        ShardedCache::with_census(800, 8, 1024, GatedWeight, FxBuildHasher);
+    let key = |shard: usize, from: u64| GatedKey {
+        id: (from..from + 10_000)
+            .find(|&id| c.index_of(c.hasher.hash_one(id)) == shard)
+            .unwrap(),
+        gate: None,
+    };
+    for shard in (0..8).filter(|&shard| shard != 1) {
+        assert!(c.insert_with_priority(key(shard, 0), 50, Priority::High));
+    }
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let shard = &c.shards[1].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    let mut cold = key(1, 0);
+    cold.gate = Some(alloc::sync::Arc::clone(&gate));
+    for (key, weight, priority) in [
+        (cold, 30, Priority::Normal),
+        (key(1, 10_000), 70, Priority::High),
+    ] {
+        let h = c.hasher.hash_one(&key);
+        write.insert_entry::<Answers>(h, key, weight, weight, priority, &mut evicted);
+    }
+    // The first large entry has the release evict for its share, which drops
+    // the gated key; the second goes in there.
+    assert!(c.try_insert_with_priority(key(0, 1_000_000), 200, Priority::Normal));
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| {
+            let mut kept = false;
+            gate.during_drop(|| {
+                kept = c.try_insert_with_priority(key(2, 1_000_000), 200, Priority::Normal);
+            });
+            kept
+        });
+        c.release(shard, write, evicted);
+        assert!(second.join().unwrap(), "self-check: it went in");
+    });
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// The largest capacity there is resizes and takes entries like any other:
+/// a shard's free room times the shard count does not fit a `u64` there.
+#[test]
+fn a_cache_of_the_largest_capacity_takes_entries_of_both_kinds() {
+    let c = byte_cache(800);
+    c.set_capacity(u64::MAX);
+    assert_eq!(c.capacity(), u64::MAX);
+    assert!(c.insert(1, vec![1u8; 50]));
+    c.set_capacity(800);
+    assert!(c.insert(2, vec![2u8; 400]), "large at this capacity");
+    c.set_capacity(u64::MAX);
+    assert!(c.insert(3, vec![3u8; 50]));
+    assert!([1, 2, 3].iter().all(|k| c.contains(k)));
+    assert_eq!(c.weight(), 500);
+}
+
+/// A key refused by a writer that does not wait is left out of the ghost
+/// queue where its shard's lock is taken, and remembered where it is free.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shard's lock is held across the call on purpose"
+)]
+fn a_refused_key_is_remembered_only_with_its_shards_lock_free() {
+    let c = byte_cache(800);
+    let shard = &c.shards[0].0;
+    let held = c.lock(shard);
+    ByteCache::remember(shard, 7, false);
+    assert!(!held.policy().in_ghost(7));
+    c.release(shard, held, Evicted::new());
+
+    ByteCache::remember(shard, 7, false);
+    assert!(shard.table.lock().policy().in_ghost(7));
+}
+
+/// A shard that fell within its share before the writer reclaiming from it
+/// had its lock gives up nothing, and has not filled for it.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`release` takes the lock and drops it, which the lint does not follow"
+)]
+fn a_shard_within_its_share_gives_up_nothing() {
+    let c = byte_cache(800);
+    let k = keys_of_shard(&c, 0, 0).next().unwrap();
+    c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+    let shard = &c.shards[0].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    write.policy_mut().lent = 50;
+    write.evict_to_share(&mut evicted);
+    c.release(shard, write, evicted);
+    assert!(c.contains(&k));
+    assert!(!c.has_filled(&k));
+}
+
+/// A probe of a full shard that is within its share, large entries held,
+/// takes nothing back: it only remembers the key.
+#[test]
+fn a_probe_of_a_shard_within_its_share_evicts_nothing() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let probed = keys_of_shard(&c, (at + 1) % 8, 20_000).next().unwrap();
+    assert!(!c.admit(&probed, 50), "no room, and seen first");
+    assert!(c.admit(&probed, 50), "remembered");
+    assert!(c.contains(&1_000));
+    assert_eq!(c.weight(), 800);
+}
+
 /// The keys from `from` on that fall in `shard`.
-fn keys_of_shard(
-    c: &ShardedCache<u64, alloc::vec::Vec<u8>, LenWeighter, FxBuildHasher>,
+fn keys_of_shard<V: Clone, W: Weighter<u64, V>>(
+    c: &ShardedCache<u64, V, W, FxBuildHasher, Answers>,
     shard: usize,
     from: u64,
 ) -> impl Iterator<Item = u64> + '_ {
@@ -497,7 +1004,7 @@ fn keys_of_shard(
 fn a_large_entry_the_main_queues_leave_no_room_for_evicts_nothing() {
     // Two shards of 1 MiB, 768 KiB in each main queue and 128 KiB in the
     // first shard's small queue.
-    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    let c = byte_cache_of(2 << 20, 2);
     for shard in 0..2 {
         for k in keys_of_shard(&c, shard, 0).take(64) {
             c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
@@ -516,6 +1023,552 @@ fn a_large_entry_the_main_queues_leave_no_room_for_evicts_nothing() {
     assert!(small.iter().all(|k| c.contains(k)));
 }
 
+/// The same entry missed again is taken, the main queues giving up what it
+/// needs in their own order: refused at every miss, the filter or index of
+/// a table first read once the main queues had filled was read from the
+/// file on every lookup.
+#[test]
+fn a_large_entry_the_main_queues_leave_no_room_for_is_taken_on_its_repeat() {
+    let c = byte_cache_of(2 << 20, 2);
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+
+    assert!(
+        !c.insert(9_000_000, vec![7u8; 1 << 20]),
+        "self-check: first miss refused"
+    );
+    assert!(
+        c.insert(9_000_000, vec![7u8; 1 << 20]),
+        "its repeat is taken"
+    );
+    assert_eq!(c.get(&9_000_000), Some(vec![7u8; 1 << 20]));
+    assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
+}
+
+/// The repeat of a writer that does not wait, finding the other shard's lock
+/// taken, is taken on what the main queue it reached gave up, the rest left
+/// over capacity for the release to take back: read meanwhile, the entry
+/// stays and that shard's main queue gives up the rest. Refused after the
+/// main queue it reached had evicted for it, the blocks read twice were gone
+/// and the entry with them.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the other shard's lock is held across the insert on purpose"
+)]
+fn a_large_repeat_that_passes_over_a_taken_shard_keeps_what_was_evicted_for_it() {
+    let c = byte_cache_of(2 << 20, 2);
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+    assert!(
+        !c.insert(9_000_000, vec![7u8; 1 << 20]),
+        "self-check: first miss refused"
+    );
+
+    let other = 1 - c.index_of(c.hasher.hash_one(9_000_000u64));
+    let held = c.lock(&c.shards[other].0);
+    let before = c.weight();
+    let taken = c.try_insert_with_priority(9_000_000, vec![7u8; 1 << 20], Priority::Normal);
+    let after = c.weight();
+    assert!(
+        after < before + (1 << 20),
+        "self-check: its own shard gave way"
+    );
+    assert!(taken, "refused after its shard's main queue evicted for it");
+    assert!(c.get(&9_000_000).is_some());
+
+    c.release(&c.shards[other].0, held, Evicted::new());
+    assert!(c.contains(&9_000_000), "read, it outlasts the main queue");
+    assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
+}
+
+/// The shards' capacities add up to the cache's, not past it: rounded up
+/// each, eight shards of a cache of 801 held 808, a cache filled with small
+/// entries stood over its capacity, and the take-back that brought on turned
+/// the clock over the large entries for the remainder of a division, a read
+/// one losing its credit and then its place to a few bytes.
+#[test]
+fn shards_filled_to_their_capacities_keep_the_cache_within_its_own() {
+    let c = byte_cache(801);
+    assert!(c.insert(9_000_000, vec![7u8; 400]));
+    for round in 0..4 {
+        assert!(
+            c.get(&9_000_000).is_some(),
+            "the large entry, round {round}"
+        );
+        for k in 0..3_000 {
+            c.insert(k, vec![0u8; 1]);
+        }
+        assert!(c.weight() <= 801, "{} bytes resident", c.weight());
+    }
+    assert!(c.get(&9_000_000).is_some(), "read every round, and kept");
+}
+
+/// A shard whose main queue gives up entries to a large one has evicted to
+/// stay within capacity, and has filled: left unfilled, it admitted no packed
+/// value on a repeated miss (`admit_once_filled`), nor remembered its first,
+/// until an insert of its own evicted.
+#[test]
+fn a_shard_whose_main_queue_gives_way_to_a_large_entry_has_filled() {
+    let c = byte_cache_of(2 << 20, 2);
+    let held: alloc::vec::Vec<u64> = keys_of_shard(&c, 1, 0).take(64).collect();
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+    let probe = keys_of_shard(&c, 1, 2_000_000).next().unwrap();
+    assert!(
+        !c.has_filled(&probe),
+        "self-check: the second shard has evicted nothing"
+    );
+
+    assert!(!c.insert(9_000_000, vec![7u8; 1 << 20]));
+    assert!(c.insert(9_000_000, vec![7u8; 1 << 20]));
+    assert!(
+        held.iter().any(|k| !c.contains(k)),
+        "self-check: the second shard's main queue gave up entries"
+    );
+    assert!(c.has_filled(&probe));
+}
+
+/// An insert that pushes its shard past the share it lends brings on a
+/// take-back that reclaims the main queue, where the entry just taken in has
+/// no credit and goes first: the insert reports what the take-back left.
+/// Reported kept, it was missed by the refusal counts.
+#[test]
+fn an_insert_its_shards_take_back_evicts_is_reported_refused() {
+    // Eight shards of 1 MiB lending 384 KiB each to a large entry of 3 MiB
+    // that was read, and 640 KiB of pinned entries in each main queue.
+    let c = byte_cache(8 << 20);
+    assert!(c.insert(9_000_000, vec![7u8; 3 << 20]));
+    for shard in 0..8 {
+        for k in keys_of_shard(&c, shard, 0).take(5) {
+            assert!(c.insert_with_priority(k, vec![0u8; 128 << 10], Priority::High));
+        }
+    }
+    assert!(c.get(&9_000_000).is_some());
+
+    // A key back from the ghost queue goes straight to its main queue.
+    let k = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    c.shards[0]
+        .0
+        .table
+        .lock()
+        .policy_mut()
+        .push_ghost(c.hasher.hash_one(k));
+    let kept = c.insert(k, vec![0u8; 128 << 10]);
+    assert!(!c.contains(&k), "self-check: the take-back took it");
+    assert_eq!(kept, c.contains(&k));
+    assert!(c.weight() <= 8 << 20, "{} bytes resident", c.weight());
+}
+
+/// A large entry that goes in while an insert holds its shard's lock leaves
+/// that shard to give up its share at the release, and the eviction there
+/// can take out the entry just inserted: the insert reports what the
+/// release left.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the lock is held across the large insert on purpose; `release_insert` drops it"
+)]
+fn an_insert_its_release_evicts_for_a_large_entrys_share_is_reported_refused() {
+    // Two shards of 1 MiB, 512 KiB of pinned entries in the first.
+    let c = byte_cache_of(2 << 20, 2);
+    for k in keys_of_shard(&c, 0, 0).take(32) {
+        c.insert_with_priority(k, vec![0u8; 16 << 10], Priority::High);
+    }
+
+    let k = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    let shard = &c.shards[0].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    let node = write.insert_entry::<Answers>(
+        c.hasher.hash_one(k),
+        k,
+        vec![0u8; 16 << 10],
+        16 << 10,
+        Priority::Normal,
+        &mut evicted,
+    );
+    assert!(node.is_some(), "self-check: kept by its own insert");
+    // A large entry of 1 MiB goes into the second shard meanwhile.
+    let large = keys_of_shard(&c, 1, 9_000_000).next().unwrap();
+    assert!(c.insert(large, vec![7u8; 1 << 20]));
+    let kept = c.release_insert(shard, write, evicted, node);
+
+    assert!(!c.contains(&k), "self-check: the release took it");
+    assert_eq!(kept, c.contains(&k));
+}
+
+/// A writer that does not wait and finds the shard's lock taken still learns
+/// whether its entry was taken out: the take-back its insert brought on can
+/// have evicted it before another writer took the lock, and reporting it
+/// held then left the refusal out of the census.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`release` takes the lock; the other writer's lock is held on purpose"
+)]
+fn an_entry_evicted_before_another_writer_took_its_shard_is_not_held() {
+    let c = byte_cache_of(2 << 20, 2);
+    let k = keys_of_shard(&c, 0, 0).next().unwrap();
+    let shard = &c.shards[0].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    let node = write
+        .insert_entry::<Answers>(
+            c.hasher.hash_one(k),
+            k,
+            vec![0u8; 16 << 10],
+            16 << 10,
+            Priority::Normal,
+            &mut evicted,
+        )
+        .expect("self-check: kept by its own insert");
+    c.release(shard, write, evicted);
+    assert!(ByteCache::still_held(shard, node));
+
+    c.remove(&k);
+    let other = c.lock(shard);
+    assert!(!ByteCache::still_held(shard, node));
+    drop(other);
+}
+
+/// 800 bytes over 8 shards: a large entry of 400 under key 1 000 and one
+/// pinned block of 50 in each shard's main queue. Returns the large entry's
+/// shard.
+fn a_large_entry_and_a_block_per_shard() -> (ByteCache, usize) {
+    let c = byte_cache(800);
+    c.insert(1_000, vec![7u8; 400]);
+    for k in 0..400u64 {
+        let shard = c.index_of(c.hasher.hash_one(k));
+        if c.shard_state(shard)
+            .is_some_and(|(_, resident)| resident == 0)
+        {
+            c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+        }
+    }
+    assert_eq!(c.weight(), 800);
+    let shard = c.index_of(c.hasher.hash_one(1_000u64));
+    (c, shard)
+}
+
+/// A block grown into shard `at` while the large entries' lock is held: the
+/// shard publishes past its share and leaves the take-back pending.
+fn grow_with_the_large_lock_held(c: &ByteCache, at: usize) {
+    let large = c.large.lock();
+    let k = keys_of_shard(c, at, 10_000).next().unwrap();
+    c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+    drop(large);
+    assert!(c.weight() > 800, "self-check: the take-back was left");
+}
+
+/// An entry heavier than its shard is refused under the shard's lock too: a
+/// resize between the caller's weighing and the insert shrank the shard.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`release` takes the lock and drops it, which the lint does not follow"
+)]
+fn an_entry_heavier_than_its_shard_under_the_lock_is_refused() {
+    let c = byte_cache(800);
+    let k = keys_of_shard(&c, 0, 0).next().unwrap();
+    let shard = &c.shards[0].0;
+    let mut evicted = Evicted::new();
+    let mut write = c.lock(shard);
+    let over = write.policy().capacity + 1;
+    let node = write.insert_entry::<Answers>(
+        c.hasher.hash_one(k),
+        k,
+        vec![0u8; usize::try_from(over).unwrap()],
+        over,
+        Priority::Normal,
+        &mut evicted,
+    );
+    assert!(node.is_none());
+    c.release(shard, write, evicted);
+    assert!(!c.contains(&k));
+    assert_eq!(c.weight(), 0);
+}
+
+/// A writer that does not wait refuses an entry heavier than the cache keeps
+/// without a lock, and drops an ordinary entry whose shard's lock is taken.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shard's lock is held across the insert on purpose"
+)]
+fn a_writer_that_does_not_wait_refuses_by_weight_and_drops_at_a_taken_lock() {
+    let c = byte_cache(800);
+    assert!(!c.try_insert_with_priority(1, vec![1u8; 500], Priority::Normal));
+    assert!(!c.contains(&1));
+
+    let k = keys_of_shard(&c, 0, 0).next().unwrap();
+    let shard = &c.shards[0].0;
+    let write = c.lock(shard);
+    assert!(!c.try_insert_with_priority(k, vec![1u8; 10], Priority::Normal));
+    c.release(shard, write, Evicted::new());
+    assert!(!c.contains(&k));
+    assert!(c.try_insert_with_priority(k, vec![1u8; 10], Priority::Normal));
+}
+
+/// A writer that does not wait remembers a large entry the main queues left
+/// no room for, as one that waits does: its repeat is taken.
+#[test]
+fn a_writer_that_does_not_wait_takes_a_large_entry_on_its_repeat() {
+    let c = byte_cache_of(2 << 20, 2);
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+
+    let value = || vec![7u8; 1 << 20];
+    assert!(!c.try_insert_with_priority(9_000_000, value(), Priority::Normal));
+    assert!(c.try_insert_with_priority(9_000_000, value(), Priority::Normal));
+    assert!(c.contains(&9_000_000));
+    assert!(c.weight() <= 2 << 20, "{} bytes resident", c.weight());
+}
+
+/// A large entry seen first is refused where the shards could not give up
+/// their small queues for it, their locks taken: it is remembered, and its
+/// repeat is taken once they can.
+#[test]
+fn a_large_entry_the_small_queues_could_not_make_room_for_is_taken_on_its_repeat() {
+    // Three ordinary entries of 30 in each shard's small queue.
+    let c = byte_cache(800);
+    for shard in 0..8 {
+        for k in keys_of_shard(&c, shard, 0).take(3) {
+            c.insert(k, vec![0u8; 30]);
+        }
+    }
+    assert_eq!(c.weight(), 720);
+
+    let large = keys_of_shard(&c, 0, 1_000_000).next().unwrap();
+    let held: alloc::vec::Vec<_> = (1..8).map(|at| c.lock(&c.shards[at].0)).collect();
+    assert!(!c.insert(large, vec![7u8; 400]));
+    for (at, write) in (1..8).zip(held) {
+        c.release(&c.shards[at].0, write, Evicted::new());
+    }
+    assert!(!c.contains(&large));
+
+    assert!(c.insert(large, vec![7u8; 400]), "its repeat is taken");
+    assert!(c.contains(&large));
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A take-back run by a writer that does not wait passes over the shards
+/// whose locks are taken, the large entries' and the main queues' alike, and
+/// the next release of such a shard takes back the rest.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shards' locks are held across the insert on purpose"
+)]
+fn a_take_back_passes_over_the_shards_whose_locks_are_taken() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let grown = (at + 1) % 8;
+    grow_with_the_large_lock_held(&c, grown);
+
+    let held_large = c.lock(&c.shards[at].0);
+    let held_grown = c.lock(&c.shards[grown].0);
+    let k = keys_of_shard(&c, (at + 2) % 8, 10_000).next().unwrap();
+    c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+    assert!(c.contains(&1_000), "its shard's lock was taken");
+    assert!(c.weight() > 800, "the grown shard's lock was taken");
+
+    c.release(&c.shards[grown].0, held_grown, Evicted::new());
+    c.release(&c.shards[at].0, held_large, Evicted::new());
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// An admission probe holds its shard's lock without the release that takes
+/// the cache back: a take-back that passed over the shard while the probe
+/// held it left the cache over its capacity, and nothing took it back until
+/// a later write. The probe, letting go of a shard past its share, takes
+/// the cache back itself.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the shards' locks are held across the insert on purpose"
+)]
+fn a_probe_that_held_a_shard_past_its_share_takes_the_cache_back() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let grown = (at + 1) % 8;
+    grow_with_the_large_lock_held(&c, grown);
+
+    // The probe's hold of the grown shard (the raw lock, as `admit_where`
+    // takes it), and the large entry's shard held so the take-back cannot
+    // turn the large entry out instead.
+    let held_large = c.lock(&c.shards[at].0);
+    let probe = c.shards[grown].0.table.lock();
+    let k = keys_of_shard(&c, (at + 2) % 8, 10_000).next().unwrap();
+    c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+    drop(probe);
+    c.release(&c.shards[at].0, held_large, Evicted::new());
+    assert!(c.weight() > 800, "self-check: the take-back passed over");
+
+    let probed = keys_of_shard(&c, grown, 20_000).next().unwrap();
+    assert!(!c.admit(&probed, 50), "self-check: no room in the shard");
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A merge that leaves its key as it is lets go of the shard as any writer
+/// does: a take-back that passed over the shard while the merge held it is
+/// done then, not left to the shard's next writer.
+#[cfg(feature = "zstd")]
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the large entry's shard is held across the insert on purpose"
+)]
+fn a_merge_that_changes_nothing_takes_the_cache_back() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let grown = (at + 1) % 8;
+    grow_with_the_large_lock_held(&c, grown);
+
+    let merged = keys_of_shard(&c, grown, 20_000).next().unwrap();
+    c.insert_merged(merged, |_| {
+        // The large entry's shard is held too, so the take-back cannot turn
+        // the large entry out instead.
+        let held_large = c.lock(&c.shards[at].0);
+        let k = keys_of_shard(&c, (at + 2) % 8, 10_000).next().unwrap();
+        c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+        c.release(&c.shards[at].0, held_large, Evicted::new());
+        assert!(c.weight() > 800, "self-check: the take-back passed over");
+        None
+    });
+    assert!(!c.contains(&merged));
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A large insert that runs the take-back another writer left to it looks its
+/// entry up after: one the take-back left is reported kept.
+#[test]
+fn a_large_insert_that_takes_back_for_another_writer_reports_its_entry_kept() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let k = keys_of_shard(&c, (at + 3) % 8, 20_000).next().unwrap();
+    assert!(
+        !c.insert(k, vec![2u8; 200]),
+        "self-check: the first miss is refused"
+    );
+    grow_with_the_large_lock_held(&c, (at + 1) % 8);
+
+    assert!(c.insert(k, vec![2u8; 200]));
+    assert!(c.contains(&k));
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// The large entries give way for a cache over its capacity, the unread ones
+/// first, and say whether the one watched was among them: an insert whose
+/// entry went so reports it refused.
+#[test]
+fn giving_way_reports_the_watched_entry_it_took_out() {
+    let (c, at) = a_large_entry_and_a_block_per_shard();
+    let mut large = c.large.lock();
+    let k = keys_of_shard(&c, (at + 1) % 8, 10_000).next().unwrap();
+    c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+    let node = large
+        .queue
+        .iter()
+        .find(|&&(shard, ..)| shard == at)
+        .map(|&(_, node, ..)| node)
+        .unwrap();
+
+    assert!(!c.give_way(&mut large, true, Some((at, node))));
+    drop(large);
+    assert!(!c.contains(&1_000), "the unread large entry gave way");
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A pinned value replacing a large one finds room for the difference only,
+/// the old value itself among the unread entries a pinned one may evict: the
+/// trim that took it out leaves less room than the whole new value needs,
+/// and it is refused rather than let past the large entries' limit.
+#[test]
+fn a_pinned_replacement_whose_old_value_was_evicted_for_it_is_refused() {
+    let c = byte_cache(800);
+    assert!(c.insert(1, vec![1u8; 300]));
+    assert!(c.insert(2, vec![2u8; 350]));
+
+    assert!(!c.insert_with_priority(1, vec![3u8; 400], Priority::High));
+    assert!(!c.contains(&1));
+    assert!(c.contains(&2));
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
+/// A large entry on probation (a packed value read alone) does not take its
+/// room from the main queues on its repeat miss: it reaches them only by
+/// being read again, so a stream of such values cannot push out the blocks
+/// every read walks.
+#[test]
+fn a_large_entry_on_probation_takes_no_room_from_the_main_queues() {
+    let c = byte_cache_of(2 << 20, 2);
+    for shard in 0..2 {
+        for k in keys_of_shard(&c, shard, 0).take(64) {
+            c.insert_with_priority(k, vec![0u8; 12 << 10], Priority::High);
+        }
+    }
+    for k in keys_of_shard(&c, 0, 1_000_000).take(8) {
+        c.insert(k, vec![0u8; 16 << 10]);
+    }
+    let before = c.weight();
+
+    for _ in 0..2 {
+        assert!(!c.insert_with_priority(9_000_000, vec![7u8; 1 << 20], Priority::Probation));
+    }
+    assert_eq!(c.weight(), before, "nothing evicted for it");
+}
+
+/// A writer that grows its shard while another thread holds the large
+/// entries' lock cannot have them give way, and leaves that to the holder:
+/// the holder looks at the cache's weight again once it lets go. Skipped
+/// instead, the cache stayed over its capacity until that shard's next
+/// writer.
+#[test]
+fn growth_published_while_the_large_lock_is_held_is_taken_back_after() {
+    let c = byte_cache(800);
+    c.insert(1_000, vec![7u8; 400]);
+    for k in 0..400u64 {
+        let shard = c.index_of(c.hasher.hash_one(k));
+        if c.shard_state(shard)
+            .is_some_and(|(_, resident)| resident == 0)
+        {
+            c.insert_with_priority(k, vec![0u8; 50], Priority::High);
+        }
+    }
+    assert_eq!(c.weight(), 800);
+
+    let large = c.large.lock();
+    c.insert_with_priority(5_000, vec![0u8; 50], Priority::High);
+    assert!(
+        c.weight() > 800,
+        "self-check: the writer could not take back"
+    );
+    drop(large);
+    c.handed_back();
+    assert!(c.weight() <= 800, "{} bytes resident", c.weight());
+}
+
 /// A large entry that goes in while another shard's writer holds its lock
 /// sees that shard as it was published before the writer grew it. The writer
 /// reads the share its shard lends again before it publishes, and evicts
@@ -528,7 +1581,7 @@ fn a_large_entry_the_main_queues_leave_no_room_for_evicts_nothing() {
 )]
 fn a_writer_overtaken_by_a_large_entry_gives_up_its_shards_share() {
     // Two shards of 1 MiB, 512 KiB of ordinary entries in each.
-    let c = ShardedCache::with_weighter(2 << 20, 2, 1024, LenWeighter, FxBuildHasher);
+    let c = byte_cache_of(2 << 20, 2);
     for shard in 0..2 {
         for k in keys_of_shard(&c, shard, 0).take(32) {
             c.insert(k, vec![0u8; 16 << 10]);
@@ -543,7 +1596,7 @@ fn a_writer_overtaken_by_a_large_entry_gives_up_its_shards_share() {
     let mut write = c.lock(shard);
     for &k in &grown {
         let value = vec![0u8; 16 << 10];
-        write.insert_entry(
+        write.insert_entry::<Answers>(
             c.hasher.hash_one(k),
             k,
             value,
@@ -942,7 +1995,9 @@ fn concurrent_stress_keeps_invariants() {
                     match i % 4 {
                         // Payload byte value is irrelevant (all entries are
                         // 64 B); a constant avoids a u64→u8 cast lint.
-                        0 => cache.insert(key, vec![0u8; 64]),
+                        0 => {
+                            cache.insert(key, vec![0u8; 64]);
+                        }
                         1 => {
                             let _ = cache.get(&key);
                         }
