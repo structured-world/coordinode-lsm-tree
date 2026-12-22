@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.3](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.2...v8.1.3) - 2026-12-22
+
+### Performance
+
+- *(cache)* count refusals and keep large entries in use against blocks read twice ([#1169](https://github.com/structured-world/coordinode-lsm-tree/pull/1169))
+- *(memtable)* reuse large-value buffers across memtables ([#1163](https://github.com/structured-world/coordinode-lsm-tree/pull/1163))
+
+### Testing
+
+- *(compaction)* prove the outside-table spans of range tombstone GC ([#1165](https://github.com/structured-world/coordinode-lsm-tree/pull/1165))
+
 ## [8.1.2](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.1...v8.1.2) - 2026-12-19
 
 ### Performance
