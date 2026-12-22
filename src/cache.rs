@@ -327,6 +327,10 @@ pub(crate) enum LoadIdentity {
     /// A blob file frame. The key a reader asks for is checked against the
     /// frame the load returns, as a cache hit checks it.
     BlobFrame,
+    /// A chunked value read whole, at its head's place. Apart from a read of
+    /// the head alone, so a range read never waits for the whole value, nor a
+    /// whole read for a head it would still have to read the chunks of.
+    BlobValue,
     /// Growth of a block's partially decoded prefix. Waiters take no value:
     /// once the growth ends they look at the cached prefix again.
     #[cfg(feature = "zstd")]
@@ -735,17 +739,16 @@ impl Cache {
             .estimate(&(TAG_PARTIAL_BLOCK, id.tree_id(), id.table_id(), *offset).into())
     }
 
-    /// Claims the cold read of the blob frame at `at`, as
-    /// [`Self::claim_block`] does for a block.
+    /// Claims the cold read of the blob frame at `at`, or of the whole value
+    /// the head there names, as `identity` says, as [`Self::claim_block`] does
+    /// for a block.
     pub(crate) fn claim_blob_frame(
         &self,
         vlog_id: crate::TreeId,
         at: BlobFrameAt,
+        identity: LoadIdentity,
     ) -> BlobClaim<'_> {
-        match self
-            .loads
-            .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
-        {
+        match self.loads.claim(blob_frame_key(vlog_id, at), identity) {
             crate::inflight::Claim::Lead(lead) => BlobClaim::Lead(BlobLead(lead)),
             crate::inflight::Claim::Join(join) => {
                 let shared = if crate::inflight::may_wait() {
@@ -985,6 +988,29 @@ impl Cache {
         timer: crate::inflight::LoadTimer,
     ) {
         self.loads.record_load(&blob_frame_key(vlog_id, at), timer);
+    }
+
+    /// Records a read of `frames` of a blob file that `timer` timed, issued
+    /// together: each takes an even share of it.
+    pub(crate) fn record_blob_loads(
+        &self,
+        vlog_id: crate::TreeId,
+        blob_file_id: crate::vlog::BlobFileId,
+        frames: core::ops::Range<u32>,
+        timer: crate::inflight::LoadTimer,
+    ) {
+        self.loads.record_loads(
+            frames.map(|frame| {
+                blob_frame_key(
+                    vlog_id,
+                    BlobFrameAt {
+                        blob_file_id,
+                        frame,
+                    },
+                )
+            }),
+            timer,
+        );
     }
 
     /// Records the cold read of the row group at `offset` that `timer` timed.
@@ -1525,6 +1551,29 @@ impl Cache {
     ) {
         self.data
             .insert(blob_frame_key(vlog_id, at), Item::BlobFrame(frame));
+    }
+
+    /// Takes `frames` of a blob file out of the cache: the chunks of a value
+    /// about to be cached whole, which would otherwise be held twice.
+    pub(crate) fn evict_blob_frames(
+        &self,
+        vlog_id: crate::TreeId,
+        blob_file_id: crate::vlog::BlobFileId,
+        frames: core::ops::Range<u32>,
+    ) {
+        for frame in frames {
+            let key = blob_frame_key(
+                vlog_id,
+                BlobFrameAt {
+                    blob_file_id,
+                    frame,
+                },
+            );
+            // Rarely there, and a removal takes the shard's lock.
+            if self.data.contains(&key) {
+                self.data.remove(&key);
+            }
+        }
     }
 
     /// Whether a blob file frame is already cached.

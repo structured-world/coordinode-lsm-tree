@@ -542,6 +542,32 @@ impl DecodedFrame {
         self.chunks()?.collect()
     }
 
+    /// The value this head names, held whole: a frame of that one value, as a
+    /// value of one frame is held, so a read of it is a view and a range of it
+    /// too. `value` is the chunks decoded back to back; the frame lies on no
+    /// disk, and its checksums stay the head's.
+    #[must_use]
+    pub(crate) fn whole(self, value: Slice) -> Self {
+        debug_assert_eq!(self.header.kind, FrameKind::Head);
+        // An entry places its value from the payload's start, a head's too.
+        Self {
+            header: FrameHeader {
+                kind: FrameKind::Single,
+                raw_len: self.list.first().map_or(0, |e| e.value_len),
+                ..self.header
+            },
+            payload: value,
+            ..self
+        }
+    }
+
+    /// What [`Self::whole`] of this head weighs, before its value is built.
+    #[must_use]
+    pub(crate) fn whole_weight(&self) -> u64 {
+        let value = self.list.first().map_or(0, |e| u64::from(e.value_len));
+        (self.entries.len() + self.list.len() * size_of::<FrameEntry>()) as u64 + value
+    }
+
     /// Bytes this frame takes in a cache: what it decoded, its entries and
     /// their list.
     #[must_use]

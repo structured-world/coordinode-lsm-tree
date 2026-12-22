@@ -308,7 +308,7 @@ fn a_blob_tree_multi_get_caching_its_values_reads_them_once() -> lsm_tree::Resul
     Ok(())
 }
 
-/// A chunked value whose head a first multi-get cached, its chunks not, is
+/// A chunked value whose head a range read cached, its chunks not, is
 /// read again head and chunks in one queued read with the others, not left to
 /// its own path, which reads the chunks one at a time.
 #[test]
@@ -345,7 +345,13 @@ fn a_multi_get_reads_chunked_values_whose_head_is_cached_in_one_batch() -> lsm_t
     }
     let tree = config().open()?;
     let keys: Vec<String> = (0..VALUES).map(key_for).collect();
-    tree.multi_get(&keys, SeqNo::MAX)?;
+    let AnyTree::Blob(blob) = &tree else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in &keys {
+        // An empty range reads the head alone.
+        blob.get_range(key, 0..0, SeqNo::MAX)?.expect("present");
+    }
     fs.take();
 
     let values = tree.multi_get(&keys, SeqNo::MAX)?;
@@ -361,9 +367,8 @@ fn a_multi_get_reads_chunked_values_whose_head_is_cached_in_one_batch() -> lsm_t
     Ok(())
 }
 
-/// A chunked value whose head and chunks the cache all holds, as a point read
-/// caching what it reads leaves it, is answered from them: a multi-get reads
-/// nothing of it again.
+/// A chunked value the cache holds, as a point read caching what it reads
+/// leaves it, is answered from there: a multi-get reads nothing of it again.
 #[test]
 fn a_multi_get_answers_fully_cached_chunked_values_from_the_cache() -> lsm_tree::Result<()> {
     const VALUES: usize = 4;

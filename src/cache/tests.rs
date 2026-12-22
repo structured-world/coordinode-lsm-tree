@@ -338,14 +338,17 @@ fn reads_waiting_on_one_frame_share_it() {
         blob_file_id: 3,
         frame: 0,
     };
-    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at) else {
+    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at, super::LoadIdentity::BlobFrame)
+    else {
         panic!("the first read leads");
     };
     let waiter = |key: &'static [u8]| {
         let cache = Arc::clone(&cache);
-        std::thread::spawn(move || match cache.claim_blob_frame(0, at) {
-            BlobClaim::Shared(frame) => Some(value_in(&frame, 0, key).ok()),
-            _ => None,
+        std::thread::spawn(move || {
+            match cache.claim_blob_frame(0, at, super::LoadIdentity::BlobFrame) {
+                BlobClaim::Shared(frame) => Some(value_in(&frame, 0, key).ok()),
+                _ => None,
+            }
         })
     };
     let owner = waiter(b"owner");
@@ -447,7 +450,8 @@ fn a_lead_that_fills_caches_the_frame_it_publishes() {
         blob_file_id: 3,
         frame: 0,
     };
-    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at) else {
+    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at, super::LoadIdentity::BlobFrame)
+    else {
         panic!("the first read leads");
     };
     lead.publish(

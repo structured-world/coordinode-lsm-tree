@@ -635,7 +635,8 @@ impl BlobSource {
                 record: true,
             });
         }
-        // A cached head holds none of its value. Its chunks all cached, the
+        // A cached head holds none of its value: a range read left it, or the
+        // value is too heavy to be cached whole. Its chunks all cached, the
         // value's own path assembles it from them with no read; one missing
         // any is read whole, head and chunks, in the one queued read below,
         // not chunk by chunk on that path.
@@ -751,6 +752,30 @@ impl BlobSource {
             reader::Reader::decode(read.blob_file, &frame_bytes(start, end)?, &mut decoded);
         accessor.count_decoded(decoded);
         let frame = parsed?;
+        let head_len = usize::try_from(end - start).map_err(|_| malformed())?;
+        // A chunked value read whole is cached whole, as a single read caches
+        // it, unless it is heavier than the cache keeps an entry of.
+        if self.fill.fills()
+            && frame.header.kind == FrameKind::Head
+            && bytes.len() > head_len
+            && frame.whole_weight() <= self.cache.max_entry_weight()
+        {
+            reader::check_key(&frame, read.vhandle.index, key)?;
+            let at = read.vhandle.frame_at();
+            let whole = accessor.whole_read(
+                self.tree_id,
+                read.blob_file,
+                frame,
+                at,
+                bytes,
+                head_len,
+                &self.cache,
+            )?;
+            let value = whole.payload.clone();
+            self.cache
+                .insert_blob_frame(self.tree_id, at, Arc::new(whole));
+            return Ok((Some(value), None));
+        }
         // Shared only with the cache: the batch's other values in the frame
         // are taken out of it here, by reference.
         let at = read.vhandle.frame_at();
@@ -760,7 +785,7 @@ impl BlobSource {
                 // would keep the whole value's read alive in the cache, which
                 // charges it only its own bytes: it is cached detached. A
                 // frame read alone is the whole read and is cached as it is.
-                let frame = if bytes.len() as u64 == end - start {
+                let frame = if bytes.len() == head_len {
                     frame
                 } else {
                     let (owned, copied) = crate::vlog::accessor::own_frame(frame, bytes, true);
@@ -779,23 +804,14 @@ impl BlobSource {
             return Ok((Some(value), Some(frame)));
         }
         reader::check_key(&frame, read.vhandle.index, key)?;
-        if bytes.len() as u64 == end - start {
+        if bytes.len() == head_len {
             return Ok((None, None));
         }
         // The chunks follow the head back to back: a value stored as it is
         // is handed out of the read as it lies, any other decoded into place.
         let area = frame_bytes(end, start + bytes.len() as u64)?;
-        let mut decoded = 0;
-        let value = reader::assemble_stored(
-            &frame,
-            &area,
-            read.blob_file.0.meta.compression,
-            #[cfg(zstd_any)]
-            read.blob_file.0.zstd_dictionary.as_deref(),
-            &mut decoded,
-        );
-        accessor.count_decoded(decoded);
-        Ok((Some(value?), None))
+        let value = accessor.stored_chunks(read.blob_file, &frame, &area)?;
+        Ok((Some(value), None))
     }
 
     /// The value of `key` at `index` of `frame`, which a batch read for

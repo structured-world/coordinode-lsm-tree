@@ -1247,3 +1247,125 @@ fn simultaneous_cold_caching_reads_of_one_blob_read_it_once() -> crate::Result<(
     );
     Ok(())
 }
+
+/// A caching tree of one chunked value under key 0, with its value, the index
+/// side warmed and the fault injector its blob reads go through.
+fn chunked_tree(
+    folder: &std::path::Path,
+    cache: &Arc<Cache>,
+) -> crate::Result<(crate::BlobTree, Vec<u8>, Arc<crate::fs::FaultInjector>)> {
+    let config = || {
+        config(folder)
+            .with_kv_separation(Some(
+                crate::KvSeparationOptions::default().separation_threshold(1),
+            ))
+            .blob_compression(crate::CompressionType::None)
+            .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    };
+    let value: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
+    {
+        let tree = config().open()?;
+        tree.insert([0], &value, 0);
+        tree.flush_active_memtable(0)?;
+    }
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let crate::AnyTree::Blob(tree) = config()
+        .with_shared_fs(Arc::new(fs))
+        .use_cache(Arc::clone(cache))
+        .open()?
+    else {
+        unreachable!("a separated tree opens as a blob tree");
+    };
+    assert!(tree.contains_key([0], SeqNo::MAX)?);
+    Ok((tree, value, injector))
+}
+
+/// Reads that cache what they read, missing the same cold chunked value at
+/// once, read it once, and every one is handed the one value cached.
+#[test]
+fn simultaneous_cold_caching_reads_of_one_chunked_value_read_it_once() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let cache = sharing_cache(64 << 20);
+    let (tree, value, injector) = chunked_tree(folder.path(), &cache)?;
+    let (reads, hook) = hold_until_joined(&cache, usize::from(READERS) - 1);
+    injector.hook_read_at("blobs", 0, hook);
+
+    let barrier = Arc::new(Barrier::new(usize::from(READERS)));
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let (tree, barrier) = (tree.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                tree.get([0], SeqNo::MAX)
+            })
+        })
+        .collect();
+    let mut got = Vec::new();
+    for reader in readers {
+        got.push(reader.join().expect("reader")?.expect("present"));
+    }
+    assert!(got.iter().all(|got| **got == *value));
+    let shared = got.first().expect("a reader").as_ptr();
+    assert!(got.iter().all(|one| one.as_ptr() == shared));
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read of the value");
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    Ok(())
+}
+
+/// A range read of a value a whole read is reading does not wait for all of
+/// it: it reads its own chunk meanwhile. Whichever ends last, the cache is
+/// left with the value whole, never with its head in the value's place.
+#[test]
+fn a_range_read_beside_a_whole_read_neither_waits_nor_displaces_it() -> crate::Result<()> {
+    for whole_first in [true, false] {
+        let folder = tempfile::tempdir()?;
+        let cache = sharing_cache(64 << 20);
+        let (tree, value, injector) = chunked_tree(folder.path(), &cache)?;
+
+        // The first read at the head is held until the other read is done.
+        let (entered, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let first = Arc::new(AtomicUsize::new(0));
+        {
+            let (entered, done) = (Arc::clone(&entered), Arc::clone(&done));
+            injector.hook_read_at(
+                "blobs",
+                0,
+                Arc::new(move || {
+                    if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered.wait();
+                        done.wait();
+                    }
+                }),
+            );
+        }
+        let read = |tree: &crate::BlobTree, whole: bool| {
+            if whole {
+                tree.get([0], SeqNo::MAX)
+            } else {
+                tree.get_range([0], 10..20, SeqNo::MAX)
+            }
+        };
+        let part = value.get(10..20).expect("in the value");
+        let expected = |whole: bool| if whole { &value[..] } else { part };
+        let held = {
+            let tree = tree.clone();
+            std::thread::spawn(move || read(&tree, whole_first))
+        };
+        entered.wait();
+        let beside = read(&tree, !whole_first)?;
+        assert_eq!(beside.as_deref(), Some(expected(!whole_first)));
+        done.wait();
+        let held = held.join().expect("reader")?;
+        assert_eq!(held.as_deref(), Some(expected(whole_first)));
+
+        let whole = if whole_first { held } else { beside }.expect("present");
+        let again = tree.get([0], SeqNo::MAX)?.expect("present");
+        assert_eq!(
+            again.as_ptr(),
+            whole.as_ptr(),
+            "whole read first: {whole_first}"
+        );
+    }
+    Ok(())
+}

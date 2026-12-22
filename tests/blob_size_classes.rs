@@ -135,7 +135,7 @@ fn a_medium_value_decodes_only_itself() -> lsm_tree::Result<()> {
 }
 
 /// A large value read with the blob cache filling is served from it the next
-/// time: its chunks are cached one by one, each small enough for a shard.
+/// time, held whole in one entry whatever a shard's size.
 #[cfg(feature = "metrics")]
 #[test]
 fn a_large_value_read_through_the_cache_is_served_from_it_again() -> lsm_tree::Result<()> {
