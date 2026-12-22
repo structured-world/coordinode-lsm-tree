@@ -529,7 +529,6 @@ fn a_slice_keeps_room_for_the_keys_its_byte_share_misses() -> crate::Result<()> 
 fn one_crossed_window_is_halved_once_by_concurrent_plans() -> crate::Result<()> {
     use crate::config::FilterAdvisor;
     use crate::{AbstractTree, AnyTree, Config, SequenceNumberCounter};
-    use core::sync::atomic::{AtomicBool, Ordering};
 
     const TABLES: u64 = 32;
     const EACH: u64 = 100;
@@ -565,38 +564,37 @@ fn one_crossed_window_is_halved_once_by_concurrent_plans() -> crate::Result<()> 
         })
         .collect();
 
-    for round in 0..2_000 {
-        for stats in &stats {
-            let probes = stats.probes();
-            stats.add(crate::table::probe_stats::ProbeCounts {
-                probes: EACH - probes,
-                negatives: 0,
-            });
-        }
-        let go = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    while !go.load(Ordering::Acquire) {
-                        core::hint::spin_loop();
-                    }
-                    super::plan(
-                        &advisor,
-                        &tree.filter_budget,
-                        &live,
-                        super::Rewrite::default(),
-                        BloomConstructionPolicy::BitsPerKey(10.0),
-                        None,
-                    )
+    let plan = |()| {
+        super::plan(
+            &advisor,
+            &tree.filter_budget,
+            &live,
+            super::Rewrite::default(),
+            BloomConstructionPolicy::BitsPerKey(10.0),
+            None,
+        )
+    };
+    crate::race::race_rounds(
+        2_000,
+        || {
+            for stats in &stats {
+                let probes = stats.probes();
+                stats.add(crate::table::probe_stats::ProbeCounts {
+                    probes: EACH - probes,
+                    negatives: 0,
                 });
             }
-            go.store(true, Ordering::Release);
-        });
-        for stats in &stats {
-            assert_eq!(stats.probes(), EACH / 2, "round {round}");
-        }
-    }
-    Ok(())
+            Ok(((), ()))
+        },
+        plan,
+        plan,
+        |_, _| {
+            for stats in &stats {
+                assert_eq!(stats.probes(), EACH / 2);
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Wherever a table's key range settles its share of a key range, the share
