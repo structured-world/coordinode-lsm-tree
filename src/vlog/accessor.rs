@@ -1137,7 +1137,11 @@ impl<'a> Accessor<'a> {
     /// # Errors
     ///
     /// As [`Self::chunk`], and a chunk that does not fit the head's table.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "a range of a cached chunk is read in one function, with no call between its halves"
+    )]
+    #[inline(always)]
     fn read_covering(
         &self,
         tree_id: TreeId,
