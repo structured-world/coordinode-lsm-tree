@@ -9,7 +9,8 @@ use crate::{
 /// Unified ingestion builder over `AnyTree`
 ///
 /// Dropping an ingestion without [finishing](Self::finish) it, as after a
-/// failed write, removes the files it wrote.
+/// failed write, removes the files it wrote, as an error of
+/// [`finish`](Self::finish) does.
 // Keep zero allocations and direct dispatch; boxing introduces heap indirection and `dyn` adds virtual dispatch.
 // Ingestion calls use `&mut self` in tight loops; the active variant is stable and branch prediction makes the match cheap.
 // Allowing this lint preserves hot-path performance at the cost of a larger enum size.
@@ -195,6 +196,10 @@ impl AnyIngestion<'_> {
     /// [`InstallOutcomeUnknown`](crate::Error::InstallOutcomeUnknown): a
     /// reopen after a power loss may find them installed, so they stay until a
     /// later install supersedes this one.
+    ///
+    /// The removal is best effort: a file the filesystem refuses to remove is
+    /// logged, not reported in the error, and keeps its room until the next
+    /// open sweeps it.
     pub fn finish(self) -> crate::Result<()> {
         match self {
             Self::Standard(i) => i.finish(),

@@ -37,25 +37,22 @@ impl<'a> UninstalledFiles<'a> {
         self.ledger.clone()
     }
 
-    /// Passes on the outcome of installing the files into `versions`: once
-    /// installed, or if a power loss may still make them so, they are no
-    /// longer the ingestion's to remove.
-    pub(crate) fn settle<T>(
+    /// Installs the files into `versions` by `install`: once installed, or if
+    /// a power loss may still make them so, they are no longer the ingestion's
+    /// to remove.
+    pub(crate) fn install<T>(
         &self,
         versions: &mut SuperVersions,
-        install: crate::Result<T>,
+        install: impl FnOnce(&mut SuperVersions) -> crate::Result<T>,
     ) -> crate::Result<T> {
-        match &install {
-            Ok(_) => self.ledger.installed(),
-            Err(crate::Error::InstallOutcomeUnknown(_)) => {
-                versions.keep_outputs(
-                    self.ledger
-                        .keep_uninstalled(self.tree.id, self.tree.config.descriptor_table.clone()),
-                );
-            }
-            Err(_) => {}
+        let installed = self.ledger.install_with(|| install(versions));
+        if let Err(crate::Error::InstallOutcomeUnknown(_)) = &installed {
+            versions.keep_outputs(
+                self.ledger
+                    .keep_uninstalled(self.tree.id, self.tree.config.descriptor_table.clone()),
+            );
         }
-        install
+        installed
     }
 }
 
@@ -654,7 +651,8 @@ impl<'a> Ingestion<'a> {
     /// are removed by then, unless the error is
     /// [`InstallOutcomeUnknown`](crate::Error::InstallOutcomeUnknown): a
     /// reopen after a power loss may find them installed, so they stay until a
-    /// later install supersedes this one.
+    /// later install supersedes this one. A file the filesystem refuses to
+    /// remove stays until the next open sweeps it.
     #[allow(clippy::significant_drop_tightening)]
     pub fn finish(mut self) -> crate::Result<()> {
         use crate::AbstractTree;
@@ -759,26 +757,27 @@ impl<'a> Ingestion<'a> {
             crate::fs::WriteOrigin::IngestTable,
             crate::fs::WriteOrigin::IngestBlob,
         )?;
-        let install = version_lock.upgrade_version_with_seqno(
-            &self.tree.config.path,
-            |current| {
-                let mut copy = current.clone();
-                let ctx =
-                    crate::version::TransformContext::new(self.tree.config.comparator.as_ref());
-                copy.version = copy
-                    .version
-                    .with_new_l0_run(&created_tables, None, None, &ctx);
-                Ok(copy)
-            },
-            global_seqno,
-            &self.tree.config.visible_seqno,
-            &*self.tree.config.fs,
-            self.tree.0.runtime_config.load_full(),
-            self.tree.0.config.encryption.clone(),
-            // Ingestion only adds tables: older snapshots keep everything.
-            crate::version::RetentionEffect::Keep,
-        );
-        self.uninstalled.settle(&mut version_lock, install)?;
+        self.uninstalled.install(&mut version_lock, |versions| {
+            versions.upgrade_version_with_seqno(
+                &self.tree.config.path,
+                |current| {
+                    let mut copy = current.clone();
+                    let ctx =
+                        crate::version::TransformContext::new(self.tree.config.comparator.as_ref());
+                    copy.version = copy
+                        .version
+                        .with_new_l0_run(&created_tables, None, None, &ctx);
+                    Ok(copy)
+                },
+                global_seqno,
+                &self.tree.config.visible_seqno,
+                &*self.tree.config.fs,
+                self.tree.0.runtime_config.load_full(),
+                self.tree.0.config.encryption.clone(),
+                // Ingestion only adds tables: older snapshots keep everything.
+                crate::version::RetentionEffect::Keep,
+            )
+        })?;
         installed.charge();
         // The installed tables name their dictionary from here on.
         drop(write_pin);
@@ -847,8 +846,9 @@ impl<'a> Ingestion<'a> {
                 crate::fs::WriteOrigin::IngestTable,
                 crate::fs::WriteOrigin::IngestBlob,
             )?;
-            let install = self.tree.install_replacing(&mut versions, &tables, &[]);
-            let prior = self.uninstalled.settle(&mut versions, install)?;
+            let prior = self.uninstalled.install(&mut versions, |versions| {
+                self.tree.install_replacing(versions, &tables, &[])
+            })?;
             drop(versions);
             installed.charge();
             let marked = self.tree.mark_replaced(run, recency);

@@ -9,12 +9,16 @@
 #![cfg(feature = "std")]
 
 use lsm_tree::config::{BlockSizePolicy, KvSeparationOptions};
-use lsm_tree::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
-use lsm_tree::io::ErrorKind;
+use lsm_tree::fs::{
+    Fault, FaultFs, FaultInjector, FaultOp, FaultRule, Fs, FsDirEntry, FsFile, FsMetadata,
+    FsOpenOptions, StdFs,
+};
+use lsm_tree::io::{self, ErrorKind};
 use lsm_tree::{AbstractTree, AnyIngestion, AnyTree, Config, MAX_SEQNO, SequenceNumberCounter};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use test_log::test;
 
 const KEYS: u64 = 2_000;
@@ -326,6 +330,97 @@ fn an_ingestion_of_unknown_install_outcome_keeps_its_files_until_superseded() ->
         let Fixture { tree, dir, .. } = f;
         drop(tree);
         Fixture::assert_earlier_content(&config(case, dir.path()).open()?, case)?;
+    }
+    Ok(())
+}
+
+/// A backend that, once armed, panics as it is asked to remove an edit log,
+/// delegating the rest to [`StdFs`].
+struct PanicsOnLogRemoval(Arc<AtomicBool>);
+
+impl Fs for PanicsOnLogRemoval {
+    fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
+        StdFs.open(path, opts)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        StdFs.create_dir_all(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsDirEntry>> {
+        StdFs.read_dir(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let log = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("edits-"));
+        assert!(
+            !(log && self.0.load(Ordering::SeqCst)),
+            "injected: the backend fails to remove {}",
+            path.display()
+        );
+        StdFs.remove_file(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        StdFs.remove_dir_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        StdFs.rename(from, to)
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FsMetadata> {
+        StdFs.metadata(path)
+    }
+
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        StdFs.sync_directory(path)
+    }
+
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        StdFs.exists(path)
+    }
+}
+
+/// An install that panics once its manifest is on disk, here in the cleanup
+/// of the edit log it replaced, has installed the files: they stay, and a
+/// reopen reads the ingestion whole.
+#[test]
+fn an_ingestion_whose_install_panics_after_its_commit_keeps_its_files() -> lsm_tree::Result<()> {
+    for case in CASES {
+        let dir = tempfile::tempdir()?;
+        let armed = Arc::new(AtomicBool::new(false));
+        let tree = config(case, dir.path())
+            .with_fs(PanicsOnLogRemoval(Arc::clone(&armed)))
+            // Every install writes a snapshot and removes the log before it.
+            .manifest_log_rotate_bytes(0)
+            .open()?;
+        let mut ingestion = if case.replacing {
+            tree.replacing_ingestion()?
+        } else {
+            tree.ingestion()?
+        };
+        write_all(&mut ingestion)?;
+        armed.store(true, Ordering::SeqCst);
+        let finished =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ingestion.finish()));
+        armed.store(false, Ordering::SeqCst);
+        assert!(
+            finished.is_err(),
+            "{case:?}: self-check: the install panics"
+        );
+        drop(tree);
+
+        let tree = config(case, dir.path()).open()?;
+        for i in 0..KEYS {
+            assert_eq!(
+                tree.get(key(i), MAX_SEQNO)?.as_deref(),
+                Some(value(i).as_slice()),
+                "{case:?}: key {i}"
+            );
+        }
     }
     Ok(())
 }

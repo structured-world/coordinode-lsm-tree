@@ -175,6 +175,25 @@ impl OutputLedger {
         self.0.files.lock().clear();
     }
 
+    /// Runs `install`, which installs a version naming every recorded file:
+    /// once it succeeds they are no longer the run's to remove, and an error
+    /// leaves them recorded.
+    ///
+    /// An `install` that unwinds leaves them on disk and unrecorded: it may
+    /// have committed before it panicked, so only the next open, which reads
+    /// what was committed, can tell whether they are orphans.
+    pub(crate) fn install_with<T>(
+        &self,
+        install: impl FnOnce() -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let files = core::mem::take(&mut *self.0.files.lock());
+        let installed = install();
+        if installed.is_err() {
+            *self.0.files.lock() = files;
+        }
+        installed
+    }
+
     /// The recorded files now belong to the table and blob-file handles made
     /// on them, which the caller installs or retires: a flush hands its
     /// finished outputs over this way.
