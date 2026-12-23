@@ -319,6 +319,11 @@ impl FsFile for File {
 
 /// `posix_fadvise(fd, offset, len, POSIX_FADV_WILLNEED)`: the kernel starts
 /// reading the range into the page cache and returns without waiting.
+///
+/// Not asked for a range cached at both of its ends: the kernel would look up
+/// each of its pages to find nothing to read, tens of microseconds a mebibyte
+/// that the reader waits for. A page missing between them is waited for by the
+/// read that comes to it, as any the advice did not bring in.
 #[cfg(target_os = "linux")]
 pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
@@ -330,6 +335,11 @@ pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
             "prefetched range past the largest file offset",
         ));
     };
+    // Two offsets below 2^63: their sum is within a `u64`.
+    let last = offset.cast_unsigned() + len.cast_unsigned() - 1;
+    if is_cached(fd, offset.cast_unsigned()) == Some(true) && is_cached(fd, last) == Some(true) {
+        return Ok(());
+    }
     // SAFETY: `fd` is a descriptor the caller holds open; the advice reads
     // nothing into memory the program sees.
     let rc = unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) };
