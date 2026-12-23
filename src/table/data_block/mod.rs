@@ -13,6 +13,7 @@ use super::block::{
     Block, Decodable, Decoder, DecoderMeta, Encodable, Encoder, ParsedItem, TRAILER_START_MARKER,
     Trailer, decoder::read_leb128, hash_index::Reader as HashIndexReader,
 };
+use crate::changed_in_range::PointEntry;
 use crate::io::Cursor;
 use crate::io::{LittleEndian, ReadBytesExt};
 use crate::key::InternalKey;
@@ -21,6 +22,14 @@ use crate::table::util::{SliceIndexes, compare_prefixed_slice};
 use crate::{InternalValue, SeqNo, Slice, ValueType};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use core::ops::Bound;
+
+/// The error of a data block entry that does not decode under a checksum that
+/// holds, built only when it is returned.
+#[cold]
+fn undecodable_entry() -> crate::Error {
+    crate::Error::InvalidHeader("data block: an entry does not decode")
+}
 
 /// The value-only result of a point read: the matched entry's value type,
 /// seqno and value, the value a slice of the block's bytes.
@@ -1310,6 +1319,11 @@ impl DataBlock {
         &self,
         comparator: crate::comparator::SharedComparator,
     ) -> crate::Result<Iter<'_>> {
+        Ok(Iter::new(&self.inner.data, self.try_decoder()?, comparator))
+    }
+
+    /// The decoder [`Self::try_iter`] walks, with its errors.
+    fn try_decoder(&self) -> crate::Result<Decoder<'_, InternalValue, DataBlockParsedItem>> {
         use crate::table::block::BlockType;
 
         // DataBlock is used for both Data and Meta blocks (same encoding).
@@ -1322,11 +1336,90 @@ impl DataBlock {
                 self.inner.header.block_type.into(),
             )));
         }
-        Ok(Iter::new(
-            &self.inner.data,
-            Decoder::<InternalValue, DataBlockParsedItem>::try_new(&self.inner)?,
-            comparator,
-        ))
+        Decoder::try_new(&self.inner)
+    }
+
+    /// Hands `visit` the entries whose key lies in `keys` and whose seqno lies
+    /// in `seqnos` (inclusive), in block order, where they lie in the block,
+    /// until it answers `true`; whether it did.
+    ///
+    /// Nothing is allocated per entry: a key stored without its shared prefix
+    /// is put together in `key_buf`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_iter`], an entry that does not decode, and the first
+    /// error `visit` returns.
+    pub(crate) fn visit_window(
+        &self,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        seqnos: (SeqNo, SeqNo),
+        comparator: &crate::comparator::SharedComparator,
+        key_buf: &mut Vec<u8>,
+        mut visit: impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        use core::cmp::Ordering;
+
+        let bytes: &[u8] = &self.inner.data;
+        let cmp = comparator.as_ref();
+        let mut decoder = self.try_decoder()?;
+        // The lower bound, until the walk is past it.
+        let mut lower = match keys.0 {
+            Bound::Included(lo) => Some((lo, Ordering::Less)),
+            Bound::Excluded(lo) => Some((lo, Ordering::Equal)),
+            Bound::Unbounded => None,
+        };
+        if let Some((lo, _)) = lower {
+            seek_data_block(&mut decoder, lo, SeqNo::MAX, comparator);
+        }
+
+        for item in decoder.by_ref() {
+            if let Some((lo, last_below)) = lower {
+                if item.compare_key(lo, bytes, cmp) <= last_below {
+                    continue;
+                }
+                lower = None;
+            }
+            let past_upper = match keys.1 {
+                Bound::Included(hi) => item.compare_key(hi, bytes, cmp) == Ordering::Greater,
+                Bound::Excluded(hi) => item.compare_key(hi, bytes, cmp) != Ordering::Less,
+                Bound::Unbounded => false,
+            };
+            if past_upper {
+                return Ok(false);
+            }
+            if item.seqno < seqnos.0 || item.seqno > seqnos.1 {
+                continue;
+            }
+
+            // The parser checked the indexes against the block's bytes.
+            #[expect(clippy::indexing_slicing, reason = "indexes the parser checked")]
+            let (rest, value) = (
+                &bytes[item.key.0..item.key.1],
+                item.value.as_ref().map_or(&[][..], |v| &bytes[v.0..v.1]),
+            );
+            let key = if let Some(prefix) = &item.prefix {
+                key_buf.clear();
+                #[expect(clippy::indexing_slicing, reason = "indexes the parser checked")]
+                key_buf.extend_from_slice(&bytes[prefix.0..prefix.1]);
+                key_buf.extend_from_slice(rest);
+                key_buf.as_slice()
+            } else {
+                rest
+            };
+            if visit(PointEntry {
+                key,
+                kind: item.value_type,
+                seqno: item.seqno,
+                value,
+            })? {
+                return Ok(true);
+            }
+        }
+        if decoder.front_damaged() {
+            return Err(undecodable_entry());
+        }
+        Ok(false)
     }
 
     #[must_use]
@@ -1344,15 +1437,16 @@ impl DataBlock {
     ///
     /// # Errors
     ///
-    /// Propagates a block-decode failure from [`try_iter`](Self::try_iter)
-    /// and the first error `f` returns.
+    /// Propagates a block-decode failure from [`try_iter`](Self::try_iter),
+    /// an entry that does not decode, and the first error `f` returns.
     pub(crate) fn try_for_each_shape(
         &self,
         comparator: crate::comparator::SharedComparator,
         mut f: impl FnMut(EntryShape<'_>) -> crate::Result<()>,
     ) -> crate::Result<()> {
         let bytes = &self.inner.data;
-        for item in self.try_iter(comparator)? {
+        let mut items = self.try_iter(comparator)?;
+        for item in items.by_ref() {
             let prefix_len = item.prefix.as_ref().map_or(0, |p| p.1 - p.0);
             // The parser checked the indexes against the block's bytes.
             #[expect(clippy::indexing_slicing, reason = "indexes the parser checked")]
@@ -1366,7 +1460,7 @@ impl DataBlock {
                 bytes,
             })?;
         }
-        Ok(())
+        items.check_front_reached_end()
     }
 
     /// The user key of the block's FIRST (lowest) entry, or `None` when the block

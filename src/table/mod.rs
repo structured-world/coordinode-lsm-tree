@@ -89,6 +89,7 @@ pub use writer::Writer;
 use crate::{
     Checksum, CompressionType, InternalValue, SeqNo, TreeId, UserKey,
     cache::Cache,
+    changed_in_range::PointEntry,
     comparator::SharedComparator,
     descriptor_table::DescriptorTable,
     file_accessor::FileAccessor,
@@ -9471,6 +9472,115 @@ impl Table {
         Ok(out)
     }
 
+    /// Hands `visit` the entries with a key in `keys` and a global seqno in
+    /// `[target_seqno, end_seqno]`, in stored order, until it answers `true`;
+    /// whether it did.
+    ///
+    /// The table's seqno bounds are asked before its index, and a block's
+    /// before the block is read. Unlike [`Self::scan_seqno_range`], nothing is
+    /// collected: an entry is handed out where it lies in the one block held.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the index or a block, an entry that does not decode,
+    /// and the first error `visit` returns.
+    pub(crate) fn visit_seqno_range(
+        &self,
+        target_seqno: SeqNo,
+        end_seqno: SeqNo,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        mut visit: impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        use block_index::BlockIndexIter;
+        use core::cmp::Ordering;
+
+        // The stored bounds and seqnos are local to an ingested table. A
+        // window ending below its base holds nothing of it; one starting below
+        // the base starts at its first entry, so the clamp to 0 is meant.
+        let global_seqno = self.global_seqno();
+        let Some(local_end) = end_seqno.checked_sub(global_seqno) else {
+            return Ok(false);
+        };
+        let local_target = target_seqno.saturating_sub(global_seqno);
+        if self.metadata.highest_kv_seqno < local_target || self.metadata.seqnos.0 > local_end {
+            return Ok(false);
+        }
+
+        // What a tight-space restriction punched out lies below its bound: the
+        // bound is the walk's lower one where it is the higher of the two.
+        let mut lower = keys.0;
+        if let Some(bound) = &self.1 {
+            let bound: &[u8] = bound;
+            let below = match lower {
+                Bound::Included(lo) | Bound::Excluded(lo) => {
+                    self.comparator.compare(lo, bound) == Ordering::Less
+                }
+                Bound::Unbounded => true,
+            };
+            if below {
+                lower = Bound::Included(bound);
+            }
+        }
+
+        let mut index = self.block_index.iter();
+        if let Bound::Included(lo) | Bound::Excluded(lo) = lower
+            && !index.seek_lower(lo, SeqNo::MAX)
+        {
+            return Ok(false);
+        }
+        let fd = LookupFd::default();
+        let mut key_buf = Vec::new();
+        for handle in index {
+            let handle = handle?;
+            // Only a block reaching past a bound has keys to compare with it.
+            let upper = match keys.1 {
+                Bound::Included(hi)
+                    if self.comparator.compare(handle.end_key(), hi) == Ordering::Greater =>
+                {
+                    keys.1
+                }
+                Bound::Excluded(hi)
+                    if self.comparator.compare(handle.end_key(), hi) != Ordering::Less =>
+                {
+                    keys.1
+                }
+                _ => Bound::Unbounded,
+            };
+
+            let outside_window = self
+                .seqno_bounds
+                .bounds_for(handle.as_ref().offset().0)
+                .is_some_and(|(min, max)| max < local_target || min > local_end);
+            // A wholly deleted columnar block carries no keys and loads as `None`.
+            if !outside_window
+                && let Some(block) = self.load_data_block(handle.as_ref(), &fd)?
+                && block.visit_window(
+                    (lower, upper),
+                    (local_target, local_end),
+                    &self.comparator,
+                    &mut key_buf,
+                    |mut entry| {
+                        entry.seqno = apply_global_seqno(entry.seqno, global_seqno);
+                        visit(entry)
+                    },
+                )?
+            {
+                return Ok(true);
+            }
+
+            if upper != Bound::Unbounded {
+                break;
+            }
+            // Versions of an excluded bound key may run on into the next block.
+            if let Bound::Included(lo) | Bound::Excluded(lo) = lower
+                && self.comparator.compare(handle.end_key(), lo) == Ordering::Greater
+            {
+                lower = Bound::Unbounded;
+            }
+        }
+        Ok(false)
+    }
+
     /// The data blocks that can hold a version of `key`, whatever its seqno,
     /// found through the index alone, with the table's file to read them
     /// through. A key's versions run from the block its first one is in
@@ -9584,7 +9694,8 @@ impl Table {
             return Ok(());
         };
         let data = &block.inner.data;
-        for item in block.iter(self.comparator.clone()) {
+        let mut items = block.try_iter(self.comparator.clone())?;
+        for item in items.by_ref() {
             let mut value = item.materialize(data);
             // Drop entries below the restriction bound in the straddling
             // block (their authoritative copy lives in the superseding
@@ -9599,7 +9710,7 @@ impl Table {
                 out.push(value);
             }
         }
-        Ok(())
+        items.check_front_reached_end()
     }
 
     /// Creates a ranged iterator over the `Table`.

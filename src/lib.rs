@@ -457,6 +457,7 @@ pub(crate) mod range_tombstone_index;
 pub mod table;
 
 mod background_deleter;
+mod changed_in_range;
 mod scan_since;
 
 /// Single-error-correct / double-error-detect word codecs for the Page ECC
@@ -617,6 +618,7 @@ pub use {
     abstract_tree::{AbstractTree, CheckpointInfo},
     any_tree::AnyTree,
     blob_tree::BlobTree,
+    changed_in_range::{ChangeRecord, ChangeVerdict},
     close::{TreeClose, WeakTree},
     descriptor_table::DescriptorTable,
     ingestion::AnyIngestion,

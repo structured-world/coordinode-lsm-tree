@@ -184,6 +184,16 @@ legacy SSTs are scanned transparently (legacy blocks fall back to a per-entry
 filter), so the policy can be enabled on a live tree and takes effect as
 compaction rewrites SSTs: no migration step, no format-version bump.
 
+`has_changed_in_range(range, from, end, f)`, on a `Tree` and a `BlobTree`,
+answers whether a key range changed within `[from, end)` without producing the
+events: the question a serializable transaction asks of the ranges it read before
+it commits. `f` sees each record in place and says whether it counts; the walk
+stops at the first that does, holds one block at a time, and reads a KV-separated
+value only when `f` asks for it. A window the tree no longer holds whole, because
+history at or after `from` was garbage-collected or dropped, is an error
+(`SnapshotBelowRetention`), never "no change": keep the `gc_watermark` of flushes
+and compactions at or below the oldest `from` still to be asked about.
+
 | Engine | CDC granularity | Survives compaction | Embeddable | Block-skip |
 |--------|-----------------|---------------------|------------|------------|
 | RocksDB `GetUpdatesSince` | WAL events (lost after compaction) | no | yes | n/a |

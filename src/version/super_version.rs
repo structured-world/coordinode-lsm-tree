@@ -1982,6 +1982,25 @@ impl SuperVersion {
         }
     }
 
+    /// Whether every record written at or after `from` is still held: what a
+    /// question about the history since `from` needs, as opposed to one
+    /// snapshot of it. A floor below `from` lost only what came before it.
+    ///
+    /// Unlike a snapshot, `from` 0 has no exemption: it asks for all of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention)
+    /// when an install collected or dropped such a record.
+    pub(crate) fn check_holds_since(&self, from: SeqNo) -> crate::Result<()> {
+        let floor = self.version.retention_floor();
+        if from > floor || floor == 0 {
+            Ok(())
+        } else {
+            Err(below_retention(from, floor))
+        }
+    }
+
     /// Bytes held by the active and the sealed memtables: the memory flushes
     /// have not yet released.
     pub(crate) fn unflushed_bytes(&self) -> u64 {

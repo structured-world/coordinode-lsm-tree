@@ -178,6 +178,8 @@ struct LoScanner {
     /// The current restart head's seqno. Read only while `base_key_offset` is
     /// set.
     base_seqno: SeqNo,
+    /// See [`Decoder::front_damaged`].
+    damaged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -374,6 +376,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
                 base_key_offset: None,
                 base_key_end: None,
                 base_seqno: 0,
+                damaged: false,
             },
 
             hi_scanner: HiScanner {
@@ -438,6 +441,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
                 base_key_offset: None,
                 base_key_end: None,
                 base_seqno: 0,
+                damaged: false,
             },
 
             hi_scanner: HiScanner {
@@ -524,6 +528,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
                 base_key_offset: None,
                 base_key_end: None,
                 base_seqno: 0,
+                damaged: false,
             },
             // No backward cursor: base_key_offset stays None so `next` never
             // treats the (zeroed) hi_scanner.offset as an upper bound.
@@ -892,6 +897,16 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         self.hi_scanner.base_key_end = Some(0);
     }
 
+    /// Whether the front stopped at bytes that do not decode rather than at
+    /// the end of the entries. `next` returns `None` for both, so a reader
+    /// that must not lose an entry asks once the front is exhausted.
+    ///
+    /// Means nothing for a block built by `new_forward_headerless`, whose last
+    /// entry may be cut off.
+    pub(crate) fn front_damaged(&self) -> bool {
+        self.lo_scanner.damaged
+    }
+
     /// Seeks using the given predicate.
     ///
     /// Returns `false` if the key does not possible exist.
@@ -912,7 +927,10 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
 
         // Binary index lookup
         let Some((offset, _)) = result else {
+            // No restart head to land on: an index or a head that does not
+            // decode, since a block holds at least one entry.
             self.exhaust();
+            self.lo_scanner.damaged = true;
             return false;
         };
 
@@ -1559,6 +1577,8 @@ impl<Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Iterator for Decoder<'_,
                 self.lo_scanner.remaining_in_interval -= 1;
             }
         } else {
+            // The entries end exactly where the trailer begins.
+            self.lo_scanner.damaged = self.lo_scanner.offset != entries_end;
             self.lo_scanner.offset = self.entries().len();
             self.lo_scanner.remaining_in_interval = 0;
             self.lo_scanner.base_key_offset = None;

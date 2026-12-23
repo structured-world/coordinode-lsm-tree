@@ -1822,7 +1822,22 @@ pub(crate) struct Entry<'a> {
     node: u32,
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    /// The user key where it lies in the arena.
+    pub(crate) fn user_key(&self) -> &'a [u8] {
+        self.map.node_user_key_bytes(self.node)
+    }
+
+    /// The seqno, read from the node's header alone.
+    pub(crate) fn seqno(&self) -> SeqNo {
+        self.map.node_seqno(self.node)
+    }
+
+    /// The value type, read from the node's header alone.
+    pub(crate) fn value_type(&self) -> ValueType {
+        self.map.node_value_type(self.node)
+    }
+
     /// Reconstructs the [`InternalKey`] (allocates a new `Slice` for `user_key`).
     pub(crate) fn key(&self) -> InternalKey {
         self.map.node_internal_key(self.node)

@@ -409,7 +409,7 @@ jobs:
       # test installs, so that test runs here, without it.
       - name: Run the allocation-counting tests without mimalloc
         run: |
-          cargo nextest run --profile ci --test seekable_range
+          cargo nextest run --profile ci --test seekable_range --test has_changed_in_range_memory
           cargo nextest run --profile ci --features columnar --test columnar_point_allocs
       - name: Run doc tests
         # On Linux the `codecov` job runs them, counted in the coverage.

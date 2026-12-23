@@ -1086,6 +1086,64 @@ pub(crate) fn forge_value_byte_in_first_data_block(
     Ok(())
 }
 
+/// Makes the LAST entry of the data block at `block_off` undecodable (a value
+/// type no build knows) and re-stamps the block's checksum: every byte-level
+/// check passes, the entries before it decode, and a walk that takes a failed
+/// decode for the end of the block loses the entry. The SST must be
+/// uncompressed, unencrypted, footer-less and parity-less.
+pub(crate) fn forge_undecodable_last_entry(
+    path: &std::path::Path,
+    block_off: usize,
+) -> crate::Result<()> {
+    use crate::coding::{Decode, Encode};
+    use crate::table::block::Header;
+
+    let mut bytes = std::fs::read(path)?;
+    let mut cursor = bytes.get(block_off..).expect("block within the file");
+    let header = Header::decode_from(&mut cursor)?;
+    let header_len = Header::header_len(header.block_type);
+    let payload_range =
+        block_off + header_len..block_off + header_len + header.data_length as usize;
+    let old_payload = payload_hash(&bytes, payload_range.clone());
+
+    // Where each entry ends, by the decoder itself.
+    let ends = |payload: &[u8]| -> crate::Result<alloc::vec::Vec<usize>> {
+        let block = crate::table::DataBlock::from_loaded(
+            crate::table::Block {
+                header,
+                data: crate::Slice::from(payload.to_vec()),
+            },
+            false,
+        )?;
+        Ok(block
+            .try_iter(crate::comparator::default_comparator())?
+            .map(|item| item.value.map_or(item.key.1, |value| value.1))
+            .collect())
+    };
+    let healthy = ends(bytes.get(payload_range.clone()).expect("payload"))?;
+    let [.., last_starts_at, _] = healthy[..] else {
+        panic!("the block must hold at least two entries");
+    };
+    *bytes
+        .get_mut(payload_range.start + last_starts_at)
+        .expect("entry within the payload") = 0x7E;
+    let payload = bytes.get(payload_range).expect("payload within the file");
+    assert_eq!(
+        ends(payload)?.len(),
+        healthy.len() - 1,
+        "only the last entry stops decoding",
+    );
+
+    let mut hdr_bytes = Vec::with_capacity(header_len);
+    restamp(header, old_payload, payload).encode_into(&mut hdr_bytes)?;
+    bytes
+        .get_mut(block_off..block_off + header_len)
+        .expect("header within the file")
+        .copy_from_slice(&hdr_bytes);
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
 /// Forges the `block_layout` section by SHIFTING a MIDDLE cumulative end of
 /// the first recorded entry down to the midpoint of its neighbors, then
 /// re-stamps the block checksum plus, for a parity-bearing SST, the parity
