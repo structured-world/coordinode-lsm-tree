@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798058979539,
+  "lastUpdate": 1798058984669,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -159666,6 +159666,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.629710095,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a00025d9d345bdb3909c6382eb363f22cb57018",
+          "message": "fix(ingest): remove the files of an ingestion that was not installed (#1172)\n\n## Summary\n\nAn ingestion that ends without installing what it wrote now removes its\nfiles right away. Before, a dropped ingestion, a write refused by a full\nvolume or a failed `finish` left every table and blob file on disk until\nthe next open, so a consumer that retried took the same room again with\neach attempt.\n\n## Changes\n\n- One output ledger per ingestion records the files of its table writer\nand its blob writer; whatever no version names is removed when the\ningestion drops or `finish` returns its error. This covers adding and\nreplacing ingestions on standard and blob trees.\n- An install takes the files out of the ledger before it runs and puts\nthem back only when it returns an error. One that panics after its\ncommit has reached the disk leaves them, since the version on disk names\nthem.\n- After `InstallOutcomeUnknown` the files stay, since a reopen after a\npower loss may find them installed, and go once a later install\nsupersedes that one. Flushes and compactions already behave this way.\n- The separate discard of a table left by a failed columnar tail is\ngone: the ledger covers it.\n- The documentation of `AnyIngestion`, `Ingestion` and `BlobIngestion`\nstates what happens to the files on drop and on error. Removal is best\neffort: a file the filesystem refuses to remove is logged and stays\nuntil the next open sweeps it.\n\nThe on-disk format and the public API signatures do not change.\n\n## Measurements\n\nAgainst `main`: 200,000 rows of 512 bytes into 1 MiB files on a RAM disk\n(Linux x86_64), six alternated processes a side, the median of their\nmedians. The work added is per file, not per record: one ledger entry\nwhen a file is created.\n\n| ingestion | files | `main`, ns/row | this branch, ns/row | time |\ninstructions |\n|---|---:|---:|---:|---:|---:|\n| standard tree | 104 | 1,137.6 | 1,136.7 | -0.1% | +0.04% |\n| blob tree | 130 | 1,298.3 | 1,285.0 | -1.0% | +0.01% |\n\n## Testing\n\nRegression tests in `tests/ingest_failure_cleanup.rs` run each outcome\non standard and blob trees, adding and replacing, and fail without the\nfix. CI runs the test suites, lints, documentation and the no-std check\non Linux, macOS and Windows.\n\nCloses #1171\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Files created by abandoned or failed ingestions are now cleaned up\nwhere possible, reducing leftover storage and allowing retries after\nreopening.\n* If an install fails with an unknown outcome, files are retained to\nprotect data that may already have been installed. Cleanup is best\neffort; files that cannot be removed may be swept on a later open.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-23T18:56:55Z",
+          "tree_id": "fc351ab778071ef21762b6f47f1178b8e33582d8",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2a00025d9d345bdb3909c6382eb363f22cb57018"
+        },
+        "date": 1798058983153,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 833.502,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 218.944529ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 254.833,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 236.410945ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1544.007,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 324.063381ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 10632.616,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 33544.482,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 31.695,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 57.507839,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.44775478,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 31.295,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 59.834367,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.440364674,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
