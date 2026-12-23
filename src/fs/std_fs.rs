@@ -329,20 +329,19 @@ pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+    let (Ok(from), Ok(bytes)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "prefetched range past the largest file offset",
         ));
     };
-    // Two offsets below 2^63: their sum is within a `u64`.
-    let last = offset.cast_unsigned() + len.cast_unsigned() - 1;
-    if is_cached(fd, offset.cast_unsigned()) == Some(true) && is_cached(fd, last) == Some(true) {
+    // Two file offsets, below 2^63 each: their sum is within a `u64`.
+    if is_cached(fd, offset) == Some(true) && is_cached(fd, offset + len - 1) == Some(true) {
         return Ok(());
     }
     // SAFETY: `fd` is a descriptor the caller holds open; the advice reads
     // nothing into memory the program sees.
-    let rc = unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) };
+    let rc = unsafe { libc::posix_fadvise(fd, from, bytes, libc::POSIX_FADV_WILLNEED) };
     // `posix_fadvise` returns the error number rather than setting errno.
     if rc == 0 {
         Ok(())
