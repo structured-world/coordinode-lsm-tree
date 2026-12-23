@@ -4,8 +4,8 @@
 
 use super::Tree;
 use crate::{
-    BlobIndirection, SeqNo, UserKey, UserValue, config::FilterPolicyEntry, fs::Fs,
-    table::multi_writer::MultiWriter,
+    BlobIndirection, SeqNo, UserKey, UserValue, compaction::output_ledger::OutputLedger,
+    config::FilterPolicyEntry, fs::Fs, table::multi_writer::MultiWriter, version::SuperVersions,
 };
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
@@ -16,12 +16,64 @@ use crate::path::PathBuf;
 
 pub(crate) const INITIAL_CANONICAL_LEVEL: usize = 1;
 
+/// The files an ingestion has created that no version names, removed when this
+/// drops: an ingestion that ends in any way but its install gives their room
+/// back at once rather than at the next open.
+pub(crate) struct UninstalledFiles<'a> {
+    tree: &'a Tree,
+    ledger: OutputLedger,
+}
+
+impl<'a> UninstalledFiles<'a> {
+    fn new(tree: &'a Tree) -> Self {
+        Self {
+            tree,
+            ledger: OutputLedger::for_cleanup(),
+        }
+    }
+
+    /// The ledger the ingestion's writers record their files in.
+    pub(crate) fn ledger(&self) -> OutputLedger {
+        self.ledger.clone()
+    }
+
+    /// Passes on the outcome of installing the files into `versions`: once
+    /// installed, or if a power loss may still make them so, they are no
+    /// longer the ingestion's to remove.
+    pub(crate) fn settle<T>(
+        &self,
+        versions: &mut SuperVersions,
+        install: crate::Result<T>,
+    ) -> crate::Result<T> {
+        match &install {
+            Ok(_) => self.ledger.installed(),
+            Err(crate::Error::InstallOutcomeUnknown(_)) => {
+                versions.keep_outputs(
+                    self.ledger
+                        .keep_uninstalled(self.tree.id, self.tree.config.descriptor_table.clone()),
+                );
+            }
+            Err(_) => {}
+        }
+        install
+    }
+}
+
+impl Drop for UninstalledFiles<'_> {
+    fn drop(&mut self) {
+        self.ledger
+            .remove_uninstalled(self.tree.id, self.tree.config.descriptor_table.as_deref());
+    }
+}
+
 /// Bulk ingestion
 ///
 /// Items NEED to be added in ascending key order.
 ///
 /// Ingested data bypasses memtables and is written directly into new tables,
 /// using the same table writer configuration that is used for flush and compaction.
+///
+/// Dropping an ingestion without finishing it removes the files it wrote.
 pub struct Ingestion<'a> {
     pub(crate) folder: PathBuf,
     /// Level-routed filesystem backend for the target level.
@@ -45,6 +97,9 @@ pub struct Ingestion<'a> {
     /// the layout changes, so many small ingest batches become few large blocks.
     #[cfg(feature = "columnar")]
     pending_columnar: Option<PendingRowGroup>,
+    /// Last, so it drops after the writer: a backend can refuse to remove a
+    /// file still open.
+    pub(crate) uninstalled: UninstalledFiles<'a>,
 }
 
 /// The columnar batches an ingestion has accepted for its next row group, kept
@@ -158,6 +213,8 @@ impl<'a> Ingestion<'a> {
             .io
             .refill_after_install()
             .then(|| tree.table_files.hold());
+        // Before the writer, so a failure below drops it after.
+        let uninstalled = UninstalledFiles::new(tree);
         // TODO: maybe create a PrepareMultiWriter that can be used by flush, ingest and compaction worker
         let mut writer = MultiWriter::from_pool(
             folder.clone(),
@@ -173,6 +230,7 @@ impl<'a> Ingestion<'a> {
             ingest_level,
             level_fs.clone(),
         )?
+        .use_output_ledger(uninstalled.ledger())
         .set_comparator(tree.config.comparator.clone())
         .use_bloom_policy(bloom_policy)
         .use_filter_sizing(filter_sizing.clone())
@@ -303,6 +361,7 @@ impl<'a> Ingestion<'a> {
             replacing,
             #[cfg(feature = "columnar")]
             pending_columnar: None,
+            uninstalled,
         })
     }
 
@@ -585,25 +644,17 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
-    /// [`Self::flush_pending_columnar`] as the ingestion finishes: a failure
-    /// ends it, so the table being written goes with the error instead of
-    /// being left half written, torn by the batch or not.
-    #[cfg(feature = "columnar")]
-    fn flush_pending_columnar_to_finish(mut self) -> crate::Result<Self> {
-        if let Err(failed) = self.flush_pending_columnar() {
-            self.writer.discard_current()?;
-            return Err(failed);
-        }
-        Ok(self)
-    }
-
     /// Finishes the ingestion: adds what it wrote to the tree, or, for one
     /// created by [`new_replacing`](Self::new_replacing), replaces the tree's
     /// content with it.
     ///
     /// # Errors
     ///
-    /// Will return `Err` if an IO error occurs.
+    /// Will return `Err` if an IO error occurs. The files the ingestion wrote
+    /// are removed by then, unless the error is
+    /// [`InstallOutcomeUnknown`](crate::Error::InstallOutcomeUnknown): a
+    /// reopen after a power loss may find them installed, so they stay until a
+    /// later install supersedes this one.
     #[allow(clippy::significant_drop_tightening)]
     pub fn finish(mut self) -> crate::Result<()> {
         use crate::AbstractTree;
@@ -624,9 +675,7 @@ impl<'a> Ingestion<'a> {
         // Emit the final accumulated columnar rowgroup (if any) before the
         // writer is finalized below.
         #[cfg(feature = "columnar")]
-        {
-            self = self.flush_pending_columnar_to_finish()?;
-        }
+        self.flush_pending_columnar()?;
 
         // CRITICAL SECTION: Atomic flush + seqno allocation + registration
         //
@@ -710,7 +759,7 @@ impl<'a> Ingestion<'a> {
             crate::fs::WriteOrigin::IngestTable,
             crate::fs::WriteOrigin::IngestBlob,
         )?;
-        version_lock.upgrade_version_with_seqno(
+        let install = version_lock.upgrade_version_with_seqno(
             &self.tree.config.path,
             |current| {
                 let mut copy = current.clone();
@@ -728,7 +777,8 @@ impl<'a> Ingestion<'a> {
             self.tree.0.config.encryption.clone(),
             // Ingestion only adds tables: older snapshots keep everything.
             crate::version::RetentionEffect::Keep,
-        )?;
+        );
+        self.uninstalled.settle(&mut version_lock, install)?;
         installed.charge();
         // The installed tables name their dictionary from here on.
         drop(write_pin);
@@ -752,7 +802,7 @@ impl<'a> Ingestion<'a> {
         let write_pin = core::mem::take(&mut self.write_pin);
         #[cfg(feature = "columnar")]
         if self.last_key.is_some() {
-            self = self.flush_pending_columnar_to_finish()?;
+            self.flush_pending_columnar()?;
         }
         // Finished with nothing written too: the writer then gives up the
         // file it took, which would otherwise lie empty below later tables.
@@ -797,7 +847,8 @@ impl<'a> Ingestion<'a> {
                 crate::fs::WriteOrigin::IngestTable,
                 crate::fs::WriteOrigin::IngestBlob,
             )?;
-            let prior = self.tree.install_replacing(&mut versions, &tables, &[])?;
+            let install = self.tree.install_replacing(&mut versions, &tables, &[]);
+            let prior = self.uninstalled.settle(&mut versions, install)?;
             drop(versions);
             installed.charge();
             let marked = self.tree.mark_replaced(run, recency);

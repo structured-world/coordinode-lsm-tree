@@ -16,10 +16,14 @@ use core::cmp::Ordering;
 ///
 /// Uses table ingestion for the index and a blob file writer for large
 /// values so both streams advance together.
+///
+/// Dropping an ingestion without finishing it removes the files it wrote.
 pub struct BlobIngestion<'a> {
     tree: &'a crate::BlobTree,
-    pub(crate) table: TableIngestion<'a>,
+    /// Before `table`, which removes the uninstalled files of both when it
+    /// drops: a backend can refuse to remove a file still open.
     pub(crate) blob: BlobFileWriter,
+    pub(crate) table: TableIngestion<'a>,
     seqno: SeqNo,
     separation_threshold: u32,
     /// Separation thresholds of a cell row's fields, by column; see
@@ -106,6 +110,7 @@ impl<'a> BlobIngestion<'a> {
             tree.index.config.fs.clone(),
             crate::fs::WriteOrigin::IngestBlob,
         )?
+        .use_output_ledger(table.uninstalled.ledger())
         .use_target_size(blob_file_size)
         .use_compression(blob_compression)
         .use_sync_mode(tree.index.config.sync_mode)
@@ -139,8 +144,8 @@ impl<'a> BlobIngestion<'a> {
 
         Ok(Self {
             tree,
-            table,
             blob,
+            table,
             seqno: 0,
             separation_threshold,
             cell_thresholds,
@@ -315,7 +320,11 @@ impl<'a> BlobIngestion<'a> {
     ///
     /// # Errors
     ///
-    /// Will return `Err` if an IO error occurs.
+    /// Will return `Err` if an IO error occurs. The files the ingestion wrote
+    /// are removed by then, unless the error is
+    /// [`InstallOutcomeUnknown`](crate::Error::InstallOutcomeUnknown): a
+    /// reopen after a power loss may find them installed, so they stay until a
+    /// later install supersedes this one.
     #[allow(clippy::significant_drop_tightening)]
     pub fn finish(mut self) -> crate::Result<()> {
         use crate::AbstractTree;
@@ -414,7 +423,7 @@ impl<'a> BlobIngestion<'a> {
             crate::fs::WriteOrigin::IngestTable,
             crate::fs::WriteOrigin::IngestBlob,
         )?;
-        version_lock.upgrade_version_with_seqno(
+        let install = version_lock.upgrade_version_with_seqno(
             &index.config.path,
             |current| {
                 let mut copy = current.clone();
@@ -432,7 +441,8 @@ impl<'a> BlobIngestion<'a> {
             // Ingestion only adds tables and blob files: older snapshots keep
             // everything.
             crate::version::RetentionEffect::Keep,
-        )?;
+        );
+        self.table.uninstalled.settle(&mut version_lock, install)?;
         installed.charge();
         // The installed files name their dictionaries from here on.
         drop(write_pin);
@@ -502,7 +512,8 @@ impl<'a> BlobIngestion<'a> {
                 crate::fs::WriteOrigin::IngestTable,
                 crate::fs::WriteOrigin::IngestBlob,
             )?;
-            let prior = index.install_replacing(&mut versions, &tables, &blob_files)?;
+            let install = index.install_replacing(&mut versions, &tables, &blob_files);
+            let prior = self.table.uninstalled.settle(&mut versions, install)?;
             drop(versions);
             installed.charge();
             let marked = index.mark_replaced(run, recency);

@@ -2658,15 +2658,6 @@ impl MultiWriter {
         Ok(last)
     }
 
-    /// Removes the current table's file for an ingestion that fails without
-    /// reaching [`Self::finish`]: the table never finishes, torn by the batch
-    /// or not, and left where it lies a repair would read it as a table that
-    /// lost its end. The writer goes with it.
-    #[cfg(feature = "columnar")]
-    pub(crate) fn discard_current(self) -> crate::Result<()> {
-        self.writer.discard()
-    }
-
     /// [`Self::write_columnar_batch`] for a batch within one key domain.
     #[cfg(feature = "columnar")]
     fn write_columnar_part(

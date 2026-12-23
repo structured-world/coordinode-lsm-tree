@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-//! The files one flush or compaction run creates, held until a version names
-//! them.
+//! The files one flush, ingestion or compaction run creates, held until a
+//! version names them.
 
 use crate::fs::Fs;
 use crate::path::PathBuf;
@@ -32,8 +32,8 @@ struct Output {
     fs: Arc<dyn Fs>,
 }
 
-/// The table and blob files a flush or compaction run has created that no
-/// installed version names, and the room the run reserved for them.
+/// The table and blob files a flush, ingestion or compaction run has created
+/// that no installed version names, and the room the run reserved for them.
 ///
 /// Each writer the run opens records a file here once it has created it, and
 /// tells it once it has finished one; each install of the run's outputs
@@ -58,8 +58,8 @@ struct Ledger {
 }
 
 impl OutputLedger {
-    /// A ledger for a run that reserves nothing, a flush: it only removes the
-    /// files the run made when the run fails.
+    /// A ledger for a run that reserves nothing, a flush or an ingestion: it
+    /// only removes the files the run made when the run fails.
     pub(crate) fn for_cleanup() -> Self {
         Self(Arc::new(Ledger {
             cleanup_only: true,
