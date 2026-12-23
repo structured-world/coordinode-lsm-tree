@@ -419,19 +419,16 @@ impl<'a> Accessor<'a> {
         frame: u32,
         cache: Option<&Cache>,
     ) -> crate::Result<HeldFrame> {
-        self.load(
-            tree_id,
-            blob_file,
-            frame,
-            cache,
-            || {},
-            |bytes, decoded| Reader::decode(blob_file, bytes, decoded),
-        )
+        self.load(tree_id, blob_file, frame, cache, |bytes, decoded| {
+            Reader::decode(blob_file, bytes, decoded)
+        })
     }
 
-    /// Chunk `at` of the value `head`, frame `head_frame` of `blob_file`, as
-    /// [`Self::frame`] reads a frame: decoded by the head's table, the chunk
-    /// carrying no header of its own.
+    /// Chunk `at` of the value `head`, frame `head_frame` of `blob_file`,
+    /// which `cache`, if any, was just asked for and does not hold: read as
+    /// [`Self::frame`] reads a frame, and decoded by the head's table, the
+    /// chunk carrying no header of its own. The chunks after it are asked for
+    /// first, where `streams` finds the value read in order.
     ///
     /// # Errors
     ///
@@ -440,7 +437,9 @@ impl<'a> Accessor<'a> {
         clippy::too_many_arguments,
         reason = "one chunk: its value's place and head, and what caches and follows it"
     )]
-    fn chunk(
+    // Out of line: a hit prepares nothing of what only a read needs.
+    #[inline(never)]
+    fn chunk_missed(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
@@ -451,22 +450,16 @@ impl<'a> Accessor<'a> {
         streams: Option<&Cache>,
     ) -> crate::Result<HeldFrame> {
         let frame = chunk_frame(head_frame, at)?;
-        self.load(
-            tree_id,
-            blob_file,
-            frame,
-            cache,
-            || self.read_ahead(tree_id, blob_file, head, head_frame, &(at..at + 1), streams),
-            |bytes, decoded| Reader::decode_chunk(blob_file, head, at, bytes, decoded),
-        )
+        self.read_ahead(tree_id, blob_file, head, head_frame, &(at..at + 1), streams);
+        self.load_from_file(tree_id, blob_file, frame, cache, |bytes, decoded| {
+            Reader::decode_chunk(blob_file, head, at, bytes, decoded)
+        })
     }
 
     /// Asks for the chunks after `read` of the value `head` names, when the
     /// reads of its ranges that `streams` follows go on in order: chunks
     /// `read` are about to be read from the file. Best effort: a chunk not
     /// asked for, or not in yet, is waited for by the read that comes to it.
-    // Out of line: only a read that goes to the file gets here.
-    #[inline(never)]
     fn read_ahead(
         &self,
         tree_id: TreeId,
@@ -503,18 +496,37 @@ impl<'a> Accessor<'a> {
     /// by `decode`. With no `cache` the frame is read and nothing else: a
     /// value with frames of its own that its read does not cache is kept by
     /// the page cache alone, so neither a lookup nor a claim is made for it.
-    /// `missed` runs first where the cache does not hold the frame.
     fn load(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
         frame: u32,
         cache: Option<&Cache>,
-        missed: impl FnOnce(),
+        decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
+    ) -> crate::Result<HeldFrame> {
+        if let Some(cache) = cache {
+            let at = BlobFrameAt {
+                blob_file_id: blob_file.id(),
+                frame,
+            };
+            if let Some(cached) = cache.get_blob_frame(tree_id, at) {
+                return Ok(HeldFrame::Shared(cached));
+            }
+        }
+        self.load_from_file(tree_id, blob_file, frame, cache, decode)
+    }
+
+    /// [`Self::load`] of a frame `cache`, if any, was just asked for and does
+    /// not hold.
+    fn load_from_file(
+        &self,
+        tree_id: TreeId,
+        blob_file: &BlobFile,
+        frame: u32,
+        cache: Option<&Cache>,
         decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
     ) -> crate::Result<HeldFrame> {
         let Some(cache) = cache else {
-            missed();
             return self
                 .read_frame(tree_id, blob_file, frame, decode)
                 .map(HeldFrame::Own);
@@ -523,10 +535,6 @@ impl<'a> Accessor<'a> {
             blob_file_id: blob_file.id(),
             frame,
         };
-        if let Some(cached) = cache.get_blob_frame(tree_id, at) {
-            return Ok(HeldFrame::Shared(cached));
-        }
-        missed();
         self.load_missed(tree_id, at, LoadIdentity::BlobFrame, cache, || {
             let timer = Cache::time_load();
             let read = self.read_frame(tree_id, blob_file, frame, decode)?;
@@ -1228,7 +1236,7 @@ impl<'a> Accessor<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Self::chunk`], and a chunk that does not fit the head's table.
+    /// As [`Self::chunk_missed`], and a chunk that does not fit the head's table.
     #[expect(
         clippy::inline_always,
         reason = "a range of a cached chunk is read in one function, with no call between its halves"
@@ -1251,15 +1259,22 @@ impl<'a> Accessor<'a> {
         let (covered, _) = covering_chunks(head, &range)?;
         // A range within one chunk is a view into it, with no list to gather.
         if covered.end - covered.start == 1 {
-            let chunk = self.chunk(
-                tree_id,
-                blob_file,
-                head,
-                head_frame,
-                covered.start,
-                cache,
-                streams,
-            )?;
+            let place = BlobFrameAt {
+                blob_file_id: blob_file.id(),
+                frame: chunk_frame(head_frame, covered.start)?,
+            };
+            let chunk = match cache.and_then(|cache| cache.get_blob_frame(tree_id, place)) {
+                Some(cached) => HeldFrame::Shared(cached),
+                None => self.chunk_missed(
+                    tree_id,
+                    blob_file,
+                    head,
+                    head_frame,
+                    covered.start,
+                    cache,
+                    streams,
+                )?,
+            };
             return assemble(head, core::slice::from_ref(&chunk), Some(&range));
         }
         let (chunks, read) = self.chunks(
@@ -1284,7 +1299,7 @@ impl<'a> Accessor<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Self::chunk`].
+    /// As [`Self::chunk_missed`].
     #[expect(
         clippy::too_many_arguments,
         reason = "one run of chunks: its value's place and head, and what caches and follows it"
