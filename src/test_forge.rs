@@ -1086,14 +1086,15 @@ pub(crate) fn forge_value_byte_in_first_data_block(
     Ok(())
 }
 
-/// Makes the LAST entry of the data block at `block_off` undecodable (a value
-/// type no build knows) and re-stamps the block's checksum: every byte-level
-/// check passes, the entries before it decode, and a walk that takes a failed
-/// decode for the end of the block loses the entry. The SST must be
+/// Makes the LAST entry of the data block at `block_off` undecodable, by the
+/// `value_type` byte it gives it, and re-stamps the block's checksum: every
+/// byte-level check passes, the entries before it decode, and a walk that takes
+/// a failed decode for the end of the block loses the entry. The SST must be
 /// uncompressed, unencrypted, footer-less and parity-less.
 pub(crate) fn forge_undecodable_last_entry(
     path: &std::path::Path,
     block_off: usize,
+    value_type: u8,
 ) -> crate::Result<()> {
     use crate::coding::{Decode, Encode};
     use crate::table::block::Header;
@@ -1126,7 +1127,7 @@ pub(crate) fn forge_undecodable_last_entry(
     };
     *bytes
         .get_mut(payload_range.start + last_starts_at)
-        .expect("entry within the payload") = 0x7E;
+        .expect("entry within the payload") = value_type;
     let payload = bytes.get(payload_range).expect("payload within the file");
     assert_eq!(
         ends(payload)?.len(),

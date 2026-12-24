@@ -531,7 +531,7 @@ fn ingested_table_answers_correctly() -> lsm_tree::Result<()> {
     let folder = get_tmp_folder();
     let any = Config::new(
         folder.path(),
-        SequenceNumberCounter::default(),
+        SequenceNumberCounter::new(10),
         SequenceNumberCounter::default(),
     )
     .open()?;
@@ -547,9 +547,15 @@ fn ingested_table_answers_correctly() -> lsm_tree::Result<()> {
     };
 
     // Ingested tables get a global seqno; check that the query respects it.
-    let seqno = tree.get_highest_seqno().unwrap_or(0);
-    assert!(tree.has_changed_in_range("a"..="z", 0, seqno + 1, always_changed)?);
-    // Nothing above the ingested seqno.
+    let seqno = tree.get_highest_seqno().expect("the ingested entries");
+    assert!(
+        seqno >= 10,
+        "premise: seqnos below the ingested one are free"
+    );
+    assert!(tree.has_changed_in_range("a"..="z", seqno, seqno + 1, always_changed)?);
+    // Nothing below the ingested seqno, though the table stores 0 for it.
+    assert!(!tree.has_changed_in_range("a"..="z", 0, seqno, always_changed)?);
+    // Nothing above it.
     assert!(!tree.has_changed_in_range("a"..="z", seqno + 1, seqno + 2, always_changed)?);
     Ok(())
 }
