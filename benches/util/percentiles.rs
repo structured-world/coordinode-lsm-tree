@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-//! Tail-latency reporting shared by the flush benches.
+//! Tail-latency reporting shared by benches.
 //!
 //! Included with `#[path]` rather than published as a bench target: a file
 //! directly under `benches/` would be auto-discovered as a benchmark of its
-//! own. Lives here so the flush benches do not each carry a copy.
+//! own. Lives here so the benches do not each carry a copy.
 
 use std::time::Duration;
 

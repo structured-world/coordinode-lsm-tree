@@ -12,9 +12,6 @@
 //!     slightly larger, so this measures the write-side cost (target: small).
 //!   - `point_lookup` — random `get`; the index format must not affect the
 //!     point-read path (target: indistinguishable).
-//!
-//! And `changed_in_range`: `Tree::has_changed_in_range` against answering the
-//! same question with the change stream.
 
 #![expect(
     clippy::expect_used,
@@ -23,7 +20,7 @@
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use lsm_tree::runtime_config::RuntimeConfig;
-use lsm_tree::{AbstractTree, AnyTree, ChangeVerdict, Config, SeqNo, SequenceNumberCounter, Tree};
+use lsm_tree::{AbstractTree, AnyTree, Config, SeqNo, SequenceNumberCounter, Tree};
 use tempfile::TempDir;
 
 /// Build a freshly-flushed single-run tree of `n` entries (seqno = key index),
@@ -174,80 +171,8 @@ fn bench_point_lookup(c: &mut Criterion) {
     group.finish();
 }
 
-/// "Did this range change since `from`?" through the change query and through
-/// the change stream, whose first event that qualifies answers it. Four cases:
-/// a change met at once, one behind many records passed over, a miss whose
-/// tables all lie outside the window, and a miss that reads every block (a
-/// table without per-block bounds, each block holding both sides of the
-/// window).
-fn bench_changed_in_range(c: &mut Criterion) {
-    let n = 100_000u64;
-    let (_dir, ordered) = build_tree(true, n);
-    // Seqnos alternate between 1 and 1000, so no block lies outside a window
-    // between the two and only its entries say so.
-    let (_mixed_dir, mixed) = {
-        let (dir, tree) = build_tree(false, 0);
-        for i in 0..n {
-            let seqno = if i % 2 == 0 { 1 } else { 1_000 };
-            tree.insert(format!("key{i:08}").as_bytes(), b"value", seqno);
-        }
-        tree.flush_active_memtable(0).expect("flush");
-        (dir, tree)
-    };
-
-    // (case, tree, from, end, records passed over before one is a change)
-    let cases = [
-        ("found_at_once", &ordered, 0, n, 0),
-        ("found_behind_50k", &ordered, 0, n, 50_000),
-        ("miss_outside_window", &ordered, n, n + 1, 0),
-        ("miss_reading_blocks", &mixed, 10, 20, 0),
-    ];
-    let mut group = c.benchmark_group("changed_in_range");
-    for (case, tree, from, end, passed_over) in cases {
-        let changed = || {
-            let mut met = 0;
-            tree.has_changed_in_range::<&str, _, _>(.., from, end, |_| {
-                met += 1;
-                Ok(if met > passed_over {
-                    ChangeVerdict::Changed
-                } else {
-                    ChangeVerdict::Skip
-                })
-            })
-            .expect("query")
-        };
-        let streamed = || {
-            tree.scan_since_seqno_in_range::<&str, _>(from, ..)
-                .expect("scan")
-                .filter(|event| event.seqno() < end)
-                .nth(passed_over)
-                .is_some()
-        };
-        assert_eq!(changed(), streamed(), "{case}: the two must agree");
-
-        let label = format!("{case}/has_changed_in_range");
-        group.bench_function(&label, |b| {
-            b.iter_custom(|iters| {
-                timed_with_tail(&label, iters, || {
-                    std::hint::black_box(changed());
-                })
-            });
-        });
-        let label = format!("{case}/scan_since_seqno_in_range");
-        group.bench_function(&label, |b| {
-            b.iter_custom(|iters| {
-                timed_with_tail(&label, iters, || {
-                    std::hint::black_box(streamed());
-                })
-            });
-        });
-    }
-    group.finish();
-}
-
 criterion_group!(
     benches,
-    bench_changed_in_range,
     bench_scan_since_sparse,
     bench_write_throughput,
     bench_point_lookup
