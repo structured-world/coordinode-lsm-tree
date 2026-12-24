@@ -4,12 +4,12 @@
 
 //! Pluggable filesystem abstraction for I/O backends.
 //!
-//! The [`Fs`](crate::fs::Fs) trait is intended to abstract the filesystem operations
+//! The [`Fs`] trait is intended to abstract the filesystem operations
 //! that lsm-tree performs, allowing alternative backends such as
 //! `io_uring`, in-memory filesystems for deterministic testing, or cloud
 //! blob storage. Call-site migration is tracked in separate issues.
 //!
-//! The default implementation [`StdFs`](crate::fs::StdFs) delegates to [`std::fs`] and
+//! The default implementation [`StdFs`] delegates to [`std::fs`] and
 //! is a zero-sized type, so it adds no runtime overhead when used as a
 //! monomorphized generic parameter.
 //!
@@ -17,12 +17,12 @@
 //!
 //! - **Linux 5.6+**: `IoUringFs` - batched SQE submission via `io_uring`, the
 //!   default backend where a ring can be created (feature-gated: `io-uring`,
-//!   on by default); [`StdFs`](crate::fs::StdFs) otherwise
+//!   on by default); [`StdFs`] otherwise
 //! - **Windows**: IOCP (`IoCompletionPort`) could provide similar batched
 //!   completion semantics - not yet implemented, tracked for when Windows
 //!   becomes a production target
 //! - **macOS / BSD**: no batched I/O API exists (`dispatch_io` and `kqueue`
-//!   do not help for storage I/O patterns); [`StdFs`](crate::fs::StdFs) is the correct choice
+//!   do not help for storage I/O patterns); [`StdFs`] is the correct choice
 
 mod aligned_buf;
 mod counting_fs;

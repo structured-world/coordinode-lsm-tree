@@ -41,7 +41,7 @@ impl Timing {
     }
 
     fn mean(self) -> Option<f64> {
-        (self.count > 0).then(|| self.nanos as f64 / self.count as f64)
+        (self.count > 0).then_some(self.nanos as f64 / self.count as f64)
     }
 }
 

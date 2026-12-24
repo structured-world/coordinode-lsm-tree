@@ -241,7 +241,7 @@ impl Readings {
         reason = "ratios over counts far below f64's exact range"
     )]
     fn per_row(&self, bytes: u64) -> Option<f64> {
-        (self.rows != 0).then(|| bytes as f64 / self.rows as f64)
+        (self.rows != 0).then_some(bytes as f64 / self.rows as f64)
     }
 
     /// Publishes the three counters as bytes per emitted row, all costs, and
@@ -407,7 +407,7 @@ impl Readings {
     reason = "ratios over counts far below f64's exact range"
 )]
 fn ratio(num: u64, den: u64) -> Option<f64> {
-    (den != 0).then(|| num as f64 / den as f64)
+    (den != 0).then_some(num as f64 / den as f64)
 }
 
 /// A ratio for the text report, `n/a` where it is undefined.
@@ -1137,7 +1137,7 @@ fn run_churn(
         reason = "byte counts far below f64's exact range"
     )]
     let per_reclaimed =
-        (churned.reclaimed > 0).then(|| churned.relocated as f64 / churned.reclaimed as f64);
+        (churned.reclaimed > 0).then_some(churned.relocated as f64 / churned.reclaimed as f64);
     eprintln!(
         "  {:<34} relocated={} B reclaimed={} B relocated/reclaimed={} blob files={blob_files}",
         "",
