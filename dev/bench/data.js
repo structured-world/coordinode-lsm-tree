@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798058984669,
+  "lastUpdate": 1798148972211,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -107338,6 +107338,90 @@ window.BENCHMARK_DATA = {
             "value": 405779.5571878642,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.6us | P99.9: 34.6us\nthreads: 1 | elapsed: 0.49s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9dd8cc37e1187609ea2d9f42670f3a5d0a2e27a9",
+          "message": "docs: fix module doc links and db_bench lints for Rust 1.101 (#1179)\n\n## Summary\n\n- The `lint` job passes again with Rust 1.101: its docs step and its\n`db_bench` clippy steps both failed on the new stable toolchain.\n\n## Changes\n\n- rustdoc 1.101 resolves the links of a module's own docs inside that\nmodule, also where the module is documented at its declaration too. The\nlinks to `Tree` in `inspect` and to\n`AbstractTree::write_backpressure_for` in `backpressure` name their full\npath.\n- Links in `inspect`, `fs`, `runtime_config` and `scrub` drop an\nexplicit target that the label already resolves to.\n- `tools/db_bench` computes its ratios with `then_some` instead of a\nclosure in `then`, as clippy 1.101 requires. The values are the same,\nand a zero denominator still gives `None`.\n\nThe library changes are doc comments only.\n\n## Testing\n\nFormatting, the docs build with warnings as errors, and clippy on\n`db_bench` with all and with default features pass on Rust 1.101; CI\nruns the remaining gates.\n\nCloses #1178\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Documentation**\n* Updated links across the documentation for backpressure, filesystems,\ninspection, runtime configuration, and scrubbing to make related topics\neasier to navigate.\n* **Chores**\n* Benchmark calculations continue to return the same results, including\nwhen counts or denominators are zero.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-24T21:58:17+02:00",
+          "tree_id": "502f06fe715257afbdbf663af55e85ac87e8e7c8",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/9dd8cc37e1187609ea2d9f42670f3a5d0a2e27a9"
+        },
+        "date": 1798148970903,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 147420.1413431341,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.1us | P99.9: 29.3us\nthreads: 1 | elapsed: 3.63s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3205330.0792822368,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 914947.6763153924,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.3us | P99.9: 11.7us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 444423.9653881194,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 7.2us | P99.9: 34.8us\nthreads: 1 | elapsed: 0.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3601400.454986528,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 329203.8019391546,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.1us | P99.9: 14.6us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 198565.31358523457,
+            "unit": "ops/sec",
+            "extra": "P50: 4.4us | P99: 9.4us | P99.9: 19.7us\nthreads: 1 | elapsed: 1.01s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 925946.9697855308,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.1us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1034926.3476812192,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.8us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 365958.54627256526,
+            "unit": "ops/sec",
+            "extra": "P50: 2.4us | P99: 8.9us | P99.9: 78.5us\nthreads: 1 | elapsed: 0.55s | num: 200000 | iterations: 3"
           }
         ]
       }
