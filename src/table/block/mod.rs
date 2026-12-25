@@ -1279,14 +1279,11 @@ impl Block {
 
             #[cfg(feature = "lz4")]
             CompressionType::Lz4 => {
-                // Decompress straight into the Slice allocation, skipping the
-                // zero-fill and the Vec -> Slice copy. SAFETY: the slice goes to
-                // this one decoder and no open trait, and it refuses a match
-                // reaching before the output, so it never reads an unwritten
-                // position whatever the stream holds.
-                #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
-                let mut builder =
-                    unsafe { Slice::builder_unzeroed(header.uncompressed_length as usize) };
+                // Decompress straight into the Slice allocation, without a
+                // Vec -> Slice copy. Zeroed: the decoder copies a short match in
+                // blocks of a fixed size, which may take in bytes past the
+                // match that it has not written yet.
+                let mut builder = Slice::builder_zeroed(header.uncompressed_length as usize);
 
                 let bytes_written = lz4_flex::block::decompress_into(&payload, &mut builder)
                     .map_err(|_| crate::Error::Decompress(compression))?;

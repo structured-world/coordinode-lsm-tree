@@ -1218,14 +1218,10 @@ fn decompress(
 
         #[cfg(feature = "lz4")]
         CompressionType::Lz4 => {
-            // Straight into the payload's allocation, unzeroed: zeroing bytes
-            // about to be written buys nothing. SAFETY: the slice goes to this
-            // one decoder and no open trait, and it refuses a match reaching
-            // before the output, so it never reads an unwritten position
-            // whatever the stream holds; the length check below rejects a
-            // short fill.
-            #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
-            let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
+            // Straight into the payload's allocation. Zeroed: the decoder
+            // copies a short match in blocks of a fixed size, which may take in
+            // bytes past the match that it has not written yet.
+            let mut builder = Slice::builder_zeroed(raw_len);
             let written = lz4_flex::block::decompress_into(stored, &mut builder)
                 .map_err(|_| crate::Error::Decompress(compression))?;
             *decoded = written;
@@ -1237,8 +1233,12 @@ fn decompress(
 
         #[cfg(zstd_any)]
         CompressionType::Zstd(_) => {
-            // SAFETY: as for lz4 above; the decoder resolves matches in a
-            // window of its own and refuses an offset past what it wrote.
+            // Unzeroed: zeroing bytes about to be written buys nothing.
+            // SAFETY: the slice goes to this one decoder and no open trait. It
+            // writes the slice front to back, refuses an offset past what it
+            // wrote, and copies a match in steps no longer than its distance,
+            // so it never reads an unwritten position whatever the frame
+            // holds; the length check below rejects a short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
             let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
             let written = crate::compression::ZstdBackend::decompress_into(stored, &mut builder)

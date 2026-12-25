@@ -2253,18 +2253,19 @@ impl LossyStore {
 
     /// The table written last: the highest id among the files that hold one
     /// (the folder keeps empty files for tables to come).
-    fn newest_table(folder: &Path) -> std::path::PathBuf {
-        std::fs::read_dir(folder.join("tables"))
-            .expect("read tables dir")
-            .map(|entry| entry.expect("dir entry"))
-            .filter(|entry| entry.metadata().expect("metadata").len() > 0)
-            .filter_map(|entry| {
-                let id = entry.file_name().to_string_lossy().parse::<u64>().ok()?;
-                Some((id, entry.path()))
-            })
-            .max_by_key(|(id, _)| *id)
-            .map(|(_, path)| path)
-            .expect("a flushed table")
+    fn newest_table(folder: &Path) -> lsm_tree::Result<std::path::PathBuf> {
+        let mut newest = None;
+        for entry in std::fs::read_dir(folder.join("tables"))? {
+            let entry = entry?;
+            if entry.metadata()?.len() == 0 {
+                continue;
+            }
+            if let Ok(id) = entry.file_name().to_string_lossy().parse::<u64>() {
+                newest = newest.max(Some((id, entry.path())));
+            }
+        }
+        let (_, path) = newest.expect("a step flushed a table");
+        Ok(path)
     }
 
     fn new(steps: &[Step]) -> lsm_tree::Result<Self> {
@@ -2281,7 +2282,7 @@ impl LossyStore {
                 }
                 step.run(&tree)?;
                 if matches!(step, Step::FlushLost) {
-                    lost = Some(Self::newest_table(dir.path()));
+                    lost = Some(Self::newest_table(dir.path())?);
                 }
             }
             tree.retention_floor()
@@ -2304,6 +2305,12 @@ impl LossyStore {
 
     /// As [`Self::recover`], with this floor, `None` when not known.
     fn recover_with(&self, floor: Option<u64>) -> lsm_tree::Result<AnyTree> {
+        self.recover_seeding(floor.map(|floor| floor.min(self.w)), floor)
+    }
+
+    /// As [`Self::recover_with`], the repair being given `seed` instead of
+    /// the floor capped at the highest seqno written.
+    fn recover_seeding(&self, seed: Option<u64>, floor: Option<u64>) -> lsm_tree::Result<AnyTree> {
         for entry in std::fs::read_dir(self.dir.path())? {
             let entry = entry?;
             let name = entry.file_name();
@@ -2315,13 +2322,14 @@ impl LossyStore {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        self.repair_and_replay(floor, lsm_tree::WalReplayScope::FullHistory)
+        self.repair_and_replay(seed, floor, lsm_tree::WalReplayScope::FullHistory)
     }
 
     /// Repairs the store beside its manifest, so the report scopes the loss,
     /// and replays its log for the lost range alone, the floor being known.
     fn recover_beside_manifest(&self, lost_up_to: u64) -> lsm_tree::Result<AnyTree> {
         self.repair_and_replay(
+            Some(self.floor.min(self.w)),
             Some(self.floor),
             lsm_tree::WalReplayScope::LostUpTo(lost_up_to),
         )
@@ -2329,12 +2337,13 @@ impl LossyStore {
 
     fn repair_and_replay(
         &self,
+        seed: Option<u64>,
         floor: Option<u64>,
         scope: lsm_tree::WalReplayScope,
     ) -> lsm_tree::Result<AnyTree> {
         let mut config = Self::config(self.dir.path());
-        if let Some(floor) = floor {
-            config = config.repair_retention_floor(floor);
+        if let Some(seed) = seed {
+            config = config.repair_retention_floor(seed);
         }
         let report = config.repair()?;
         assert_eq!(
@@ -2470,6 +2479,73 @@ fn reconciled_replay_restores_a_record_under_a_range_tombstone_above_the_floor()
     let tree = store.recover()?;
     assert_eq!(text_at(&tree, "k", 5)?.as_deref(), Some("deleted later"));
     assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// A lost range tombstone above the floor comes back at its own seqno: the
+/// surviving value is hidden from the snapshots above the tombstone, and still
+/// read by those below it.
+#[test]
+fn reconciled_replay_restores_a_lost_range_tombstone_above_the_floor() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(2, "k", "deleted later"),
+        put(3, "other", "a"),
+        put(4, "other", "b"),
+        Step::FlushFolding(5),
+        remove_range(7, "j", "l"),
+        put(8, "z", "z"),
+        Step::FlushLost,
+    ])?;
+    assert_eq!(store.floor, 4, "premise: below the range tombstone");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 7)?.as_deref(), Some("deleted later"));
+    assert_eq!(text_at(&tree, "k", 8)?, None);
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// A deployment that collects everything records a floor far above its seqnos.
+/// Handed to the repair as it is, it refuses the latest state; capped at the
+/// highest seqno the deployment wrote, it refuses only what was collected. The
+/// replay decides by the recorded value either way.
+#[test]
+fn repair_with_a_recorded_floor_above_the_seqnos_serves_the_latest_state_once_capped()
+-> lsm_tree::Result<()> {
+    let collect_all = MAX_SEQNO;
+    let recorded = collect_all - 1;
+    let steps = || {
+        [
+            set_counter(1, 1),
+            add(2, 5),
+            Step::Flush,
+            Step::Compact(collect_all),
+            add(3, 7),
+            Step::FlushLost,
+        ]
+    };
+
+    let store = LossyStore::new(&steps())?;
+    let latest = store.w + 1;
+    let tree = store.recover_seeding(Some(recorded), Some(recorded))?;
+    assert!(
+        matches!(
+            tree.get("counter", latest),
+            Err(lsm_tree::Error::SnapshotBelowRetention { .. })
+        ),
+        "the recorded value refuses the latest state",
+    );
+
+    let store = LossyStore::new(&steps())?;
+    let tree = store.recover_with(Some(recorded))?;
+    assert_eq!(counter_at(&tree, latest)?, Some(1 + 5 + 7));
+    assert!(
+        matches!(
+            tree.get("counter", store.w),
+            Err(lsm_tree::Error::SnapshotBelowRetention { .. })
+        ),
+        "a collected snapshot stays refused",
+    );
     Ok(())
 }
 

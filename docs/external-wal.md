@@ -335,11 +335,20 @@ table drop (the tables a range tombstone spans, FIFO eviction) or a
 filtering compaction each raise
 that boundary, and the manifest carries it across a normal reopen. A repair
 rebuilds the manifest from the tables, which do not record it, so keep the
-floor in your own durable state and pass it as `Config::repair_retention_floor`
-on the repairing `Config`: the repaired tree then refuses the snapshots the
-source refused, and the reconciled replay above the floor stays readable. Left
-at `0`, the repaired tree serves every snapshot, including ones a past
-compaction or drop collected.
+floor in your own durable state and seed the repair with it through
+`Config::repair_retention_floor` on the repairing `Config`: the repaired tree
+then refuses the snapshots the source refused, and the reconciled replay above
+the floor stays readable. Left at `0`, the repaired tree serves every snapshot,
+including ones a past compaction or drop collected.
+
+**Seed the repair with the lower of the recorded floor and the highest seqno you
+wrote.** That seqno is the highest in your log, or the watermark you trimmed the
+log to if nothing above it is left. The recorded floor is an upper bound and may
+lie far above it (`SeqNo::MAX - 1` after a compaction that collects everything),
+and the repair takes the value as it is: a floor above your newest write refuses
+the latest state too. The cap serves nothing that was collected, because every
+snapshot above the newest write reads the latest state. Step 5 still uses the
+recorded floor, uncapped.
 
 **When the floor counts as known.** Step 5 trusts the recorded floor, and the two
 ways of being wrong are not alike. Too high, it refuses more snapshots and leaves
@@ -350,12 +359,23 @@ recorded, and nothing shows it. So the
 recorded value has to be an upper bound at every moment, made durable BEFORE the
 operation that raises the floor:
 
-- Before a flush or a compaction at GC watermark `w`, record `w - 1` if that is
-  above the recorded value.
+- Before a flush or a compaction at GC watermark `w > 0`, record `w - 1` if that
+  is above the recorded value. A watermark of `0` collects nothing and changes
+  no record.
 - Before a `clear`, a replacing ingestion, a table drop or a compaction with a
   filter, which raise the floor to a seqno drawn during the operation, record
-  that the floor is not known. Afterwards record `retention_floor()`.
-- `lower_retention_floor` lowers it: record the lower value after the call.
+  that the floor is not known. Once it returned `Ok`, record
+  `retention_floor()`. After an error leave the floor not known: the install may
+  still have reached the disk (`Error::InstallOutcomeUnknown`), and the open
+  tree does not show it. `retention_floor()` of the tree reopened from its
+  manifest settles it.
+- `lower_retention_floor` lowers it: record the lower value once the call
+  returned `Ok`.
+
+These records and the operations they belong to have to follow one another: hold
+one lock over a record, its operation and the record after it. Otherwise a value
+read before a concurrent compaction raised the floor can overwrite the bound
+that compaction recorded.
 
 `retention_floor()` read from the tree is such a bound only if the seqnos of your
 writes come from the counter given to `Config`. The tree caps the floor at the

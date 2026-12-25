@@ -3344,9 +3344,11 @@ impl Config {
     /// A repair rebuilds the manifest from the tables, which do not record it
     /// (a GC compaction zeroes the seqnos of the rows it settles), so only the
     /// deployment knows it. Keep an upper bound of it in your own durable
-    /// state, recorded before each operation that raises it, and pass that
-    /// here: with a value that is too low, a replay after the repair counts
-    /// folded merge operands twice. `docs/external-wal.md` § Replay after
+    /// state, recorded before each operation that raises it: with a value that
+    /// is too low, a replay after the repair counts folded merge operands
+    /// twice. Pass here the lower of that bound and the highest seqno you
+    /// wrote, since the value is taken as it is and one above your newest
+    /// write refuses the latest state too. `docs/external-wal.md` § Replay after
     /// repair says what to record before which operation, and when the floor
     /// counts as not known. Left at `0`, a repaired tree serves every
     /// snapshot, which is correct only if history was never collected. Has no

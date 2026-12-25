@@ -342,7 +342,9 @@ a value recorded only now and then may be too low, and the replay after the
 repair then counts folded merge operands twice. Which value to record before
 which operation, and when `AbstractTree::retention_floor()` can be used, is in
 [external-wal.md](external-wal.md#4-replay-after-repair), "When the floor counts
-as known". Left at the default `0`, a repaired tree serves
+as known". The repair takes the value as it is, so the caller passes the lower
+of that bound and the highest seqno it wrote: a floor above the newest write
+refuses the latest state too. Left at the default `0`, a repaired tree serves
 every snapshot, which is correct only if history was never collected. No
 resurrection question arises: the floor discards nothing, it only declines to
 answer what cannot be answered honestly.
