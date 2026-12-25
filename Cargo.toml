@@ -22,7 +22,6 @@ license = "Apache-2.0"
 authors = ["Dmitry Prudnikov <mail@polaz.com>"]
 version = "8.2.0"
 edition = "2024"
-rust-version = "1.100"
 readme = "README.md"
 include = ["src/**/*", "build.rs", "LICENSE-APACHE", "README.md", "CHANGELOG.md"]
 repository = "https://github.com/structured-world/coordinode-lsm-tree"
@@ -219,8 +218,7 @@ structured-zstd = { version = "0.5", optional = true, default-features = false, 
     "lsm",
 ] }
 # `once_cell::race::OnceBox` — the no-std + alloc one-shot primitive.
-# We pick it over `std::sync::OnceLock` (which has both `set` and the
-# stabilised `get_or_try_init` on our 1.92 MSRV) because OnceLock is
+# We pick it over `std::sync::OnceLock` because OnceLock is
 # std-only: it can't compile on the `cargo check
 # --no-default-features --features alloc` CI target, and the crate's
 # direction is no-std-friendly. Unconditional dep with
