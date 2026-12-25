@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.2.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.3...v8.2.0) - 2026-12-25
+
+### Added
+
+- *(tree)* tell whether a key range changed within a seqno window ([#1177](https://github.com/structured-world/coordinode-lsm-tree/pull/1177))
+
+### Documentation
+
+- fix module doc links and db_bench lints for Rust 1.101 ([#1179](https://github.com/structured-world/coordinode-lsm-tree/pull/1179))
+
+### Fixed
+
+- *(ingest)* remove the files of an ingestion that was not installed ([#1172](https://github.com/structured-world/coordinode-lsm-tree/pull/1172))
+
 ## [8.1.3](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.2...v8.1.3) - 2026-12-22
 
 ### Performance
