@@ -1683,11 +1683,9 @@ impl Version {
         }
 
         // The retention floor: the highest snapshot a reopen may no longer
-        // serve (see `VersionInner::retention_floor`). Its own section so a
-        // reader that predates it simply does not find it (and serves every
-        // snapshot, as before), and a snapshot written before it existed
-        // recovers as floor 0: the same optional-section treatment as the
-        // restrictions above.
+        // serve (see `VersionInner::retention_floor`). Written always, a floor
+        // of 0 included: recovery never takes a snapshot without it for 0,
+        // which would serve snapshots whose data is gone.
         writer.start("retention_floor")?;
         writer.write_u64::<LittleEndian>(self.retention_floor)?;
 

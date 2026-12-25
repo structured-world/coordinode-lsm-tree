@@ -12,7 +12,7 @@ use core::{fmt::Debug, hash::Hash, hint::unreachable_unchecked, mem};
 /// An _extension trait_ to create [`DoubleEndedPeekable`].
 ///
 /// This has a blanket implementation for all types that implement [`Iterator`].
-pub trait DoubleEndedPeekableExt<T, I: Iterator<Item = T>> {
+pub(crate) trait DoubleEndedPeekableExt<T, I: Iterator<Item = T>> {
     /// Creates an iterator which works similarly to [`Peekable`], but also provides additional
     /// functions if the underlying type implements [`DoubleEndedIterator`].
     ///
@@ -42,7 +42,7 @@ where
 ///
 /// [`Peekable`]: core::iter::Peekable
 /// [`double_ended_peekable`]: DoubleEndedPeekableExt::double_ended_peekable
-pub struct DoubleEndedPeekable<T, I: Iterator<Item = T>> {
+pub(crate) struct DoubleEndedPeekable<T, I: Iterator<Item = T>> {
     iter: I,
     front: MaybePeeked<T>,
     back: MaybePeeked<T>,
@@ -60,7 +60,7 @@ where
         self.back = MaybePeeked::Unpeeked;
     }
 
-    pub fn inner_mut(&mut self) -> &mut I {
+    pub(crate) fn inner_mut(&mut self) -> &mut I {
         &mut self.iter
     }
 
@@ -97,7 +97,7 @@ where
     ///
     /// [`Peekable::peek`]: core::iter::Peekable::peek
     #[inline]
-    pub fn peek(&mut self) -> Option<&I::Item> {
+    pub(crate) fn peek(&mut self) -> Option<&I::Item> {
         self.front
             .get_peeked_or_insert_with(|| self.iter.next())
             .as_ref()
@@ -110,7 +110,7 @@ where
     ///
     /// [`Peekable::next_if`]: core::iter::Peekable::next_if
     #[inline]
-    pub fn next_if(&mut self, func: impl FnOnce(&I::Item) -> bool) -> Option<I::Item> {
+    pub(crate) fn next_if(&mut self, func: impl FnOnce(&I::Item) -> bool) -> Option<I::Item> {
         match self.next() {
             Some(item) if func(&item) => Some(item),
             other => {
@@ -136,7 +136,7 @@ where
     /// Because `peek_back()` returns a reference, and many iterators iterate over references,
     /// there can be a possibly confusing situation where the return value is a double reference.
     #[inline]
-    pub fn peek_back(&mut self) -> Option<&I::Item> {
+    pub(crate) fn peek_back(&mut self) -> Option<&I::Item> {
         self.back
             .get_peeked_or_insert_with(|| self.iter.next_back())
             .as_ref()
@@ -183,7 +183,7 @@ where
 /// What one end of a [`DoubleEndedPeekable`] holds: nothing peeked, or the
 /// item a peek found (`None` at the end).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum MaybePeeked<T> {
+pub(crate) enum MaybePeeked<T> {
     #[default]
     Unpeeked,
     Peeked(Option<T>),

@@ -22,42 +22,42 @@ use portable_atomic::AtomicU64;
 /// Not durable: a reopened tree starts cold. The window is halved by
 /// [`Self::decay`], so a burst stops weighing on a table once it is over.
 #[derive(Debug, Default)]
-pub struct ProbeStats {
+pub(crate) struct ProbeStats {
     probes: AtomicU64,
     negative: AtomicU64,
 }
 
 impl ProbeStats {
     /// Records a probe that reached the filter.
-    pub fn probe(&self) {
+    pub(crate) fn probe(&self) {
         self.probes.fetch_add(1, Relaxed);
     }
 
     /// Records that a probe was for a key the table does not hold.
-    pub fn negative(&self) {
+    pub(crate) fn negative(&self) {
         self.negative.fetch_add(1, Relaxed);
     }
 
     /// Probes that reached the filter, within the window.
-    pub fn probes(&self) -> u64 {
+    pub(crate) fn probes(&self) -> u64 {
         self.probes.load(Relaxed)
     }
 
     /// Probes for a key the table does not hold, within the window.
-    pub fn negatives(&self) -> u64 {
+    pub(crate) fn negatives(&self) -> u64 {
         self.negative.load(Relaxed)
     }
 
     /// Adds counts: those a new table inherits from the tables it replaces,
     /// or those a read tallied while planning, once it answers from them.
-    pub fn add(&self, counts: ProbeCounts) {
+    pub(crate) fn add(&self, counts: ProbeCounts) {
         self.probes.fetch_add(counts.probes, Relaxed);
         self.negative.fetch_add(counts.negatives, Relaxed);
     }
 
     /// Halves both counts: each window weighs half as much as the one after
     /// it. A probe racing the halving may be counted in either window.
-    pub fn decay(&self) {
+    pub(crate) fn decay(&self) {
         for counter in [&self.probes, &self.negative] {
             let mut current = counter.load(Relaxed);
             while let Err(actual) =
@@ -72,7 +72,7 @@ impl ProbeStats {
 /// Probe counts carried from one table to another, or tallied by a read
 /// before it counts them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProbeCounts {
+pub(crate) struct ProbeCounts {
     pub probes: u64,
     pub negatives: u64,
 }
@@ -89,7 +89,7 @@ impl core::ops::AddAssign for ProbeCounts {
 /// it plans is answered: a level handed to the serial resolve is probed and
 /// counted again there, so nothing planning saw is counted twice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlanCounts {
+pub(crate) struct PlanCounts {
     /// The table's filter probes.
     pub probes: ProbeCounts,
     /// Lookups a filter answered for that found no version: the filter's
@@ -122,7 +122,7 @@ pub struct PlanCounts {
 /// This is a heuristic, and its limit is the counter's: one scalar per table
 /// carries no spatial distribution, so an input split across several outputs
 /// hands each the same density, whichever part of it was actually hot.
-pub fn inherited_counts(
+pub(crate) fn inherited_counts(
     first: &[u8],
     last: &[u8],
     inputs: &[crate::table::Table],
@@ -187,7 +187,7 @@ pub fn inherited_counts(
 
 /// Hands each of `outputs` the counts it inherits from `inputs`, the tables a
 /// compaction rewrote into them (see [`inherited_counts`]).
-pub fn inherit_into(
+pub(crate) fn inherit_into(
     outputs: &[crate::table::Table],
     inputs: &[crate::table::Table],
 ) -> crate::Result<()> {
@@ -202,7 +202,7 @@ pub fn inherit_into(
 
 /// The fraction of the data `table`'s view serves that lies inside `bounds`,
 /// each data block going to the range holding its last key.
-pub fn fraction_of(
+pub(crate) fn fraction_of(
     table: &crate::table::Table,
     bounds: (core::ops::Bound<&[u8]>, core::ops::Bound<&[u8]>),
 ) -> crate::Result<f64> {
@@ -227,7 +227,7 @@ pub fn fraction_of(
 /// block offsets over the part of the table its view serves.
 // Called by the restricted view a tight-space slice opens, which is std-only.
 #[cfg(feature = "std")]
-pub fn share_of(
+pub(crate) fn share_of(
     table: &crate::table::Table,
     bounds: (core::ops::Bound<&[u8]>, core::ops::Bound<&[u8]>),
 ) -> crate::Result<ProbeCounts> {

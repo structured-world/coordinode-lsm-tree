@@ -62,13 +62,13 @@ enum DomainEnd {
 
 /// The domain of the output a writer is filling, so it ends that output
 /// before a key of the next one.
-pub struct DomainCursor {
+pub(crate) struct DomainCursor {
     domains: alloc::sync::Arc<dyn KeyDomains>,
     end: DomainEnd,
 }
 
 impl DomainCursor {
-    pub fn new(domains: alloc::sync::Arc<dyn KeyDomains>) -> Self {
+    pub(crate) fn new(domains: alloc::sync::Arc<dyn KeyDomains>) -> Self {
         Self {
             domains,
             end: DomainEnd::Unknown,
@@ -77,7 +77,7 @@ impl DomainCursor {
 
     /// The end of the current output's domain when `key`, the next new key,
     /// lies at or past it, without moving into `key`'s domain.
-    pub fn crosses(
+    pub(crate) fn crosses(
         &self,
         key: &[u8],
         comparator: &dyn crate::comparator::UserComparator,
@@ -92,7 +92,7 @@ impl DomainCursor {
 
     /// Whether `last`, a key past `first` taken in the same output, still lies
     /// in `first`'s domain.
-    pub fn holds(
+    pub(crate) fn holds(
         &self,
         first: &[u8],
         last: &[u8],
@@ -106,13 +106,13 @@ impl DomainCursor {
     /// The first key past the domain that holds `key` (see
     /// [`KeyDomains::domain_end`]).
     #[cfg(feature = "columnar")]
-    pub fn domain_end(&self, key: &[u8]) -> Option<UserKey> {
+    pub(crate) fn domain_end(&self, key: &[u8]) -> Option<UserKey> {
         self.domains.domain_end(key)
     }
 
     /// The first key past the current output's domain, `None` while the
     /// output has no key or when its domain runs to the end of the key space.
-    pub fn end(&self) -> Option<&UserKey> {
+    pub(crate) fn end(&self) -> Option<&UserKey> {
         match &self.end {
             DomainEnd::At(end) => Some(end),
             DomainEnd::Unknown | DomainEnd::Open => None,
@@ -121,7 +121,7 @@ impl DomainCursor {
 
     /// Takes `key` into the current output: its domain becomes the output's
     /// when the output starts there or `key` crossed into another one.
-    pub fn enter(&mut self, key: &[u8], crossed: bool) {
+    pub(crate) fn enter(&mut self, key: &[u8], crossed: bool) {
         if crossed || matches!(self.end, DomainEnd::Unknown) {
             self.end = self
                 .domains

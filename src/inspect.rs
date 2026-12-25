@@ -473,16 +473,16 @@ pub fn read_top_level_index_entries(path: &Path) -> crate::Result<Vec<IndexEntry
     let block = IndexBlock::new(tli_block);
     let iter = OwnedIndexBlockIter::from_block(block, crate::comparator::default_comparator())?;
 
-    let entries = iter
-        .map(|h: KeyedBlockHandle| IndexEntry {
+    iter.map(|h: crate::Result<KeyedBlockHandle>| {
+        let h = h?;
+        Ok(IndexEntry {
             end_key: h.end_key().to_vec(),
             seqno: h.seqno(),
             offset: *h.offset(),
             size: h.size(),
         })
-        .collect();
-
-    Ok(entries)
+    })
+    .collect()
 }
 
 /// Helper: load and validate a single index block from disk. Shared
@@ -887,8 +887,8 @@ pub fn iter_data_block_entries(path: &Path) -> crate::Result<DataBlockEntryIter>
     // `BlockHandle` is `Copy`, so `into_inner()` is cheap and
     // releases the `Slice` view at the same time.
     let mut handles: Vec<crate::table::BlockHandle> = iter
-        .map(crate::table::KeyedBlockHandle::into_inner)
-        .collect();
+        .map(|h| h.map(crate::table::KeyedBlockHandle::into_inner))
+        .collect::<crate::Result<_>>()?;
     // Reverse so `pop` from the tail yields the smallest end_key
     // first — matches the natural left-to-right read order
     // operators expect from `dump`.

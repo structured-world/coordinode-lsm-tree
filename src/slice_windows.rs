@@ -2,7 +2,7 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-pub trait GrowingWindowsExt<T> {
+pub(crate) trait GrowingWindowsExt<T> {
     fn growing_windows<'a>(&'a self) -> impl Iterator<Item = &'a [T]>
     where
         T: 'a;
@@ -17,7 +17,7 @@ impl<T> GrowingWindowsExt<T> for [T] {
     }
 }
 
-pub trait ShrinkingWindowsExt<T> {
+pub(crate) trait ShrinkingWindowsExt<T> {
     fn shrinking_windows<'a>(&'a self) -> impl Iterator<Item = &'a [T]>
     where
         T: 'a;

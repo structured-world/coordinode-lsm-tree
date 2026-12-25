@@ -556,7 +556,7 @@ fn partition_end_batch(table: &Table) -> Vec<(Vec<u8>, u64)> {
     )
     .expect("the top-level index decodes")
     .expect("a top-level index")
-    .map(|handle| handle.end_key().to_vec())
+    .map(|handle| handle.expect("an entry decodes").end_key().to_vec())
     .collect();
     assert!(ends.len() > 4, "many index partitions: {}", ends.len());
     // The last partition has none after it.

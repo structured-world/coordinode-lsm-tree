@@ -286,7 +286,7 @@ impl From<&Self> for Projection {
 
 /// Whether `field` was declared with a type, rather than projected by id: the
 /// fields a projector writes and a whole value is read through.
-pub fn is_declared(field: &ProjectedField) -> bool {
+pub(crate) fn is_declared(field: &ProjectedField) -> bool {
     field.type_tag.is_some() && intrinsic_type(field.column_id).is_none()
 }
 
@@ -298,7 +298,7 @@ pub fn is_declared(field: &ProjectedField) -> bool {
 /// field the projector leaves unset is null here, and reads as declared once
 /// the batch is conformed. A whole value to read with no projector set is an
 /// error: its fields lie inside it and only the caller knows how.
-pub fn project_decided(
+pub(crate) fn project_decided(
     batch: ColumnBatch,
     fields: &[ProjectedField],
     projector: Option<&dyn ValueProjector>,
@@ -444,7 +444,7 @@ const MISSING_SCAN_COLUMN: Error =
 /// The column that stands for `field` in a batch of `rows` rows whose source
 /// does not have it, or the error its declaration asks for when a row of it
 /// is a value (`is_value`): a deletion carries no fields and is not refused.
-pub fn absent_column(
+pub(crate) fn absent_column(
     field: &ProjectedField,
     rows: u32,
     is_value: &dyn Fn(u32) -> bool,
@@ -492,7 +492,7 @@ const ABSENT_FIELD: Error = Error::Projection(
 /// Only a row that is a value is held to its fields: a deletion or a merge
 /// operand, which the batch's value-type column names when it carries one,
 /// has none, and is decided by its type before it could be returned.
-pub fn conform(batch: ColumnBatch, fields: &[ProjectedField]) -> crate::Result<ColumnBatch> {
+pub(crate) fn conform(batch: ColumnBatch, fields: &[ProjectedField]) -> crate::Result<ColumnBatch> {
     conform_with(batch, fields, Conform::Strict).map(|(batch, _)| batch)
 }
 
@@ -508,7 +508,7 @@ pub fn conform(batch: ColumnBatch, fields: &[ProjectedField]) -> crate::Result<C
 /// here, and its id is returned: a row of the batch the scan returns fails it
 /// with [`MISTYPED`], one shadowed or filtered out does not. A predicate over
 /// such a column cannot judge the rows, so none of them is filtered out by it.
-pub fn conform_lenient(
+pub(crate) fn conform_lenient(
     batch: ColumnBatch,
     fields: &[ProjectedField],
     judged: Option<u16>,
@@ -517,7 +517,7 @@ pub fn conform_lenient(
 }
 
 /// A segment stores a projected field under another type than declared.
-pub const MISTYPED: Error =
+pub(crate) const MISTYPED: Error =
     Error::Projection("projection: a segment stores a projected field under another type");
 
 /// How [`conform_with`] holds a batch to its fields.

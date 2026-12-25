@@ -40,7 +40,7 @@ use std::io::{Read, Write};
 
 /// The file `id` is stored under.
 #[must_use]
-pub fn path_of(folder: &Path, id: DictId) -> PathBuf {
+pub(crate) fn path_of(folder: &Path, id: DictId) -> PathBuf {
     folder.join(id.to_string())
 }
 
@@ -63,7 +63,7 @@ pub fn path_of(folder: &Path, id: DictId) -> PathBuf {
 /// would decompress into plausible garbage. Otherwise propagates the provider's
 /// encryption failure and the create / write / sync / rename failures of the
 /// backend.
-pub fn write(
+pub(crate) fn write(
     fs: &dyn Fs,
     folder: &Path,
     dict: &ZstdDictionary,
@@ -166,7 +166,7 @@ fn sync_entries(fs: &dyn Fs, folder: &Path, sync_mode: SyncMode) -> crate::Resul
 /// seal no longer opens under `encryption`. Otherwise propagates the open /
 /// read failures of the backend, including `NotFound` when the tree does not
 /// hold that dictionary.
-pub fn read_one(
+pub(crate) fn read_one(
     fs: &dyn Fs,
     folder: &Path,
     id: DictId,
@@ -219,7 +219,7 @@ pub fn read_one(
 /// a corrupt dictionary fails the open rather than silently dropping out of the
 /// set, which would turn into "unknown dictionary id" on the first table that
 /// needs it.
-pub fn read_all(
+pub(crate) fn read_all(
     fs: &dyn Fs,
     folder: &Path,
     encryption: Option<&dyn EncryptionProvider>,
@@ -256,7 +256,7 @@ fn is_damage(err: &crate::Error, id: DictId) -> bool {
 /// Propagates the directory read and every read failure other than the
 /// integrity check: a transient I/O fault or a wrong key has to fail the
 /// repair, not cost the tree a dictionary.
-pub fn read_all_skipping_damaged(
+pub(crate) fn read_all_skipping_damaged(
     fs: &dyn Fs,
     folder: &Path,
     encryption: Option<&dyn EncryptionProvider>,
@@ -291,7 +291,7 @@ pub fn read_all_skipping_damaged(
 ///
 /// Propagates the read failures other than the integrity check, and the
 /// rename and its directory sync.
-pub fn set_aside_if_damaged(
+pub(crate) fn set_aside_if_damaged(
     fs: &dyn Fs,
     folder: &Path,
     id: DictId,
@@ -313,7 +313,7 @@ pub fn set_aside_if_damaged(
 /// # Errors
 ///
 /// Propagates the read failures other than the integrity check and `NotFound`.
-pub fn is_still_damaged(
+pub(crate) fn is_still_damaged(
     fs: &dyn Fs,
     folder: &Path,
     id: DictId,
@@ -329,7 +329,7 @@ pub fn is_still_damaged(
 
 /// Where [`set_aside_if_damaged`] moves the dictionary filed under `id`.
 #[must_use]
-pub fn damaged_path(folder: &Path, id: DictId) -> PathBuf {
+pub(crate) fn damaged_path(folder: &Path, id: DictId) -> PathBuf {
     folder.join(format!("{id}{}", crate::file::DICT_DAMAGED_SUFFIX))
 }
 
@@ -342,7 +342,7 @@ pub fn damaged_path(folder: &Path, id: DictId) -> PathBuf {
 /// # Errors
 ///
 /// Propagates the directory read failure.
-pub fn list_ids(fs: &dyn Fs, folder: &Path) -> crate::Result<Vec<DictId>> {
+pub(crate) fn list_ids(fs: &dyn Fs, folder: &Path) -> crate::Result<Vec<DictId>> {
     if !fs.exists(folder)? {
         return Ok(Vec::new());
     }
@@ -361,7 +361,12 @@ pub fn list_ids(fs: &dyn Fs, folder: &Path) -> crate::Result<Vec<DictId>> {
 /// # Errors
 ///
 /// Propagates the backend's removal failures other than `NotFound`.
-pub fn remove(fs: &dyn Fs, folder: &Path, id: DictId, sync_mode: SyncMode) -> crate::Result<()> {
+pub(crate) fn remove(
+    fs: &dyn Fs,
+    folder: &Path,
+    id: DictId,
+    sync_mode: SyncMode,
+) -> crate::Result<()> {
     match fs.remove_file(&path_of(folder, id)) {
         Ok(()) => {}
         Err(e) if e.kind() == crate::io::ErrorKind::NotFound => return Ok(()),
@@ -382,7 +387,7 @@ pub fn remove(fs: &dyn Fs, folder: &Path, id: DictId, sync_mode: SyncMode) -> cr
 /// Propagates the directory read failure. A file that cannot be removed is
 /// logged and skipped rather than failing the open: a leftover temp costs
 /// space, not correctness.
-pub fn sweep_temps(fs: &dyn Fs, folder: &Path) -> crate::Result<()> {
+pub(crate) fn sweep_temps(fs: &dyn Fs, folder: &Path) -> crate::Result<()> {
     if !fs.exists(folder)? {
         return Ok(());
     }

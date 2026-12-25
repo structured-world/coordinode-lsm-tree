@@ -248,6 +248,15 @@ impl Memtable {
         self.items.range(range).map(|entry| entry.internal_value())
     }
 
+    /// The entries [`Self::range_internal`] yields, each left where it lies:
+    /// for a walk that passes most of them over.
+    pub(crate) fn range_entries<R: RangeBounds<InternalKey>>(
+        &self,
+        range: R,
+    ) -> impl Iterator<Item = skiplist::Entry<'_>> + use<'_, R> {
+        self.items.range(range)
+    }
+
     /// Returns the item by key if it exists.
     ///
     /// Returns the version with the highest seqno that is strictly less than
@@ -602,6 +611,19 @@ impl Memtable {
     /// Returns all range tombstones in sorted order (for flush).
     pub(crate) fn range_tombstones_sorted(&self) -> Vec<RangeTombstone> {
         self.range_tombstones.read().iter_sorted()
+    }
+
+    /// The first range tombstone after `after` in the tree's order, or the
+    /// first of all, that `window` meets.
+    ///
+    /// The lock is held for this one step only, so a caller walking tombstone
+    /// by tombstone runs its own code, and lets writers in, between them.
+    pub(crate) fn next_range_tombstone_in(
+        &self,
+        after: Option<&RangeTombstone>,
+        window: &crate::changed_in_range::Window<'_>,
+    ) -> Option<RangeTombstone> {
+        self.range_tombstones.read().next_in(after, window)
     }
 
     /// Returns the number of range tombstones.

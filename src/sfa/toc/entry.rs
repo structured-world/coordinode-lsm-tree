@@ -17,7 +17,7 @@ use std::io::{Read, Seek, Write};
 #[cfg(feature = "std")]
 use std::{fs::File, io::BufReader, path::Path};
 
-pub type SectionName = Vec<u8>;
+pub(crate) type SectionName = Vec<u8>;
 
 /// Entry in the table of contents (a section in the archive)
 #[derive(Debug)]

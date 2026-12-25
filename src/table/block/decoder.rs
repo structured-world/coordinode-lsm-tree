@@ -167,6 +167,27 @@ pub trait Decodable<ParsedItem> {
         base_seqno: Option<SeqNo>,
         entries_end: usize,
     ) -> Option<ParsedItem>;
+
+    /// [`Self::parse_truncated`] for the forward walk, which runs it once per
+    /// entry: an implementation may expand it in place there.
+    #[inline]
+    fn parse_truncated_in_walk(
+        reader: &mut Cursor<&[u8]>,
+        offset: usize,
+        base_key_offset: usize,
+        base_key_end: usize,
+        base_seqno: Option<SeqNo>,
+        entries_end: usize,
+    ) -> Option<ParsedItem> {
+        Self::parse_truncated(
+            reader,
+            offset,
+            base_key_offset,
+            base_key_end,
+            base_seqno,
+            entries_end,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -205,6 +226,12 @@ pub struct Decoder<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> {
     restart_interval: u8,
     /// See [`Decodable::seqno_deltas`].
     seqno_deltas: bool,
+    /// See [`Self::front_damaged`]. Kept here and not in the scanners, whose
+    /// 8-byte fields would pad each flag to 8 bytes: beside the other
+    /// single-byte fields it takes padding the decoder has anyway.
+    front_damaged: bool,
+    /// The same for the back end. See [`Self::damaged`].
+    back_damaged: bool,
     binary_index_step_size: u8,
     binary_index_offset: u32,
     binary_index_len: u32,
@@ -212,6 +239,22 @@ pub struct Decoder<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> {
     hash_index_offset: u32,
     cached_entries_end: Option<usize>,
 }
+
+// A seek builds a decoder for every block it opens. A flag put into one of the
+// scanners costs 8 bytes, where the decoder's own single-byte fields have room
+// for it: the block, the two scanners, 24 bytes of small fields and the end of
+// the entries. Checked in test builds alone: the layout is the compiler's, and
+// another one must not fail the build of a crate that depends on this one.
+#[cfg(all(test, target_pointer_width = "64"))]
+const _: () = {
+    use crate::{InternalValue, table::data_block::DataBlockParsedItem};
+    assert!(size_of::<LoScanner>() == 56);
+    assert!(size_of::<HiScanner>() == 80);
+    assert!(
+        size_of::<Decoder<'_, InternalValue, DataBlockParsedItem>>()
+            == 8 + size_of::<LoScanner>() + size_of::<HiScanner>() + 24 + 16
+    );
+};
 
 /// Pre-parsed block-trailer metadata, extracted once and reused across
 /// many [`Decoder`] constructions over the same block.
@@ -387,6 +430,8 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
 
             restart_interval: meta.restart_interval,
             seqno_deltas: Item::seqno_deltas(&block.data),
+            front_damaged: false,
+            back_damaged: false,
             binary_index_step_size: meta.binary_index_step_size,
             binary_index_offset: meta.binary_index_offset,
             binary_index_len: meta.binary_index_len,
@@ -451,6 +496,8 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
 
             restart_interval,
             seqno_deltas: Item::seqno_deltas(&block.data),
+            front_damaged: false,
+            back_damaged: false,
 
             binary_index_step_size,
             binary_index_offset,
@@ -538,6 +585,8 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
             restart_interval,
             // The coding flag sits in the first entry, which a prefix holds.
             seqno_deltas: Item::seqno_deltas(&block.data),
+            front_damaged: false,
+            back_damaged: false,
             // No trailer/index: keep these zeroed. Forward `next` reads neither.
             binary_index_step_size: 2,
             binary_index_offset: 0,
@@ -858,9 +907,11 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         self.hi_scanner.stack.clear();
         self.hi_scanner.base_key_offset = None;
         self.hi_scanner.base_key_end = None;
+        self.back_damaged = false;
     }
 
     fn poison_back_cursor(&mut self) {
+        self.back_damaged = true;
         // Clamp rather than clear: setting base_key_offset = Some(0) keeps
         // the upper bound visible to next(), so forward iteration also stops.
         // Clearing to None would let next() continue past the corrupted
@@ -877,7 +928,8 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         self.hi_scanner.base_key_end = Some(0);
     }
 
-    fn exhaust(&mut self) {
+    /// Ends both ends: neither yields another entry until a seek.
+    pub(crate) fn exhaust(&mut self) {
         let end = self.entries().len();
 
         self.lo_scanner.offset = end;
@@ -890,6 +942,107 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
         self.hi_scanner.stack.clear();
         self.hi_scanner.base_key_offset = Some(0);
         self.hi_scanner.base_key_end = Some(0);
+    }
+
+    /// Parses the truncated entry at the front, which `reader` stands at, and
+    /// moves the front past it.
+    #[inline]
+    fn parse_front_truncated(
+        &mut self,
+        mut reader: Cursor<&[u8]>,
+        entries_end: usize,
+    ) -> Option<Parsed> {
+        let (base_key_offset, base_key_end, base_seqno) = self.lo_base();
+        #[expect(clippy::expect_used, reason = "a head was parsed before this entry")]
+        let parsed = Item::parse_truncated_in_walk(
+            &mut reader,
+            self.lo_scanner.offset,
+            base_key_offset.expect("should parse truncated item"),
+            base_key_end.expect("should parse truncated item"),
+            base_seqno,
+            entries_end,
+        );
+        if parsed.is_some() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "blocks do not even come close to 4 GiB in size"
+            )]
+            {
+                self.lo_scanner.offset += reader.position() as usize;
+            }
+            self.lo_scanner.remaining_in_interval -= 1;
+        } else {
+            self.end_front();
+        }
+        parsed
+    }
+
+    /// Parses the restart head at the front, which `reader` stands at, and moves
+    /// the front past it. The entries after it are truncated against its key.
+    #[inline]
+    fn parse_front_head(
+        &mut self,
+        mut reader: Cursor<&[u8]>,
+        entries_end: usize,
+    ) -> Option<Parsed> {
+        let parsed = Item::parse_full(&mut reader, self.lo_scanner.offset, entries_end);
+        if let Some(item) = &parsed {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "blocks do not even come close to 4 GiB in size"
+            )]
+            {
+                self.lo_scanner.offset += reader.position() as usize;
+            }
+            self.lo_scanner.base_key_offset = Some(item.key_offset());
+            self.lo_scanner.base_key_end = Some(item.key_end_offset());
+            self.lo_scanner.base_seqno = item.seqno();
+            self.lo_scanner.remaining_in_interval = usize::from(self.restart_interval) - 1;
+        } else {
+            self.end_front();
+        }
+        parsed
+    }
+
+    /// Ends the front where no entry parses, and records whether that is the
+    /// end of the entries, which is exactly where the trailer begins.
+    ///
+    /// Out of line: compared in `next`, the end of the entries would stay live
+    /// across the parse of every entry for a check made once per block.
+    #[cold]
+    #[inline(never)]
+    fn end_front(&mut self) {
+        self.front_damaged = Some(self.lo_scanner.offset) != self.entries_end();
+        self.lo_scanner.offset = self.entries().len();
+        self.lo_scanner.remaining_in_interval = 0;
+        self.lo_scanner.base_key_offset = None;
+        self.lo_scanner.base_key_end = None;
+    }
+
+    /// Whether the front stopped at bytes that do not decode rather than at
+    /// the end of the entries. `next` returns `None` for both, so a reader
+    /// that must not lose an entry asks once the front is exhausted.
+    ///
+    /// Means nothing for a block built by `new_forward_headerless`, whose last
+    /// entry may be cut off.
+    pub(crate) fn front_damaged(&self) -> bool {
+        self.front_damaged
+    }
+
+    /// Whether either end stopped at bytes that do not decode: the back end
+    /// caps the front too, so `next` and `next_back` alike may end short of an
+    /// entry because of it. See [`Self::front_damaged`].
+    pub(crate) fn damaged(&self) -> bool {
+        self.front_damaged || self.back_damaged
+    }
+
+    /// [`Self::damaged`], forgotten once asked. The cursors stay where they
+    /// are: a walk that is over calls [`Self::exhaust`] too.
+    pub(crate) fn take_damage(&mut self) -> bool {
+        let damaged = self.damaged();
+        self.front_damaged = false;
+        self.back_damaged = false;
+        damaged
     }
 
     /// Seeks using the given predicate.
@@ -912,7 +1065,10 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
 
         // Binary index lookup
         let Some((offset, _)) = result else {
+            // No restart head to land on: an index or a head that does not
+            // decode, since a block holds at least one entry.
             self.exhaust();
+            self.front_damaged = true;
             return false;
         };
 
@@ -958,7 +1114,9 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
 
         // Binary index lookup
         let Some((offset, idx)) = result else {
+            // As for `seek`: a head that does not decode.
             self.exhaust();
+            self.back_damaged = true;
             return false;
         };
 
@@ -1342,7 +1500,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
             core::cmp::Ordering::Greater => false,
             core::cmp::Ordering::Equal => self.trim_stack_above(&above),
             core::cmp::Ordering::Less => {
-                let held = self.hi_scanner.clone();
+                let held = (self.hi_scanner.clone(), self.back_damaged);
                 self.hi_scanner.ptr_idx = last_below;
                 self.fill_stack();
                 if self.top_above(&above) == Some(true) {
@@ -1353,7 +1511,7 @@ impl<'a, Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Decoder<'a, Item, Pa
                 // only its head; one below it is loaded whole first.
                 let next = last_below + 1;
                 if next == current {
-                    self.hi_scanner = held;
+                    (self.hi_scanner, self.back_damaged) = held;
                 } else {
                     self.hi_scanner.ptr_idx = next;
                     self.fill_stack();
@@ -1527,45 +1685,12 @@ impl<Item: Decodable<Parsed>, Parsed: ParsedItem<Item>> Iterator for Decoder<'_,
             return None;
         }
 
-        let is_restart: bool = self.lo_scanner.remaining_in_interval == 0;
-
-        let mut reader = Cursor::new(self.entries().get(self.lo_scanner.offset..)?);
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "blocks do not even come close to 4 GiB in size"
-        )]
-        let item = Self::parse_current_item(
-            &mut reader,
-            self.lo_scanner.offset,
-            self.lo_base(),
-            is_restart,
-            entries_end,
-        )
-        .inspect(|item| {
-            self.lo_scanner.offset += reader.position() as usize;
-
-            if is_restart {
-                self.lo_scanner.base_key_offset = Some(item.key_offset());
-                self.lo_scanner.base_key_end = Some(item.key_end_offset());
-                self.lo_scanner.base_seqno = item.seqno();
-            }
-        });
-
-        if item.is_some() {
-            if is_restart {
-                self.lo_scanner.remaining_in_interval = usize::from(self.restart_interval) - 1;
-            } else {
-                self.lo_scanner.remaining_in_interval -= 1;
-            }
+        let reader = Cursor::new(self.entries().get(self.lo_scanner.offset..)?);
+        if self.lo_scanner.remaining_in_interval == 0 {
+            self.parse_front_head(reader, entries_end)
         } else {
-            self.lo_scanner.offset = self.entries().len();
-            self.lo_scanner.remaining_in_interval = 0;
-            self.lo_scanner.base_key_offset = None;
-            self.lo_scanner.base_key_end = None;
+            self.parse_front_truncated(reader, entries_end)
         }
-
-        item
     }
 }
 

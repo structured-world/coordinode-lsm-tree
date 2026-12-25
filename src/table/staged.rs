@@ -358,6 +358,8 @@ impl<'t> StagedRead<'t> {
                         reason = "`at` indexes `passing`, whose entries index `sorted_keys`, by construction"
                     )]
                     let (key, _) = sorted_keys[self.passing[at]];
+                    // Only asks ahead: an entry that does not decode is the
+                    // error of the walk, which seeks this key too.
                     let partition = OwnedIndexBlockIter::from_block_with_bounds(
                         index.top_level_index.clone(),
                         comparator.clone(),
@@ -366,7 +368,7 @@ impl<'t> StagedRead<'t> {
                     )
                     .ok()
                     .flatten()
-                    .and_then(|mut it| it.next());
+                    .and_then(|mut it| it.next()?.ok());
                     if let Some(partition) = partition {
                         self.want(*partition.as_ref(), BlockType::Index);
                     }
@@ -438,6 +440,7 @@ impl<'t> StagedRead<'t> {
                 };
                 let mut walk = open(first_key)?;
                 while let Some(handle) = walk.as_mut().and_then(Iterator::next) {
+                    let handle = handle?;
                     if !plan.feed(&handle, sorted_keys, self.table) {
                         break;
                     }
@@ -472,7 +475,7 @@ impl<'t> StagedRead<'t> {
                         let Some(partition) = partitions.as_mut().and_then(Iterator::next) else {
                             break;
                         };
-                        match partition_of(&partition) {
+                        match partition_of(&partition?) {
                             Ok(block) => {
                                 entries = OwnedIndexBlockIter::from_block_with_bounds(
                                     block,
@@ -489,13 +492,13 @@ impl<'t> StagedRead<'t> {
                     }
                     let handle = loop {
                         if let Some(handle) = entries.as_mut().and_then(Iterator::next) {
-                            break handle;
+                            break handle?;
                         }
                         // The partition is walked: its next one continues it.
                         let Some(partition) = partitions.as_mut().and_then(Iterator::next) else {
                             break 'walk;
                         };
-                        match partition_of(&partition) {
+                        match partition_of(&partition?) {
                             Ok(block) => {
                                 entries = OwnedIndexBlockIter::from_block_with_bounds(
                                     block,

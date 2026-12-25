@@ -79,6 +79,10 @@
       seekrandom: ["Random seeks", "A seek to a random key, reading the entry under the cursor."],
       prefixscan: ["Prefix scans", "Up to 10 keys read under a random 2-byte prefix, with prefix bloom filters."],
     } },
+    { title: "Change detection", note: "Was anything in a 10-key range written since a seqno: what a serializable transaction checks before it commits. One key in 100 was.", items: {
+      rangechanged: ["Range that changed", "The range holds a recent write, and the check stops at it."],
+      rangeunchanged: ["Range that did not change", "Keys around the range changed and none in it, so all of it is checked."],
+    } },
     { title: "Whole lifecycle", note: "Stages that only cost something when they meet.", items: {
       "lifecycle-zstd22": ["Write → rewrite → delete → compact → read, zstd-22", "One tree through the sequence a deployment walks, at maximum compression, timed end to end. Every read checks what it must see."],
     } },

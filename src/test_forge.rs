@@ -1086,6 +1086,306 @@ pub(crate) fn forge_value_byte_in_first_data_block(
     Ok(())
 }
 
+/// Makes the LAST entry of the data block at `block_off` undecodable, by the
+/// `value_type` byte it gives it, and re-stamps the block's checksum: every
+/// byte-level check passes, the entries before it decode, and a walk that takes
+/// a failed decode for the end of the block loses the entry. The SST must be
+/// uncompressed, unencrypted, footer-less and parity-less.
+pub(crate) fn forge_undecodable_last_entry(
+    path: &std::path::Path,
+    block_off: usize,
+    value_type: u8,
+) -> crate::Result<()> {
+    use crate::coding::{Decode, Encode};
+    use crate::table::block::Header;
+
+    let mut bytes = std::fs::read(path)?;
+    let mut cursor = bytes.get(block_off..).expect("block within the file");
+    let header = Header::decode_from(&mut cursor)?;
+    let header_len = Header::header_len(header.block_type);
+    let payload_range =
+        block_off + header_len..block_off + header_len + header.data_length as usize;
+    let old_payload = payload_hash(&bytes, payload_range.clone());
+
+    // Where each entry ends, by the decoder itself.
+    let ends = |payload: &[u8]| -> crate::Result<alloc::vec::Vec<usize>> {
+        let block = crate::table::DataBlock::from_loaded(
+            crate::table::Block {
+                header,
+                data: crate::Slice::from(payload.to_vec()),
+            },
+            false,
+        )?;
+        Ok(block
+            .try_iter(crate::comparator::default_comparator())?
+            .map(|item| item.value.map_or(item.key.1, |value| value.1))
+            .collect())
+    };
+    let healthy = ends(bytes.get(payload_range.clone()).expect("payload"))?;
+    let last_starts_at = healthy
+        .iter()
+        .nth_back(1)
+        .expect("the block must hold at least two entries");
+    *bytes
+        .get_mut(payload_range.start + last_starts_at)
+        .expect("entry within the payload") = value_type;
+    let payload = bytes.get(payload_range).expect("payload within the file");
+    assert_eq!(
+        ends(payload)?.len(),
+        healthy.len() - 1,
+        "only the last entry stops decoding",
+    );
+
+    let mut hdr_bytes = Vec::with_capacity(header_len);
+    restamp(header, old_payload, payload).encode_into(&mut hdr_bytes)?;
+    bytes
+        .get_mut(block_off..block_off + header_len)
+        .expect("header within the file")
+        .copy_from_slice(&hdr_bytes);
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
+/// Cuts the key of the FIRST entry of the data block at `block_off` to no
+/// bytes and re-stamps the block's checksum. The entry must have a one-byte
+/// seqno and the key `[1, _]`: its bytes then read as a value of one byte, so
+/// the entry still parses. The SST must be uncompressed, unencrypted,
+/// footer-less and parity-less.
+pub(crate) fn forge_first_entry_without_key(
+    path: &std::path::Path,
+    block_off: usize,
+) -> crate::Result<()> {
+    use crate::coding::{Decode, Encode};
+    use crate::table::block::Header;
+
+    let mut bytes = std::fs::read(path)?;
+    let header = Header::decode_from(&mut bytes.get(block_off..).expect("block within the file"))?;
+    let payload_at = block_off + Header::header_len(header.block_type);
+    let payload_range = payload_at..payload_at + header.data_length as usize;
+    let old_payload = payload_hash(&bytes, payload_range.clone());
+
+    // Value type, seqno, key length, key.
+    let head = bytes
+        .get_mut(payload_at + 2..payload_at + 4)
+        .expect("entry within the payload");
+    assert_eq!(
+        head,
+        [2, 1],
+        "a key of two bytes, the first a length of one"
+    );
+    head.fill(0);
+    if let Some(value_len) = head.last_mut() {
+        *value_len = 1;
+    }
+
+    let mut hdr_bytes = Vec::new();
+    let payload = bytes.get(payload_range).expect("payload within the file");
+    restamp(header, old_payload, payload).encode_into(&mut hdr_bytes)?;
+    bytes
+        .get_mut(block_off..payload_at)
+        .expect("header within the file")
+        .copy_from_slice(&hdr_bytes);
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
+/// Makes the SECOND entry of the data block at `block_off` a separated value
+/// whose key, put together from its shared prefix and its own bytes, is one
+/// byte longer than a key can be, and re-stamps the block's checksum. The entry
+/// must share one byte with the block's first and have a key of `u16::MAX`
+/// bytes; the first byte of its value must be the length of what follows it:
+/// the key takes the value's length byte, and the value its first byte for a
+/// length, so the entry still parses. The SST must be uncompressed,
+/// unencrypted, footer-less and parity-less.
+pub(crate) fn forge_second_entry_key_too_long(
+    path: &std::path::Path,
+    block_off: usize,
+) -> crate::Result<()> {
+    use crate::coding::{Decode, Encode};
+    use crate::table::block::Header;
+
+    let mut bytes = std::fs::read(path)?;
+    let header = Header::decode_from(&mut bytes.get(block_off..).expect("block within the file"))?;
+    let payload_at = block_off + Header::header_len(header.block_type);
+    let payload_range = payload_at..payload_at + header.data_length as usize;
+    let old_payload = payload_hash(&bytes, payload_range.clone());
+
+    // Where the first two entries' keys and values lie, by the decoder itself.
+    let items = |bytes: &[u8]| -> crate::Result<alloc::vec::Vec<_>> {
+        let payload = bytes.get(payload_range.clone()).expect("payload");
+        let block = crate::table::DataBlock::from_loaded(
+            crate::table::Block {
+                header,
+                data: crate::Slice::from(payload.to_vec()),
+            },
+            false,
+        )?;
+        Ok(block
+            .try_iter(crate::comparator::default_comparator())?
+            .map(|item| {
+                let prefix = item.prefix.map_or(0, |prefix| prefix.1 - prefix.0);
+                let value_end = item.value.map_or(item.key.1, |value| value.1);
+                (prefix, item.key.0..item.key.1, value_end)
+            })
+            .collect())
+    };
+    let healthy = items(&bytes)?;
+    let [(_, _, starts_at), (prefix, key, _)] = healthy.as_slice() else {
+        panic!("the block must hold two entries");
+    };
+    assert_eq!(
+        prefix + key.len(),
+        usize::from(u16::MAX),
+        "the longest key there is"
+    );
+
+    *bytes
+        .get_mut(payload_at + starts_at)
+        .expect("value type within the payload") = crate::ValueType::Indirection.into();
+    // The length of the key's own bytes, 65534 as a varint, ends where they
+    // start; its low byte is the one that grows.
+    let own_len = bytes
+        .get_mut(payload_at + key.start - 3)
+        .expect("key length within the payload");
+    assert_eq!(*own_len, 0xFE, "the low byte of 65534");
+    *own_len = 0xFF;
+
+    let forged = items(&bytes)?;
+    let (prefix, key, _) = forged.get(1).expect("the second entry still decodes");
+    assert_eq!(prefix + key.len(), usize::from(u16::MAX) + 1);
+
+    let mut hdr_bytes = Vec::new();
+    let payload = bytes.get(payload_range).expect("payload within the file");
+    restamp(header, old_payload, payload).encode_into(&mut hdr_bytes)?;
+    bytes
+        .get_mut(block_off..payload_at)
+        .expect("header within the file")
+        .copy_from_slice(&hdr_bytes);
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
+/// Files the key, seqno and value-type pages of the row group at `group_off`
+/// under columns no reader knows, in its directory alone, and re-stamps the
+/// directory's checksum: every block reads clean, and the group has no column
+/// that says what its rows are. The SST must be uncompressed, unencrypted and
+/// parity-less.
+#[cfg(feature = "columnar")]
+pub(crate) fn forge_group_without_row_columns(
+    path: &std::path::Path,
+    group_off: usize,
+) -> crate::Result<()> {
+    use crate::coding::{Decode, Encode};
+    use crate::table::block::Header;
+    use crate::table::column_page::PageDirectory;
+    use crate::table::columnar::COL_VALUE;
+
+    let mut bytes = std::fs::read(path)?;
+    let header = Header::decode_from(&mut bytes.get(group_off..).expect("block within the file"))?;
+    let payload_at = group_off + Header::header_len(header.block_type);
+    let payload_range = payload_at..payload_at + header.data_length as usize;
+    let old_payload = payload_hash(&bytes, payload_range.clone());
+    let directory =
+        PageDirectory::decode(bytes.get(payload_range.clone()).expect("directory payload"))?;
+
+    let renamed = |column_id: u16| {
+        if column_id < COL_VALUE {
+            column_id | 0x4000
+        } else {
+            column_id
+        }
+    };
+    let rename_zones = |mut block: crate::table::column_page::ZoneBlock| {
+        block.column_id = renamed(block.column_id);
+        block
+    };
+    let forged = PageDirectory::contiguous(
+        directory.row_count(),
+        directory.group_tag(),
+        directory.row_pages().to_vec(),
+        directory.entries().iter().map(|page| {
+            let mut id = page.id;
+            id.column_id = renamed(id.column_id);
+            (id, page.row_page, page.length)
+        }),
+        directory.head_zone_block().map(rename_zones),
+        directory
+            .zone_blocks()
+            .iter()
+            .copied()
+            .map(rename_zones)
+            .collect(),
+    )?;
+    let mut payload = Vec::new();
+    forged.encode_into(&mut payload);
+    bytes
+        .get_mut(payload_range)
+        .expect("directory payload")
+        .copy_from_slice(&payload);
+
+    let mut hdr_bytes = Vec::new();
+    restamp(header, old_payload, &payload).encode_into(&mut hdr_bytes)?;
+    bytes
+        .get_mut(group_off..payload_at)
+        .expect("header within the file")
+        .copy_from_slice(&hdr_bytes);
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
+/// Makes the first page of column `column_id` in the row group at `group_off`
+/// name another column. `resealed` re-stamps the page's checksum, so only the
+/// parse of the page can tell; without it the read of the page fails. The SST
+/// must be uncompressed, unencrypted and parity-less.
+#[cfg(feature = "columnar")]
+pub(crate) fn forge_page_of_another_column(
+    path: &std::path::Path,
+    group_off: usize,
+    column_id: u16,
+    resealed: bool,
+) -> crate::Result<()> {
+    use crate::coding::{Decode, Encode};
+    use crate::table::block::Header;
+    use crate::table::column_page::{PageDirectory, PageStamp};
+
+    let mut bytes = std::fs::read(path)?;
+    let frame = |bytes: &[u8], at: usize| -> crate::Result<(Header, core::ops::Range<usize>)> {
+        let header = Header::decode_from(&mut bytes.get(at..).expect("block within the file"))?;
+        let payload_at = at + Header::header_len(header.block_type);
+        Ok((header, payload_at..payload_at + header.data_length as usize))
+    };
+
+    let (directory_header, payload) = frame(&bytes, group_off)?;
+    let directory = PageDirectory::decode(bytes.get(payload).expect("directory payload"))?;
+    let page = directory
+        .entries()
+        .iter()
+        .find(|page| page.id.column_id == column_id)
+        .expect("the group has a page of the column");
+    let page_off = group_off
+        + directory_header.on_disk_size_with(None) as usize
+        + directory.pages_start() as usize
+        + page.offset as usize;
+
+    let (header, payload) = frame(&bytes, page_off)?;
+    let old_payload = payload_hash(&bytes, payload.clone());
+    // The stamp is followed by the column's id.
+    *bytes
+        .get_mut(payload.start + PageStamp::LEN)
+        .expect("column id within the page") ^= 0x40;
+    if resealed {
+        let mut resealed = Vec::new();
+        let new_payload = bytes.get(payload.clone()).expect("page payload");
+        restamp(header, old_payload, new_payload).encode_into(&mut resealed)?;
+        bytes
+            .get_mut(page_off..payload.start)
+            .expect("header within the file")
+            .copy_from_slice(&resealed);
+    }
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
 /// Forges the `block_layout` section by SHIFTING a MIDDLE cumulative end of
 /// the first recorded entry down to the midpoint of its neighbors, then
 /// re-stamps the block checksum plus, for a parity-bearing SST, the parity
@@ -2286,27 +2586,41 @@ pub(crate) fn forge_filter_index_first_entry_undecodable(
     path: &std::path::Path,
     table_id: crate::TableId,
 ) -> crate::Result<()> {
+    forge_index_entry_undecodable(path, table_id, b"filter_tli", 0)
+}
+
+/// Makes the `nth` entry of the one index block `section` holds undecodable,
+/// its key length past the block, and re-stamps the block: its checksum and
+/// trailer hold, while a walk of its entries ends at that one. The entry must
+/// hold its key whole; the SST must be unencrypted, parity-less and its index
+/// uncompressed.
+pub(crate) fn forge_index_entry_undecodable(
+    path: &std::path::Path,
+    table_id: crate::TableId,
+    section: &[u8],
+    nth: usize,
+) -> crate::Result<()> {
     use crate::table::block::decoder::ParsedItem as _;
 
-    let (_, _, index) = index_section_frame(path, table_id, None, b"filter_tli")?;
+    let (_, _, index) = index_section_frame(path, table_id, None, section)?;
     let mut payload = index.as_slice().to_vec();
-    let first = index
+    let entry = index
         .iter(crate::comparator::default_comparator())
-        .next()
-        .expect("the filter index holds a partition")
+        .nth(nth)
+        .expect("the index block holds the entry")
         .materialize(index.as_slice());
-    let key = first.end_key().as_ref();
+    let key = entry.end_key().as_ref();
     let at = payload
         .windows(key.len())
         .position(|w| w == key)
-        .expect("the first entry holds its key whole");
+        .expect("the entry holds its key whole");
     assert!(key.len() < 0x80, "a one-byte key length");
     // The varint 65535 over the length byte and the key's first two.
     let length = payload
         .get_mut(at - 1..at + 2)
         .expect("the key length and two key bytes");
     length.copy_from_slice(&[0xFF, 0xFF, 0x03]);
-    forge_replace_section_payload(path, b"filter_tli", &payload, None)
+    forge_replace_section_payload(path, section, &payload, None)
 }
 
 /// The Index identity, the uncompressed (optionally ECC) transform, and the
@@ -2920,7 +3234,7 @@ pub(crate) fn forge_rename_and_replace_section(
 /// an ECC source would read as a missing parity trailer, in both cases before
 /// the emptiness check runs.
 #[cfg(not(feature = "zstd"))]
-pub fn forge_delete_bitmap_as_empty_block_layout(
+pub(crate) fn forge_delete_bitmap_as_empty_block_layout(
     path: &std::path::Path,
     table_id: crate::TableId,
 ) -> crate::Result<()> {

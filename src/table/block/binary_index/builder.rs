@@ -7,18 +7,18 @@ use crate::io::{LittleEndian, WriteBytesExt};
 use alloc::vec::Vec;
 
 #[derive(Debug)]
-pub struct Builder(Vec<u32>);
+pub(crate) struct Builder(Vec<u32>);
 
 impl Builder {
-    pub fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self(Vec::with_capacity(capacity))
     }
 
-    pub fn insert(&mut self, pos: u32) {
+    pub(crate) fn insert(&mut self, pos: u32) {
         self.0.push(pos);
     }
 
-    pub fn write<W: crate::io::Write>(&self, writer: &mut W) -> crate::Result<(u8, usize)> {
+    pub(crate) fn write<W: crate::io::Write>(&self, writer: &mut W) -> crate::Result<(u8, usize)> {
         // NOTE: We check if the pointers may fit in 16-bits
         // If so, we halve the index size by storing u16 instead of u32
         let step_size = {

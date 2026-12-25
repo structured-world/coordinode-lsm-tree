@@ -211,7 +211,7 @@ impl PartialOrd for RangeTombstone {
 /// A covering tombstone fully covers a table's key range and has a seqno
 /// greater than the table's max seqno, meaning the entire table can be skipped.
 #[derive(Clone, Debug)]
-pub struct CoveringRt {
+pub(crate) struct CoveringRt {
     /// The start key of the covering tombstone (inclusive)
     pub start: UserKey,
     /// The end key of the covering tombstone (exclusive)
@@ -228,7 +228,12 @@ impl CoveringRt {
         not(test),
         expect(dead_code, reason = "wired up in table-skip optimization")
     )]
-    pub fn covers_table(&self, table_min: &[u8], table_max: &[u8], table_max_seqno: SeqNo) -> bool {
+    pub(crate) fn covers_table(
+        &self,
+        table_min: &[u8],
+        table_max: &[u8],
+        table_max_seqno: SeqNo,
+    ) -> bool {
         self.covers_table_with(
             table_min,
             table_max,
@@ -237,7 +242,7 @@ impl CoveringRt {
         )
     }
 
-    pub fn covers_table_with(
+    pub(crate) fn covers_table_with(
         &self,
         table_min: &[u8],
         table_max: &[u8],
@@ -269,7 +274,7 @@ impl From<&RangeTombstone> for CoveringRt {
 /// Returns `None` only when the key is already the lexicographically largest
 /// encodable user key in this bounded key domain.
 #[must_use]
-pub fn upper_bound_exclusive(key: &[u8]) -> Option<UserKey> {
+pub(crate) fn upper_bound_exclusive(key: &[u8]) -> Option<UserKey> {
     // The codebase enforces that user keys fit in a u16 length
     // (see `InternalKey::new`). For shorter keys, appending `0x00`
     // yields the immediate strict upper bound while preserving prefix order.

@@ -78,7 +78,8 @@ impl OwnedIndexBlockIter {
     /// # Errors
     ///
     /// Returns [`crate::Error::InvalidTrailer`] if the block trailer is
-    /// malformed.
+    /// malformed, and [`crate::Error::InvalidHeader`] if a seek met an entry
+    /// that does not decode: whether the range is empty is then unknown.
     pub(crate) fn from_block_with_bounds(
         block: IndexBlock,
         comparator: SharedComparator,
@@ -100,53 +101,87 @@ impl OwnedIndexBlockIter {
         if let Some((key, seqno)) = lo
             && !iter.with_dependent_mut(|_, m| m.seek_lower_bound_cursor(key, seqno))?
         {
-            return Ok(None);
+            return iter.empty_unless_damaged();
         }
         if let Some((key, seqno)) = hi
             && !iter.with_dependent_mut(|_, m| m.seek_upper_bound_cursor(key, seqno))?
         {
-            return Ok(None);
+            return iter.empty_unless_damaged();
         }
 
         Ok(Some(iter))
     }
 
+    /// What a seek that landed on nothing means: an empty range, unless it
+    /// stopped at an entry that does not decode.
+    fn empty_unless_damaged(&mut self) -> crate::Result<Option<Self>> {
+        if self.with_dependent_mut(|_, m| m.damaged()) {
+            Err(undecodable_entry())
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Full lower-bound re-seek: resets both front and back caches.
+    ///
+    /// Returns whether there is anything to walk: an entry, or the error of
+    /// one that does not decode, which the walk then yields.
     ///
     /// For incremental bound positioning that preserves the back cache,
     /// `from_block_with_bounds` uses `seek_lower_bound_cursor` internally.
-    pub fn seek_lower(&mut self, needle: &[u8], seqno: SeqNo) -> bool {
-        self.with_dependent_mut(|_, m| m.seek(needle, seqno))
+    pub(crate) fn seek_lower(&mut self, needle: &[u8], seqno: SeqNo) -> bool {
+        self.with_dependent_mut(|_, m| m.seek(needle, seqno) || m.damaged())
     }
 
     /// Upper-bound seek for forward-limit positioning.
     ///
     /// Preserves the current front cursor and re-seeks only the back cursor,
     /// so this tightens the existing forward window instead of performing a
-    /// full upper re-seek. Returns whether the range holds an entry.
-    pub fn seek_upper(&mut self, needle: &[u8], seqno: SeqNo) -> bool {
+    /// full upper re-seek. Returns as [`Self::seek_lower`] does.
+    pub(crate) fn seek_upper(&mut self, needle: &[u8], seqno: SeqNo) -> bool {
         // The block iterator's own upper seek: it keeps the front, re-seeks the
         // back, and answers false for an empty range or a poisoned cursor.
-        // Callers that need the error use from_block_with_bounds.
-        self.with_dependent_mut(|_, m| m.seek_upper(needle, seqno))
+        self.with_dependent_mut(|_, m| m.seek_upper(needle, seqno) || m.damaged())
     }
 }
 
-impl Iterator for OwnedIndexBlockIter {
-    type Item = KeyedBlockHandle;
+/// The error of an index entry that does not decode under a checksum that
+/// holds, built only when it is returned.
+#[cold]
+fn undecodable_entry() -> crate::Error {
+    crate::Error::InvalidHeader("index block: an entry does not decode")
+}
 
+/// What a walk that found no further entry yields: nothing at the end of the
+/// block, the error at an entry that does not decode. Out of line, so the
+/// iterator's `next` stays small enough to inline.
+#[cold]
+#[inline(never)]
+fn end_of_walk(iter: &mut IndexBlockIter<'_>) -> Option<crate::Result<KeyedBlockHandle>> {
+    iter.end_damaged_walk().then(|| Err(undecodable_entry()))
+}
+
+/// Yields the error of an entry that does not decode once, in place of the end
+/// of the block, whichever end meets it: the blocks from it on are lost to the
+/// walk, not absent. Neither end yields anything after it.
+impl Iterator for OwnedIndexBlockIter {
+    type Item = crate::Result<KeyedBlockHandle>;
+
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|block, iter| {
-            iter.next().map(|item| item.materialize(&block.inner.data))
+        self.with_dependent_mut(|block, iter| match iter.next() {
+            Some(item) => Some(Ok(item.materialize(&block.inner.data))),
+            None => end_of_walk(iter),
         })
     }
 }
 
 impl DoubleEndedIterator for OwnedIndexBlockIter {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|block, iter| {
-            iter.next_back()
-                .map(|item| item.materialize(&block.inner.data))
+        self.with_dependent_mut(|block, iter| match iter.next_back() {
+            Some(item) => Some(Ok(item.materialize(&block.inner.data))),
+            None => end_of_walk(iter),
         })
     }
 }
@@ -156,6 +191,7 @@ impl DoubleEndedIterator for OwnedIndexBlockIter {
     clippy::unwrap_used,
     clippy::doc_markdown,
     clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
     reason = "test code"
 )]
 mod tests;

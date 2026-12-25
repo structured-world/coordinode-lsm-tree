@@ -345,12 +345,10 @@ fn parse_blob_restrictions_section(
     Ok(map)
 }
 
-/// Parses the optional `retention_floor` section: one `u64 LE`, the highest
-/// snapshot seqno the version can no longer serve. Read strictly (exactly
-/// eight bytes): a floor read too LOW would let a reopened tree answer a
-/// snapshot from data it never saw, which is the very outcome the floor
-/// exists to refuse. Absent section is handled by the caller (legitimate: a
-/// snapshot written before the floor existed) and never reaches here.
+/// Parses the `retention_floor` section: one `u64 LE`, the highest snapshot
+/// seqno the version can no longer serve. Read strictly (exactly eight bytes):
+/// a floor read too LOW would let a reopened tree answer a snapshot from data
+/// it never saw, which is the very outcome the floor exists to refuse.
 fn parse_retention_floor_section(mut bytes: &[u8]) -> crate::Result<SeqNo> {
     const ERR: crate::Error = crate::Error::InvalidHeader("retention_floor section");
     let r = &mut bytes;
@@ -753,8 +751,8 @@ pub(crate) struct Recovery {
     /// under the same id.
     pub blob_restrictions: crate::HashMap<BlobFileId, u64>,
     /// Highest snapshot seqno the recovered version can no longer serve,
-    /// from the snapshot's `retention_floor` section (`0` when the snapshot
-    /// predates it) and overwritten by each replayed edit that carries one.
+    /// from the snapshot's `retention_floor` section and overwritten by each
+    /// replayed edit that carries one.
     /// Seeds the reopened history's boundary so a snapshot a past GC
     /// compaction or `clear` invalidated is refused, not answered from newer
     /// data.
@@ -960,14 +958,15 @@ pub(crate) fn recover(
         crate::HashMap::default()
     };
 
-    // The retention floor, absent on snapshots written before it existed
-    // (→ 0: every snapshot servable, the pre-floor behaviour). Read strictly
-    // when present, since a floor read too low serves data a snapshot never
-    // saw.
-    let retention_floor = if archive.section("retention_floor").is_some() {
-        parse_retention_floor_section(&archive.read_section("retention_floor")?)?
+    // Every release that writes this format version records the floor, and a
+    // snapshot of another version was refused above, so one without it is
+    // damaged, not old. What it was is left to the edit log to say, below.
+    let snapshot_floor = if archive.section("retention_floor").is_some() {
+        Some(parse_retention_floor_section(
+            &archive.read_section("retention_floor")?,
+        )?)
     } else {
-        0
+        None
     };
 
     // The dictionary ids, absent on a snapshot written before the section
@@ -1001,7 +1000,8 @@ pub(crate) fn recover(
         gc_stats,
         restrictions,
         blob_restrictions,
-        retention_floor,
+        // Without one, the replay below sets it or the recovery fails.
+        retention_floor: snapshot_floor.unwrap_or(0),
         dicts,
         repair_report: if archive.section("repair_report").is_some() {
             Some(archive.read_section("repair_report")?)
@@ -1038,6 +1038,19 @@ pub(crate) fn recover(
     // snapshot's id.
     let log_path = super::edit_log::log_path(folder, curr_version_id);
     let edits = super::edit_log::replay_log(fs, &log_path, mode)?;
+    if snapshot_floor.is_none() {
+        // An edit carries the whole floor, so the last that has one settles it
+        // without the snapshot's. With none, 0 would be a guess that serves
+        // snapshots, and answers for history, whose data is gone.
+        if edits.iter().all(|edit| edit.retention_floor.is_none()) {
+            return Err(crate::Error::ManifestSectionInvalid(
+                "retention floor recorded neither by the snapshot nor by its edit log",
+            ));
+        }
+        log::warn!(
+            "snapshot #{curr_version_id} lost its retention floor; taking it from the edit log"
+        );
+    }
     if !edits.is_empty() {
         log::info!(
             "Replaying {} manifest edit(s) on top of snapshot #{curr_version_id}",

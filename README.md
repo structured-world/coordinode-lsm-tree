@@ -184,6 +184,30 @@ legacy SSTs are scanned transparently (legacy blocks fall back to a per-entry
 filter), so the policy can be enabled on a live tree and takes effect as
 compaction rewrites SSTs: no migration step, no format-version bump.
 
+`has_changed_in_range(range, from, end, f)`, on a `Tree` and a `BlobTree`,
+answers whether a key range changed within `[from, end)` without producing the
+events: the question a serializable transaction asks of the ranges it read before
+it commits. The caller makes sure that no write with a seqno below `end` is still
+to land or landing; writes at or above `end` may go on. `f` sees each record in
+place and says whether it counts; the walk stops at the first that does, holds
+one block at a time, and reads a KV-separated value only when `f` asks for it. A
+window the tree no longer holds whole, because
+history at or after `from` was garbage-collected or dropped, is an error
+(`SnapshotBelowRetention`), never "no change": keep the `gc_watermark` of flushes
+and compactions at or below the oldest `from` still to be asked about. A deletion
+that found nothing to delete may be missing without that error: it changed
+nothing, and a compaction drops it whatever the watermark. So may records of
+seqno 0 in a tree that release 8.1.3 or earlier flushed or compacted with a
+watermark of 1: there, a query from seqno 0 may miss a change.
+A manifest repair cannot learn from the tables what was collected: give it the
+last known boundary with `Config::repair_retention_floor`, or the repaired tree
+answers as if it held its whole history. Nor does the query know of the records a
+repair had to leave out: write back what the `RepairReport` names as lost
+([Replay after repair](docs/external-wal.md#4-replay-after-repair)), including
+the records above that boundary which a newer surviving one supersedes (with a
+boundary of 0, those of seqno 0 as well), before taking "no change" for an
+answer.
+
 | Engine | CDC granularity | Survives compaction | Embeddable | Block-skip |
 |--------|-----------------|---------------------|------------|------------|
 | RocksDB `GetUpdatesSince` | WAL events (lost after compaction) | no | yes | n/a |

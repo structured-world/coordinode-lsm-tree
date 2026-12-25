@@ -56,7 +56,7 @@ pub struct PartialResume {
 
 /// A data block decoded lazily from its compressed zstd frame, inner block by
 /// inner block, on demand, with true incremental resume.
-pub struct LazyBlock {
+pub(crate) struct LazyBlock {
     /// Compressed zstd frame (the block payload after decrypt + ECC verify),
     /// shared with the read that produced it rather than copied, so the
     /// resumable decoder can read further inner blocks on top-up.
@@ -97,7 +97,7 @@ impl LazyBlock {
     /// # Errors
     ///
     /// Returns an error if the frame header is malformed.
-    pub fn new(frame: Slice, ends: Vec<u32>) -> crate::Result<Self> {
+    pub(crate) fn new(frame: Slice, ends: Vec<u32>) -> crate::Result<Self> {
         let mut source = std::io::Cursor::new(frame);
         let mut decoder = FrameDecoder::new();
         decoder
@@ -122,7 +122,7 @@ impl LazyBlock {
     /// [`Self::ensure_decoded_to`] decodes only the new tail blocks. The frame
     /// header is re-parsed lazily inside `ensure_decoded_to`, so this is
     /// infallible.
-    pub fn from_resume(frame: Slice, ends: Vec<u32>, resume: PartialResume) -> Self {
+    pub(crate) fn from_resume(frame: Slice, ends: Vec<u32>, resume: PartialResume) -> Self {
         Self {
             source: std::io::Cursor::new(frame),
             decoder: FrameDecoder::new(),
@@ -138,12 +138,12 @@ impl LazyBlock {
     }
 
     /// Total decompressed size of the block (last cumulative end).
-    pub fn total_len(&self) -> usize {
+    pub(crate) fn total_len(&self) -> usize {
         self.ends.last().copied().unwrap_or(0) as usize
     }
 
     /// Decompressed prefix decoded so far.
-    pub fn decoded(&self) -> &[u8] {
+    pub(crate) fn decoded(&self) -> &[u8] {
         match &self.seed {
             Some(seed) => seed,
             None => &self.decompressed,
@@ -161,7 +161,7 @@ impl LazyBlock {
         not(test),
         expect(dead_code, reason = "laziness assertion helper, used in tests")
     )]
-    pub fn decoded_blocks(&self) -> u32 {
+    pub(crate) fn decoded_blocks(&self) -> u32 {
         self.decoded_blocks
     }
 
@@ -174,7 +174,7 @@ impl LazyBlock {
             reason = "the read path builds its payload from the prefix it already holds"
         )
     )]
-    pub fn resume_payload(&self) -> PartialResume {
+    pub(crate) fn resume_payload(&self) -> PartialResume {
         self.resume_payload_over(Slice::from(self.decoded()))
     }
 
@@ -206,7 +206,7 @@ impl LazyBlock {
     ///
     /// Returns an error if an inner block fails to decode (corruption), or a
     /// resume snapshot is rejected (frame / window mismatch).
-    pub fn ensure_decoded_to(&mut self, upto: usize) -> crate::Result<()> {
+    pub(crate) fn ensure_decoded_to(&mut self, upto: usize) -> crate::Result<()> {
         if upto <= self.decoded().len() {
             return Ok(());
         }
@@ -399,7 +399,10 @@ fn synthetic_header(len: usize) -> Header {
 /// # Errors
 ///
 /// Returns an error if the trailer fails to synthesize.
-pub fn synthesize_data_block(prefix: &Slice, restart_interval: u8) -> crate::Result<DataBlock> {
+pub(crate) fn synthesize_data_block(
+    prefix: &Slice,
+    restart_interval: u8,
+) -> crate::Result<DataBlock> {
     let bytes = synthesize_block_bytes(prefix, restart_interval)?;
     Ok(DataBlock::new(Block {
         header: synthetic_header(bytes.len()),
@@ -408,7 +411,7 @@ pub fn synthesize_data_block(prefix: &Slice, restart_interval: u8) -> crate::Res
 }
 
 /// What [`partial_data_block`] built.
-pub struct PartialBlock {
+pub(crate) struct PartialBlock {
     /// The synthesized block covering the decoded prefix.
     pub block: DataBlock,
     /// The highest user key the block covers (its last complete entry's key),
@@ -420,7 +423,7 @@ pub struct PartialBlock {
 
 /// The work a [`partial_data_block`] call did, whether it succeeded or not.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PartialWork {
+pub(crate) struct PartialWork {
     /// Bytes the decompressor produced for this call: only the tail it
     /// decoded, never a resumed prefix, and including the inner blocks it
     /// decoded before one that failed.
@@ -453,7 +456,7 @@ pub struct PartialWork {
 ///
 /// Returns an error if the frame or an inner block fails to decode, or the
 /// trailer fails to synthesize.
-pub fn partial_data_block(
+pub(crate) fn partial_data_block(
     frame: Slice,
     ends: Vec<u32>,
     restart_interval: u8,

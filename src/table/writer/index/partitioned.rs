@@ -22,7 +22,7 @@ use crate::io::{Seek, Write};
 #[cfg(feature = "std")]
 use std::io::{Seek, Write};
 
-pub struct PartitionedIndexWriter {
+pub(crate) struct PartitionedIndexWriter {
     relative_file_pos: u64,
 
     compression: CompressionType,
@@ -65,7 +65,7 @@ pub struct PartitionedIndexWriter {
 }
 
 impl PartitionedIndexWriter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             relative_file_pos: 0,
             buffer_size: 0,

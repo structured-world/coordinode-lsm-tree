@@ -1287,6 +1287,49 @@ impl BlobTree {
         )
     }
 
+    /// Does the tree hold a record in `range` with a seqno in `[from, end)`
+    /// that `predicate` counts as a change?
+    ///
+    /// Same contract as [`Tree::has_changed_in_range`](crate::Tree::has_changed_in_range),
+    /// the closed window and the retained history included. A KV-separated
+    /// value comes as `None`, and no blob file is opened for it unless
+    /// `predicate` answers [`ReadValue`](crate::ChangeVerdict::ReadValue):
+    /// then it is read and `predicate` asked again with it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Tree::has_changed_in_range`](crate::Tree::has_changed_in_range).
+    pub fn has_changed_in_range<K, R, F>(
+        &self,
+        range: R,
+        from: SeqNo,
+        end: SeqNo,
+        predicate: F,
+    ) -> crate::Result<bool>
+    where
+        K: AsRef<[u8]>,
+        R: core::ops::RangeBounds<K>,
+        F: FnMut(&crate::ChangeRecord<'_>) -> crate::Result<crate::ChangeVerdict>,
+    {
+        let fill = self.blob_cache_fill();
+        let read = self.value_lookup();
+        self.index
+            .has_changed_in_range_with(&range, from, end, predicate, |version, item| {
+                resolve_value_handle(
+                    self.id(),
+                    &self.index.config.cache,
+                    fill,
+                    read,
+                    &[],
+                    version,
+                    #[cfg(feature = "metrics")]
+                    self.metrics(),
+                    item,
+                )
+                .map(|(_key, value)| value)
+            })
+    }
+
     /// Writes `key` as a row of `fields` at `seqno`.
     ///
     /// Each [`Field`](field_row::Field) names its column and physical type,

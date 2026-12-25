@@ -130,12 +130,8 @@
 // would obscure the scenario. The lint is only reached under
 // `--all-targets`, which lints test bodies.
 #![allow(clippy::too_many_lines)]
-// An item no other crate can reach is written `pub(crate)`, so its visibility
-// holds even if the module around it is ever made public. That is rustc's
-// `unreachable_pub`, which `redundant_pub_crate` contradicts item for item.
-// CI holds the count of `unreachable_pub` warnings to a baseline that only
-// goes down (`.github/scripts/unreachable-pub-ratchet.sh`); at zero the lint
-// is denied here.
+// The crate turns on rustc's `unreachable_pub` (`[lints.rust]` in Cargo.toml),
+// which `redundant_pub_crate` contradicts item for item.
 #![expect(
     clippy::redundant_pub_crate,
     reason = "unreachable_pub writes crate-visible items as pub(crate)"
@@ -457,6 +453,7 @@ pub(crate) mod range_tombstone_index;
 pub mod table;
 
 mod background_deleter;
+mod changed_in_range;
 mod scan_since;
 
 /// Single-error-correct / double-error-detect word codecs for the Page ECC
@@ -617,6 +614,7 @@ pub use {
     abstract_tree::{AbstractTree, CheckpointInfo},
     any_tree::AnyTree,
     blob_tree::BlobTree,
+    changed_in_range::{ChangeRecord, ChangeVerdict},
     close::{TreeClose, WeakTree},
     descriptor_table::DescriptorTable,
     ingestion::AnyIngestion,

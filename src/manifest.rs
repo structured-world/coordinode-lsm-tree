@@ -8,7 +8,7 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{borrow::ToOwned, string::String};
 
-pub struct Manifest {
+pub(crate) struct Manifest {
     pub version: FormatVersion,
     #[cfg_attr(
         not(test),
@@ -52,7 +52,7 @@ impl Manifest {
     /// - propagates Block I/O / verification errors from the
     ///   reader (including [`crate::Error::ManifestFooterInvalid`]
     ///   for footer-level corruption)
-    pub fn decode_from(reader: &mut ManifestArchiveReader) -> Result<Self, crate::Error> {
+    pub(crate) fn decode_from(reader: &mut ManifestArchiveReader) -> Result<Self, crate::Error> {
         let format_version_bytes = reader.read_section("format_version")?;
         let version = {
             let v = format_version_bytes

@@ -6,9 +6,9 @@ mod adaptive;
 mod full;
 mod partitioned;
 
-pub use adaptive::{AdaptiveIndexWriter, DEFAULT_SPILL_THRESHOLD};
-pub use full::FullIndexWriter;
-pub use partitioned::PartitionedIndexWriter;
+pub(crate) use adaptive::{AdaptiveIndexWriter, DEFAULT_SPILL_THRESHOLD};
+pub(crate) use full::FullIndexWriter;
+pub(crate) use partitioned::PartitionedIndexWriter;
 
 use crate::{
     CompressionType, checksum::ChecksummedWriter, encryption::EncryptionProvider,
@@ -26,7 +26,7 @@ const fn block_len(entries: usize) -> usize {
     entries + crate::table::block::TRAILER_LEN
 }
 
-pub trait BlockIndexWriter<W: crate::io::Write + crate::io::Seek> {
+pub(crate) trait BlockIndexWriter<W: crate::io::Write + crate::io::Seek> {
     /// Registers a data block in the block index.
     fn register_data_block(&mut self, block_handle: KeyedBlockHandle) -> crate::Result<()>;
 

@@ -1241,6 +1241,7 @@ fn create_compaction_stream<'a>(
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
+    let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
 
     for run in version.iter_levels().flat_map(|lvl| lvl.iter()) {
         if run.len() > 1 {
@@ -1248,17 +1249,37 @@ fn create_compaction_stream<'a>(
                 continue;
             };
 
-            let scanner = RunScanner::culled(run.clone(), (Some(lo), Some(hi)), pace.cloned())?;
-            let scanner = match carry {
-                Some(target) => scanner.with_carry(target.clone()),
-                None => scanner,
-            };
-            readers.push(Box::new(scanner));
+            // One scanner for each stretch of tables a row is taken from: the
+            // whole range, unless a table without any lies in it.
+            let mut first = lo;
+            for stretch in run
+                .get(lo..=hi)
+                .unwrap_or_default()
+                .split(|table| rowless.contains(&table.id()))
+            {
+                let end = first + stretch.len();
+                if end > first {
+                    let scanner = RunScanner::culled(
+                        run.clone(),
+                        (Some(first), Some(end - 1)),
+                        pace.cloned(),
+                    )?;
+                    let scanner = match carry {
+                        Some(target) => scanner.with_carry(target.clone()),
+                        None => scanner,
+                    };
+                    readers.push(Box::new(scanner));
+                }
+                first = end + 1;
+            }
 
             found += hi - lo + 1;
         } else {
             for table in run.iter().filter(|x| to_compact.contains(&x.metadata.id)) {
                 found += 1;
+                if rowless.contains(&table.id()) {
+                    continue;
+                }
                 let scanner = table.scan_paced(pace)?;
                 let scanner = match carry {
                     Some(target) if target.takes(table) => {
@@ -1309,10 +1330,14 @@ fn create_bounded_compaction_stream<'a>(
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
+    let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
 
     for run in version.iter_levels().flat_map(|lvl| lvl.iter()) {
         for table in run.iter().filter(|x| to_compact.contains(&x.metadata.id)) {
             found += 1;
+            if rowless.contains(&table.id()) {
+                continue;
+            }
             // A table whose groups or blocks can be carried is scanned one by
             // one, recording those wholly within this range.
             if let Some(target) = carry
@@ -1352,6 +1377,53 @@ fn create_bounded_compaction_stream<'a>(
         )
         .with_merge_operator(merge_operator)
     }))
+}
+
+/// The inputs a merge takes no row of: tables of range tombstones alone, whose
+/// one entry the writer made up. Written beside other rows it could not be told
+/// from a weak deletion somebody asked for.
+///
+/// One tied with an entry of its key stays: a range tombstone hides only what
+/// is strictly older, so at that key it is this entry a read finds first, and
+/// without it the merge would bring the other one back. The other may lie in a
+/// table the merge does not take, so every table that can hold it is asked.
+///
+/// `pace` is told of the reads of inputs alone: it counts the run's input
+/// bytes.
+fn inputs_without_written_rows(
+    version: &Version,
+    is_input: impl Fn(&TableId) -> bool,
+    pace: Option<&crate::table::util::Pacer>,
+) -> Vec<TableId> {
+    use core::ops::Bound::Included;
+
+    version
+        .iter_tables()
+        .filter(|table| is_input(&table.id()))
+        .filter(|table| {
+            // One that cannot be read is left for the merge to fail on.
+            let made_up = table.holds_no_written_entry(pace).unwrap_or(None);
+            made_up.is_some_and(|(key, seqno)| {
+                let at_key: (_, _) = (Included(key.as_ref()), Included(key.as_ref()));
+                !version.iter_tables().any(|other| {
+                    other
+                        .metadata
+                        .key_range
+                        .overlaps_with_bounds_cmp(&at_key, other.comparator.as_ref())
+                        // One that cannot be read does not rule the tie out.
+                        && other
+                            .holds_entry_for_maintenance(
+                                seqno,
+                                seqno,
+                                at_key,
+                                pace.filter(|_| is_input(&other.id())),
+                            )
+                            .unwrap_or(true)
+                })
+            })
+        })
+        .map(Table::id)
+        .collect()
 }
 
 /// The bytes every key of the tables `is_input` names starts with. Their key

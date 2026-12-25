@@ -34,6 +34,26 @@ impl<'a> Iter<'a> {
         }
     }
 
+    /// Whether an end stopped at an entry that does not decode, which `next`,
+    /// `next_back` and a seek report as the end of the block.
+    pub(crate) fn damaged(&mut self) -> bool {
+        self.decoder.inner_mut().damaged()
+    }
+
+    /// [`Self::damaged`] for a walk an end of which yielded nothing: reported
+    /// once, and the walk is then over at both ends. The other end would meet
+    /// the same entry, or yield what lies beyond it.
+    pub(crate) fn end_damaged_walk(&mut self) -> bool {
+        // An end that yielded nothing has handed out what both ends held
+        // peeked, so the decoder is all there is to end.
+        let decoder = self.decoder.inner_mut();
+        let damaged = decoder.take_damage();
+        if damaged {
+            decoder.exhaust();
+        }
+        damaged
+    }
+
     fn seek_with_cache_resets(
         &mut self,
         needle: &[u8],
@@ -44,6 +64,8 @@ impl<'a> Iter<'a> {
         let cmp = &self.comparator;
         if reset_front {
             self.decoder.reset_front_peeked();
+            // What the walk before this seek met is no answer about it.
+            self.decoder.inner_mut().take_damage();
         }
         if reset_back {
             self.decoder.reset_back_peeked();

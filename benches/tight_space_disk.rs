@@ -205,7 +205,7 @@ mod cases {
         Ok(())
     }
 
-    pub fn run() -> lsm_tree::Result<()> {
+    pub(crate) fn run() -> lsm_tree::Result<()> {
         for inputs in [1, 4] {
             for headroom_pct in [5, 15, 40] {
                 one(&Case {

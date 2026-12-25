@@ -335,7 +335,7 @@ mod measure {
     /// # Errors
     ///
     /// Propagates the artifact dump's directory and file write failures.
-    pub fn run() -> std::io::Result<()> {
+    pub(crate) fn run() -> std::io::Result<()> {
         if let Ok(dir) = std::env::var("DICT_RATIO_DUMP") {
             return dump_artifacts(&dir);
         }

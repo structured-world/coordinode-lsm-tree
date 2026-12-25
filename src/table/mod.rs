@@ -89,6 +89,7 @@ pub use writer::Writer;
 use crate::{
     Checksum, CompressionType, InternalValue, SeqNo, TreeId, UserKey,
     cache::Cache,
+    changed_in_range::PointEntry,
     comparator::SharedComparator,
     descriptor_table::DescriptorTable,
     file_accessor::FileAccessor,
@@ -9471,6 +9472,432 @@ impl Table {
         Ok(out)
     }
 
+    /// Hands `visit` the rows of the row group `group` reads that `window`
+    /// covers, in stored order and with the seqnos the table stores, until it
+    /// answers `true`; whether it did. `all_seqnos` tells that the window
+    /// covers every seqno of the group.
+    ///
+    /// No row is rebuilt: a row is handed out where it lies in its pages.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the group, a row that does not decode, and the first
+    /// error `visit` returns.
+    #[cfg(feature = "columnar")]
+    fn visit_columnar_window(
+        &self,
+        group: &crate::table::row_group::GroupRead<'_>,
+        window: &crate::changed_in_range::Window<'_>,
+        all_seqnos: bool,
+        visit: &mut impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        let mut built = 0usize;
+        let visited = self.walk_columnar_window(group, window, all_seqnos, visit, &mut built);
+        // Charged whether the walk then succeeded or not: the values were
+        // built.
+        #[cfg(feature = "metrics")]
+        if group.charge.is_counted() {
+            self.metrics.record_gather(built);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = built;
+        visited
+    }
+
+    /// The body of [`Self::visit_columnar_window`], adding to `built` the bytes
+    /// of the values it had to put together.
+    #[cfg(feature = "columnar")]
+    fn walk_columnar_window(
+        &self,
+        group: &crate::table::row_group::GroupRead<'_>,
+        window: &crate::changed_in_range::Window<'_>,
+        all_seqnos: bool,
+        visit: &mut impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+        built: &mut usize,
+    ) -> crate::Result<bool> {
+        use crate::table::columnar::{
+            COL_SEQNO, COL_USER_KEY, COL_VALUE, COL_VALUE_TYPE, DecodeBudget, ValueColumns,
+            WindowPage,
+        };
+        use crate::table::row_group::{
+            PageColumns, PageSlots, PageWant, PerRowPage, RowGroupBlocks, RowPageSelect, RowPageSet,
+        };
+
+        const OUT_OF_ORDER: crate::Error =
+            crate::Error::InvalidHeader("columnar: pages out of row order");
+
+        let [lower, upper] = [window.lo, window.hi].map(|bound| match bound {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key),
+            Bound::Unbounded => None,
+        });
+        let unbounded = lower.is_none() && upper.is_none();
+        let blocks = if unbounded && all_seqnos {
+            // Every row is one to hand out, value included: the group is read
+            // in one request.
+            group.load(&PageWant::ALL)?
+        } else {
+            // The value pages wait until a row that needs them is found. The
+            // key zones are byte-wise, so they bound a range of keys only
+            // where the keys ascend in byte order.
+            group.load(&PageWant::projected(
+                &[COL_USER_KEY, COL_SEQNO, COL_VALUE_TYPE],
+                if unbounded || !self.comparator.is_lexicographic() {
+                    RowPageSelect::All
+                } else {
+                    RowPageSelect::Zone {
+                        column_id: COL_USER_KEY,
+                        lower,
+                        upper,
+                    }
+                },
+            ))?
+        };
+
+        let deletes = self
+            .delete_block_starts
+            .as_ref()
+            .and_then(|starts| starts.get(&group.group.offset().0))
+            .map(|&start| (self.delete_bitmap.as_ref(), start));
+        let mut budget = DecodeBudget::default();
+        let mut pages: PerRowPage<WindowPage<'_>> = PerRowPage::new();
+        // A column's pages arrive in row order, so the first column opens each
+        // page and the ones after it are added to the page in place.
+        blocks.each_page_column(
+            |column_id| column_id < COL_VALUE,
+            &mut budget,
+            |at, column, budget| {
+                if at.place == pages.len() {
+                    pages.push(WindowPage::new(at.ordinal, at.start, at.rows, deletes)?);
+                }
+                pages
+                    .get_mut(at.place)
+                    .ok_or(OUT_OF_ORDER)?
+                    .add(column, budget)
+            },
+        )?;
+        // A row page none of whose columns arrived was never opened, and its
+        // rows would go unasked. One that lacks some of them is refused below.
+        let selected = match &blocks.row_pages {
+            RowPageSet::Range(range) => range.len(),
+            RowPageSet::Listed(listed) => listed.len(),
+        };
+        if pages.len() != selected {
+            return Err(crate::Error::InvalidHeader(
+                "columnar: row group missing the intrinsic columns",
+            ));
+        }
+        for page in &mut pages {
+            page.narrow(window)?;
+        }
+
+        // Taking pages from an earlier read passes over all it holds. A group
+        // read whole is taken as one run, so that happens once; otherwise the
+        // runs, as many as every other row page, start from the directory
+        // alone and want only the value columns, which that read left out.
+        let whole = unbounded && all_seqnos;
+        let directory = &blocks.directory;
+        let value_columns: PageColumns<u16> = directory
+            .entries()
+            .iter()
+            .step_by(directory.row_pages().len().max(1))
+            .map(|entry| entry.id.column_id)
+            .filter(|&column_id| column_id >= COL_VALUE)
+            .collect();
+        let unread = RowGroupBlocks {
+            directory: Arc::clone(directory),
+            row_pages: RowPageSet::Range(0..0),
+            pages: PageSlots::new(),
+        };
+        let earlier = if whole { &blocks } else { &unread };
+
+        // Row pages side by side that hold a row to hand out are read together:
+        // their value pages lie side by side as well.
+        for run in pages.chunk_by(|a, b| {
+            whole
+                || (a.holds_rows() && b.holds_rows() && a.ordinal.checked_add(1) == Some(b.ordinal))
+        }) {
+            let [first, ..] = run else { continue };
+            if !run.iter().any(WindowPage::holds_rows) {
+                continue;
+            }
+            // A group has at most `u16::MAX` row pages, so the end of a run of
+            // them is a `u16` too.
+            let end = run.last().map_or(first.ordinal, |last| last.ordinal) + 1;
+            let blocks = group.load_after(
+                earlier,
+                &PageWant::projected(&value_columns, RowPageSelect::Range(first.ordinal..end)),
+            )?;
+            let mut budget = budget.clone();
+            let mut values: PerRowPage<ValueColumns<'_>> = PerRowPage::new();
+            blocks.each_page_column(
+                |column_id| column_id >= COL_VALUE,
+                &mut budget,
+                |at, column, budget| {
+                    if at.place == values.len() {
+                        values.push(ValueColumns::default());
+                    }
+                    values
+                        .get_mut(at.place)
+                        .ok_or(OUT_OF_ORDER)?
+                        .add(at.rows, column, budget)
+                },
+            )?;
+            // No value column at all leaves no list, and is refused below.
+            values.resize_with(run.len(), ValueColumns::default);
+            for (page, values) in run.iter().zip(&mut values) {
+                values.finish()?;
+                if page.visit(values, window, built, visit)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The key and seqno the weak tombstone the writer makes up for a table of
+    /// range tombstones alone would have here. The one entry of the table may
+    /// still be a written one: it is made up only if it is a weak tombstone of
+    /// this key and seqno, see [`Self::holds_no_written_entry`].
+    ///
+    /// The count of weak deletions leaves a made up one out. An older table
+    /// counts it, but its recorded KV seqnos do not reach it; at seqno 0 they
+    /// cannot tell, and the entry passes for a written one.
+    fn synthetic_entry_place(&self) -> Option<(&UserKey, SeqNo)> {
+        if self.metadata.item_count != 1 {
+            return None;
+        }
+        RangeTombstone::sentinel(self.range_tombstones()).filter(|&(_, seqno)| {
+            self.metadata.weak_tombstone_count == 0 || self.metadata.highest_kv_seqno < seqno
+        })
+    }
+
+    /// The key and seqno of the entry the writer made up, if this table holds
+    /// range tombstones and no entry somebody wrote. Reads the one block of a
+    /// table with a single entry and range tombstones, and of no other, as
+    /// [`Self::holds_entry_for_maintenance`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::visit_seqno_range`].
+    pub(crate) fn holds_no_written_entry(
+        &self,
+        pace: Option<&crate::table::util::Pacer>,
+    ) -> crate::Result<Option<(&UserKey, SeqNo)>> {
+        let Some(place) = self.synthetic_entry_place() else {
+            return Ok(None);
+        };
+        let every_key = (Bound::Unbounded, Bound::Unbounded);
+        let written = self.holds_entry_for_maintenance(0, SeqNo::MAX, every_key, pace)?;
+        Ok((!written).then_some(place))
+    }
+
+    /// Whether [`Self::visit_seqno_range`] would hand out an entry, asked by
+    /// maintenance: its reads are not counted as a caller's, and `pace` is told
+    /// of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::visit_seqno_range`].
+    pub(crate) fn holds_entry_for_maintenance(
+        &self,
+        target_seqno: SeqNo,
+        end_seqno: SeqNo,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        pace: Option<&crate::table::util::Pacer>,
+    ) -> crate::Result<bool> {
+        self.visit_seqno_range_charged(
+            target_seqno,
+            end_seqno,
+            keys,
+            ReadCharge::Maintenance,
+            pace,
+            |_| Ok(true),
+        )
+    }
+
+    /// Hands `visit` the entries with a key in `keys` and a global seqno in
+    /// `[target_seqno, end_seqno]`, in stored order, until it answers `true`;
+    /// whether it did.
+    ///
+    /// The table's seqno bounds are asked before its index, and a block's
+    /// before the block is read. Unlike [`Self::scan_seqno_range`], nothing is
+    /// collected: an entry is handed out where it lies in the one block held.
+    /// The synthetic entry of a table of range tombstones alone is not.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the index or a block, an entry that does not decode,
+    /// and the first error `visit` returns.
+    pub(crate) fn visit_seqno_range(
+        &self,
+        target_seqno: SeqNo,
+        end_seqno: SeqNo,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        visit: impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        self.visit_seqno_range_charged(
+            target_seqno,
+            end_seqno,
+            keys,
+            ReadCharge::Foreground,
+            None,
+            visit,
+        )
+    }
+
+    /// [`Self::visit_seqno_range`] with its reads charged as `charge` says and
+    /// told to `pace` when given.
+    fn visit_seqno_range_charged(
+        &self,
+        target_seqno: SeqNo,
+        end_seqno: SeqNo,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        charge: ReadCharge,
+        pace: Option<&crate::table::util::Pacer>,
+        mut visit: impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        use block_index::BlockIndexIter;
+        use core::cmp::Ordering;
+
+        // The stored bounds and seqnos are local to an ingested table. A
+        // window ending below its base holds nothing of it; one starting below
+        // the base starts at its first entry, so the clamp to 0 is meant.
+        let global_seqno = self.global_seqno();
+        let Some(local_end) = end_seqno.checked_sub(global_seqno) else {
+            return Ok(false);
+        };
+        let local_target = target_seqno.saturating_sub(global_seqno);
+        if self.metadata.highest_kv_seqno < local_target || self.metadata.seqnos.0 > local_end {
+            return Ok(false);
+        }
+
+        // What a tight-space restriction punched out lies below its bound: the
+        // bound is the walk's lower one where it is the higher of the two.
+        let mut lower = keys.0;
+        if let Some(bound) = &self.1 {
+            let bound: &[u8] = bound;
+            let below = match lower {
+                Bound::Included(lo) | Bound::Excluded(lo) => {
+                    self.comparator.compare(lo, bound) == Ordering::Less
+                }
+                Bound::Unbounded => true,
+            };
+            if below {
+                lower = Bound::Included(bound);
+                // The range may lie in the punched prefix whole: no block is
+                // read for it then, so none can fail it.
+                let live = crate::changed_in_range::Window {
+                    lo: lower,
+                    hi: keys.1,
+                    from: local_target,
+                    last: local_end,
+                    comparator: self.comparator.as_ref(),
+                };
+                if live.holds_no_key() {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let mut index = self.index_walk_charged(charge);
+        if let Some(pace) = pace {
+            index = index.with_pace(Arc::clone(pace));
+        }
+        let pace = pace.map(AsRef::as_ref);
+        if let Bound::Included(lo) | Bound::Excluded(lo) = lower
+            && !index.seek_lower(lo, SeqNo::MAX)
+        {
+            return Ok(false);
+        }
+        let synthetic = self.synthetic_entry_place();
+        let mut offer = |mut entry: PointEntry<'_>| {
+            entry.seqno = apply_global_seqno(entry.seqno, global_seqno);
+            if let Some((start, seqno)) = synthetic
+                && entry.kind == crate::ValueType::WeakTombstone
+                && entry.seqno == seqno
+                && entry.key == start.as_ref()
+            {
+                return Ok(false);
+            }
+            visit(entry)
+        };
+        let fd = LookupFd::default();
+        let mut key_buf = Vec::new();
+        for handle in index {
+            let handle = handle?;
+            // Only a block reaching past a bound has keys to compare with it.
+            let upper = match keys.1 {
+                Bound::Included(hi)
+                    if self.comparator.compare(handle.end_key(), hi) == Ordering::Greater =>
+                {
+                    keys.1
+                }
+                Bound::Excluded(hi)
+                    if self.comparator.compare(handle.end_key(), hi) != Ordering::Less =>
+                {
+                    keys.1
+                }
+                _ => Bound::Unbounded,
+            };
+
+            let bounds = self.seqno_bounds.bounds_for(handle.as_ref().offset().0);
+            let outside_window =
+                bounds.is_some_and(|(min, max)| max < local_target || min > local_end);
+            if !outside_window {
+                #[cfg(feature = "columnar")]
+                let columnar = self.metadata.columnar;
+                #[cfg(not(feature = "columnar"))]
+                let columnar = false;
+                let changed = if columnar {
+                    #[cfg(feature = "columnar")]
+                    {
+                        let (min, max) = bounds.unwrap_or(self.metadata.seqnos);
+                        self.visit_columnar_window(
+                            &crate::table::row_group::GroupRead {
+                                pace,
+                                ..self.group_read(handle.as_ref(), charge, &fd)
+                            },
+                            &crate::changed_in_range::Window {
+                                lo: lower,
+                                hi: upper,
+                                from: local_target,
+                                last: local_end,
+                                comparator: self.comparator.as_ref(),
+                            },
+                            min >= local_target && max <= local_end,
+                            &mut offer,
+                        )?
+                    }
+                    #[cfg(not(feature = "columnar"))]
+                    false
+                } else {
+                    self.load_row_block(handle.as_ref(), charge, pace, &fd)?
+                        .visit_window(
+                            (lower, upper),
+                            (local_target, local_end),
+                            &self.comparator,
+                            &mut key_buf,
+                            &mut offer,
+                        )?
+                };
+                if changed {
+                    return Ok(true);
+                }
+            }
+
+            if upper != Bound::Unbounded {
+                break;
+            }
+            // Versions of an excluded bound key may run on into the next block.
+            if let Bound::Included(lo) | Bound::Excluded(lo) = lower
+                && self.comparator.compare(handle.end_key(), lo) == Ordering::Greater
+            {
+                lower = Bound::Unbounded;
+            }
+        }
+        Ok(false)
+    }
+
     /// The data blocks that can hold a version of `key`, whatever its seqno,
     /// found through the index alone, with the table's file to read them
     /// through. A key's versions run from the block its first one is in
@@ -9584,7 +10011,8 @@ impl Table {
             return Ok(());
         };
         let data = &block.inner.data;
-        for item in block.iter(self.comparator.clone()) {
+        let mut items = block.try_iter(self.comparator.clone())?;
+        for item in items.by_ref() {
             let mut value = item.materialize(data);
             // Drop entries below the restriction bound in the straddling
             // block (their authoritative copy lives in the superseding
@@ -9599,7 +10027,7 @@ impl Table {
                 out.push(value);
             }
         }
-        Ok(())
+        items.check_front_reached_end()
     }
 
     /// Creates a ranged iterator over the `Table`.

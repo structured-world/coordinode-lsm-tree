@@ -9,7 +9,7 @@ use crate::{InternalValue, Table, table::Scanner, version::Run};
 /// Scans through a disjoint run
 ///
 /// Optimized for compaction, by using a `TableScanner` instead of `TableReader`.
-pub struct RunScanner {
+pub(crate) struct RunScanner {
     tables: Arc<Run<Table>>,
     lo: usize,
     hi: usize,
@@ -24,7 +24,7 @@ pub struct RunScanner {
 impl RunScanner {
     /// Scans tables `lo..=hi` of `run`, telling `pace` how long the reads of
     /// every one of them take.
-    pub fn culled(
+    pub(crate) fn culled(
         run: Arc<Run<Table>>,
         (lo, hi): (Option<usize>, Option<usize>),
         pace: Option<crate::table::util::Pacer>,

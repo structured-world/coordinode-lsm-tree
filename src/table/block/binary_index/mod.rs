@@ -5,5 +5,5 @@
 mod builder;
 mod reader;
 
-pub use builder::Builder;
-pub use reader::Reader;
+pub(crate) use builder::Builder;
+pub(crate) use reader::Reader;

@@ -54,7 +54,7 @@ const ATTEST_LEN: usize = 1 + 8 + 16 + 16;
 
 /// The attestation sits next to the SST with a `.heal-attest` suffix APPENDED
 /// (not a replaced extension), so it never collides with the SST's own name.
-pub fn attest_path(table_path: &Path) -> PathBuf {
+pub(crate) fn attest_path(table_path: &Path) -> PathBuf {
     let mut name = table_path.as_os_str().to_os_string();
     name.push(".heal-attest");
     PathBuf::from(name)
@@ -222,7 +222,7 @@ fn read_sidecar(
 
 /// Whether an attestation attests the current bytes, is absent, or could not be
 /// read. See [`attests`].
-pub enum AttestResult {
+pub(crate) enum AttestResult {
     /// A completed marker binds exactly `(pre == manifest, post == current)`
     /// for this table: the stale manifest digest is safe to reconcile.
     Attests,
@@ -243,7 +243,7 @@ pub enum AttestResult {
 ///
 /// Propagates the AEAD seal error and any write / sync I/O error.
 #[cfg(test)]
-pub fn write_in_progress(
+pub(crate) fn write_in_progress(
     fs: &dyn Fs,
     table_path: &Path,
     encryption: Option<&dyn EncryptionProvider>,
@@ -284,7 +284,7 @@ pub(super) fn attests_in_progress(
 /// the `.heal-attest` sidecar is left in place for the next scrub to retry. A
 /// silently-dropped attestation would let a crash mid-refresh strand a stale
 /// digest with no marker to reconcile it.
-pub fn write(
+pub(crate) fn write(
     fs: &dyn Fs,
     table_path: &Path,
     encryption: Option<&dyn EncryptionProvider>,
@@ -346,7 +346,7 @@ pub(super) fn attests(
 /// Gated to match its only caller, the Page-ECC in-place heal: without that
 /// feature nothing performs a heal, so nothing has a marker to re-attest.
 #[cfg(any(feature = "page_ecc", test))]
-pub fn attests_post(
+pub(crate) fn attests_post(
     fs: &dyn Fs,
     table_path: &Path,
     encryption: Option<&dyn EncryptionProvider>,
@@ -371,7 +371,7 @@ pub fn attests_post(
 /// marker must be invalidated (a heal that touched no block, or a refused
 /// reconciliation), so a stale marker never authorizes an unrelated later
 /// mismatch.
-pub fn remove(fs: &dyn Fs, table_path: &Path) {
+pub(crate) fn remove(fs: &dyn Fs, table_path: &Path) {
     let path = attest_path(table_path);
     if fs.remove_file(&path).is_ok()
         && let Some(parent) = path.parent()
@@ -388,7 +388,7 @@ pub fn remove(fs: &dyn Fs, table_path: &Path) {
 /// # Errors
 ///
 /// Propagates the underlying [`Fs::exists`] error.
-pub fn exists(fs: &dyn Fs, table_path: &Path) -> crate::io::Result<bool> {
+pub(crate) fn exists(fs: &dyn Fs, table_path: &Path) -> crate::io::Result<bool> {
     fs.exists(&attest_path(table_path))
 }
 

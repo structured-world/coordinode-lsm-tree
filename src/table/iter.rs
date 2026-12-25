@@ -413,7 +413,7 @@ fn create_data_block_reader(
         reason = "read only on the columnar delete-bitmap reconstruction path"
     )
 )]
-pub struct DeleteMask {
+pub(crate) struct DeleteMask {
     pub(crate) bitmap: Arc<crate::table::delete_bitmap::DeleteBitmap>,
     pub(crate) block_start_rows: Arc<crate::HashMap<u64, u32>>,
 }
@@ -538,7 +538,7 @@ impl Iter {
         clippy::too_many_arguments,
         reason = "encryption, comparator and metrics add extra parameters to the constructor"
     )]
-    pub fn new(
+    pub(crate) fn new(
         table_id: GlobalTableId,
         global_seqno: SeqNo,
         path: Arc<PathBuf>,

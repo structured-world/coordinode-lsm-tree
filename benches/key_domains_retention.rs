@@ -405,7 +405,7 @@ mod cases {
         })
     }
 
-    pub fn run() -> lsm_tree::Result<()> {
+    pub(crate) fn run() -> lsm_tree::Result<()> {
         let mib = |b: u64| b as f64 / (1_024.0 * 1_024.0);
         let only = std::env::var("KD_CASE").ok();
         for case in CASES {

@@ -2,9 +2,9 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-pub mod reader;
-pub mod writer;
+pub(crate) mod reader;
+pub(crate) mod writer;
 
 /// Bytes the trailer takes: its magic, two flag bytes, the table-of-contents
 /// checksum, position and length.
-pub const TRAILER_LEN: usize = writer::TRAILER_MAGIC.len() + 1 + 1 + 16 + 8 + 8;
+pub(crate) const TRAILER_LEN: usize = writer::TRAILER_MAGIC.len() + 1 + 1 + 16 + 8 + 8;

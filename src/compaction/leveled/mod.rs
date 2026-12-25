@@ -638,7 +638,7 @@ impl PullIn {
 pub const NAME: &str = "LeveledCompaction";
 
 /// The default of [`Strategy::with_l0_file_threshold`].
-pub const DEFAULT_L0_FILE_THRESHOLD: u16 = 500;
+pub(crate) const DEFAULT_L0_FILE_THRESHOLD: u16 = 500;
 
 /// Leveled compaction strategy (LCS)
 ///

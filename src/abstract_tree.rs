@@ -1120,7 +1120,9 @@ pub trait AbstractTree: sealed::Sealed {
     ///   reads stay correct.
     /// - `gc_watermark == 0` certifies nothing as collapsible, so **no folding
     ///   or GC happens**: `major_compact(target, 0)` only restructures tables
-    ///   and leaves a merge-only key's full operand chain intact.
+    ///   and leaves a merge-only key's full operand chain intact. So does a
+    ///   `gc_watermark` of 1, below which lies only seqno 0: the retention
+    ///   floor has no value to say that records at seqno 0 were collected.
     ///
     /// A run that collects anything raises the retention floor to
     /// `gc_watermark - 1` (capped at the install's own seqno) unless it is
@@ -2377,6 +2379,8 @@ fn flush_sealed<T: AbstractTree + ?Sized>(
     use crate::{
         compaction::stream::CompactionStream, merge::Merger, range_tombstone::RangeTombstone,
     };
+
+    let gc_watermark = crate::version::RetentionEffect::recordable_watermark(gc_watermark);
 
     let version_history = tree.get_version_history_lock();
     let latest = version_history.latest_version();

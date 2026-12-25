@@ -86,7 +86,7 @@ use core::mem::MaybeUninit;
             type `Fn(&{E}, &{E}) -> core::cmp::Ordering` — a blanket impl \
             forwards every such closure to this trait automatically"
 )]
-pub trait EntryComparator<E> {
+pub(crate) trait EntryComparator<E> {
     /// Compare two leaf values. Smaller wins in the tournament;
     /// to get max-semantics pass a reversed comparator.
     fn compare(&self, a: &E, b: &E) -> Ordering;
@@ -120,7 +120,7 @@ where
 /// The "min" comes from how `cmp` is interpreted: the leaf whose value
 /// is `Ordering::Less` than every other leaf wins. To get max-semantics,
 /// pass a reversed comparator (`|a, b| cmp(a, b).reverse()`).
-pub struct LoserTree<E, F> {
+pub(crate) struct LoserTree<E, F> {
     /// Current value per source slot, untagged. Only meaningful
     /// when the matching `present[i]` byte is non-zero. Length is
     /// `cap` (padded to the next power of two ≥ 2); the trailing
@@ -195,7 +195,7 @@ where
     ///
     /// O(n) work: each internal node is visited exactly once during
     /// the bottom-up build.
-    pub fn build(initial: Vec<Option<E>>, cmp: F) -> Self {
+    pub(crate) fn build(initial: Vec<Option<E>>, cmp: F) -> Self {
         let n = initial.len();
         let cap = n.next_power_of_two().max(2);
 
@@ -243,7 +243,7 @@ where
         clippy::indexing_slicing,
         reason = "leaves.len() == present.len() by construction (set in build())"
     )]
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         for i in 0..self.leaves.len() {
             if self.present[i] != 0 {
                 // SAFETY: `present[i] != 0` is the LoserTree invariant for
@@ -268,7 +268,7 @@ where
         clippy::indexing_slicing,
         reason = "slot < n_sources <= leaves.len() == present.len() by construction"
     )]
-    pub fn refill_with(&mut self, mut pull: impl FnMut(usize) -> Option<E>) {
+    pub(crate) fn refill_with(&mut self, mut pull: impl FnMut(usize) -> Option<E>) {
         self.clear();
         for slot in 0..self.n_sources {
             if let Some(v) = pull(slot) {
@@ -289,13 +289,13 @@ where
                   for the bench compilation unit measurably tightens the hot loop"
     )]
     #[inline(always)]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.active == 0
     }
 
     /// The comparator this tournament orders its leaves by.
     #[inline]
-    pub fn comparator(&self) -> &F {
+    pub(crate) fn comparator(&self) -> &F {
         &self.cmp
     }
 
@@ -308,7 +308,7 @@ where
             reason = "diagnostic accessor used by unit tests and future callers"
         )
     )]
-    pub fn active_count(&self) -> usize {
+    pub(crate) fn active_count(&self) -> usize {
         self.active
     }
 
@@ -326,7 +326,7 @@ where
         clippy::indexing_slicing,
         reason = "tree[0] always exists: cap >= 2 by construction"
     )]
-    pub fn winner_slot(&self) -> Option<usize> {
+    pub(crate) fn winner_slot(&self) -> Option<usize> {
         if self.is_empty() {
             None
         } else {
@@ -349,7 +349,7 @@ where
                       equals the source index by construction"
         )
     )]
-    pub fn peek_min(&self) -> Option<&E> {
+    pub(crate) fn peek_min(&self) -> Option<&E> {
         let idx = self.winner_slot()?;
         if self.present[idx] == 0 {
             return None;
@@ -380,7 +380,7 @@ where
         clippy::indexing_slicing,
         reason = "slot from winner_slot() is always < leaves.len()"
     )]
-    pub fn replace_min(&mut self, new: E) -> E {
+    pub(crate) fn replace_min(&mut self, new: E) -> E {
         let slot = self
             .winner_slot()
             .expect("replace_min called on empty LoserTree");
@@ -407,7 +407,7 @@ where
         clippy::indexing_slicing,
         reason = "slot from winner_slot() is always < leaves.len()"
     )]
-    pub fn pop_min(&mut self) -> Option<E> {
+    pub(crate) fn pop_min(&mut self) -> Option<E> {
         let slot = self.winner_slot()?;
         debug_assert!(
             self.present[slot] != 0,
@@ -442,7 +442,7 @@ where
         clippy::indexing_slicing,
         reason = "slot is checked < self.leaves.len() before indexing"
     )]
-    pub fn take_slot(&mut self, slot: usize) -> Option<E> {
+    pub(crate) fn take_slot(&mut self, slot: usize) -> Option<E> {
         if slot >= self.leaves.len() || self.present[slot] == 0 {
             return None;
         }
@@ -464,7 +464,7 @@ where
         clippy::indexing_slicing,
         reason = "slot is checked < n_sources <= leaves.len() == present.len() before indexing"
     )]
-    pub fn restore(&mut self, entries: impl IntoIterator<Item = (usize, E)>) {
+    pub(crate) fn restore(&mut self, entries: impl IntoIterator<Item = (usize, E)>) {
         for (slot, value) in entries {
             // A present slot would be overwritten without its drop.
             debug_assert!(
@@ -492,7 +492,7 @@ where
         clippy::indexing_slicing,
         reason = "slot is checked < self.leaves.len() before indexing"
     )]
-    pub fn peek_slot(&self, slot: usize) -> Option<&E> {
+    pub(crate) fn peek_slot(&self, slot: usize) -> Option<&E> {
         if slot >= self.leaves.len() || self.present[slot] == 0 {
             return None;
         }

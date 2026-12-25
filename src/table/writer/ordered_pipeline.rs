@@ -46,7 +46,7 @@ use super::parallel_compressor::CompactionSpawner;
 
 /// Work an [`OrderedPipeline`] runs: consumed by the thread that runs it,
 /// reading the context every job of the pipeline shares.
-pub trait OrderedJob: Send + 'static {
+pub(crate) trait OrderedJob: Send + 'static {
     /// What every job of one pipeline reads, fixed when the pipeline is built.
     type Context: Send + Sync + 'static;
     /// What a job produces, taken back by the writer in submission order.
@@ -178,7 +178,7 @@ impl<J: OrderedJob> Shared<J> {
 }
 
 /// Ordered execution of one writer's jobs on an injected executor.
-pub struct OrderedPipeline<J: OrderedJob> {
+pub(crate) struct OrderedPipeline<J: OrderedJob> {
     spawner: Arc<dyn CompactionSpawner>,
     shared: Arc<Shared<J>>,
     /// The most tokens live at once.
@@ -193,7 +193,7 @@ impl<J: OrderedJob> OrderedPipeline<J> {
     /// A pipeline running on `spawner` with up to `concurrency` workers, for a
     /// writer that keeps at most `capacity` results outstanding. Both are at
     /// least one.
-    pub fn new(
+    pub(crate) fn new(
         spawner: Arc<dyn CompactionSpawner>,
         context: J::Context,
         concurrency: usize,
@@ -237,7 +237,7 @@ impl<J: OrderedJob> OrderedPipeline<J> {
     }
 
     /// Results submitted and not yet taken.
-    pub fn pending(&self) -> usize {
+    pub(crate) fn pending(&self) -> usize {
         // Taking never outruns submitting, and the difference is bounded by
         // the ring's `usize` length.
         #[expect(
@@ -249,7 +249,7 @@ impl<J: OrderedJob> OrderedPipeline<J> {
     }
 
     /// Submits `job` to run on a worker.
-    pub fn submit(&mut self, job: J) {
+    pub(crate) fn submit(&mut self, job: J) {
         let seq = self.take_seq();
         let spawn = {
             let mut state = self.shared.lock();
@@ -273,7 +273,7 @@ impl<J: OrderedJob> OrderedPipeline<J> {
 
     /// Runs `job` on the calling thread and keeps its result in order with the
     /// rest: for work too small to be worth a worker.
-    pub fn submit_inline(&mut self, job: J) {
+    pub(crate) fn submit_inline(&mut self, job: J) {
         let seq = self.take_seq();
         let output = job.run(&self.shared.context);
         self.shared.lock().publish(seq, output);
@@ -291,7 +291,7 @@ impl<J: OrderedJob> OrderedPipeline<J> {
 
     /// The next result in submission order, running queued jobs on this thread
     /// while it is not ready. `None` only when nothing is outstanding.
-    pub fn take_next(&mut self) -> Option<J::Output> {
+    pub(crate) fn take_next(&mut self) -> Option<J::Output> {
         if self.next_drain == self.next_submit {
             return None;
         }
