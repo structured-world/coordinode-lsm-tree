@@ -2527,7 +2527,7 @@ impl Table {
 
         /// Each hit page's run of a key's rows. Held inline: a key's
         /// versions seldom cross more than one row page boundary.
-        type Runs = smallvec::SmallVec<[core::ops::Range<u32>; 2]>;
+        type Runs = smallvec::SmallVec<core::ops::Range<u32>, 2>;
 
         /// Where the key pages in hand place a key.
         enum Located {

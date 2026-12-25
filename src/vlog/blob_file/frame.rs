@@ -559,7 +559,7 @@ impl DecodedFrame {
 /// The rows of a head's table: in place for a value of up to eight chunks
 /// (2 MiB at the default chunk size), which is most chunked values, and on
 /// the heap past that.
-pub(crate) type ChunkSpecs = smallvec::SmallVec<[ChunkSpec; 8]>;
+pub(crate) type ChunkSpecs = smallvec::SmallVec<ChunkSpec, 8>;
 
 /// One chunk of a chunked value as its head's table lists it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

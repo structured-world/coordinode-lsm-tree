@@ -22,7 +22,7 @@ license = "Apache-2.0"
 authors = ["Dmitry Prudnikov <mail@polaz.com>"]
 version = "8.2.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 readme = "README.md"
 include = ["src/**/*", "build.rs", "LICENSE-APACHE", "README.md", "CHANGELOG.md"]
 repository = "https://github.com/structured-world/coordinode-lsm-tree"
@@ -197,17 +197,10 @@ parking_lot = { version = "0.13", optional = true }
 # one after another through a condition variable's mutex.
 parking_lot_core = { version = "0.10", optional = true }
 # LZ4 block codec for hot-path blocks. `default-features = false` drops the
-# `std` and `frame` defaults (we use only the block API and stay no_std-capable
-# via `alloc`), but the malformed-input safety flags are NOT dropped: verify and
-# salvage decompress SST bytes that may be DAMAGED, so keep `checked-decode`
-# (decompression bounds checks) plus the `safe-decode` / `safe-encode` pure-safe
-# paths — disabling them would risk UB on adversarial/corrupt input.
-lz4_flex = { version = "0.14.0", optional = true, default-features = false, features = [
-    "alloc",
-    "checked-decode",
-    "safe-decode",
-    "safe-encode",
-] }
+# `std` and `frame` defaults: only the block API is used, and it needs `alloc`
+# alone. The crate forbids unsafe code, which verify and salvage rely on: they
+# decompress SST bytes that may be damaged.
+lz4_flex = { version = "1", optional = true, default-features = false, features = ["alloc"] }
 # The codec's default features less `dict-builder`: the runtime-dispatched
 # SIMD kernels (dropping them leaves the scalar path), long-distance matching
 # and its hash. The trainer stays out, as the library only consumes finished
@@ -258,7 +251,7 @@ self_cell = "1.2.0"
 serde = { version = "1", optional = true, default-features = false, features = ["alloc"] }
 # Short lists a read builds and drops, held on its stack while they are
 # short: the rows of a chunked value's table. No `std`.
-smallvec = { version = "1", default-features = false }
+smallvec = { version = "2", default-features = false }
 # sfa is vendored under src/sfa/ (upstream does not accept PRs; pinning
 # the format to in-tree code lets us evolve it locally without waiting
 # for a release we cannot influence). License files preserved alongside.
@@ -300,8 +293,8 @@ reed-solomon-simd = { version = "3", optional = true, default-features = false }
 rayon = { version = "1.10", optional = true }
 # The global allocator the `mimalloc` feature installs; the `-sys` crate is
 # named so a test can ask mimalloc whether memory is its own.
-mimalloc = { version = "0.1", optional = true }
-libmimalloc-sys = { version = "0.1", optional = true, features = ["extended"] }
+mimalloc = { version = "3", optional = true }
+libmimalloc-sys = { version = "3", optional = true }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "x86"))'.dependencies]
 # `cpufeatures` is a `#![no_std]` runtime CPU-feature detector (cached CPUID
