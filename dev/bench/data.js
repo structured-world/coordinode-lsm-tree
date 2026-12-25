@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798232031624,
+  "lastUpdate": 1798232036053,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -161718,6 +161718,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.41618841,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74d20059d2995d971cd93cef4c9d938b967802a9",
+          "message": "feat(tree): tell whether a key range changed within a seqno window (#1177)\n\n## Summary\n\n- `Tree::has_changed_in_range` and `BlobTree::has_changed_in_range` tell\nwhether a key range holds a record with a seqno in `[from, end)` that\nthe caller's function counts as a change. This is the check a\nserializable transaction makes of the ranges it read before it commits.\n- A question the tree can no longer answer in full, because history was\ncollected or an entry does not decode, is an error, never \"no change\".\nThe losses the retention floor does not record are named below.\n\n## Changes\n\nThe query:\n\n- New public types `ChangeRecord` (a point record or a range tombstone)\nand `ChangeVerdict` (`Changed`, `Skip`, `ReadValue`).\n- The walk asks the memtables first, then the range tombstones of the\ntables, then their blocks, and stops at the first change. Tables and\nblocks outside the window are not read. Records are borrowed where they\nlie, one block is held at a time, and no lock is held while the function\nruns.\n- Of a columnar row group the walk reads the key, seqno and value-type\npages, of a bounded range only those whose keys can lie in it. The value\npages follow only for rows the window covers. A row is handed out where\nit lies; one split into cells is put together only when the function\nanswers `ReadValue`.\n- A value stored in a blob file is read only when the function answers\n`ReadValue`.\n- The forward walk of a row block writes an entry straight to its caller\ninstead of copying it from the stack. Scans walk the same way.\n- The weak tombstone the writer makes up for a table of range tombstones\nalone is not offered: the range deletion is. Its table no longer counts\nit as a weak tombstone, which tells it from a written one; the count of\nall tombstones, by which a columnar scan looks for deletions, still\nholds it. A compaction leaves it out of what it merges, so it does not\ncome out among written records; to tell it from a written one, the\ncompaction reads the one block of a table that has a single entry and\nrange tombstones, as part of its own measured work. It is still offered\nin two cases: in a table of an earlier release at seqno 0, where the two\nlook the same, and after a compaction when a record of the same key has\nthe same seqno, because there a read relies on it to find the key\ndeleted.\n- The caller makes sure that no write below `end` is still to land.\n\nWhat it relies on:\n\n- A window that starts at or below the retention floor returns\n`SnapshotBelowRetention`. A deletion that found nothing to delete may be\ndropped by a compaction without that error.\n- A flush or a compaction asked for a watermark of 1 collects nothing,\nso it can no longer lose records and leave the floor at 0. Release 8.1.3\nand earlier could, for records of seqno 0; a query from seqno 0 on a\ntree they wrote does not notice that, as its documentation says.\n- A version snapshot without a retention floor is damaged: every release\nthat writes format version 6 records one, and other format versions are\nrefused before. The open takes the floor from the edit log, whose edits\ncarry it whole, and writes it into the snapshot it installs; when no\nedit has it either, the open is refused. As after any other damage to\nthe manifest, a repair takes the floor from\n`Config::repair_retention_floor` (0 by default); left at 0 on a tree\nthat had collected history, the query cannot notice the loss, as its\ndocumentation says.\n- A repair can leave out a table it cannot read, or part of one,\nwhatever the floor. The query answers from the rest and does not consult\nthe `RepairReport`: after a repair, \"no change\" holds only once the\ncaller has written back what the report names as lost, including the\nrecords above the retention floor that a newer surviving one supersedes:\nabove the floor nothing was folded, so the newer record does not stand\nfor the lost one. With a floor of 0 nothing was folded at all, and the\nlost records of seqno 0 are written back too. The documentation of the\nquery says so.\n- An entry that does not decode under a valid checksum, in the index or\nin a data block, or that decodes to an empty or overlong key in a data\nblock, is an error of the walk, as is a columnar row group whose\ndirectory names no key, seqno and value-type column. An entry that does\nnot decode is an error for `scan_since_seqno` too, which took it for the\nend of the block. The index iterator is shared, so a range scan reports\nsuch an index entry as well. Unchanged: a range scan still ends at such\nan entry of a data block, and a point read's own index walk still\nreports the key as not found.\n\nBenchmarks and upkeep:\n\n- `db_bench` gains the workloads `rangechanged` and `rangeunchanged`,\ncharted on the benchmark dashboard under \"Change detection\"; they refuse\nmore keys than the key size tells apart. The percentile report of the\ncriterion benches names P999.\n- Items no other crate can reach are `pub(crate)`, and `unreachable_pub`\nis a lint of the crate. It replaces the script and the baseline file\nthat counted the violations in CI. No public item changes.\n- The README section on incremental scans and `docs/INVARIANTS.md`\ndescribe the query and its error.\n\n## Performance\n\nThe query against a scan of the same range with\n`scan_since_seqno_in_range`, 100,000 entries, criterion medians on\nLinux:\n\n| Case | Query | Scan |\n|---|---|---|\n| The first record is a change | 561 ns | 65.0 ms |\n| A change behind 50,000 skipped records | 1.45 ms | 65.3 ms |\n| No change, every table outside the window | 186 ns | 1.20 µs |\n| No change, every block read | 1.82 ms | 19.4 ms |\n\nPassing over all 100,000 records of a memtable takes the query 1.44 ms\nwith values of 100 bytes, which lie in the arena, and 1.35 ms with\nvalues of 128 KiB behind handles, and allocates nothing.\n\nOver a columnar table of the same entries, reading the pages in place\nagainst rebuilding each row group as a row block first (medians of 5\ninterleaved runs a side; the host carried some other load, the bytes do\nnot depend on it):\n\n| Case | In place | Rebuilt rows | Bytes read |\n|---|---|---|---|\n| The first record is a change | 5.2 µs | 18.4 µs | 17.7 KB, as with\nrebuilt rows |\n| A change behind 50,000 skipped records | 7.9 ms | 18.5 ms | 9.5 MB, as\nwith rebuilt rows |\n| No change, every row group read | 6.6 ms | 118 ms | 3.5 MB instead of\n24.6 MB |\n\nThe table compares two ways to read a row group. In a separate run\nwithout other load the final code takes 8.2 ms behind 50,000 skipped\nrecords and 7.3 ms where every row group is read (medians of 5 runs).\n\nPassing over 100,000 rows split into three cells each takes 129 ms and\ncopies nothing; putting every row together to pass over it takes 165 ms\nand copies 24.1 MB.\n\nOver row groups of 4 MiB in row pages of 1 KiB, a few pages inside the\nwindow and a few outside it by turns, passing over the 50,000 records of\nthe window takes 202 ms.\n\nColumnar point reads now share the reader of a row's value with this\nwalk. Per key they execute 0.2% (`multi_get` of 16 keys) to 0.4% (`get`)\nfewer instructions than on `main`. The time of a cached `get` against\n`main`, medians of interleaved runs of which those of one side differ by\n2 to 20%:\n\n| Table and value | Change in time | Runs a side |\n|---|---|---|\n| Row, 32 bytes | -7.5% | 5 |\n| Row, 1 KiB | +1.1% | 5 |\n| Columnar, 32 bytes | -1.4% | 20 |\n| Columnar, 1 KiB | -2.4% | 5 |\n\nThe columnar case with 32 bytes was run 20 times because 5 runs gave\n+4.6%, within their spread; other load on the host was not ruled out in\nthe 20.\n\nThe new `db_bench` workloads, 1,000,000 keys: `rangechanged` runs at\n391,000 to 395,000 queries/s (P50 2.4 µs, P99 2.8 to 2.9 µs),\n`rangeunchanged` at 202,000 to 212,000 (P50 4.6 to 4.8 µs, P99 5.6 to\n5.8 µs).\n\nThe read paths that share the changed iterators, against `main`\n(`db_bench`, 1,000,000 keys, full index, median of 10 runs a side,\ninterleaved on a virtual machine without other load; the runs of one\nside differ by 3 to 10%):\n\n| Workload | Change in throughput |\n|---|---|\n| `readrandom` | +1.4% |\n| `readseq` | +1.6% |\n| `prefixscan` | +3.6% |\n| `seekrandom` | +1.4% |\n\nP99 differs by no more than 2.5% but for `seekrandom`, where single runs\nof either side lie anywhere between 10 and 14.5 µs.\n\n## Testing\n\nCI runs the tests, including a randomized comparison with a model and an\nallocation bound, on Linux, macOS and Windows, and gates lints,\nformatting, docs and the no-std check.\n\nReplaces #1174.\n\nCloses #1170\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added range-change detection for trees and blob trees, with\ncaller-defined matching across key ranges and sequence-number windows.\n* Added database benchmark workloads for ranges with and without recent\nchanges.\n* **Bug Fixes**\n* Improved error reporting when damaged table indexes or entries are\nencountered.\n* Tightened recovery checks for missing retention information and\nrefined handling of retention watermarks.\n* Corrected compaction behavior for tables containing only synthetic\nrange-tombstone entries.\n* **Documentation**\n* Documented range-change query behavior, retention requirements, and\nrecovery considerations.\n* **Tests**\n* Added coverage for range-change queries, damaged data handling, and\nretention-floor recovery.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-25T21:06:03+02:00",
+          "tree_id": "da70493f59445dbec5e4578fab8f7e8aca8db0c2",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/74d20059d2995d971cd93cef4c9d938b967802a9"
+        },
+        "date": 1798232034763,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 701.856,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 186.889594ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 295.696,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 214.715548ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1391.895,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 262.549057ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6302.256,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 23768.382,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 26.383,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.788095,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.415245155,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 55\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 26.015,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.049087,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.409062382,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
