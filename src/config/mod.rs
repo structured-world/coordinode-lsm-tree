@@ -3343,11 +3343,12 @@ impl Config {
     /// [`AbstractTree::retention_floor`](crate::AbstractTree::retention_floor)).
     /// A repair rebuilds the manifest from the tables, which do not record it
     /// (a GC compaction zeroes the seqnos of the rows it settles), so only the
-    /// deployment knows it: record
-    /// [`retention_floor()`](crate::AbstractTree::retention_floor) in your own
-    /// durable state (it already folds in every operation that raised the
-    /// boundary, so no per-operation bookkeeping is needed) and pass the last
-    /// recorded value here. Left at `0`, a repaired tree serves every
+    /// deployment knows it. Keep an upper bound of it in your own durable
+    /// state, recorded before each operation that raises it, and pass that
+    /// here: with a value that is too low, a replay after the repair counts
+    /// folded merge operands twice. `docs/external-wal.md` § Replay after
+    /// repair says what to record before which operation, and when the floor
+    /// counts as not known. Left at `0`, a repaired tree serves every
     /// snapshot, which is correct only if history was never collected. Has no
     /// effect on an open that finds a manifest.
     #[must_use]

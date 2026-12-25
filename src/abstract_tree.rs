@@ -1632,13 +1632,18 @@ pub trait AbstractTree: sealed::Sealed {
     /// tree refuses, now and after a reopen. It always equals
     /// [`oldest_retained_seqno`](Self::oldest_retained_seqno).
     ///
-    /// This is the value a deployment records for a later manifest repair
-    /// ([`Config::repair_retention_floor`](crate::Config::repair_retention_floor)):
-    /// it already folds in every operation that moved the boundary (GC
-    /// compactions, `clear`, table drops, filtering compactions, and
-    /// [`lower_retention_floor`](Self::lower_retention_floor)), so no
-    /// caller-side bookkeeping of watermarks is needed. `0` until the first
-    /// such install.
+    /// It folds in every operation that moved the boundary (GC compactions,
+    /// `clear`, table drops, filtering compactions, and
+    /// [`lower_retention_floor`](Self::lower_retention_floor)), and is `0`
+    /// until the first such install. An install raises it no higher than the
+    /// seqno it draws from the counter given to `Config`, so it bounds what
+    /// was folded only if the seqnos of the writes come from that counter.
+    ///
+    /// A deployment keeps a bound of it for a later manifest repair
+    /// ([`Config::repair_retention_floor`](crate::Config::repair_retention_floor)).
+    /// That bound has to be durable before the operation that raises the
+    /// floor, so this value read back afterwards is not enough:
+    /// `docs/external-wal.md` § Replay after repair says what to record.
     fn retention_floor(&self) -> SeqNo;
 
     /// Lowers the persisted retention floor to `floor`, so snapshots above it

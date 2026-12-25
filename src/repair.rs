@@ -182,8 +182,8 @@ pub struct RepairReport {
 /// survived), so the standard `seqno > W` tail replay is not always
 /// sufficient. See `docs/external-wal.md` § Replay after repair for the full
 /// recipe, including why a merge operand needs a presence check
-/// ([`scan_since_seqno_in_range`]) while a put / delete may be re-applied
-/// blindly.
+/// ([`scan_since_seqno_in_range`]) while a put / delete does not, and which
+/// records a surviving one stands for and must not be replayed.
 ///
 /// [`get_highest_persisted_seqno`]: crate::AbstractTree::get_highest_persisted_seqno
 /// [`scan_since_seqno_in_range`]: crate::Tree::scan_since_seqno_in_range

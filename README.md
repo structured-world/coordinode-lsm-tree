@@ -200,13 +200,11 @@ nothing, and a compaction drops it whatever the watermark. So may records of
 seqno 0 in a tree that release 8.1.3 or earlier flushed or compacted with a
 watermark of 1: there, a query from seqno 0 may miss a change.
 A manifest repair cannot learn from the tables what was collected: give it the
-last known boundary with `Config::repair_retention_floor`, or the repaired tree
-answers as if it held its whole history. Nor does the query know of the records a
-repair had to leave out: write back what the `RepairReport` names as lost
-([Replay after repair](docs/external-wal.md#4-replay-after-repair)), including
-the records above that boundary which a newer surviving one supersedes (with a
-boundary of 0, those of seqno 0 as well), before taking "no change" for an
-answer.
+boundary with `Config::repair_retention_floor`, or the repaired tree answers as
+if it held its whole history. Nor does the query know of the records a repair had
+to leave out: write back what the `RepairReport` names as lost before taking "no
+change" for an answer. [Replay after repair](docs/external-wal.md#4-replay-after-repair)
+says how to do both.
 
 | Engine | CDC granularity | Survives compaction | Embeddable | Block-skip |
 |--------|-----------------|---------------------|------------|------------|

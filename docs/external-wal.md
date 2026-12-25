@@ -33,9 +33,11 @@ MVCC visibility follows the seqno: a read at read-seqno `R` sees the newest vers
 of each key with `seqno < R`: the read seqno is an *exclusive* upper bound. The
 visible watermark is published as the last applied seqno + 1, so a write at seqno
 `s` becomes visible once the watermark reaches `s + 1` (see
-[INVARIANTS.md](INVARIANTS.md), Snapshot / seqno). Re-applying a put or delete at its original seqno reproduces the same
-version (an overwrite); a merge operand is the exception (re-applying folds it
-twice), so replay must apply each record exactly once (see
+[INVARIANTS.md](INVARIANTS.md), Snapshot / seqno). Re-applying a put or delete at
+its original seqno changes no read: an insert replaces no entry, so the tree then
+holds the record twice, and of the entries of one key and seqno a read finds the
+one applied last. A merge operand is the exception (re-applying folds it twice),
+so replay must apply each record exactly once (see
 [Recovery replay](#3-recovery-replay)).
 
 ## 1. Log before apply
@@ -183,8 +185,8 @@ in `Error::InstallOutcomeUnknown`. After open:
    collapse every record to `insert`, which loses deletes, range tombstones, and
    merge semantics.
 3. Do NOT re-apply records at or below `W`. For put / delete that would be harmless
-   (re-applying at the original seqno reproduces the same MVCC version, an
-   overwrite), but a **merge operand** re-applied on top of its already-persisted
+   (the same record once more at the same seqno, which reads the same), but a
+   **merge operand** re-applied on top of its already-persisted
    self is folded twice by merge resolution, so a counter would double-count. The
    strict `> W` boundary is correct for every record type, so use it
    unconditionally rather than relying on over-replay being idempotent. For
@@ -240,14 +242,17 @@ and lists the earlier id in `RepairReport::includes`.
    API: `sst-dump <db> repair` prints the same obligation as a `wal replay:`
    line, followed by one line per lost range or unscopable file, the
    merge-operand exception of step 3, and a pointer back to this section.
-2. **Puts and deletes replay blindly.** Re-applying one at its original seqno
-   reproduces the same MVCC version, and a surviving NEWER version still wins
-   by seqno — over-replay inside the lost ranges is harmless for them. This
-   covers EVERY logged write kind: a range deletion is selected by SPAN
+2. **Puts and deletes need no presence check.** One that survived and is
+   re-applied at its original seqno reads the same, and a surviving NEWER
+   version still wins by seqno. Step 5 names the few that must be left out.
+   This covers EVERY logged write kind: a range deletion is selected by SPAN
    OVERLAP with a lost range (its half-open `[start, end)` against the
-   inclusive coverage bounds) and replays blindly too, and a batch replays
-   per entry — each entry the lost range covers gets the same treatment its
-   standalone form gets (merge entries go through step 3's presence check).
+   inclusive coverage bounds), and a batch replays per entry: each entry the
+   lost range covers gets the same treatment its standalone form gets (merge
+   entries go through step 3's presence check). A range deletion is replayed
+   whole, so it also reaches keys outside the lost range: widen the range by
+   the span of every range deletion you replay for it, until none reaches
+   out of it, and run all steps over the widened range.
 3. **Merge operands need a presence check.** An operand that survived the
    repair and is replayed again is folded twice. Collect the surviving
    operands inside each lost range with
@@ -259,43 +264,57 @@ and lists the earlier id in `RepairReport::includes`.
    application the tree will make — which is exactly the set to subtract.
 4. **Replay order**: tail and lost-range records alike in increasing seqno
    order, each with its original operation, exactly as in section 3.
-5. **Compaction folding needs a superseded-record floor.** A merge chain a
-   compaction FOLDED leaves a plain surviving value at the chain head's
-   seqno and no operand events, so absence from step 3's multiset does not
-   prove an operand was lost. Track, per key, the highest surviving value /
-   point-tombstone seqno (and the surviving range tombstones) from the same
-   scan, and skip retained records against that floor: an OPERAND at or
-   below it (the fold incorporated operands at and below the chain head's
-   seqno), a put or delete STRICTLY below it. A point record TIED with the
-   floor must replay: equal-seqno point values are resolved by source
-   recency, not by seqno, so the floor cannot decide the tie — replaying
-   every tied WAL record in WAL order does (the memtable overwrites the
-   same internal key, so the last record in WAL order wins, and the
-   memtable is the newest source). A range tombstone covers only records STRICTLY below its
-   seqno (the engine's suppression rule): a record tied with the
-   tombstone's caller-assigned seqno survives a read and must replay. A
-   surviving WEAK (single-delete) tombstone contributes nothing to the
-   floor: it does not incorporate older history — it annihilates exactly
-   its matching put during compaction and can then expose an older value,
-   so the paired put must replay from a lost SST or the weak delete later
-   consumes a different, older value than the source's pair. Symmetrically,
-   an ARCHIVED weak delete replays past the point floor: a newer surviving
-   value does not incorporate a weak delete below it (they coexist
-   physically, and once that value is itself annihilated the tree would
-   expose the put the lost weak delete had consumed); only the
-   bottommost-zeroed unbounded floor, which embodies the whole folded
-   history, suppresses a weak replay. Two coordination rules make the floor decidable:
-   - **WAL seqnos start at 1.** Bottommost compaction ZEROES the seqno of
-     entries below its GC watermark, so a surviving value at seqno `0` is a
-     zeroed survivor embodying the key's whole folded history — treat its
-     floor as unbounded. A deployment that starts its log at seqno 0 cannot
-     tell that survivor from a genuine first write.
-   - **Do not fold or zero history a lost RANGE DELETION may target.** A
-     zeroed survivor's true age is unknowable, so a replayed range deletion
-     from a lost SST cannot decide whether the survivor pre- or post-dates
-     it. Keep the compaction GC watermark (`gc_watermark`) at or below
-     the seqno up to which the tree is already authoritative — reconciled,
-     or provably not in need of replay — before letting it fold history.
+5. **Leave out what a survivor stands for.** A compaction may have folded
+   records into a surviving one: a merge chain becomes a plain value at the
+   chain head's seqno, or at seqno 0 on the bottom level, so absence from
+   step 3's multiset does not prove an operand was lost. Folding, zeroing
+   and collecting a record all raise the retention floor `F` to the record's
+   seqno or above, so only a survivor AT OR BELOW `F` can stand for older
+   records. One above `F` stands for none: a snapshot between `F` and that
+   survivor is served, and it needs the older record.
+
+   | Retention floor | Survivors that stand for older records |
+   |---|---|
+   | known, above 0 | those at or below `F` |
+   | known to be 0 | none: nothing was folded, and one at seqno 0 is a genuine write |
+   | not known | all; the replay restores the latest state and promises no older snapshot |
+
+   Take from step 3's scan, per key, the highest value or point tombstone
+   that stands for older records, and the range tombstones that do. Leave
+   out of the replay:
+   - an operand at or below that value or tombstone (the fold took in the
+     operands up to and including the chain head's seqno);
+   - a put or delete strictly below it. One TIED with it is replayed: point
+     values of one seqno are told apart by the order they were applied in,
+     and replaying all of them in WAL order restores it, since the memtable
+     keeps every one, a read finds the one applied last, and the memtable is
+     the newest source;
+   - any record except a range deletion strictly below a range tombstone that
+     covers its key. One tied with the tombstone is not hidden by it.
+
+   A weak (single) delete is left out only under such a range tombstone, and
+   a surviving one stands for nothing. A weak delete removes exactly the put
+   it pairs with, so both have to be there: a newer value beside it neither
+   contains it nor replaces it.
+
+   **A value at seqno 0**, unless `F` is known to be 0, was zeroed: it stands
+   for a history that ended at an unknown seqno up to `F` (up to any, if `F`
+   is not known). A record in that span may be part of it, or newer and lost.
+   The log decides, key by key:
+   - The log holds a put, a delete or a range deletion of the key at or below
+     `F`: it then holds everything after that too. Ignore the zeroed value
+     and replay the key by the rules above; the result hides it. Replay up to
+     `F` here even if step 1 gave a lower bound, because what the value stood
+     for may lie above that bound.
+   - The log holds only operands of the key there: they fold onto a base that
+     is no longer logged. Leave out every operand up to `F`, unless a survivor
+     above seqno 0 stands for older records of the key and so decides. An
+     operand that was lost and never folded cannot be told from the folded
+     ones, and stays lost: keep the log back to the last put of a key that is
+     merged into.
+
+   If the floor may be unknown at a repair, start the WAL seqnos at 1, or a
+   genuine write at seqno 0 is taken for a zeroed one.
 
 **Retention is what makes this recoverable.** Records at or below `W` were
 trimmable under section 2, and a trimmed record inside a lost range is gone
@@ -315,14 +334,39 @@ replacing ingestion, a
 table drop (the tables a range tombstone spans, FIFO eviction) or a
 filtering compaction each raise
 that boundary, and the manifest carries it across a normal reopen. A repair
-rebuilds the manifest from the tables, which do not record it, so record
-`retention_floor()` in your own durable state whenever you record the trim
-watermark `W` (it already folds in every operation that raised the boundary,
-not only the GC watermark) and pass the last recorded value as
-`Config::repair_retention_floor` on the repairing `Config`: the repaired tree
-then refuses exactly the snapshots the source refused, and the reconciled
-replay above the floor stays readable. Left at `0`, the repaired tree serves
-every snapshot, including ones a past compaction or drop collected.
+rebuilds the manifest from the tables, which do not record it, so keep the
+floor in your own durable state and pass it as `Config::repair_retention_floor`
+on the repairing `Config`: the repaired tree then refuses the snapshots the
+source refused, and the reconciled replay above the floor stays readable. Left
+at `0`, the repaired tree serves every snapshot, including ones a past
+compaction or drop collected.
+
+**When the floor counts as known.** Step 5 trusts the recorded floor, and the two
+ways of being wrong are not alike. Too high, it refuses more snapshots and leaves
+out more records, and the latest state is still right. Too low, it lets the
+replay count operands twice that were folded after the value was recorded. So the
+recorded value has to be an upper bound at every moment, made durable BEFORE the
+operation that raises the floor:
+
+- Before a flush or a compaction at GC watermark `w`, record `w - 1` if that is
+  above the recorded value.
+- Before a `clear`, a replacing ingestion, a table drop or a compaction with a
+  filter, which raise the floor to a seqno drawn during the operation, record
+  that the floor is not known. Afterwards record `retention_floor()`.
+- `lower_retention_floor` lowers it: record the lower value after the call.
+
+`retention_floor()` read from the tree is such a bound only if the seqnos of your
+writes come from the counter given to `Config`. The tree caps the floor at the
+seqno it draws from that counter for the install, so with another source of
+seqnos the cap can lie below records that were folded. Then record `w - 1`, and
+never the value read back.
+
+A floor recorded by these rules is known, `0` included. Without them, or without
+a record, it is not known, and `Config::repair_retention_floor` cannot tell the
+two apart: both are its default `0`. Keep the difference in your own state. A tree
+that release 8.1.3 or earlier flushed or compacted at a watermark of 1 may have
+folded records of seqno 0 under a floor of 0; if its log has any, that floor is
+not known either.
 
 ## Executable companion
 
@@ -346,11 +390,13 @@ test rather than silently diverge from the prose:
   prove a wrong recovery is *detectably* wrong: collapsing ops to `insert`,
   re-applying a merge at or below `W`, or replaying from the raw persisted
   maximum instead of `W` each make the recovery diverge. Section 4 has its own
-  pair there: `repair_and_reconciled_replay_recover_identical_state` runs a
+  tests there: `repair_and_reconciled_replay_recover_identical_state` runs a
   crash that also destroys a flushed SST through `open_or_repair` plus the
-  documented reconciliation and reproduces the non-crashed state, and
+  documented reconciliation and reproduces the non-crashed state,
   `blindly_replaying_lost_range_merges_double_counts` proves that skipping the
-  survivor subtraction double-folds a surviving merge operand.
+  survivor subtraction double-folds a surviving merge operand, and the
+  `reconciled_replay_*` tests cover each rule of step 5 with the floor known,
+  known to be 0 and not known.
 
 Keep this spec and that proof in sync: a change to the contract should update
 both.

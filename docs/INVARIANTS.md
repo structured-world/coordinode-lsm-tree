@@ -387,17 +387,8 @@ matching entry (and add one for a new subsystem).
   floor, answer from what is left. The floor does not cover the tables a
   repair excluded or salvaged in part, whatever its value: only the
   `RepairReport` names them, and neither call consults it. Their answers hold
-  again once the caller has replayed the reported loss (see
-  [external-wal.md](external-wal.md#4-replay-after-repair)). For a snapshot
-  read below a surviving newer record, and for `has_changed_in_range`, that
-  replay includes the lost records the newer one supersedes, which step 5
-  there skips: folding, zeroing and collecting a record all raise the floor to
-  its seqno or above, so above the floor a surviving record never stands for a
-  lost one. Step 5 applies at and below a floor above 0, and to the whole
-  history when the floor is not known. A floor known to be 0 says that nothing
-  was folded, and `has_changed_in_range` then answers a window from seqno 0:
-  step 5 applies to no record, and the lost ones of seqno 0 are replayed too.
-  A merge operand that survived is not replayed in any of these cases (test
+  again once the caller has replayed the reported loss with the floor known, by
+  [external-wal.md](external-wal.md#4-replay-after-repair) (test
   `lost_record_below_a_surviving_newer_one_is_met_once_written_back`).
 
 - **Retention costs the superseded versions above the floor, the history
@@ -420,10 +411,11 @@ matching entry (and add one for a new subsystem).
   Pinned by the `retained_history_*` tests in
   `tests/retention_by_live_readers.rs`.
 
-- **Re-applying a put / delete at its original seqno is idempotent; a merge
-  operand is NOT.** For a put or delete, the same (key, value, seqno) reproduces
-  the same MVCC version (an overwrite), which is what makes external-WAL replay
-  safe. A merge operand re-applied on top of its already-persisted self is folded
+- **Re-applying a put / delete at its original seqno changes no read; a merge
+  operand does.** An insert replaces no entry: the memtable keeps every entry of
+  one key and seqno, and a read finds the one applied last. A put or delete
+  applied again therefore reads the same, which is what makes external-WAL
+  replay safe. A merge operand re-applied on top of its already-persisted self is folded
   a second time by merge resolution (see [Merge operators](#merge-operators)
   below), so a counter would double-count. External-WAL replay must therefore
   apply each record exactly once, strictly above the durable watermark, never

@@ -336,12 +336,13 @@ snapshots and reads them back, so a guessed floor would refuse history the
 caller has just made whole. The floor is therefore **supplied by the caller**:
 `Config::repair_retention_floor(floor)` seeds the rebuilt manifest with it,
 and the reopened tree refuses every snapshot at or below `floor` exactly as it
-did before the manifest was lost. Record `AbstractTree::retention_floor()` in
-the deployment's own durable state (it folds in every operation that moved
-the boundary: GC compactions, `clear`, replacing ingestions, table drops,
-filtering compactions raise it, `lower_retention_floor` after a rebuild lowers it) and pass the
-last recorded value; deriving it from GC watermarks
-alone would miss the drops. Left at the default `0`, a repaired tree serves
+did before the manifest was lost. The deployment keeps the floor in its own
+durable state, as an upper bound recorded before each operation that raises it:
+a value recorded only now and then may be too low, and the replay after the
+repair then counts folded merge operands twice. Which value to record before
+which operation, and when `AbstractTree::retention_floor()` can be used, is in
+[external-wal.md](external-wal.md#4-replay-after-repair), "When the floor counts
+as known". Left at the default `0`, a repaired tree serves
 every snapshot, which is correct only if history was never collected. No
 resurrection question arises: the floor discards nothing, it only declines to
 answer what cannot be answered honestly.

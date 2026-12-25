@@ -595,14 +595,15 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
             );
         }
     }
-    // "Reconcile", not "replay": a put or a delete may be re-applied blindly,
-    // but a merge OPERAND that survived the repair and is applied again is
-    // FOLDED TWICE and silently changes the value. The surviving operands must
-    // be subtracted first, and folded chains leave a superseded-record floor
-    // that absence from that subtraction does not disprove.
+    // "Reconcile", not "replay": a merge OPERAND that survived the repair and
+    // is applied again is FOLDED TWICE and silently changes the value. The
+    // surviving operands must be subtracted first, and a folded chain leaves
+    // none to subtract: there a survivor at or below the retention floor
+    // stands for the older records.
     println!(
         "               merge operands are NOT blindly replayable: subtract the survivors \
-         from Tree::scan_since_seqno_in_range and honour the folded-record floor first",
+         from Tree::scan_since_seqno_in_range first, and leave out what a survivor at or \
+         below the retention floor stands for",
     );
     println!("               full procedure: docs/external-wal.md, Replay after repair");
     for (path, lo, hi, bound) in &report.lost_coverage {

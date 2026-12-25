@@ -3390,10 +3390,9 @@ impl Tree {
         // delete annihilates one put at compaction: its documented contract
         // pairs it with a key written at most once, byte-identical copies
         // meeting in one compaction stream drain to a single survivor, and a
-        // consumer cannot materialize multiplicity anyway — replaying the
-        // same `remove_weak` twice at one seqno lands on ONE internal key in
-        // its memtable, so a preserved duplicate would replay to the same
-        // physical state the collapsed stream does.
+        // read finds the same through one copy as through two. A consumer
+        // replaying a duplicate would hold it twice (a memtable replaces no
+        // entry) and read no differently.
         runs.sort_by(|a, b| ScanSinceEvent::grouping_order(&a.event, &b.event));
         let mut merged: Vec<(ScanSinceEvent, usize, usize)> = Vec::new();
         let mut iter = runs.into_iter().peekable();
@@ -3687,15 +3686,8 @@ impl Tree {
     ///   the records in it, however high the boundary. The tree opens and
     ///   answers from the rest. After a repair, do not take `Ok(false)` as "no
     ///   change" until what its [`RepairReport`](crate::RepairReport) names as
-    ///   lost is written back from the caller's log
-    ///   ([`wal_replay_scope`](crate::RepairReport::wal_replay_scope)): every
-    ///   record above the boundary that did not survive, also one that a newer
-    ///   surviving record of its key supersedes. A replay that restores only
-    ///   the newest state leaves that one out, and the query then misses it.
-    ///   At or below a boundary above 0 a compaction may have folded the record
-    ///   into the surviving one, and no window there is answered. A boundary
-    ///   of 0 says that nothing was folded, and a window from 0 is answered:
-    ///   there, the lost records of seqno 0 are written back too. Neither
+    ///   lost is written back from the caller's log, with the boundary known,
+    ///   as `docs/external-wal.md` § Replay after repair describes. Neither
     ///   a successful open nor a restart does that; a report not yet
     ///   [acknowledged](crate::AbstractTree::acknowledge_repair_report) is
     ///   handed out again by `Config::open_or_repair`, not by this query.
