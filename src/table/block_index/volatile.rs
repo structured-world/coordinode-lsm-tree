@@ -195,7 +195,7 @@ impl Iter {
         }
 
         if let Some(inner) = &mut self.inner {
-            inner.next().map(Ok)
+            inner.next()
         } else {
             let mut iter = match self.init_inner(fd) {
                 Ok(Some(it)) => it,
@@ -203,7 +203,7 @@ impl Iter {
                 Err(e) => return self.poison(e),
             };
 
-            let next_item = iter.next().map(Ok);
+            let next_item = iter.next();
             self.inner = Some(iter);
             next_item
         }
@@ -248,7 +248,7 @@ impl Iter {
         }
 
         if let Some(inner) = &mut self.inner {
-            inner.next_back().map(Ok)
+            inner.next_back()
         } else {
             let mut iter = match self.init_inner(fd) {
                 Ok(Some(it)) => it,
@@ -256,7 +256,7 @@ impl Iter {
                 Err(e) => return self.poison(e),
             };
 
-            let next_item = iter.next_back().map(Ok);
+            let next_item = iter.next_back();
             self.inner = Some(iter);
             next_item
         }

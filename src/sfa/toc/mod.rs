@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 
 use crate::sfa::TocEntry;
 
-pub mod entry;
-pub mod reader;
-pub mod writer;
+pub(crate) mod entry;
+pub(crate) mod reader;
+pub(crate) mod writer;
 
 /// Table of contents
 pub struct Toc(pub(crate) Vec<TocEntry>);

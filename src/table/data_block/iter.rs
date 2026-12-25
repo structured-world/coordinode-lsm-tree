@@ -36,6 +36,21 @@ impl<'a> Iter<'a> {
         }
     }
 
+    /// Fails when the front stopped at an entry that does not decode, which
+    /// `next` reports as the end of the block. Asked once `next` returned
+    /// `None`, by a reader that must not lose an entry.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidHeader`] for such an entry.
+    pub(crate) fn check_front_reached_end(&mut self) -> crate::Result<()> {
+        if self.decoder.inner_mut().front_damaged() {
+            Err(super::undecodable_entry())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Seek the iterator to an byte offset.
     ///
     /// This is used when the hash index returns a hit.

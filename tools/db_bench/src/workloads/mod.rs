@@ -10,6 +10,7 @@ pub mod overwrite;
 #[cfg(feature = "counters")]
 pub mod planned_sustained;
 pub mod prefixscan;
+pub mod rangechanged;
 pub mod readrandom;
 pub mod readseq;
 pub mod readwhilewriting;
@@ -119,15 +120,15 @@ where
     scope_result
 }
 
-/// Single source of truth for workload name → type mapping. An entry may carry
-/// attributes, so a workload compiled in only under a feature is listed only
-/// when it exists.
+/// Single source of truth for workload name → workload mapping. An entry may
+/// carry attributes, so a workload compiled in only under a feature is listed
+/// only when it exists.
 macro_rules! define_workloads {
-    ( $( $(#[$attr:meta])* $name:literal => $ty:path ),+ $(,)? ) => {
+    ( $( $(#[$attr:meta])* $name:literal => $workload:expr ),+ $(,)? ) => {
         /// Create a workload by name.
         pub fn create_workload(name: &str) -> Option<Box<dyn Workload>> {
             match name {
-                $( $(#[$attr])* $name => Some(Box::new($ty)), )+
+                $( $(#[$attr])* $name => Some(Box::new($workload)), )+
                 _ => None,
             }
         }
@@ -171,6 +172,8 @@ define_workloads! {
     "readseq" => readseq::ReadSeq,
     "seekrandom" => seekrandom::SeekRandom,
     "prefixscan" => prefixscan::PrefixScan,
+    "rangechanged" => rangechanged::RangeChanged { changed: true },
+    "rangeunchanged" => rangechanged::RangeChanged { changed: false },
     "overwrite" => overwrite::Overwrite,
     "mergerandom" => mergerandom::MergeRandom,
     "readwhilewriting" => readwhilewriting::ReadWhileWriting,

@@ -74,7 +74,7 @@ fn direct_io_bits(_direct_io: bool) -> i32 {
 /// Applies the platform flags `opts` asks for to a `std::fs::OpenOptions`
 /// builder.
 #[cfg(unix)]
-pub fn apply_open_flags(builder: &mut std::fs::OpenOptions, opts: &FsOpenOptions) {
+pub(crate) fn apply_open_flags(builder: &mut std::fs::OpenOptions, opts: &FsOpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
     let no_follow = if opts.no_follow { libc::O_NOFOLLOW } else { 0 };
     let no_wait = if opts.no_wait { libc::O_NONBLOCK } else { 0 };
@@ -92,7 +92,7 @@ pub fn apply_open_flags(builder: &mut std::fs::OpenOptions, opts: &FsOpenOptions
 ///
 /// The `fcntl` that reads or sets the file's status flags failing.
 #[cfg(unix)]
-pub fn finish_open(file: &std::fs::File, opts: &FsOpenOptions) -> std::io::Result<()> {
+pub(crate) fn finish_open(file: &std::fs::File, opts: &FsOpenOptions) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     if !opts.no_wait {
         return Ok(());
@@ -118,7 +118,7 @@ mod tests;
 /// builder. Direct I/O is not wired here (see
 /// [`FsOpenOptions::direct_io`](field@crate::fs::FsOpenOptions::direct_io)).
 #[cfg(windows)]
-pub fn apply_open_flags(builder: &mut std::fs::OpenOptions, opts: &FsOpenOptions) {
+pub(crate) fn apply_open_flags(builder: &mut std::fs::OpenOptions, opts: &FsOpenOptions) {
     use std::os::windows::fs::OpenOptionsExt;
     /// `winbase.h`: opens a reparse point (a symbolic link) itself rather
     /// than the file it points to.
@@ -130,4 +130,4 @@ pub fn apply_open_flags(builder: &mut std::fs::OpenOptions, opts: &FsOpenOptions
 
 /// No platform flags on a target that is neither Unix nor Windows.
 #[cfg(not(any(unix, windows)))]
-pub fn apply_open_flags(_builder: &mut std::fs::OpenOptions, _opts: &FsOpenOptions) {}
+pub(crate) fn apply_open_flags(_builder: &mut std::fs::OpenOptions, _opts: &FsOpenOptions) {}

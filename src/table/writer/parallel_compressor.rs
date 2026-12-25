@@ -157,7 +157,7 @@ impl OrderedJob for BlockJob {
 /// How a writer runs its block preparation on worker threads.
 #[cfg(feature = "std")]
 #[derive(Clone)]
-pub struct ParallelCompression {
+pub(crate) struct ParallelCompression {
     /// Where the workers run.
     pub spawner: Arc<dyn CompactionSpawner>,
     /// How many workers a writer keeps busy at once.
@@ -172,7 +172,7 @@ pub struct ParallelCompression {
 /// The writer feeds encoded block buffers in via [`Self::submit`] and pulls
 /// finished blocks back out, in submission order, via [`Self::take_next`].
 #[cfg(feature = "std")]
-pub struct BlockCompressor {
+pub(crate) struct BlockCompressor {
     pipeline: OrderedPipeline<BlockJob>,
     /// Payloads shorter than this many bytes are prepared on the writer
     /// thread.
@@ -201,7 +201,7 @@ const TRANSFORM_ONLY_INLINE_BELOW: u64 = 8 * 1_024;
 /// worker, so every zstd block goes to one; encryption and page ECC cost less
 /// per block than lz4 and move the break-even no lower than the codec's.
 #[cfg(feature = "std")]
-pub fn default_inline_below(compression: CompressionType) -> u64 {
+pub(crate) fn default_inline_below(compression: CompressionType) -> u64 {
     match compression {
         CompressionType::None => TRANSFORM_ONLY_INLINE_BELOW,
         #[cfg(feature = "lz4")]
@@ -220,7 +220,7 @@ impl BlockCompressor {
         clippy::too_many_arguments,
         reason = "the table's transform settings, each feature-gated, plus the pipeline's shape"
     )]
-    pub fn new(
+    pub(crate) fn new(
         spawner: Arc<dyn CompactionSpawner>,
         threads: usize,
         in_flight: usize,
@@ -249,7 +249,7 @@ impl BlockCompressor {
     }
 
     /// Number of blocks submitted but not yet drained (in flight or buffered).
-    pub fn pending(&self) -> usize {
+    pub(crate) fn pending(&self) -> usize {
         self.pipeline.pending()
     }
 
@@ -259,7 +259,7 @@ impl BlockCompressor {
     /// `extra_flags` carries the per-KV checksum-footer bit (the one bit the
     /// transform can't derive), mirroring the serial
     /// [`Block::write_into_with_flags`] contract.
-    pub fn submit(&mut self, encoded: Vec<u8>, extra_flags: u8) {
+    pub(crate) fn submit(&mut self, encoded: Vec<u8>, extra_flags: u8) {
         let inline = (encoded.len() as u64) < self.inline_below;
         let job = BlockJob {
             encoded,
@@ -279,7 +279,7 @@ impl BlockCompressor {
     ///
     /// Returns `None` only when nothing is in flight ([`Self::pending`] is 0).
     /// The inner `Result` carries any transform error raised on the worker.
-    pub fn take_next(&mut self) -> Option<crate::Result<PreparedBlock<'static>>> {
+    pub(crate) fn take_next(&mut self) -> Option<crate::Result<PreparedBlock<'static>>> {
         self.pipeline.take_next()
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::io::{LittleEndian, ReadBytesExt};
 
-pub struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     step_size: usize,
 }
@@ -27,7 +27,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.bytes.len() / self.step_size
     }
 

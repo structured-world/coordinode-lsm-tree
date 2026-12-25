@@ -5,12 +5,12 @@
 use crate::io::WriteBytesExt;
 use crate::sfa::checksum::Checksum;
 
-pub const TRAILER_MAGIC: &[u8] = b"SFA!";
+pub(crate) const TRAILER_MAGIC: &[u8] = b"SFA!";
 
-pub struct TrailerWriter;
+pub(crate) struct TrailerWriter;
 
 impl TrailerWriter {
-    pub fn write_into<W: crate::io::Write>(
+    pub(crate) fn write_into<W: crate::io::Write>(
         mut writer: W,
         toc_checksum: Checksum,
         toc_pos: u64,

@@ -142,6 +142,18 @@ impl Iter {
         Some(Err(err.into()))
     }
 
+    /// What a partition yielded, as this walk's next item: its error ends the
+    /// walk, which would otherwise go on past the entries lost to it.
+    fn hand_out(
+        &mut self,
+        item: crate::Result<KeyedBlockHandle>,
+    ) -> Option<crate::Result<KeyedBlockHandle>> {
+        match item {
+            Ok(handle) => Some(Ok(handle)),
+            Err(e) => self.poison(e),
+        }
+    }
+
     fn init_tli(&mut self) -> crate::Result<bool> {
         let lo = self.lo.as_ref().map(|(k, s)| (k.as_ref(), *s));
         let hi = self.hi.as_ref().map(|(k, s)| (k.as_ref(), *s));
@@ -193,7 +205,7 @@ impl Iter {
         if let Some(lo_block) = &mut self.lo_consumer
             && let Some(item) = lo_block.next()
         {
-            return Some(Ok(item));
+            return self.hand_out(item);
         }
 
         if self.tli.is_none() {
@@ -206,8 +218,10 @@ impl Iter {
 
         if let Some(tli) = &mut self.tli {
             loop {
-                let Some(handle) = tli.next() else {
-                    break;
+                let handle = match tli.next() {
+                    Some(Ok(handle)) => handle,
+                    Some(Err(e)) => return self.poison(e),
+                    None => break,
                 };
 
                 let block = match load_block_paced(
@@ -252,12 +266,12 @@ impl Iter {
                     Err(e) => return self.poison(e),
                 };
 
-                let next_item = iter.next().map(Ok);
+                let next_item = iter.next();
 
                 self.lo_consumer = Some(iter);
 
                 if let Some(item) = next_item {
-                    return Some(item);
+                    return self.hand_out(item);
                 }
             }
         }
@@ -266,7 +280,7 @@ impl Iter {
         if let Some(hi_block) = &mut self.hi_consumer
             && let Some(item) = hi_block.next()
         {
-            return Some(Ok(item));
+            return self.hand_out(item);
         }
 
         None
@@ -295,7 +309,7 @@ impl Iter {
         if let Some(hi_block) = &mut self.hi_consumer
             && let Some(item) = hi_block.next_back()
         {
-            return Some(Ok(item));
+            return self.hand_out(item);
         }
 
         if self.tli.is_none() {
@@ -308,8 +322,10 @@ impl Iter {
 
         if let Some(tli) = &mut self.tli {
             loop {
-                let Some(handle) = tli.next_back() else {
-                    break;
+                let handle = match tli.next_back() {
+                    Some(Ok(handle)) => handle,
+                    Some(Err(e)) => return self.poison(e),
+                    None => break,
                 };
 
                 let block = match load_block_paced(
@@ -354,12 +370,12 @@ impl Iter {
                     Err(e) => return self.poison(e),
                 };
 
-                let next_item = iter.next_back().map(Ok);
+                let next_item = iter.next_back();
 
                 self.hi_consumer = Some(iter);
 
                 if let Some(item) = next_item {
-                    return Some(item);
+                    return self.hand_out(item);
                 }
             }
         }
@@ -368,7 +384,7 @@ impl Iter {
         if let Some(lo_block) = &mut self.lo_consumer
             && let Some(item) = lo_block.next_back()
         {
-            return Some(Ok(item));
+            return self.hand_out(item);
         }
 
         None

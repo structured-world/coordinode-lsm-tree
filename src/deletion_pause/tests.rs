@@ -26,7 +26,7 @@ pub(super) mod drain_barrier {
 
     /// Install a receiver. Returns the sender end; calling `send(())`
     /// (or letting the sender drop) lets the next `wait()` proceed.
-    pub fn arm() -> mpsc::Sender<()> {
+    pub(crate) fn arm() -> mpsc::Sender<()> {
         let (tx, rx) = mpsc::channel();
         *CHANNEL.lock().unwrap() = Some(rx);
         tx
@@ -34,7 +34,7 @@ pub(super) mod drain_barrier {
 
     /// Block until the armed sender releases us, or return
     /// immediately if no sender is armed.
-    pub fn wait() {
+    pub(crate) fn wait() {
         // Hold the lock only long enough to TAKE the receiver, so
         // the spinning Drop holds nothing while it waits on the
         // channel — otherwise a deadlock with `arm()` is possible.

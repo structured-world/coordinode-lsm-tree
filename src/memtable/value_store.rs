@@ -250,18 +250,29 @@ impl ValueStore {
         clippy::indexing_slicing,
         reason = "idx came from reserve, which keeps seg_idx < MAX_SEGMENTS"
     )]
-    pub(crate) unsafe fn get(&self, idx: u32) -> UserValue {
+    pub(crate) unsafe fn get_ref(&self, idx: u32) -> &UserValue {
         let seg_idx = (idx >> SEGMENT_SHIFT) as usize;
         let slot = (idx & SEGMENT_MASK) as usize;
 
         // SAFETY: the caller guarantees happens-before via the skiplist CAS.
         // The value at `idx` was fully written by `write()`.  Acquire pairs
-        // with the AcqRel CAS in ensure_segment.
+        // with the AcqRel CAS in ensure_segment. A written value stays where it
+        // is, unchanged, until the store drops, which the borrow prevents.
         unsafe {
             let seg_ptr = self.segments[seg_idx].load(Ordering::Acquire);
             debug_assert!(seg_ptr.addr() > TORN_ADDR);
-            (*seg_ptr.add(slot)).clone()
+            &*seg_ptr.add(slot)
         }
+    }
+
+    /// [`Self::get_ref`], as a handle that outlives the store.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::get_ref`].
+    pub(crate) unsafe fn get(&self, idx: u32) -> UserValue {
+        // SAFETY: the caller's contract is the same.
+        unsafe { self.get_ref(idx) }.clone()
     }
 
     /// Ensures the segment at `seg_idx` is allocated.

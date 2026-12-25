@@ -475,6 +475,18 @@ pub(crate) enum RetentionEffect {
 }
 
 impl RetentionEffect {
+    /// The watermark a flush or a compaction asked for `watermark` collects
+    /// under: a watermark of 1 collects nothing.
+    ///
+    /// It could only collect records at seqno 0, which would leave the floor
+    /// at 0, the floor of a tree that lost nothing: a question about the
+    /// history since 0 would then be answered from what is left of it. Nor can
+    /// the floor be 1 instead, since snapshot 1, which reads the folded
+    /// records, is still served. A higher watermark collects them later.
+    pub(crate) fn recordable_watermark(watermark: SeqNo) -> SeqNo {
+        if watermark == 1 { 0 } else { watermark }
+    }
+
     /// What an install owes older snapshots, from what its run actually did.
     ///
     /// Every install that runs a merge stream derives its effect here rather
@@ -1979,6 +1991,25 @@ impl SuperVersion {
             Ok(())
         } else {
             Err(below_retention(seqno, floor))
+        }
+    }
+
+    /// Whether every record written at or after `from` is still held: what a
+    /// question about the history since `from` needs, as opposed to one
+    /// snapshot of it. A floor below `from` lost only what came before it.
+    ///
+    /// Unlike a snapshot, `from` 0 has no exemption: it asks for all of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention)
+    /// when an install collected or dropped such a record.
+    pub(crate) fn check_holds_since(&self, from: SeqNo) -> crate::Result<()> {
+        let floor = self.version.retention_floor();
+        if from > floor || floor == 0 {
+            Ok(())
+        } else {
+            Err(below_retention(from, floor))
         }
     }
 

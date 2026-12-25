@@ -11,12 +11,12 @@ use crate::io::Write;
 #[cfg(feature = "std")]
 use std::io::Write;
 
-pub const TOC_MAGIC: &[u8] = b"TOC!";
+pub(crate) const TOC_MAGIC: &[u8] = b"TOC!";
 
-pub struct TocWriter;
+pub(crate) struct TocWriter;
 
 impl TocWriter {
-    pub fn write_into(
+    pub(crate) fn write_into(
         mut writer: impl Write,
         entries: &[TocEntry],
     ) -> crate::sfa::Result<Checksum> {

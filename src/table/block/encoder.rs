@@ -14,7 +14,7 @@ use super::{
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
-pub trait Encodable<Context: Default> {
+pub(crate) trait Encodable<Context: Default> {
     fn key(&self) -> &[u8];
 
     fn encode_full_into<W: crate::io::Write>(
@@ -60,7 +60,7 @@ pub trait Encodable<Context: Default> {
 /// Because restart heads hold a full key, they can be used to compare to a needle key.
 ///
 /// For explanation of hash index, see `hash_index/mod.rs`.
-pub struct Encoder<'a, Context: Default, Item: Encodable<Context>> {
+pub(crate) struct Encoder<'a, Context: Default, Item: Encodable<Context>> {
     pub(crate) phantom: PhantomData<(Context, Item)>,
 
     pub(crate) writer: &'a mut Vec<u8>,
@@ -88,7 +88,7 @@ pub struct Encoder<'a, Context: Default, Item: Encodable<Context>> {
 // TODO: https://github.com/fjall-rs/lsm-tree/issues/185
 
 impl<'a, Context: Default, Item: Encodable<Context>> Encoder<'a, Context, Item> {
-    pub fn new(
+    pub(crate) fn new(
         writer: &'a mut Vec<u8>,
         item_count: usize,
         restart_interval: u8, // TODO: should be NonZero
@@ -130,14 +130,18 @@ impl<'a, Context: Default, Item: Encodable<Context>> Encoder<'a, Context, Item> 
     //     self
     // }
 
-    pub fn write(&mut self, item: &'a Item) -> crate::Result<()> {
+    pub(crate) fn write(&mut self, item: &'a Item) -> crate::Result<()> {
         self.write_hashed(item, None)
     }
 
     /// [`Self::write`], given [`crate::hash::hash64`] of the item's key when
     /// the caller holds it, which the hash index then buckets the item by
     /// instead of hashing the key again.
-    pub fn write_hashed(&mut self, item: &'a Item, key_hash: Option<u64>) -> crate::Result<()> {
+    pub(crate) fn write_hashed(
+        &mut self,
+        item: &'a Item,
+        key_hash: Option<u64>,
+    ) -> crate::Result<()> {
         // NOTE: Check if we are a restart marker
         if self
             .item_count
@@ -184,7 +188,7 @@ impl<'a, Context: Default, Item: Encodable<Context>> Encoder<'a, Context, Item> 
         Ok(())
     }
 
-    pub fn finish(self) -> crate::Result<()> {
+    pub(crate) fn finish(self) -> crate::Result<()> {
         Trailer::write(self)
     }
 }

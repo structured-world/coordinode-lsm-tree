@@ -39,7 +39,7 @@
 
 /// Outcome of decoding one SEC-DED-protected data word.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum SecdedOutcome {
+pub(crate) enum SecdedOutcome {
     /// Syndrome was zero: the word and its check bits are intact.
     Clean,
     /// A correctable single-bit syndrome was observed. If the flipped bit was in
@@ -62,7 +62,7 @@ pub enum SecdedOutcome {
 /// Implementations protect each `DATA_WORD_BYTES`-byte data word with
 /// `PARITY_BYTES` of check bits. The overhead is `PARITY_BYTES /
 /// DATA_WORD_BYTES`.
-pub trait SecdedCodec {
+pub(crate) trait SecdedCodec {
     /// Size, in bytes, of the data word each parity group protects.
     const DATA_WORD_BYTES: usize;
     /// Size, in bytes, of the parity (check) bits per data word.
@@ -97,7 +97,7 @@ pub trait SecdedCodec {
 /// Standard DRAM-style Hsiao SEC-DED over a 64-bit data word with 8 check bits
 /// (the `(72, 64)` code): 12.5% overhead, single-bit correct, double-bit
 /// detect.
-pub struct Hsiao7264;
+pub(crate) struct Hsiao7264;
 
 /// Number of 8-bit Hsiao parity-check columns assigned to data bits.
 const DATA_BITS: usize = 64;
@@ -248,7 +248,7 @@ impl SecdedCodec for Hsiao7264 {
 /// This is what the writer appends after the payload and what the reader
 /// re-derives from `data_length` (the trailer length is not stored per block).
 #[must_use]
-pub fn block_parity_len(payload_len: usize) -> usize {
+pub(crate) fn block_parity_len(payload_len: usize) -> usize {
     payload_len.div_ceil(Hsiao7264::DATA_WORD_BYTES) * Hsiao7264::PARITY_BYTES
 }
 
@@ -258,7 +258,7 @@ pub fn block_parity_len(payload_len: usize) -> usize {
 /// word); each word's check byte is appended in order. The returned trailer is
 /// [`block_parity_len`] bytes.
 #[must_use]
-pub fn encode_block_parity(payload: &[u8]) -> alloc::vec::Vec<u8> {
+pub(crate) fn encode_block_parity(payload: &[u8]) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::with_capacity(block_parity_len(payload.len()));
     let mut word = [0u8; Hsiao7264::DATA_WORD_BYTES];
     for chunk in payload.chunks(Hsiao7264::DATA_WORD_BYTES) {
@@ -288,7 +288,7 @@ pub fn encode_block_parity(payload: &[u8]) -> alloc::vec::Vec<u8> {
 /// `parity` shorter than [`block_parity_len`] for `payload.len()` yields
 /// `Uncorrectable` (a truncated trailer cannot verify the block).
 #[must_use]
-pub fn try_correct_block(payload: &mut [u8], parity: &[u8]) -> SecdedOutcome {
+pub(crate) fn try_correct_block(payload: &mut [u8], parity: &[u8]) -> SecdedOutcome {
     if parity.len() < block_parity_len(payload.len()) {
         return SecdedOutcome::Uncorrectable;
     }

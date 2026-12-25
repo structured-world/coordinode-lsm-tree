@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 /// Returns [`crate::Error::InvalidHeader`] if the row count exceeds `u32::MAX`:
 /// positions are u32 by the bitmap's design, so a larger segment cannot be
 /// addressed without aliasing earlier rows.
-pub fn build_position_bitmap<'a, I>(
+pub(crate) fn build_position_bitmap<'a, I>(
     rows: I,
     tombstones: &[RangeTombstone],
     watermark: SeqNo,

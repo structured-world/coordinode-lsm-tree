@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
 
-pub struct FullIndexWriter {
+pub(crate) struct FullIndexWriter {
     compression: CompressionType,
 
     /// Whether zstd levels 19-22 run the `btultra2` two-pass seed. Defaults to
@@ -39,7 +39,7 @@ pub struct FullIndexWriter {
 }
 
 impl FullIndexWriter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             compression: CompressionType::None,
             #[cfg(zstd_any)]

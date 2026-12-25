@@ -1149,6 +1149,36 @@ impl SkipMap {
         unsafe { self.values.get(self.node_value_idx(node)) }
     }
 
+    /// The bytes of `node`'s value where they lie: no handle to them is made,
+    /// so none is counted.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "infallible: fixed-width slices always convert to arrays"
+    )]
+    fn node_value_bytes(&self, node: u32) -> &[u8] {
+        // SAFETY: `node` is a published node, its header fully written.
+        let m = unsafe { self.meta(node) };
+        let value_at = u32::from_ne_bytes(m[4..8].try_into().expect("4 bytes"));
+        if m[10] & VALUE_IN_ARENA == 0 {
+            // SAFETY: as `node_value`.
+            return unsafe { self.values.get_ref(value_at) };
+        }
+        // SAFETY: as `arena_value`: the length word and the bytes it counts
+        // were written in one allocation, which lies within one block.
+        unsafe {
+            let len = self.value_arena.get_bytes(value_at, 4);
+            let len = u32::from_ne_bytes(len.try_into().expect("4 bytes"));
+            // Were it empty, its length word could end the block, and the
+            // offset after it lie in one that is not allocated.
+            debug_assert!(len > 0, "an insert keeps an inline value in its slot");
+            self.value_arena.get_bytes(value_at + 4, len)
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Internal: tower access
     // -----------------------------------------------------------------------
@@ -1822,7 +1852,22 @@ pub(crate) struct Entry<'a> {
     node: u32,
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    /// The user key where it lies in the arena.
+    pub(crate) fn user_key(&self) -> &'a [u8] {
+        self.map.node_user_key_bytes(self.node)
+    }
+
+    /// The seqno, read from the node's header alone.
+    pub(crate) fn seqno(&self) -> SeqNo {
+        self.map.node_seqno(self.node)
+    }
+
+    /// The value type, read from the node's header alone.
+    pub(crate) fn value_type(&self) -> ValueType {
+        self.map.node_value_type(self.node)
+    }
+
     /// Reconstructs the [`InternalKey`] (allocates a new `Slice` for `user_key`).
     pub(crate) fn key(&self) -> InternalKey {
         self.map.node_internal_key(self.node)
@@ -1831,6 +1876,11 @@ impl Entry<'_> {
     /// Reconstructs the value (allocates a new `Slice`).
     pub(crate) fn value(&self) -> UserValue {
         self.map.node_value(self.node)
+    }
+
+    /// The value where it lies, for a reader that keeps no handle to it.
+    pub(crate) fn value_bytes(&self) -> &'a [u8] {
+        self.map.node_value_bytes(self.node)
     }
 
     /// The key and the value together, read from one look at the node.

@@ -5,10 +5,10 @@
 use crate::{Slice, ValueType, key::InternalKey};
 
 /// User defined key
-pub type UserKey = Slice;
+pub(crate) type UserKey = Slice;
 
 /// User defined data (blob of bytes)
-pub type UserValue = Slice;
+pub(crate) type UserValue = Slice;
 
 /// Sequence number - a monotonically increasing counter
 ///

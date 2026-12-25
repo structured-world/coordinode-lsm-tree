@@ -17,14 +17,14 @@
 //! routes those through the injected [`crate::fs::Fs`] backend instead.
 
 #[cfg(feature = "std")]
-pub use std::path::{Path, PathBuf};
+pub(crate) use std::path::{Path, PathBuf};
 
 /// Absolute-path helper. Identity under `no_std` (object keys have no
 /// process-relative ambiguity to resolve); canonicalises against the process
 /// CWD under `std`.
 #[cfg(feature = "std")]
 #[must_use]
-pub fn absolute_path(path: &Path) -> PathBuf {
+pub(crate) fn absolute_path(path: &Path) -> PathBuf {
     // `std::path::absolute` only fails on a degenerate input (e.g. an empty
     // path). Rather than abort the process, fall back to the path as given so
     // a caller-supplied path can never trigger a panic; an already-relative
@@ -33,12 +33,12 @@ pub fn absolute_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(feature = "std"))]
-pub use nostd::{Path, PathBuf};
+pub(crate) use nostd::{Path, PathBuf};
 
 /// Identity under `no_std`: an object key is already absolute (no CWD).
 #[cfg(not(feature = "std"))]
 #[must_use]
-pub fn absolute_path(path: &Path) -> PathBuf {
+pub(crate) fn absolute_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 

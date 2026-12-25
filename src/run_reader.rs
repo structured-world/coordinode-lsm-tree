@@ -29,7 +29,7 @@ fn to_owned_range<R: RangeBounds<UserKey>>(range: &R) -> OwnedRange {
 ///
 /// `lo_reader` and `hi_reader` are constructed on first `next()` /
 /// `next_back()` respectively, deferring the `table.range()` seek.
-pub struct RunReader {
+pub(crate) struct RunReader {
     run: Arc<Run<Table>>,
     range: OwnedRange,
     lo: usize,
@@ -63,7 +63,7 @@ impl RunReader {
         not(test),
         expect(dead_code, reason = "crate-internal API — used by other modules")
     )]
-    pub fn new<R: RangeBounds<UserKey> + Clone + Send + 'static>(
+    pub(crate) fn new<R: RangeBounds<UserKey> + Clone + Send + 'static>(
         run: Arc<Run<Table>>,
         range: R,
     ) -> Option<Self> {
@@ -72,7 +72,7 @@ impl RunReader {
 
     /// Like [`Self::new`], but uses a custom comparator for key ordering.
     #[must_use]
-    pub fn new_cmp<R: RangeBounds<UserKey> + Clone + Send + 'static>(
+    pub(crate) fn new_cmp<R: RangeBounds<UserKey> + Clone + Send + 'static>(
         run: Arc<Run<Table>>,
         range: R,
         cmp: &dyn crate::comparator::UserComparator,
@@ -85,7 +85,7 @@ impl RunReader {
     }
 
     #[must_use]
-    pub fn culled<R: RangeBounds<UserKey> + Clone + Send + 'static>(
+    pub(crate) fn culled<R: RangeBounds<UserKey> + Clone + Send + 'static>(
         run: Arc<Run<Table>>,
         range: R,
         (lo, hi): (Option<usize>, Option<usize>),

@@ -5062,6 +5062,11 @@ impl Writer {
                 self.meta.lowest_seqno = saved_lo;
                 self.meta.highest_seqno = saved_hi;
                 self.meta.highest_kv_seqno = saved_kv_hi;
+                // Nobody asked for this weak deletion, so it is not counted as
+                // one: a reader tells it from a written one by that. It stays
+                // in `tombstone_count`, which counts weak deletions too: by
+                // that one a columnar scan knows to look for a deletion here.
+                self.meta.weak_tombstone_count = 0;
 
                 // Ensure the table's key range covers all range tombstones.
                 self.meta.first_key = Some(start);

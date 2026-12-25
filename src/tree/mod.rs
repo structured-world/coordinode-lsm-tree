@@ -3638,6 +3638,155 @@ impl Tree {
         )
     }
 
+    /// Does the tree hold a record in `range` with a seqno in `[from, end)`
+    /// that `predicate` counts as a change?
+    ///
+    /// The question a serializable transaction asks of the ranges it read
+    /// before it commits. `predicate` is called for each record met; it
+    /// returns [`Changed`](crate::ChangeVerdict::Changed) to stop the walk and
+    /// report a change, [`Skip`](crate::ChangeVerdict::Skip) to continue, or
+    /// [`ReadValue`](crate::ChangeVerdict::ReadValue) to request a separated
+    /// value before deciding (on a standard `Tree` this is never needed; see
+    /// [`BlobTree::has_changed_in_range`]).
+    ///
+    /// Every physical record counts, whatever the key's newest value is, so a
+    /// value changed and changed back is met. Records come in no promised
+    /// order, and one may come more than once. A range tombstone is met when
+    /// its span overlaps `range`, wherever it starts. A deletion, of a key or
+    /// of a range, that found nothing in `range` to delete changed nothing
+    /// there, and may be missing: a compaction drops it whatever the watermark.
+    ///
+    /// An empty key range or an empty seqno window (`from >= end`) returns
+    /// `Ok(false)`.
+    ///
+    /// # Concurrency
+    ///
+    /// The walk runs over one snapshot, taken as a read takes it: writers are
+    /// not held up, and no lock is held while `predicate` runs, so it may read
+    /// the tree. The caller guarantees that no write with a seqno below `end`
+    /// is still to land or landing; writes at or above `end` may go on and do
+    /// not affect the answer.
+    ///
+    /// # History retention
+    ///
+    /// `Ok(false)` says that nothing was written only while the tree still
+    /// holds every record since `from`. A caller keeps it so by passing a
+    /// `gc_watermark` at or below `from` to every flush and compaction. Once
+    /// an install has collected or dropped such records (a higher watermark, a
+    /// filtering compaction, [`clear`](crate::AbstractTree::clear), a dropped
+    /// range), the query fails with
+    /// [`SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention), also
+    /// after a reopen. The boundary is
+    /// [`oldest_retained_seqno`](crate::AbstractTree::oldest_retained_seqno),
+    /// one for the whole tree: a window is answered when `from` lies above it,
+    /// as a read at snapshot `from` is.
+    ///
+    /// Three losses leave no trace in the boundary, and go unnoticed:
+    ///
+    /// - A repair can leave out a table it cannot read, or part of one, with
+    ///   the records in it, however high the boundary. The tree opens and
+    ///   answers from the rest. After a repair, do not take `Ok(false)` as "no
+    ///   change" until what its [`RepairReport`](crate::RepairReport) names as
+    ///   lost is written back from the caller's log
+    ///   ([`wal_replay_scope`](crate::RepairReport::wal_replay_scope)). Neither
+    ///   a successful open nor a restart does that; a report not yet
+    ///   [acknowledged](crate::AbstractTree::acknowledge_repair_report) is
+    ///   handed out again by `Config::open_or_repair`, not by this query.
+    /// - A manifest repair ([`Config::repair`](crate::Config::repair),
+    ///   [`Config::open_or_repair`](crate::Config::open_or_repair)) cannot
+    ///   learn the boundary from the tables. It takes the one given in
+    ///   [`Config::repair_retention_floor`](crate::Config::repair_retention_floor),
+    ///   by default 0, as if no history had ever been collected.
+    /// - A flush or compaction of release 8.1.3 or earlier, given a watermark
+    ///   of 1, folded records of seqno 0. Only a query with `from` at 0 can
+    ///   miss them.
+    ///
+    /// [`BlobTree::has_changed_in_range`]: crate::BlobTree::has_changed_in_range
+    ///
+    /// # Errors
+    ///
+    /// - [`SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention) for
+    ///   a window the tree no longer holds whole (see above).
+    /// - A failed read of an index block, a data block or a separated value,
+    ///   and an entry that does not decode.
+    /// - The first error `predicate` returns.
+    /// - [`FeatureUnsupported`](crate::Error::FeatureUnsupported) when
+    ///   `predicate` asks for a value where there is none to read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// use lsm_tree::{AbstractTree, AnyTree, ChangeVerdict, Config};
+    ///
+    /// let any = Config::new(&folder, Default::default(), Default::default()).open()?;
+    /// any.insert("a", "v1", 1);
+    /// any.insert("b", "v2", 2);
+    ///
+    /// let tree = match &any {
+    ///     AnyTree::Standard(t) => t,
+    ///     _ => unreachable!(),
+    /// };
+    ///
+    /// let changed = tree.has_changed_in_range("a"..="z", 1, 3, |_record| {
+    ///     Ok(ChangeVerdict::Changed)
+    /// })?;
+    /// assert!(changed);
+    ///
+    /// let changed = tree.has_changed_in_range("a"..="z", 3, 4, |_record| {
+    ///     Ok(ChangeVerdict::Changed)
+    /// })?;
+    /// assert!(!changed);
+    /// #
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    pub fn has_changed_in_range<K, R, F>(
+        &self,
+        range: R,
+        from: SeqNo,
+        end: SeqNo,
+        predicate: F,
+    ) -> crate::Result<bool>
+    where
+        K: AsRef<[u8]>,
+        R: RangeBounds<K>,
+        F: FnMut(&crate::ChangeRecord<'_>) -> crate::Result<crate::ChangeVerdict>,
+    {
+        self.has_changed_in_range_with(&range, from, end, predicate, |_version, _item| {
+            Err(crate::Error::FeatureUnsupported(
+                "has_changed_in_range on KV-separated values requires the blob-tree path",
+            ))
+        })
+    }
+
+    /// [`Self::has_changed_in_range`] with a separated value read through
+    /// `read_value` from the version the walk runs over.
+    pub(crate) fn has_changed_in_range_with<K: AsRef<[u8]>>(
+        &self,
+        range: &impl RangeBounds<K>,
+        from: SeqNo,
+        end: SeqNo,
+        predicate: impl FnMut(&crate::ChangeRecord<'_>) -> crate::Result<crate::ChangeVerdict>,
+        read_value: impl FnMut(&Version, InternalValue) -> crate::Result<UserValue>,
+    ) -> crate::Result<bool> {
+        if from >= end {
+            return Ok(false);
+        }
+        // A copy of the snapshot, not the load guard: the caller's function may
+        // run for long, and a guard held meanwhile delays version installs.
+        // Snapshot 0 is always served; what the window needs is checked by the
+        // walk.
+        let snapshot = (*self.snapshot_for_read(0)?).clone();
+        crate::changed_in_range::holds_change(
+            &snapshot,
+            &range_to_user_bounds(range),
+            (from, end - 1),
+            self.config.comparator.as_ref(),
+            predicate,
+            read_value,
+        )
+    }
+
     /// Update the live [`crate::runtime_config::RuntimeConfig`].
     ///
     /// Mutator runs on a clone of the current snapshot; the new snapshot
@@ -5753,7 +5902,7 @@ impl Tree {
         use crate::compaction::worker::{Options, do_compaction};
 
         let mut opts = Options::from_tree(self, strategy);
-        opts.gc_watermark = gc_watermark;
+        opts.gc_watermark = crate::version::RetentionEffect::recordable_watermark(gc_watermark);
 
         let result = do_compaction(&opts)?;
 

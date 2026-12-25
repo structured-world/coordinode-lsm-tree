@@ -7,6 +7,7 @@
 //! Keyed by `start`, augmented with `subtree_max_end`, `subtree_max_seqno`,
 //! and `subtree_min_seqno` for pruning during queries.
 
+use crate::changed_in_range::Window;
 use crate::range_tombstone::CoveringRt;
 use crate::range_tombstone::RangeTombstone;
 use crate::{SeqNo, UserKey, comparator::SharedComparator};
@@ -285,6 +286,41 @@ fn visit_containing(
     }
 }
 
+/// The first tombstone in order that comes after `after` and that `window`
+/// meets. A subtree is left out whole by its seqno bounds, by its greatest
+/// end, and, right of a tombstone starting past the window, by its starts.
+fn first_in_window<'a>(
+    node: Option<&'a Node>,
+    after: Option<&RangeTombstone>,
+    window: &Window<'_>,
+    comparator: &dyn crate::comparator::UserComparator,
+) -> Option<&'a RangeTombstone> {
+    let n = node?;
+    if n.subtree_max_seqno < window.from
+        || n.subtree_min_seqno > window.last
+        || !window.reached_by_end(&n.subtree_max_end)
+    {
+        return None;
+    }
+
+    let is_after = after.is_none_or(|after| {
+        n.tombstone.cmp_with_comparator(after, comparator) == Ordering::Greater
+    });
+    if is_after {
+        // Everything left of a tombstone at or before `after` is before it too.
+        if let Some(found) = first_in_window(n.left.as_deref(), after, window, comparator) {
+            return Some(found);
+        }
+        if window.meets_tombstone(&n.tombstone) {
+            return Some(&n.tombstone);
+        }
+    }
+    if !window.reached_by_start(&n.tombstone.start) {
+        return None;
+    }
+    first_in_window(n.right.as_deref(), after, window, comparator)
+}
+
 /// In-order traversal to produce sorted output.
 fn inorder(node: Option<&Node>, result: &mut Vec<RangeTombstone>) {
     let Some(n) = node else { return };
@@ -390,6 +426,22 @@ impl IntervalTree {
             &mut visit,
             self.comparator.as_ref(),
         );
+    }
+
+    /// The first tombstone after `after`, or the first of all, that `window`
+    /// meets.
+    pub(crate) fn next_in(
+        &self,
+        after: Option<&RangeTombstone>,
+        window: &Window<'_>,
+    ) -> Option<RangeTombstone> {
+        first_in_window(
+            self.root.as_deref(),
+            after,
+            window,
+            self.comparator.as_ref(),
+        )
+        .cloned()
     }
 
     /// Returns the highest-seqno visible tombstone that fully covers `[min, max]`,

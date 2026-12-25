@@ -39,7 +39,7 @@ use crate::blob_tree::handle::BlobIndirection;
 use crate::coding::{Decode, Encode};
 use crate::{Error, Result, Slice, ValueType, value::InternalValue};
 
-const CORRUPT: Error = Error::InvalidHeader("columnar: malformed cell-row columns");
+pub(crate) const CORRUPT: Error = Error::InvalidHeader("columnar: malformed cell-row columns");
 
 /// How a row of the group is stored.
 enum Stored<'a> {
@@ -51,8 +51,13 @@ enum Stored<'a> {
 
 /// Whether the value columns of a group hold rows written as cells: the
 /// whole-value column is there, which no other layout writes.
-pub fn holds_cells<'a>(mut ids: impl Iterator<Item = &'a u16>) -> bool {
-    ids.any(|&id| id == WHOLE_VALUE_COLUMN)
+pub(crate) fn holds_cells<'a>(mut ids: impl Iterator<Item = &'a u16>) -> bool {
+    ids.any(|&id| holds_whole(id))
+}
+
+/// Whether `column_id` is the column of the values stored whole.
+pub(crate) fn holds_whole(column_id: u16) -> bool {
+    column_id == WHOLE_VALUE_COLUMN
 }
 
 /// Lays `entries` out as a group of a tree whose rows may be written as
@@ -68,7 +73,7 @@ pub fn holds_cells<'a>(mut ids: impl Iterator<Item = &'a u16>) -> bool {
 ///
 /// Returns an error if a column's bytes or the row count exceed the `u32`
 /// wire limits.
-pub fn entries_to_cells_batch(entries: &[InternalValue]) -> Result<ColumnBatch> {
+pub(crate) fn entries_to_cells_batch(entries: &[InternalValue]) -> Result<ColumnBatch> {
     let row_count = u32::try_from(entries.len())
         .map_err(|_| Error::InvalidHeader("columnar: row count exceeds u32"))?;
     let count = entries.len();
@@ -241,7 +246,7 @@ fn encode_refs(fields: &[RowField<'_>]) -> Result<Option<Vec<u8>>> {
 ///
 /// Returns an error for a cell that does not decode as a list of
 /// references (see the module documentation).
-pub fn cell_refs(cell: &[u8]) -> Result<Vec<RowField<'static>>> {
+pub(crate) fn cell_refs(cell: &[u8]) -> Result<Vec<RowField<'static>>> {
     let mut fields = Vec::new();
     decode_refs(cell, &mut fields)?;
     Ok(fields)
@@ -284,7 +289,10 @@ fn decode_refs(mut cell: &[u8], fields: &mut Vec<RowField<'_>>) -> Result<()> {
 /// a whole value beside fields, a split row that is not a cell row, a column
 /// that is neither a field id nor a column the group keeps, a reference that
 /// does not decode, or one column held twice.
-pub fn row_value(value_type: ValueType, cells: &[(u16, TypeTag, Option<&[u8]>)]) -> Result<Slice> {
+pub(crate) fn row_value(
+    value_type: ValueType,
+    cells: &[(u16, TypeTag, Option<&[u8]>)],
+) -> Result<Slice> {
     let mut whole = None;
     let mut fields = Vec::new();
     for &(column_id, type_tag, cell) in cells {
@@ -328,7 +336,7 @@ pub fn row_value(value_type: ValueType, cells: &[(u16, TypeTag, Option<&[u8]>)])
 /// # Errors
 ///
 /// [`Error::InvalidHeader`] for any other column.
-pub fn check_value_columns(columns: &[(u16, TypeTag)]) -> Result<()> {
+pub(crate) fn check_value_columns(columns: &[(u16, TypeTag)]) -> Result<()> {
     for &(column_id, type_tag) in columns {
         let fine = match column_id {
             WHOLE_VALUE_COLUMN | CELL_REFS_COLUMN => type_tag == TypeTag::Bytes,

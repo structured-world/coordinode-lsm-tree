@@ -57,9 +57,9 @@ use crate::io::{Seek, Write};
 /// few-hundred-MB single-level (where single-level wins point reads) while
 /// genuinely huge indexes still partition. Tunable per tree (see the
 /// index-partition policy / runtime config).
-pub const DEFAULT_SPILL_THRESHOLD: u64 = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_SPILL_THRESHOLD: u64 = 4 * 1024 * 1024;
 
-pub struct AdaptiveIndexWriter<W: Write + Seek + 'static> {
+pub(crate) struct AdaptiveIndexWriter<W: Write + Seek + 'static> {
     // Forwarded config (applied to whichever inner writer is built).
     compression: CompressionType,
     restart_interval: u8,
@@ -92,7 +92,7 @@ pub struct AdaptiveIndexWriter<W: Write + Seek + 'static> {
 
 impl<W: Write + Seek + 'static> AdaptiveIndexWriter<W> {
     #[must_use]
-    pub fn new(spill_threshold: u64) -> Self {
+    pub(crate) fn new(spill_threshold: u64) -> Self {
         Self {
             compression: CompressionType::None,
             restart_interval: 1,

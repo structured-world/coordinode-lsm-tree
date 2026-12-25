@@ -117,6 +117,13 @@ matching entry (and add one for a new subsystem).
   (`DropsData`, floor at the install's own seqno). A new path that can lose a
   version at or above the watermark must do the same.
 
+  A watermark of 1 collects nothing (`RetentionEffect::recordable_watermark`,
+  applied where a flush and a compaction take theirs). Its floor would be 0,
+  which is also the floor of a tree that lost nothing, so a question about the
+  history since seqno 0 could not be refused. Releases up to 8.1.3 did collect
+  at a watermark of 1, so in a tree they wrote a floor of 0 does not prove that
+  no record of seqno 0 was folded. Only a window from seqno 0 depends on it.
+
   One install does NOT derive its effect through `of_run`: the tight-space
   slice loop (`src/compaction/worker.rs`) hands `GcBelow(watermark)` to
   `upgrade_version` unconditionally. That is deliberate and it holds for the
@@ -342,7 +349,9 @@ matching entry (and add one for a new subsystem).
 - **The retention boundary is durable.** An install that discards what older
   snapshots saw raises the version's *retention floor* in the same version
   edit (`Version::retention_floor`, the `retention_floor` manifest section and
-  the appended edit-log field): a flush or compaction that collected a
+  the appended edit-log field, whole in each; a snapshot damaged so that it
+  lacks the section takes the floor from its edit log, and is refused when no
+  edit has it either, never read as "nothing lost"): a flush or compaction that collected a
   version under GC watermark `w` raises it to `w - 1` (capped at its own
   install seqno), a `clear`, a replacing ingestion
   (`AnyTree::replacing_ingestion`), a table drop or a compaction whose
@@ -372,7 +381,14 @@ matching entry (and add one for a new subsystem).
   manifest rebuilt by `Config::repair` seeds the floor from
   `Config::repair_retention_floor` (default `0`): the tables cannot record it
   and the engine must not guess it (see
-  [manifest-recovery.md](manifest-recovery.md#retention-floor)).
+  [manifest-recovery.md](manifest-recovery.md#retention-floor)). Left at `0`
+  on a tree that had collected history, the repaired tree refuses nothing:
+  a read, and a `has_changed_in_range` over a window from before the lost
+  floor, answer from what is left. The floor does not cover the tables a
+  repair excluded or salvaged in part, whatever its value: only the
+  `RepairReport` names them, and neither call consults it. Their answers hold
+  again once the caller has replayed the reported loss (see
+  [external-wal.md](external-wal.md#4-replay-after-repair)).
 
 - **Retention costs the superseded versions above the floor, the history
   below it that no compaction has consumed yet, and what open readers hold.**

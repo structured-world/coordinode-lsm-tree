@@ -33,7 +33,7 @@ use core::ops::Bound;
 /// Hidden tables belong to a running compaction and are left to it.
 ///
 /// `None` when no table qualifies.
-pub fn covered_tables(
+pub(crate) fn covered_tables(
     version: &Version,
     gc_watermark: SeqNo,
     hidden: &HiddenSet,

@@ -8,14 +8,14 @@ use crate::{
 };
 
 /// Compacts all tables into the last level
-pub struct Strategy {
+pub(crate) struct Strategy {
     target_size: u64,
 }
 
 impl Strategy {
     /// Configures a new `Major` compaction strategy.
     #[must_use]
-    pub fn new(target_size: u64) -> Self {
+    pub(crate) fn new(target_size: u64) -> Self {
         Self { target_size }
     }
 }

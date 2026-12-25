@@ -118,7 +118,7 @@ fn measure_with_percentiles<F: FnMut()>(label: &str, iters: u64, mut body: F) ->
 }
 
 fn fast_block_index(c: &mut Criterion) {
-    pub fn fast_impl(h: u64, num_blocks: usize) -> usize {
+    fn fast_impl(h: u64, num_blocks: usize) -> usize {
         // https://lemire.me/blog/2016/06/27/a-fast-alternative-to-the-modulo-reduction/
         (((h >> 32).wrapping_mul(num_blocks as u64)) >> 32) as usize
     }

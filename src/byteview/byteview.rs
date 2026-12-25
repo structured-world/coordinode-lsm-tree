@@ -38,7 +38,7 @@ struct LongRepr {
 }
 
 #[repr(C)]
-pub union Trailer {
+union Trailer {
     short: ManuallyDrop<ShortRepr>,
     long: ManuallyDrop<LongRepr>,
 }

@@ -62,6 +62,13 @@ use super::BlockOffset;
 /// A row-organized block records a single synthetic column (`column_id == 0`)
 /// carrying the whole-block value min / max; a columnar block records one entry
 /// per stored column.
+#[cfg_attr(
+    not(feature = "columnar"),
+    expect(
+        unreachable_pub,
+        reason = "public through the block-skip predicate, which `columnar` brings"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnStats {
     /// Stable identifier of the column within its (row group) block. `0` is the
@@ -90,7 +97,7 @@ pub struct ColumnStats {
 /// Returns [`crate::Error::InvalidHeader`] if the block count, a per-block column
 /// count, or a min / max length does not fit its wire width. Validating at
 /// encode time fails fast at the source rather than deferring to the decoder.
-pub fn encode_zone_map(
+pub(crate) fn encode_zone_map(
     out: &mut Vec<u8>,
     blocks: &[(BlockOffset, Vec<ColumnStats>)],
 ) -> crate::Result<()> {
@@ -124,7 +131,7 @@ pub fn encode_zone_map(
 /// absent), in which case every lookup returns `None` and the scan falls back to
 /// reading every block.
 #[derive(Debug, Default, Clone)]
-pub struct ZoneMap {
+pub(crate) struct ZoneMap {
     /// `(block_offset, columns)`, sorted ascending by offset for binary-search
     /// lookup and a forward cursor.
     entries: Vec<(u64, Vec<ColumnStats>)>,
@@ -144,7 +151,7 @@ impl ZoneMap {
     /// block entries are not strictly ascending by offset, or trailing bytes
     /// remain after the declared count (a corrupt section must surface rather
     /// than silently mis-skip a block).
-    pub fn decode(bytes: &[u8]) -> crate::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> crate::Result<Self> {
         const ERR: crate::Error = crate::Error::InvalidHeader("ZoneMap");
 
         fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -223,7 +230,7 @@ impl ZoneMap {
     /// The per-column stats for the data block at `offset`, or `None` if the
     /// block was not recorded (table without a zone map, or a non-data block).
     #[must_use]
-    pub fn columns_for(&self, offset: u64) -> Option<&[ColumnStats]> {
+    pub(crate) fn columns_for(&self, offset: u64) -> Option<&[ColumnStats]> {
         let idx = self
             .entries
             .binary_search_by_key(&offset, |(o, _)| *o)
@@ -235,7 +242,7 @@ impl ZoneMap {
     /// access pattern): amortized O(1) per lookup when offsets are visited
     /// ascending, instead of a binary search per block.
     #[must_use]
-    pub fn cursor(&self) -> ZoneMapCursor<'_> {
+    pub(crate) fn cursor(&self) -> ZoneMapCursor<'_> {
         ZoneMapCursor {
             entries: &self.entries,
             pos: 0,
@@ -244,13 +251,13 @@ impl ZoneMap {
 
     /// Whether any per-block stats are recorded.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Number of recorded data blocks.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
@@ -260,7 +267,7 @@ impl ZoneMap {
     /// [`len`](Self::len).
     #[cfg(feature = "std")]
     #[must_use]
-    pub fn live_len(&self, from_offset: u64) -> usize {
+    pub(crate) fn live_len(&self, from_offset: u64) -> usize {
         self.entries
             .iter()
             .filter(|(off, _)| *off >= from_offset)
@@ -279,7 +286,7 @@ impl ZoneMap {
 /// Forward cursor over a [`ZoneMap`], optimized for ascending-offset block
 /// iteration. A lookup at an offset at or ahead of the cursor advances linearly;
 /// a backward jump (random seek) falls back to a binary search and repositions.
-pub struct ZoneMapCursor<'a> {
+pub(crate) struct ZoneMapCursor<'a> {
     entries: &'a [(u64, Vec<ColumnStats>)],
     pos: usize,
 }
@@ -287,7 +294,7 @@ pub struct ZoneMapCursor<'a> {
 impl<'a> ZoneMapCursor<'a> {
     /// The per-column stats for the data block at `offset`, advancing the cursor.
     /// Returns `None` if the offset was not recorded.
-    pub fn columns_for(&mut self, offset: u64) -> Option<&'a [ColumnStats]> {
+    pub(crate) fn columns_for(&mut self, offset: u64) -> Option<&'a [ColumnStats]> {
         let at_or_ahead = self
             .entries
             .get(self.pos)

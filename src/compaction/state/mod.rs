@@ -2,7 +2,7 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-pub mod hidden_set;
+pub(crate) mod hidden_set;
 
 use hidden_set::HiddenSet;
 

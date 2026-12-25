@@ -68,7 +68,7 @@ impl Clock for SystemClock {
 /// `std`, or the caller-registered clock under `no_std` (see `set_clock`).
 /// Until a `no_std` clock is registered the value is [`Duration::ZERO`]
 /// (epoch), which disables TTL expiry rather than expiring everything.
-pub fn unix_timestamp() -> Duration {
+pub(crate) fn unix_timestamp() -> Duration {
     #[cfg(test)]
     #[allow(clippy::significant_drop_in_scrutinee, clippy::expect_used)]
     {
@@ -92,7 +92,7 @@ pub fn unix_timestamp() -> Duration {
 
 /// The time on `clock`, a tree's own clock, or on the process clock
 /// ([`unix_timestamp`]) when the tree has none.
-pub fn now_on(clock: Option<&alloc::sync::Arc<dyn Clock>>) -> Duration {
+pub(crate) fn now_on(clock: Option<&alloc::sync::Arc<dyn Clock>>) -> Duration {
     clock.map_or_else(unix_timestamp, |clock| clock.unix_time())
 }
 
@@ -106,24 +106,24 @@ pub fn now_on(clock: Option<&alloc::sync::Arc<dyn Clock>>) -> Duration {
 // no-std: wire a caller-provided monotonic Clock hook (mirroring the
 // `unix_timestamp` wall-clock hook) if real elapsed timing is needed.
 #[cfg(feature = "std")]
-pub use std::time::Instant;
+pub(crate) use std::time::Instant;
 
 /// See the `std` variant — a no-op monotonic-instant stub for `no_std`.
 #[cfg(not(feature = "std"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Instant;
+pub(crate) struct Instant;
 
 #[cfg(not(feature = "std"))]
 impl Instant {
     /// Returns the (stub) current instant.
     #[must_use]
-    pub const fn now() -> Self {
+    pub(crate) const fn now() -> Self {
         Self
     }
 
     /// Always [`core::time::Duration::ZERO`] under `no_std` (no monotonic clock).
     #[must_use]
-    pub const fn elapsed(&self) -> core::time::Duration {
+    pub(crate) const fn elapsed(&self) -> core::time::Duration {
         core::time::Duration::ZERO
     }
 }
@@ -147,11 +147,11 @@ mod nostd_clock {
     // Caller-injected wall-clock. Lock-free (atomic pointer), set once.
     static CLOCK: OnceBox<Box<dyn Clock>> = OnceBox::new();
 
-    pub fn set(clock: Box<dyn Clock>) {
+    pub(crate) fn set(clock: Box<dyn Clock>) {
         let _ = CLOCK.set(Box::new(clock));
     }
 
-    pub fn now() -> Duration {
+    pub(crate) fn now() -> Duration {
         CLOCK
             .get()
             .map_or(Duration::ZERO, |clock| clock.unix_time())
@@ -178,7 +178,7 @@ fn set_unix_timestamp_for_test(value: Option<std::time::Duration>) {
 
 /// Handle to the test clock override, lent by [`with_test_clock`].
 #[cfg(test)]
-pub struct TestClock {
+pub(crate) struct TestClock {
     _lent: (),
 }
 
@@ -189,7 +189,7 @@ impl TestClock {
         clippy::unused_self,
         reason = "the receiver proves the caller holds the clock"
     )]
-    pub fn set_secs(&self, secs: u64) {
+    pub(crate) fn set_secs(&self, secs: u64) {
         set_unix_timestamp_for_test(Some(Duration::from_secs(secs)));
     }
 }
@@ -217,7 +217,7 @@ impl Drop for HeldClock {
 /// when `f` returns early or panics. A test that only reads leaves it unset
 /// and sees the real clock.
 #[cfg(test)]
-pub fn with_test_clock<R>(f: impl FnOnce(&TestClock) -> R) -> R {
+pub(crate) fn with_test_clock<R>(f: impl FnOnce(&TestClock) -> R) -> R {
     // A test that panicked while holding the clock poisons the lock; the
     // override it left is cleared below, so the lock is still usable.
     let held = HeldClock {

@@ -41,16 +41,16 @@ use crate::table::filter::ribbon::burr::{BurrBuilder, BurrParams};
 
 /// Section format version. Bumped only if this section's framing changes
 /// incompatibly; independent of the SST format version.
-pub const SECTION_VERSION: u8 = 1;
+pub(crate) const SECTION_VERSION: u8 = 1;
 
 /// Fixed section header length: version + precision + `block_id_bits` +
 /// `slot_bits`.
-pub const SECTION_HEADER_LEN: usize = 4;
+pub(crate) const SECTION_HEADER_LEN: usize = 4;
 
 /// Resolved locator settings for a single table writer (one level's policy
 /// entry, already selected from the per-level [`crate::config::LocatorPolicy`]).
 #[derive(Copy, Clone, Debug)]
-pub struct LocatorSpec {
+pub(crate) struct LocatorSpec {
     /// What `slot` addresses (restart index vs exact entry index).
     pub precision: LocatorPrecision,
     /// Explicit data-block-id width, or `None` for auto (minimal per SST).
@@ -93,7 +93,7 @@ fn precision_byte(p: LocatorPrecision) -> u8 {
 /// Both maxima only grow as a table is written, so once this is `None` it
 /// stays `None`: the section is skipped whatever follows.
 #[must_use]
-pub fn section_widths(spec: LocatorSpec, max_block: u64, max_slot: u64) -> Option<(u8, u8)> {
+pub(crate) fn section_widths(spec: LocatorSpec, max_block: u64, max_slot: u64) -> Option<(u8, u8)> {
     // Per-block precision drops `slot` entirely (locator = block_id), so its
     // width is 0 regardless of the recorded slot values and there is no slot
     // fit to check.
@@ -117,7 +117,7 @@ pub fn section_widths(spec: LocatorSpec, max_block: u64, max_slot: u64) -> Optio
 /// the largest block id and slot recorded so far. `None` when the section will
 /// be skipped.
 #[must_use]
-pub fn section_size_estimate(
+pub(crate) fn section_size_estimate(
     n: usize,
     spec: LocatorSpec,
     max_block: u64,
@@ -146,7 +146,10 @@ pub fn section_size_estimate(
 /// an error: every failure degrades to a graceful skip rather than aborting the
 /// SST write.
 #[must_use]
-pub fn build_locator_section(entries: &[(u64, u64, u64)], spec: LocatorSpec) -> Option<Vec<u8>> {
+pub(crate) fn build_locator_section(
+    entries: &[(u64, u64, u64)],
+    spec: LocatorSpec,
+) -> Option<Vec<u8>> {
     if entries.is_empty() {
         return None;
     }
@@ -235,7 +238,7 @@ pub fn build_locator_section(entries: &[(u64, u64, u64)], spec: LocatorSpec) -> 
     reason = "header bytes [0..4) are gated by the `section.len() < SECTION_HEADER_LEN` \
               check on the line above; the wire slice starts at the validated header end"
 )]
-pub fn locate(section: &[u8], hash: u64) -> crate::Result<Option<(u64, u64)>> {
+pub(crate) fn locate(section: &[u8], hash: u64) -> crate::Result<Option<(u64, u64)>> {
     use crate::table::filter::ribbon::burr::recover_value_from_bytes;
     if section.len() < SECTION_HEADER_LEN {
         return Err(crate::Error::InvalidHeader("LocatorSection"));
@@ -273,7 +276,7 @@ pub fn locate(section: &[u8], hash: u64) -> crate::Result<Option<(u64, u64)>> {
 /// the SST index yields in iteration order, so `blocks[block_id]` is the handle
 /// of the block the writer addressed. Built once at table open.
 #[derive(Debug)]
-pub struct LoadedLocator {
+pub(crate) struct LoadedLocator {
     section: crate::Slice,
     blocks: Vec<crate::table::BlockHandle>,
     /// The on-disk precision byte (`PRECISION_*`), governing how a recovered
@@ -285,14 +288,14 @@ pub struct LoadedLocator {
 /// optional in-block slot hint. `Some((slot, is_entry))` lets the read jump
 /// straight to the restart head (`is_entry` selects entry-index vs restart-index
 /// semantics); `None` (per-block precision) leaves the in-block binary search.
-pub type Located = (crate::table::BlockHandle, Option<(u64, bool)>);
+pub(crate) type Located = (crate::table::BlockHandle, Option<(u64, bool)>);
 
 impl LoadedLocator {
     /// Wrap the framed section bytes and the ordinal → handle map. The precision
     /// is read from the section header (defaulting to per-block, the safe
     /// no-slot-hint mode, if the header is somehow short).
     #[must_use]
-    pub fn new(section: crate::Slice, blocks: Vec<crate::table::BlockHandle>) -> Self {
+    pub(crate) fn new(section: crate::Slice, blocks: Vec<crate::table::BlockHandle>) -> Self {
         let precision = section.get(1).copied().unwrap_or(PRECISION_BLOCK);
         Self {
             section,
@@ -312,7 +315,7 @@ impl LoadedLocator {
     /// # Errors
     ///
     /// Propagates a parse error from [`locate`].
-    pub fn locate_block(&self, key_hash: u64) -> crate::Result<Option<Located>> {
+    pub(crate) fn locate_block(&self, key_hash: u64) -> crate::Result<Option<Located>> {
         let Some((block_id, slot)) = locate(&self.section, key_hash)? else {
             return Ok(None);
         };

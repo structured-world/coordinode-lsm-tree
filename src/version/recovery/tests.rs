@@ -593,9 +593,10 @@ fn open_fixture_writer(folder: &Path, id: u64, fs: &dyn Fs) -> crate::Result<Fix
     Ok(writer)
 }
 
-/// Append the sections every manifest opens with: `format_version` (the
-/// current format) and `tree_type` (Standard = 0). Varying either byte is not
-/// what these fixtures exercise; [`write_header_at`] writes another version.
+/// Append the fixed sections every manifest holds: `format_version` (the
+/// current format), `tree_type` (Standard = 0) and `retention_floor` (nothing
+/// lost). Varying them is not what these fixtures exercise;
+/// [`write_header_at`] writes another version.
 fn write_header(w: &mut FixtureWriter) -> crate::Result<()> {
     write_header_at(w, crate::FormatVersion::V6.into())
 }
@@ -605,6 +606,8 @@ fn write_header_at(w: &mut FixtureWriter, format_version: u8) -> crate::Result<(
     w.write_u8(format_version)?;
     w.start("tree_type")?;
     w.write_u8(0)?;
+    w.start("retention_floor")?;
+    w.write_u64::<LittleEndian>(0)?;
     Ok(())
 }
 
@@ -1686,6 +1689,213 @@ fn a_snapshot_whose_version_id_is_not_one_id_wide_is_refused() -> crate::Result<
         ),
         "got {err:?}",
     );
+    Ok(())
+}
+
+/// Recovers a snapshot without a retention floor under a log of one edit per
+/// item of `edit_floors`, each carrying that floor, and returns the floor
+/// recovered.
+fn recover_without_snapshot_floor(edit_floors: &[Option<u64>]) -> crate::Result<u64> {
+    let fs = MemFs::new();
+    let folder = Path::new("/no-floor");
+    fs.create_dir_all(folder)?;
+    let mut w = open_fixture_writer(folder, 1, &fs)?;
+    w.start("format_version")?;
+    w.write_u8(crate::FormatVersion::V6.into())?;
+    w.start("tree_type")?;
+    w.write_u8(0)?;
+    write_empty_tables(&mut w)?;
+    write_empty_blob_files(&mut w)?;
+    write_empty_blob_gc_stats(&mut w)?;
+    w.finish()?;
+    install_fixture(folder, 1, &fs)?;
+
+    let log = crate::version::edit_log::log_path(folder, 1);
+    for (new_version_id, &retention_floor) in (2..).zip(edit_floors) {
+        crate::version::edit_log::append_edit(
+            &fs,
+            &log,
+            &VersionEdit {
+                new_version_id,
+                retention_floor,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+            crate::fs::SyncMode::Normal,
+        )?;
+    }
+    recover(folder, &fs, ManifestRecoveryMode::AbsoluteConsistency, None)
+        .map(|recovery| recovery.retention_floor)
+}
+
+/// Rewrites the installed snapshot of the tree in `folder` without its
+/// `retention_floor` section, its other sections and its checksums intact.
+/// Returns the snapshot's id.
+fn drop_floor_of_installed_snapshot(folder: &Path) -> crate::Result<VersionId> {
+    let fs = crate::fs::StdFs;
+    let id = installed_snapshot(folder, &fs)?.expect("an installed snapshot");
+    let rewritten = folder.join("rewritten");
+    {
+        let mut archive = open_snapshot(folder, id, &fs, None)?;
+        let names: Vec<_> = archive
+            .footer()
+            .sections
+            .iter()
+            .map(|section| section.name.clone())
+            .collect();
+        assert!(names.iter().any(|name| name == "retention_floor"));
+        let mut writer = FixtureWriter::create(
+            &rewritten,
+            &fs,
+            alloc::sync::Arc::new(crate::runtime_config::RuntimeConfig::default()),
+            None,
+            crate::fs::SyncMode::Normal,
+        )?;
+        for name in names.iter().filter(|name| *name != "retention_floor") {
+            writer.start(name)?;
+            writer.write_all(&archive.read_section(name)?)?;
+        }
+        writer.finish()?;
+    }
+    fs.rename(&rewritten, &folder.join(format!("v{id}")))?;
+    Ok(id)
+}
+
+fn floor_test_config(folder: &Path) -> crate::Config {
+    crate::Config::new(
+        folder,
+        crate::SequenceNumberCounter::new(10),
+        crate::SequenceNumberCounter::new(10),
+    )
+}
+
+/// The tree of [`floor_test_config`], opened the way any caller opens one.
+fn open_floor_test_tree(folder: &Path) -> crate::Result<crate::AnyTree> {
+    floor_test_config(folder).open()
+}
+
+/// A tree in `folder` whose compaction dropped the older version of `a`, so
+/// its retention floor is 7, recorded in the edit log alone; then closed.
+fn write_tree_with_logged_floor(folder: &Path) -> crate::Result<()> {
+    use crate::AbstractTree as _;
+
+    let tree = open_floor_test_tree(folder)?;
+    tree.insert("a", "old", 1);
+    tree.insert("a", "new", 5);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(u64::MAX, 8)?;
+    assert_eq!(tree.retention_floor(), 7);
+    Ok(())
+}
+
+/// `tree` holds what [`write_tree_with_logged_floor`] left: the newer value,
+/// and no answer for the history the compaction dropped.
+fn assert_floor_test_tree_is_whole(tree: &crate::AnyTree) -> crate::Result<()> {
+    use crate::AbstractTree as _;
+
+    assert_eq!(tree.retention_floor(), 7);
+    assert_eq!(
+        tree.get("a", crate::SeqNo::MAX)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    let crate::AnyTree::Standard(tree) = tree else {
+        panic!("a standard tree");
+    };
+    let changed_since = |from| {
+        tree.has_changed_in_range::<&str, _, _>(.., from, 10, |_| Ok(crate::ChangeVerdict::Changed))
+    };
+    let lost = changed_since(1);
+    assert!(
+        matches!(lost, Err(crate::Error::SnapshotBelowRetention { .. })),
+        "{lost:?}"
+    );
+    assert!(!changed_since(8)?);
+    Ok(())
+}
+
+/// A snapshot that lost its floor does not keep the tree from opening while the
+/// edit log still says it. The open writes the floor into a snapshot of its
+/// own, so the opens after it need no log.
+#[test]
+fn a_tree_opens_and_reopens_after_its_snapshot_lost_the_retention_floor() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    write_tree_with_logged_floor(folder.path())?;
+    let damaged = drop_floor_of_installed_snapshot(folder.path())?;
+
+    assert_floor_test_tree_is_whole(&open_floor_test_tree(folder.path())?)?;
+
+    let fs = crate::fs::StdFs;
+    let healed = installed_snapshot(folder.path(), &fs)?.expect("an installed snapshot");
+    assert!(healed > damaged, "v{healed} replaced v{damaged}");
+    let floor = open_snapshot(folder.path(), healed, &fs, None)?.read_section("retention_floor")?;
+    assert_eq!(floor, 7_u64.to_le_bytes());
+
+    std::fs::write(
+        crate::version::edit_log::log_path(folder.path(), healed),
+        [],
+    )?;
+    assert_floor_test_tree_is_whole(&open_floor_test_tree(folder.path())?)
+}
+
+/// With the log gone too, nothing says what the tree lost: a plain open refuses
+/// it, `open_or_repair` rebuilds the manifest from the tables under the floor
+/// the caller names, and the next open finds nothing to repair.
+#[test]
+fn a_tree_whose_retention_floor_is_recorded_nowhere_opens_through_repair() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    write_tree_with_logged_floor(folder.path())?;
+    let damaged = drop_floor_of_installed_snapshot(folder.path())?;
+    std::fs::write(
+        crate::version::edit_log::log_path(folder.path(), damaged),
+        [],
+    )?;
+
+    let refused = open_floor_test_tree(folder.path()).map(|_| ());
+    assert!(
+        matches!(refused, Err(crate::Error::ManifestSectionInvalid(_))),
+        "{refused:?}"
+    );
+
+    let (tree, report) = floor_test_config(folder.path())
+        .repair_retention_floor(7)
+        .open_or_repair(crate::RepairPolicy::default())?;
+    assert!(report.is_some(), "the open repaired the tree");
+    assert_floor_test_tree_is_whole(&tree)?;
+    drop(tree);
+
+    assert_floor_test_tree_is_whole(&open_floor_test_tree(folder.path())?)
+}
+
+/// Neither the snapshot nor an edit after it says what the tree lost. Taking
+/// that for "nothing" would answer a snapshot, or a question about its history,
+/// from data that is gone.
+#[test]
+fn a_retention_floor_recorded_nowhere_is_refused() {
+    for edit_floors in [&[][..], &[None, None]] {
+        let recovered = recover_without_snapshot_floor(edit_floors);
+        assert!(
+            matches!(recovered, Err(crate::Error::ManifestSectionInvalid(_))),
+            "under {edit_floors:?}: {recovered:?}",
+        );
+    }
+}
+
+/// An edit carries the whole floor, not a change to the snapshot's, so the last
+/// one that has it settles the floor whether the snapshot recorded one or not.
+#[test]
+fn a_retention_floor_only_the_edit_log_records_is_recovered() -> crate::Result<()> {
+    for (edit_floors, floor) in [
+        (&[Some(7)][..], 7),
+        (&[None, Some(7), None], 7),
+        (&[Some(7), Some(9)], 9),
+        (&[Some(0)], 0),
+    ] {
+        assert_eq!(
+            recover_without_snapshot_floor(edit_floors)?,
+            floor,
+            "under {edit_floors:?}"
+        );
+    }
     Ok(())
 }
 

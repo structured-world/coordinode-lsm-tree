@@ -94,7 +94,7 @@ impl Default for LifetimeGroups {
 
 /// Picks the lifetime class of a value written for the first time.
 #[derive(Copy, Clone)]
-pub struct LifetimeClassifier<'a> {
+pub(crate) struct LifetimeClassifier<'a> {
     pub(crate) groups: LifetimeGroups,
     pub(crate) hint: Option<&'a LifetimeHint>,
 }

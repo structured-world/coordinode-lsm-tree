@@ -22,7 +22,7 @@ use crate::{
 use alloc::sync::Arc;
 
 /// Name reported by [`CompactionStrategy::get_name`].
-pub const NAME: &str = "EccHealCompaction";
+pub(crate) const NAME: &str = "EccHealCompaction";
 
 /// Rewrites one ECC-flagged SST per invocation to clear a latent parity fault.
 ///

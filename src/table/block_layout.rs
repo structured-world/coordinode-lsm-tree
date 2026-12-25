@@ -61,7 +61,7 @@ pub(crate) fn encode_block_layouts(out: &mut Vec<u8>, layouts: &[(BlockOffset, V
 /// Decoded `block_layout` section: a lookup from a data block's file offset to
 /// the cumulative decompressed END offsets of its inner zstd blocks.
 #[derive(Debug, Default, Clone)]
-pub struct BlockLayoutMap {
+pub(crate) struct BlockLayoutMap {
     /// `(block_offset, cumulative_inner_block_ends)`, sorted ascending by
     /// offset for binary-search lookup.
     entries: Vec<(u64, Vec<u32>)>,
@@ -75,7 +75,7 @@ impl BlockLayoutMap {
     /// Returns an error if the payload is truncated, an inner count is < 2, or
     /// the entries are not strictly ascending by offset (a corrupt section
     /// must surface rather than silently mis-map a range).
-    pub fn decode(bytes: &[u8]) -> crate::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> crate::Result<Self> {
         // Manual little-endian slice parsing (no `crate::io::Read`), so the codec
         // stays `no_std + alloc`-clean. Any truncation or invariant violation
         // surfaces as a typed `InvalidHeader`, not a stringly-typed I/O error.
@@ -127,7 +127,7 @@ impl BlockLayoutMap {
     /// Cumulative inner-block END offsets for the data block at `offset`, or
     /// `None` if the block was not recorded (single inner block → full decode).
     #[cfg(feature = "zstd")]
-    pub fn ends_for(&self, offset: u64) -> Option<&[u32]> {
+    pub(crate) fn ends_for(&self, offset: u64) -> Option<&[u32]> {
         let idx = self
             .entries
             .binary_search_by_key(&offset, |(o, _)| *o)
@@ -136,13 +136,13 @@ impl BlockLayoutMap {
     }
 
     /// Number of recorded multi-inner-block data blocks.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Whether the map records no blocks at all.
     #[cfg(feature = "std")]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
@@ -155,7 +155,7 @@ impl BlockLayoutMap {
     /// data block split into inner zstd blocks, so the cross-check that reads
     /// this exists only where zstd does.
     #[cfg(all(feature = "std", feature = "zstd"))]
-    pub fn live_len(&self, from_offset: u64) -> usize {
+    pub(crate) fn live_len(&self, from_offset: u64) -> usize {
         self.entries
             .iter()
             .filter(|(off, _)| *off >= from_offset)

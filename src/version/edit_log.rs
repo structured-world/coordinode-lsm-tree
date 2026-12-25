@@ -31,7 +31,7 @@ use std::io::{Seek, SeekFrom};
 
 /// The edit log of the snapshot `v{snapshot_id}` in the tree folder `folder`.
 #[must_use]
-pub fn log_path(folder: &Path, snapshot_id: super::VersionId) -> crate::path::PathBuf {
+pub(crate) fn log_path(folder: &Path, snapshot_id: super::VersionId) -> crate::path::PathBuf {
     folder.join(alloc::format!("edits-{snapshot_id}"))
 }
 
@@ -47,7 +47,7 @@ pub fn log_path(folder: &Path, snapshot_id: super::VersionId) -> crate::path::Pa
 /// # Errors
 ///
 /// Returns an I/O error if the log cannot be created or emptied.
-pub fn create_log(
+pub(crate) fn create_log(
     fs: &dyn Fs,
     folder: &Path,
     snapshot_id: super::VersionId,
@@ -95,7 +95,7 @@ pub fn create_log(
 /// Returns an I/O error if the open or the write fails (`NotFound` for a log
 /// that is not there), an encoding error from [`VersionEdit::encode`], and
 /// [`crate::Error::InstallOutcomeUnknown`] when the record's sync fails.
-pub fn append_edit(
+pub(crate) fn append_edit(
     fs: &dyn Fs,
     path: &Path,
     edit: &VersionEdit,
@@ -161,7 +161,7 @@ pub fn append_edit(
 /// [`crate::Error::InvalidHeader`] if a checksum-valid record fails to decode,
 /// or [`crate::Error::TornManifestEditLog`] when the trailing record is
 /// torn / bit-rotted / mis-framed and `mode` does not tolerate that defect.
-pub fn replay_log(
+pub(crate) fn replay_log(
     fs: &dyn Fs,
     path: &Path,
     mode: crate::config::ManifestRecoveryMode,
@@ -180,7 +180,7 @@ pub fn replay_log(
 /// # Errors
 ///
 /// Returns an I/O error if the open (other than not-found) or the seek fails.
-pub fn log_size(fs: &dyn Fs, path: &Path) -> crate::Result<u64> {
+pub(crate) fn log_size(fs: &dyn Fs, path: &Path) -> crate::Result<u64> {
     match fs.open(path, &FsOpenOptions::new().read(true)) {
         Ok(mut file) => file.seek(SeekFrom::End(0)).map_err(crate::Error::from),
         Err(e) if e.kind() == crate::io::ErrorKind::NotFound => Ok(0),

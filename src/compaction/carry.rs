@@ -23,7 +23,7 @@ use crate::{InternalValue, UserKey};
 /// be neither encrypted nor ECC-protected, since a copy keeps the plain
 /// transform of the tables that may be carried, and its data blocks must be
 /// compressed, since compressing them again is all a copied block saves.
-pub fn plan(
+pub(crate) fn plan(
     config: &crate::Config,
     rc: &crate::runtime_config::RuntimeConfig,
     dest_canonical: usize,
@@ -69,7 +69,7 @@ pub fn plan(
 
 /// Where the rows the merge emitted go: written one by one, a whole group
 /// copied in their place, or a group rebuilt around the pages it copies.
-pub trait CarrySink {
+pub(crate) trait CarrySink {
     /// Writes one row.
     fn write(&mut self, row: InternalValue) -> crate::Result<()>;
 
@@ -104,7 +104,7 @@ pub trait CarrySink {
 
 /// What a compaction copied instead of encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Carried {
+pub(crate) struct Carried {
     /// Row groups copied whole.
     pub(crate) groups: u64,
     /// Data blocks copied whole.
@@ -226,7 +226,7 @@ impl Open {
 }
 
 /// Watches the rows a merge emits for the key ranges of the candidates.
-pub struct CarryMatcher {
+pub(crate) struct CarryMatcher {
     queue: CarryQueue,
     comparator: crate::comparator::SharedComparator,
     /// The candidate whose key range the merge is emitting.
@@ -468,7 +468,7 @@ impl CarryMatcher {
 /// pages between them, so every row page keeps its ordinal, which a copied
 /// page's stamp names.
 #[cfg(feature = "columnar")]
-pub fn align_row_pages(
+pub(crate) fn align_row_pages(
     source: &[InternalValue],
     source_pages: &[u32],
     emitted: &[InternalValue],
@@ -539,7 +539,7 @@ pub fn align_row_pages(
 /// it is one the writer would have split, and a group rebuilt with it could
 /// grow a page past what one block may hold.
 #[cfg(feature = "columnar")]
-pub fn changed_pages_fit(
+pub(crate) fn changed_pages_fit(
     emitted: &[InternalValue],
     (row_pages, copied): (&[u32], &[bool]),
     limit: u64,

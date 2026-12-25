@@ -31,7 +31,7 @@ use std::path::PathBuf;
 /// across all its entries, so entries carry no seqno of their own. Range
 /// tombstones are not batchable, mirroring [`crate::WriteBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BatchEntry {
+pub(crate) enum BatchEntry {
     Insert { key: Vec<u8>, value: Vec<u8> },
     Remove { key: Vec<u8> },
     RemoveWeak { key: Vec<u8> },
@@ -42,7 +42,7 @@ pub enum BatchEntry {
 /// matching engine call (`insert` / `remove` / `remove_weak` / `remove_range` /
 /// `merge` / `apply_batch`), never collapsing to `insert`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WalOp {
+pub(crate) enum WalOp {
     Insert { key: Vec<u8>, value: Vec<u8> },
     Remove { key: Vec<u8> },
     RemoveWeak { key: Vec<u8> },
@@ -53,21 +53,21 @@ pub enum WalOp {
 
 /// One logged write: the caller-assigned seqno plus the original operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WalRecord {
+pub(crate) struct WalRecord {
     pub seqno: u64,
     pub op: WalOp,
 }
 
 /// An append-only file WAL. Each [`append`](Self::append) encodes one
 /// [`WalRecord`] and fsyncs before returning.
-pub struct ReferenceWal {
+pub(crate) struct ReferenceWal {
     path: PathBuf,
     file: File,
 }
 
 impl ReferenceWal {
     /// Creates a fresh, empty WAL at `path` (truncating any existing file).
-    pub fn create(path: impl Into<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn create(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let file = OpenOptions::new()
             .create(true)
@@ -80,7 +80,7 @@ impl ReferenceWal {
 
     /// Reopens an existing WAL for replay + further appends after a crash. The
     /// file is opened for append so recovery can keep logging once it resumes.
-    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let file = OpenOptions::new().read(true).append(true).open(&path)?;
         Ok(Self { path, file })
@@ -88,7 +88,7 @@ impl ReferenceWal {
 
     /// Appends one record and fsyncs. On return the record is durable, so it is
     /// safe to apply the matching engine write (log-before-apply).
-    pub fn append(&mut self, record: &WalRecord) -> io::Result<()> {
+    pub(crate) fn append(&mut self, record: &WalRecord) -> io::Result<()> {
         let mut buf = Vec::new();
         encode_record(record, &mut buf);
         // Frame: [u32 payload length][payload]. The length prefix lets the
@@ -102,7 +102,7 @@ impl ReferenceWal {
     }
 
     /// Reads every surviving record back in append order.
-    pub fn records(&self) -> io::Result<Vec<WalRecord>> {
+    pub(crate) fn records(&self) -> io::Result<Vec<WalRecord>> {
         let mut file = File::open(&self.path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -117,7 +117,7 @@ impl ReferenceWal {
     ///
     /// Rewrites the whole file for simplicity; a production WAL would rotate
     /// segments instead.
-    pub fn trim_through(&mut self, w: u64) -> io::Result<()> {
+    pub(crate) fn trim_through(&mut self, w: u64) -> io::Result<()> {
         let kept: Vec<WalRecord> = self
             .records()?
             .into_iter()

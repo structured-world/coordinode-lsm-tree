@@ -66,9 +66,9 @@
 // vendored Ribbon filter uses, and what a standalone `structured-byteview`
 // crate would keep as its own lint config).
 #![allow(dead_code, unused_imports, unexpected_cfgs)]
-// `Slice` converts to and from `ByteView` on the default backend, which makes
-// this module's items public API there; only the `bytes_1` backend leaves them
-// crate-internal, so their `pub` stays.
+// `Builder` is public API on the default `Slice` backend, and its methods are
+// how a caller reaches `ByteView` and `Mutator`; only the `bytes_1` backend
+// leaves them crate-internal, so their `pub` stays.
 #![cfg_attr(feature = "bytes_1", allow(unreachable_pub))]
 #![allow(
     clippy::all,
@@ -83,10 +83,10 @@ mod builder;
 mod byteview;
 mod strview;
 
-pub use byteview::ByteView;
+pub(crate) use byteview::ByteView;
 #[cfg(not(feature = "bytes_1"))]
 pub(crate) use byteview::INLINE_SIZE;
-pub use strview::StrView;
+pub(crate) use strview::StrView;
 
 #[doc(hidden)]
 pub use byteview::{Builder, Mutator};

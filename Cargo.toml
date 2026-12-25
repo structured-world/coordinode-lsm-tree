@@ -372,6 +372,9 @@ structured-zstd = { version = "0.5", features = ["dict-builder", "lsm"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 
 [lints.rust]
+# An item no other crate can reach is written `pub(crate)`, so its visibility
+# holds even if the module around it is ever made public.
+unreachable_pub = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(coverage,coverage_nightly)',
   'cfg(zstd_any)',
@@ -662,6 +665,12 @@ required-features = ["std"]
 name = "scan_since"
 harness = false
 path = "benches/scan_since.rs"
+required-features = ["std"]
+
+[[bench]]
+name = "changed_in_range"
+harness = false
+path = "benches/changed_in_range.rs"
 required-features = ["std"]
 
 [[bench]]

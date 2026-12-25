@@ -26,7 +26,7 @@ use core::ops::Bound;
 /// families: SST / run readers seek on user keys, while memtable readers range
 /// over [`InternalKey`] bounds. The translation mirrors
 /// [`crate::range::TreeIter::create_range`]'s bound construction.
-pub struct ReseekCtx {
+pub(crate) struct ReseekCtx {
     /// User-key bounds — what SST / run leaf readers seek to.
     pub user: (Bound<UserKey>, Bound<UserKey>),
     /// Internal-key bounds — what memtable leaf readers range over.
@@ -38,7 +38,7 @@ pub struct ReseekCtx {
 /// Implemented by the leaf sources and by every wrapper in the seekable
 /// pipeline; each impl resets its own cursor / lookahead state and forwards the
 /// reposition to the layer it wraps.
-pub trait Reseekable {
+pub(crate) trait Reseekable {
     /// Reposition to the bounds in `ctx`, resetting all per-position state so
     /// the next forward / backward pull starts fresh at the new sub-range.
     fn reseek(&mut self, ctx: &ReseekCtx);

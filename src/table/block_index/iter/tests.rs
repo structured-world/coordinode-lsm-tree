@@ -37,7 +37,10 @@ fn from_block_iterates_all_entries() {
     let block = make_index_block(&[b"a", b"b", b"c"], 1);
     let mut iter = OwnedIndexBlockIter::from_block(block, default_comparator()).unwrap();
 
-    let keys: Vec<_> = iter.by_ref().map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter
+        .by_ref()
+        .map(|h| h.unwrap().end_key().to_vec())
+        .collect();
     assert_eq!(keys, vec![b"a", b"b", b"c"]);
 }
 
@@ -53,7 +56,7 @@ fn from_validated_block_after_prevalidation_iterates_all_entries() {
 
     let iter = OwnedIndexBlockIter::from_validated_block(block, default_comparator());
 
-    let keys: Vec<_> = iter.map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter.map(|h| h.unwrap().end_key().to_vec()).collect();
     assert_eq!(keys, vec![b"a", b"b", b"c"]);
 }
 
@@ -64,7 +67,10 @@ fn from_block_with_bounds_no_bounds_returns_all() {
         .unwrap();
 
     assert!(iter.is_some());
-    let keys: Vec<_> = iter.unwrap().map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter
+        .unwrap()
+        .map(|h| h.unwrap().end_key().to_vec())
+        .collect();
     assert_eq!(keys, vec![b"a", b"b", b"c"]);
 }
 
@@ -80,7 +86,10 @@ fn from_block_with_bounds_lo_bound_seeks_forward() {
     .unwrap();
 
     assert!(iter.is_some());
-    let keys: Vec<_> = iter.unwrap().map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter
+        .unwrap()
+        .map(|h| h.unwrap().end_key().to_vec())
+        .collect();
     assert_eq!(keys, vec![b"b", b"c"]);
 }
 
@@ -99,13 +108,13 @@ fn from_block_with_bounds_hi_bound_sets_back_cursor() {
     .unwrap();
 
     // Forward iteration still starts from the beginning
-    assert_eq!(iter.next().unwrap().end_key().as_ref(), b"a");
+    assert_eq!(iter.next().unwrap().unwrap().end_key().as_ref(), b"a");
 
     // seek_upper("c", 0) positions the back cursor at the first block
     // with end_key > "c", which is "d". next_back yields from there downward.
-    assert_eq!(iter.next_back().unwrap().end_key().as_ref(), b"d");
-    assert_eq!(iter.next_back().unwrap().end_key().as_ref(), b"c");
-    assert_eq!(iter.next_back().unwrap().end_key().as_ref(), b"b");
+    assert_eq!(iter.next_back().unwrap().unwrap().end_key().as_ref(), b"d");
+    assert_eq!(iter.next_back().unwrap().unwrap().end_key().as_ref(), b"c");
+    assert_eq!(iter.next_back().unwrap().unwrap().end_key().as_ref(), b"b");
     assert!(iter.next_back().is_none());
 }
 
@@ -124,7 +133,7 @@ fn from_block_with_bounds_both_bounds() {
     .unwrap()
     .unwrap();
 
-    let keys: Vec<_> = iter.map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter.map(|h| h.unwrap().end_key().to_vec()).collect();
     assert_eq!(keys, vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
 }
 
@@ -145,7 +154,7 @@ fn from_block_with_bounds_compressed_both_bounds() {
 
     // The upper bound keeps the block after "f" too, as with a restart interval
     // of one: it may hold older versions of "f".
-    let keys: Vec<_> = iter.map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter.map(|h| h.unwrap().end_key().to_vec()).collect();
     assert_eq!(
         keys,
         vec![
@@ -209,7 +218,10 @@ fn from_block_with_bounds_restart_interval_gt_one() {
     .unwrap();
 
     assert!(iter.is_some());
-    let keys: Vec<_> = iter.unwrap().map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter
+        .unwrap()
+        .map(|h| h.unwrap().end_key().to_vec())
+        .collect();
     assert_eq!(
         keys,
         vec![
@@ -247,7 +259,7 @@ fn from_block_with_upper_bound_restart_interval_gt_one() {
     // The walk starts at the block after the bound: it may hold older
     // versions of "edge-0002".
     let keys: Vec<_> =
-        std::iter::from_fn(|| iter.next_back().map(|h| h.end_key().to_vec())).collect();
+        std::iter::from_fn(|| iter.next_back().map(|h| h.unwrap().end_key().to_vec())).collect();
     assert_eq!(
         keys,
         vec![
@@ -281,6 +293,88 @@ fn seek_upper_behind_the_consumed_front_reports_an_empty_range() {
     }
 }
 
+/// An entry that does not decode ends the walk from either end with an error,
+/// given once, and the bounds seeking over it fail: the entries before it are
+/// handed out, and the block is never taken for a shorter one.
+#[test]
+fn undecodable_entry_is_an_error_from_either_end_and_from_the_bounds() {
+    let damaged = || {
+        let mut block = make_index_block(&[b"aaaa", b"bbbb", b"cccc"], 1);
+        let mut bytes = block.inner.data.to_vec();
+        let key = bytes.windows(4).position(|w| w == b"bbbb").unwrap();
+        // The key's length, right before it, now reaches past the block.
+        bytes[key - 1] = 0x7F;
+        block.inner.data = bytes.into();
+        block
+    };
+    let iter = || OwnedIndexBlockIter::from_block(damaged(), default_comparator()).unwrap();
+
+    let mut forward = iter();
+    assert_eq!(forward.next().unwrap().unwrap().end_key().as_ref(), b"aaaa");
+    assert!(forward.next().unwrap().is_err());
+    assert!(forward.next().is_none(), "reported once");
+
+    let mut backward = iter();
+    assert_eq!(
+        backward.next_back().unwrap().unwrap().end_key().as_ref(),
+        b"cccc"
+    );
+    assert!(backward.next_back().unwrap().is_err());
+    assert!(backward.next_back().is_none(), "reported once");
+
+    // The seeks probe the middle entry first.
+    for key in [b"aaaa", b"cccc"] {
+        let bound = Some((key.as_slice(), SeqNo::MAX));
+        for (lo, hi) in [(bound, None), (None, bound)] {
+            let bounded = OwnedIndexBlockIter::from_block_with_bounds(
+                damaged(),
+                default_comparator(),
+                lo,
+                hi,
+            );
+            assert!(bounded.is_err(), "{lo:?} {hi:?}");
+        }
+        let mut upper = iter();
+        assert!(upper.seek_upper(key, SeqNo::MAX), "an error to walk to");
+        assert!(upper.next().unwrap().is_err());
+    }
+}
+
+/// The error ends the walk from both ends: the end that did not meet the entry
+/// neither yields what lies beyond it nor reports it again, however the entries
+/// fall into restart intervals.
+#[test]
+fn undecodable_entry_reported_from_one_end_ends_the_other() {
+    for restart_interval in [1, 4] {
+        for key in [b"aaaa", b"bbbb", b"cccc"] {
+            for from_back in [false, true] {
+                let mut block = make_index_block(&[b"aaaa", b"bbbb", b"cccc"], restart_interval);
+                let mut bytes = block.inner.data.to_vec();
+                let at = bytes.windows(4).position(|w| w == key).unwrap();
+                bytes[at - 1] = 0x7F;
+                block.inner.data = bytes.into();
+                let mut iter =
+                    OwnedIndexBlockIter::from_block(block, default_comparator()).unwrap();
+
+                let case = format!("interval {restart_interval}, {key:?}, back: {from_back}");
+                let reported = (0..3).any(|_| {
+                    let item = if from_back {
+                        iter.next_back()
+                    } else {
+                        iter.next()
+                    };
+                    item.unwrap().is_err()
+                });
+                assert!(reported, "{case}");
+                for _ in 0..4 {
+                    assert!(iter.next_back().is_none(), "{case}");
+                    assert!(iter.next().is_none(), "{case}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn seek_upper_with_equal_end_keys_keeps_full_forward_limit_span() {
     let block = make_index_block(&[b"k", b"k", b"k", b"k"], 1);
@@ -288,7 +382,7 @@ fn seek_upper_with_equal_end_keys_keeps_full_forward_limit_span() {
 
     assert!(iter.seek_upper(b"k", SeqNo::MAX));
 
-    let keys: Vec<_> = iter.map(|h| h.end_key().to_vec()).collect();
+    let keys: Vec<_> = iter.map(|h| h.unwrap().end_key().to_vec()).collect();
     assert_eq!(
         keys,
         vec![b"k".to_vec(), b"k".to_vec(), b"k".to_vec(), b"k".to_vec()]

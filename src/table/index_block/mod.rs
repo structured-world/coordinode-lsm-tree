@@ -6,7 +6,7 @@ mod block_handle;
 mod iter;
 
 pub use block_handle::{BlockHandle, KeyedBlockHandle, RowGroupRef};
-pub use iter::Iter;
+pub(crate) use iter::Iter;
 
 use super::{
     Block,

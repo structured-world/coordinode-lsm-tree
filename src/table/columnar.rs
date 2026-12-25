@@ -1477,6 +1477,11 @@ pub const COL_VALUE_TYPE: u16 = 2;
 /// Column id of the (opaque) value column.
 pub const COL_VALUE: u16 = 3;
 
+/// The type of the seqno column.
+pub(crate) const SEQNO_TYPE: TypeTag = TypeTag::Number(Number::U64_LE);
+/// The type of the value-type column.
+pub(crate) const VALUE_TYPE_TYPE: TypeTag = TypeTag::Fixed(1);
+
 /// Builds a [`TypeTag::Bytes`] column body from per-row byte slices: a
 /// `(rows + 1)` little-endian `u32` offset table followed by the concatenated
 /// payload.
@@ -2197,16 +2202,9 @@ pub(crate) fn key_rows<'k>(
     comparator: &crate::comparator::SharedComparator,
     key_at: impl Fn(u32) -> Result<Cell<'k>>,
 ) -> Result<core::ops::Range<u32>> {
-    let mut lo = 0u32;
-    let mut hi = row_count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if comparator.compare(&key_at(mid)?, needle) == core::cmp::Ordering::Less {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
+    let lo = first_row_not(row_count, &key_at, |key| {
+        comparator.compare(key, needle) == core::cmp::Ordering::Less
+    })?;
     let mut end = lo;
     while end < row_count {
         if comparator.compare(&key_at(end)?, needle) != core::cmp::Ordering::Equal {
@@ -2215,6 +2213,59 @@ pub(crate) fn key_rows<'k>(
         end += 1;
     }
     Ok(lo..end)
+}
+
+/// The first of `row_count` rows whose key `before` does not hold for, `before`
+/// holding for the rows ahead of one and for none from it on. Reads the rows
+/// its search visits and nothing else.
+///
+/// # Errors
+///
+/// Whatever `key_at` returns for a row it cannot read.
+#[inline]
+pub(crate) fn first_row_not<'k>(
+    row_count: u32,
+    key_at: impl Fn(u32) -> Result<Cell<'k>>,
+    before: impl Fn(&[u8]) -> bool,
+) -> Result<u32> {
+    let mut lo = 0u32;
+    let mut hi = row_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(&key_at(mid)?) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// The seqno of row `row` of a page of `rows` rows.
+///
+/// # Errors
+///
+/// [`Error::InvalidHeader`] for a row outside the page or malformed.
+#[inline]
+pub(crate) fn seqno_of_row(seqnos: &expr::Rows<'_>, rows: u32, row: u32) -> Result<SeqNo> {
+    match seqnos.get(SEQNO_TYPE, rows, row)?.first_chunk::<8>() {
+        Some(bytes) => Ok(u64::from_le_bytes(*bytes)),
+        None => Err(Error::InvalidHeader("columnar: fixed8 row truncated")),
+    }
+}
+
+/// The value type of row `row` of a page of `rows` rows.
+///
+/// # Errors
+///
+/// [`Error::InvalidHeader`] for a row outside the page or malformed,
+/// [`Error::InvalidTag`] for an unknown value type.
+#[inline]
+pub(crate) fn value_type_of_row(types: &expr::Rows<'_>, rows: u32, row: u32) -> Result<ValueType> {
+    let Some(&byte) = types.get(VALUE_TYPE_TYPE, rows, row)?.first() else {
+        return Err(Error::InvalidHeader("columnar: value-type row truncated"));
+    };
+    ValueType::try_from(byte).map_err(|()| Error::InvalidTag(("ValueType", byte)))
 }
 
 /// One row page's columns as stored, for a lookup of a few of its rows.
@@ -2255,21 +2306,293 @@ pub(crate) struct PointPage<'a> {
     seqnos: Option<expr::Rows<'a>>,
     /// The value type column, the second added.
     types: Option<expr::Rows<'a>>,
-    /// The value sub-columns, each id checked against the ones before it.
-    /// Held inline for the usual one or two.
-    values: smallvec::SmallVec<[ValueColumn<'a>; 2]>,
-    /// Whether any value column carries nulls.
+    /// The value sub-columns.
+    values: ValueColumns<'a>,
+}
+
+/// One row page's value sub-columns, read a row at a time.
+///
+/// Filled a column at a time in write order: [`Self::add`] for each, then
+/// [`Self::finish`].
+#[derive(Default)]
+pub(crate) struct ValueColumns<'a> {
+    /// The sub-columns, each id checked against the ones before it. Held
+    /// inline for the usual one or two.
+    columns: smallvec::SmallVec<[ValueColumn<'a>; 2]>,
+    /// Whether any of them carries nulls.
     nullable: bool,
-    /// Whether the value columns are the cells of a split row; known once
-    /// the page is finished.
+    /// Whether they are the cells of a split row; known once finished.
     holds_cells: bool,
+    /// Whether there is one, without nulls and no cell of a split row: the
+    /// common shape, whose cell is the value. Known once finished.
+    plain: bool,
+}
+
+/// One row's value as its columns hold it.
+pub(crate) enum RowValue<'a> {
+    /// One column's cell, with the page it was read from.
+    Cell(expr::Cell<'a>, &'a Slice),
+    /// Put together from several columns, or empty.
+    Built(Slice),
+}
+
+impl RowValue<'_> {
+    /// The value as a handle of its own. Adds to `copied` the bytes of one
+    /// rebuilt from an ordinal; [`ValueColumns::value`] added those of a value
+    /// put together from several columns.
+    #[inline]
+    fn into_slice(self, copied: &mut usize) -> Slice {
+        match self {
+            Self::Cell(cell, page) => cell_slice(cell, page, copied),
+            Self::Built(value) => value,
+        }
+    }
+}
+
+/// `cell` of `page` as a handle of its own. Adds to `copied` the bytes of one
+/// rebuilt from an ordinal.
+#[inline]
+fn cell_slice(cell: expr::Cell<'_>, page: &Slice, copied: &mut usize) -> Slice {
+    match cell {
+        // Where the cell lies in the page the value is a view of it. A value
+        // short enough for the handle to hold inline is a view all the same
+        // and is not counted as copied, as the counter defines a view.
+        expr::Cell::Borrowed(bytes) => expr::view_of(page, bytes),
+        rebuilt @ expr::Cell::Inline { .. } => {
+            *copied += rebuilt.len();
+            Slice::from(&*rebuilt)
+        }
+    }
+}
+
+impl core::ops::Deref for RowValue<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Cell(cell, _) => cell,
+            Self::Built(value) => value,
+        }
+    }
+}
+
+impl<'a> ValueColumns<'a> {
+    /// Adds the next sub-column of a page of `rows` rows. Charges what its
+    /// row reads hold decoded to `budget`, the group's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] for an intrinsic column's id or one used
+    /// twice; [`Error::DecompressedSizeTooLarge`] past `budget`.
+    pub(crate) fn add(
+        &mut self,
+        rows: u32,
+        column: PageColumn<'a>,
+        budget: &mut DecodeBudget,
+    ) -> Result<()> {
+        if column.column_id < COL_VALUE || self.columns.iter().any(|v| v.0 == column.column_id) {
+            return Err(Error::InvalidHeader(
+                "columnar: value sub-column ids must be unique and must not overlap intrinsic columns",
+            ));
+        }
+        self.nullable |= column.validity.is_some();
+        self.columns.push((
+            column.column_id,
+            column.type_tag,
+            column.validity,
+            budget.rows(column.values, column.type_tag, rows)?,
+            column.page,
+        ));
+        Ok(())
+    }
+
+    /// Closes the columns once all are added.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] when there is none, or they are not the cells
+    /// of one row shape.
+    #[inline]
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        if !self.nullable
+            && let [(id, ..)] = self.columns.as_slice()
+            && !cells::holds_whole(*id)
+        {
+            self.plain = true;
+            return Ok(());
+        }
+        self.finish_assembled()
+    }
+
+    /// [`Self::finish`] for columns that are not [plain](Self::plain).
+    #[cold]
+    #[inline(never)]
+    fn finish_assembled(&mut self) -> Result<()> {
+        if self.columns.is_empty() {
+            return Err(Error::InvalidHeader(
+                "columnar: batch carries no value column",
+            ));
+        }
+        self.holds_cells = cells::holds_cells(self.columns.iter().map(|(id, ..)| id));
+        if self.holds_cells {
+            let shapes: Vec<(u16, TypeTag)> = self
+                .columns
+                .iter()
+                .map(|&(id, tag, ..)| (id, tag))
+                .collect();
+            cells::check_value_columns(&shapes)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::value`] as a handle of its own: a view of the page where the
+    /// value lies in one. Adds to `copied` the bytes of a value rebuilt or put
+    /// together.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::value`].
+    #[inline]
+    fn slice(
+        &self,
+        rows: u32,
+        row: u32,
+        value_type: ValueType,
+        copied: &mut usize,
+    ) -> Result<Slice> {
+        // Made straight from the cell, not by way of a `RowValue`.
+        if self.plain
+            && let Some((_, type_tag, _, access, page)) = self.columns.first()
+        {
+            if value_type.is_tombstone() {
+                return Ok(Slice::empty());
+            }
+            return Ok(cell_slice(access.get(*type_tag, rows, row)?, page, copied));
+        }
+        Ok(self
+            .assembled_value(rows, row, value_type, copied)?
+            .into_slice(copied))
+    }
+
+    /// The value of row `row` of a page of `rows` rows, a row of
+    /// `value_type`. Adds to `copied` the bytes of a value put together from
+    /// several columns.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] for a row outside the page or malformed.
+    #[inline]
+    pub(crate) fn value(
+        &self,
+        rows: u32,
+        row: u32,
+        value_type: ValueType,
+        copied: &mut usize,
+    ) -> Result<RowValue<'a>> {
+        if self.plain
+            && let Some((_, type_tag, _, access, page)) = self.columns.first()
+        {
+            if value_type.is_tombstone() {
+                return Ok(RowValue::Built(Slice::empty()));
+            }
+            return Ok(RowValue::Cell(access.get(*type_tag, rows, row)?, page));
+        }
+        self.assembled_value(rows, row, value_type, copied)
+    }
+
+    /// [`Self::value`] of columns that are not [plain](Self::plain): framed
+    /// from several, or from one with nulls, or a split row's cells. Kept out
+    /// of line, as it allocates, so that the common shape stays small where it
+    /// is inlined.
+    #[cold]
+    #[inline(never)]
+    fn assembled_value(
+        &self,
+        rows: u32,
+        row: u32,
+        value_type: ValueType,
+        copied: &mut usize,
+    ) -> Result<RowValue<'a>> {
+        if self.holds_cells {
+            return self.value_beside_cells(rows, row, value_type, copied);
+        }
+        if value_type.is_tombstone() {
+            // A tombstone has no value, whatever its row's cells hold: a
+            // null cell framed as a value would be its presence bits.
+            return Ok(RowValue::Built(Slice::empty()));
+        }
+        let cells = self
+            .columns
+            .iter()
+            .map(|(_, type_tag, validity, access, _)| {
+                Ok((
+                    *type_tag,
+                    if validity.is_none_or(|v| validity_bit(v, row)) {
+                        Some(access.get(*type_tag, rows, row)?)
+                    } else {
+                        None
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let built = if self.nullable {
+            let framed: Vec<(TypeTag, Option<&[u8]>)> =
+                cells.iter().map(|(t, c)| (*t, c.as_deref())).collect();
+            Slice::from(frame_value_cells_nullable(&framed)?)
+        } else {
+            let framed: Vec<(TypeTag, &[u8])> = cells
+                .iter()
+                .map(|(t, c)| (*t, c.as_deref().unwrap_or_default()))
+                .collect();
+            Slice::from(frame_value_cells(&framed)?)
+        };
+        *copied += built.len();
+        Ok(RowValue::Built(built))
+    }
+
+    /// [`Self::value`] where the columns are the cells of split rows: a value
+    /// stored whole beside them is handed out where it lies, a split row is
+    /// put together.
+    fn value_beside_cells(
+        &self,
+        rows: u32,
+        row: u32,
+        value_type: ValueType,
+        copied: &mut usize,
+    ) -> Result<RowValue<'a>> {
+        let mut present = self
+            .columns
+            .iter()
+            .filter(|(_, _, validity, ..)| validity.is_none_or(|v| validity_bit(v, row)));
+        if let Some((_, type_tag, _, access, page)) =
+            present.clone().find(|(id, ..)| cells::holds_whole(*id))
+        {
+            // A row stored whole has no cell in any other column.
+            if present.nth(1).is_some() {
+                return Err(cells::CORRUPT);
+            }
+            return Ok(RowValue::Cell(access.get(*type_tag, rows, row)?, page));
+        }
+
+        let mut row_cells = Vec::with_capacity(self.columns.len());
+        for (id, type_tag, _, access, _) in present {
+            row_cells.push((*id, *type_tag, access.get(*type_tag, rows, row)?));
+        }
+        let borrowed: Vec<(u16, TypeTag, Option<&[u8]>)> = row_cells
+            .iter()
+            .map(|(id, tag, cell)| (*id, *tag, Some(&**cell)))
+            .collect();
+        let built = cells::row_value(value_type, &borrowed)?;
+        *copied += built.len();
+        Ok(RowValue::Built(built))
+    }
 }
 
 impl<'a> PointPage<'a> {
     /// The type of the seqno column, checked when the page is prepared.
-    const SEQNO: TypeTag = TypeTag::Number(Number::U64_LE);
+    const SEQNO: TypeTag = SEQNO_TYPE;
     /// The type of the value type column, checked when the page is prepared.
-    const VALUE_TYPE: TypeTag = TypeTag::Fixed(1);
+    const VALUE_TYPE: TypeTag = VALUE_TYPE_TYPE;
 
     /// A page of `rows` rows with no column added yet.
     ///
@@ -2289,9 +2612,7 @@ impl<'a> PointPage<'a> {
             rows,
             seqnos: None,
             types: None,
-            values: smallvec::SmallVec::new(),
-            nullable: false,
-            holds_cells: false,
+            values: ValueColumns::default(),
         })
     }
 
@@ -2321,19 +2642,7 @@ impl<'a> PointPage<'a> {
             intrinsic(COL_VALUE_TYPE, Self::VALUE_TYPE)?;
             self.types = Some(budget.rows(column.values, Self::VALUE_TYPE, rows)?);
         } else {
-            if column.column_id < COL_VALUE || self.values.iter().any(|v| v.0 == column.column_id) {
-                return Err(Error::InvalidHeader(
-                    "columnar: value sub-column ids must be unique and must not overlap intrinsic columns",
-                ));
-            }
-            self.nullable |= column.validity.is_some();
-            self.values.push((
-                column.column_id,
-                column.type_tag,
-                column.validity,
-                budget.rows(column.values, column.type_tag, rows)?,
-                column.page,
-            ));
+            self.values.add(rows, column, budget)?;
         }
         Ok(())
     }
@@ -2351,18 +2660,7 @@ impl<'a> PointPage<'a> {
                 "columnar: batch missing the intrinsic columns",
             ));
         }
-        if self.values.is_empty() {
-            return Err(Error::InvalidHeader(
-                "columnar: batch carries no value column",
-            ));
-        }
-        self.holds_cells = cells::holds_cells(self.values.iter().map(|(id, ..)| id));
-        if self.holds_cells {
-            let shapes: Vec<(u16, TypeTag)> =
-                self.values.iter().map(|&(id, tag, ..)| (id, tag)).collect();
-            cells::check_value_columns(&shapes)?;
-        }
-        Ok(())
+        self.values.finish()
     }
 
     /// Prepares `page`, which carries every column but the key's, charging
@@ -2420,15 +2718,13 @@ impl<'a> PointPage<'a> {
             seqnos: Some(seqnos),
             types: Some(types),
             values,
-            nullable,
-            holds_cells,
         } = self
         else {
             return Err(Error::InvalidHeader(
                 "columnar: batch missing the intrinsic columns",
             ));
         };
-        let (rows, nullable, holds_cells) = (*rows, *nullable, *holds_cells);
+        let rows = *rows;
         if run.start >= run.end || run.end > rows {
             return Err(Error::InvalidHeader(
                 "columnar: key run outside its row page",
@@ -2457,86 +2753,13 @@ impl<'a> PointPage<'a> {
             {
                 continue;
             }
-            let Some(row_seqno) = seqnos
-                .get(Self::SEQNO, rows, row)?
-                .first_chunk::<8>()
-                .copied()
-                .map(u64::from_le_bytes)
-            else {
-                return Err(Error::InvalidHeader("columnar: fixed8 row truncated"));
-            };
+            let row_seqno = seqno_of_row(seqnos, rows, row)?;
             // A version the snapshot does not see: the next row is older.
             if row_seqno >= seqno {
                 continue;
             }
-            let Some(&vt_byte) = types.get(Self::VALUE_TYPE, rows, row)?.first() else {
-                return Err(Error::InvalidHeader("columnar: value-type row truncated"));
-            };
-            let value_type = ValueType::try_from(vt_byte)
-                .map_err(|()| Error::InvalidTag(("ValueType", vt_byte)))?;
-            let value = if holds_cells {
-                let mut row_cells = Vec::with_capacity(values.len());
-                for (id, type_tag, validity, access, _) in values {
-                    let cell = if validity.is_none_or(|v| validity_bit(v, row)) {
-                        Some(access.get(*type_tag, rows, row)?)
-                    } else {
-                        None
-                    };
-                    row_cells.push((*id, *type_tag, cell));
-                }
-                let borrowed: Vec<(u16, TypeTag, Option<&[u8]>)> = row_cells
-                    .iter()
-                    .map(|(id, tag, cell)| (*id, *tag, cell.as_deref()))
-                    .collect();
-                let value = cells::row_value(value_type, &borrowed)?;
-                *copied += value.len();
-                value
-            } else if value_type.is_tombstone() {
-                // A tombstone has no value, whatever its row's cells hold: a
-                // null cell framed as a value would be its presence bits.
-                Slice::empty()
-            } else if let (false, [(_, type_tag, _, access, page)]) = (nullable, values.as_slice())
-            {
-                // One value column without nulls, the common shape: its cell is
-                // the value, with no framing to build, and where the cell lies in
-                // the page the value is a view of it. A value short enough for
-                // the handle to hold inline is a view all the same and is not
-                // counted as copied, as the counter defines a view.
-                match access.get(*type_tag, rows, row)? {
-                    expr::Cell::Borrowed(bytes) => expr::view_of(page, bytes),
-                    rebuilt @ expr::Cell::Inline { .. } => {
-                        *copied += rebuilt.len();
-                        Slice::from(&*rebuilt)
-                    }
-                }
-            } else {
-                let cells = values
-                    .iter()
-                    .map(|(_, type_tag, validity, access, _)| {
-                        Ok((
-                            *type_tag,
-                            if validity.is_none_or(|v| validity_bit(v, row)) {
-                                Some(access.get(*type_tag, rows, row)?)
-                            } else {
-                                None
-                            },
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let value = if nullable {
-                    let framed: Vec<(TypeTag, Option<&[u8]>)> =
-                        cells.iter().map(|(t, c)| (*t, c.as_deref())).collect();
-                    Slice::from(frame_value_cells_nullable(&framed)?)
-                } else {
-                    let framed: Vec<(TypeTag, &[u8])> = cells
-                        .iter()
-                        .map(|(t, c)| (*t, c.as_deref().unwrap_or_default()))
-                        .collect();
-                    Slice::from(frame_value_cells(&framed)?)
-                };
-                *copied += value.len();
-                value
-            };
+            let value_type = value_type_of_row(types, rows, row)?;
+            let value = values.slice(rows, row, value_type, copied)?;
             return Ok(Some(KeyVersion {
                 seqno: row_seqno,
                 value_type,
@@ -2544,6 +2767,228 @@ impl<'a> PointPage<'a> {
             }));
         }
         Ok(None)
+    }
+}
+
+/// One row page prepared for a walk over the rows a [`Window`] covers: every
+/// column but the values', which are read only for a page that
+/// [holds](Self::holds_rows) such a row.
+///
+/// Filled a column at a time: [`Self::new`], then [`Self::add`] for each, then
+/// [`Self::narrow`].
+///
+/// [`Window`]: crate::changed_in_range::Window
+pub(crate) struct WindowPage<'a> {
+    /// The page's ordinal in its group.
+    pub(crate) ordinal: u16,
+    /// The page's rows.
+    rows: u32,
+    /// The rows left to walk: none, or the first is one the window covers.
+    run: core::ops::Range<u32>,
+    /// The table's deleted positions and the position of the page's first row.
+    deletes: Option<(&'a crate::table::delete_bitmap::DeleteBitmap, u32)>,
+    keys: Option<expr::Rows<'a>>,
+    seqnos: Option<expr::Rows<'a>>,
+    types: Option<expr::Rows<'a>>,
+}
+
+impl<'a> WindowPage<'a> {
+    /// A page of `rows` rows with no column added yet, starting at row `start`
+    /// of its group. `deletes` carries the position of the group's first row.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] for a page of no rows, or one whose positions
+    /// overflow: masked by wrapped ones, it would lose rows nobody deleted.
+    pub(crate) fn new(
+        ordinal: u16,
+        start: u32,
+        rows: u32,
+        deletes: Option<(&'a crate::table::delete_bitmap::DeleteBitmap, u32)>,
+    ) -> Result<Self> {
+        let Some(last) = rows.checked_sub(1) else {
+            return Err(Error::InvalidHeader(
+                "columnar: empty reconstructed data block",
+            ));
+        };
+        let deletes = match deletes {
+            Some((bitmap, group)) => {
+                let first = group.checked_add(start);
+                if first.and_then(|first| first.checked_add(last)).is_none() {
+                    return Err(Error::InvalidHeader(
+                        "columnar: row position exceeds u32::MAX",
+                    ));
+                }
+                first.map(|first| (bitmap, first))
+            }
+            None => None,
+        };
+        Ok(Self {
+            ordinal,
+            rows,
+            run: 0..rows,
+            deletes,
+            keys: None,
+            seqnos: None,
+            types: None,
+        })
+    }
+
+    /// Adds the page's key, seqno or value-type column. Charges what its row
+    /// reads hold decoded to `budget`, the group's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] for any other column or one of another type;
+    /// [`Error::DecompressedSizeTooLarge`] past `budget`.
+    pub(crate) fn add(&mut self, column: PageColumn<'a>, budget: &mut DecodeBudget) -> Result<()> {
+        let (slot, type_tag) = match column.column_id {
+            COL_USER_KEY => (&mut self.keys, TypeTag::Bytes),
+            COL_SEQNO => (&mut self.seqnos, SEQNO_TYPE),
+            COL_VALUE_TYPE => (&mut self.types, VALUE_TYPE_TYPE),
+            _ => {
+                return Err(Error::InvalidHeader(
+                    "columnar: unexpected intrinsic column layout",
+                ));
+            }
+        };
+        if column.type_tag != type_tag || column.validity.is_some() {
+            return Err(Error::InvalidHeader(
+                "columnar: unexpected intrinsic column layout",
+            ));
+        }
+        *slot = Some(budget.rows(column.values, type_tag, self.rows)?);
+        Ok(())
+    }
+
+    /// The key, seqno and value-type columns.
+    fn columns(&self) -> Result<(&expr::Rows<'a>, &expr::Rows<'a>, &expr::Rows<'a>)> {
+        match (&self.keys, &self.seqnos, &self.types) {
+            (Some(keys), Some(seqnos), Some(types)) => Ok((keys, seqnos, types)),
+            _ => Err(Error::InvalidHeader(
+                "columnar: batch missing the intrinsic columns",
+            )),
+        }
+    }
+
+    /// The seqno of row `row` if the window covers it and nothing deleted it.
+    #[inline]
+    fn covered(
+        &self,
+        seqnos: &expr::Rows<'_>,
+        row: u32,
+        window: &crate::changed_in_range::Window<'_>,
+    ) -> Result<Option<SeqNo>> {
+        let seqno = seqno_of_row(seqnos, self.rows, row)?;
+        if !window.holds_seqno(seqno) {
+            return Ok(None);
+        }
+        // The page's last position was checked against overflow.
+        if let Some((bitmap, first)) = self.deletes
+            && bitmap.contains(first + row)
+        {
+            return Ok(None);
+        }
+        Ok(Some(seqno))
+    }
+
+    /// Leaves the rows from the first one `window` covers to the last one
+    /// within its keys. The keys ascend, so the bounds are searched for; an
+    /// unbounded side reads no key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] for a missing column or a malformed row.
+    pub(crate) fn narrow(&mut self, window: &crate::changed_in_range::Window<'_>) -> Result<()> {
+        use core::{cmp::Ordering, ops::Bound};
+
+        let (keys, seqnos, _) = self.columns()?;
+        let key_at = |row| keys.get(TypeTag::Bytes, self.rows, row);
+        let order = |key: &[u8], bound: &[u8]| window.comparator.compare(key, bound);
+        let mut start = match window.lo {
+            Bound::Included(lo) => {
+                first_row_not(self.rows, key_at, |key| order(key, lo) == Ordering::Less)?
+            }
+            Bound::Excluded(lo) => {
+                first_row_not(self.rows, key_at, |key| order(key, lo) != Ordering::Greater)?
+            }
+            Bound::Unbounded => 0,
+        };
+        let end = match window.hi {
+            Bound::Included(hi) => {
+                first_row_not(self.rows, key_at, |key| order(key, hi) != Ordering::Greater)?
+            }
+            Bound::Excluded(hi) => {
+                first_row_not(self.rows, key_at, |key| order(key, hi) == Ordering::Less)?
+            }
+            Bound::Unbounded => self.rows,
+        };
+        while start < end && self.covered(seqnos, start, window)?.is_none() {
+            start += 1;
+        }
+        self.run = start..end;
+        Ok(())
+    }
+
+    /// Whether a row is left that the window covers.
+    pub(crate) fn holds_rows(&self) -> bool {
+        !self.run.is_empty()
+    }
+
+    /// Hands `visit` the rows `window` covers, in order, their keys and values
+    /// where they lie in their pages, until it answers `true`; whether it did.
+    /// `values` are this page's. Adds to `copied` the bytes of a value put
+    /// together from several columns.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] for a malformed row, the cells of a cell row
+    /// only when its value is asked for; [`Error::InvalidTag`] for an unknown
+    /// value type, and the first error `visit` returns.
+    pub(crate) fn visit(
+        &self,
+        values: &ValueColumns<'_>,
+        window: &crate::changed_in_range::Window<'_>,
+        copied: &mut usize,
+        visit: &mut impl FnMut(crate::changed_in_range::PointEntry<'_>) -> Result<bool>,
+    ) -> Result<bool> {
+        use crate::changed_in_range::{EntryValue, PointEntry};
+
+        let (keys, seqnos, types) = self.columns()?;
+        for row in self.run.clone() {
+            let Some(seqno) = self.covered(seqnos, row, window)? else {
+                continue;
+            };
+            let key = keys.get(TypeTag::Bytes, self.rows, row)?;
+            if key.is_empty() || key.len() > usize::from(u16::MAX) {
+                return Err(Error::InvalidHeader(
+                    "columnar: user key is empty or longer than u16::MAX",
+                ));
+            }
+            let kind = value_type_of_row(types, self.rows, row)?;
+            // A cell row is put together only for a caller that asks for it.
+            let found = if kind.is_cell_row() {
+                let mut build = || values.slice(self.rows, row, kind, copied);
+                visit(PointEntry {
+                    key: &key,
+                    kind,
+                    seqno,
+                    value: EntryValue::CellRow(&mut build),
+                })?
+            } else {
+                let value = values.value(self.rows, row, kind, copied)?;
+                visit(PointEntry {
+                    key: &key,
+                    kind,
+                    seqno,
+                    value: EntryValue::Stored(&value),
+                })?
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

@@ -26,7 +26,7 @@ pub(crate) trait BlockIndexIter:
     fn seek_upper(&mut self, key: &[u8], seqno: SeqNo) -> bool;
 }
 
-pub enum BlockIndexIterImpl {
+pub(crate) enum BlockIndexIterImpl {
     Full(self::full::Iter),
     Volatile(self::volatile::Iter),
     TwoLevel(self::two_level::Iter),
