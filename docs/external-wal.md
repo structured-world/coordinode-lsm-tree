@@ -343,8 +343,10 @@ compaction or drop collected.
 
 **When the floor counts as known.** Step 5 trusts the recorded floor, and the two
 ways of being wrong are not alike. Too high, it refuses more snapshots and leaves
-out more records, and the latest state is still right. Too low, it lets the
-replay count operands twice that were folded after the value was recorded. So the
+out more records, and the latest state is still right, except for a key that has
+only operands left in the log beside a zeroed value (the end of step 5). Too low,
+it lets the replay count operands twice that were folded after the value was
+recorded, and nothing shows it. So the
 recorded value has to be an upper bound at every moment, made durable BEFORE the
 operation that raises the floor:
 
