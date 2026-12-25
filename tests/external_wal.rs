@@ -2101,3 +2101,219 @@ fn blindly_replaying_lost_range_merges_double_counts() -> lsm_tree::Result<()> {
     );
     Ok(())
 }
+
+/// One step of the life of a store that loses a table (see [`LossyStore`]).
+enum Step {
+    /// Log a write, then apply it.
+    Write(u64, WalOp),
+    /// Flush at a GC watermark of 0, which collects nothing.
+    Flush,
+    /// Flush into a table the crash damages.
+    FlushLost,
+    /// Flush at this GC watermark: the memtable's chains fold below it.
+    FlushFolding(u64),
+    /// Major compaction at this GC watermark: chains fold below it, and the
+    /// bottom level zeroes the seqnos of what is left there.
+    Compact(u64),
+}
+
+fn put(seqno: u64, key: &str, value: &str) -> Step {
+    Step::Write(
+        seqno,
+        WalOp::Insert {
+            key: key.into(),
+            value: value.into(),
+        },
+    )
+}
+
+fn set_counter(seqno: u64, value: i64) -> Step {
+    Step::Write(
+        seqno,
+        WalOp::Insert {
+            key: b"counter".to_vec(),
+            value: value.to_le_bytes().to_vec(),
+        },
+    )
+}
+
+fn add(seqno: u64, delta: i64) -> Step {
+    Step::Write(
+        seqno,
+        WalOp::Merge {
+            key: b"counter".to_vec(),
+            value: delta.to_le_bytes().to_vec(),
+        },
+    )
+}
+
+fn remove_range(seqno: u64, start: &str, end: &str) -> Step {
+    Step::Write(
+        seqno,
+        WalOp::RemoveRange {
+            start: start.into(),
+            end: end.into(),
+        },
+    )
+}
+
+/// A store that lost one table and its manifest, with what its caller kept:
+/// the whole log and the retention floor.
+struct LossyStore {
+    dir: tempfile::TempDir,
+    wal: ReferenceWal,
+    /// The highest flushed seqno: every write of the steps is flushed.
+    w: u64,
+    /// The retention floor when the store went down.
+    floor: u64,
+}
+
+impl LossyStore {
+    /// The floor covers everything the steps fold only while install seqnos
+    /// lie above the writes, so the counter starts past them all.
+    const FIRST_INSTALL_SEQNO: u64 = 1_000;
+
+    fn config(folder: &Path) -> Config {
+        Config::new(
+            folder,
+            SequenceNumberCounter::new(Self::FIRST_INSTALL_SEQNO),
+            SequenceNumberCounter::default(),
+        )
+        .with_merge_operator(Some(Arc::new(CounterMerge)))
+    }
+
+    /// The table written last: the highest id among the files that hold one
+    /// (the folder keeps empty files for tables to come).
+    fn newest_table(folder: &Path) -> std::path::PathBuf {
+        std::fs::read_dir(folder.join("tables"))
+            .expect("read tables dir")
+            .map(|entry| entry.expect("dir entry"))
+            .filter(|entry| entry.metadata().expect("metadata").len() > 0)
+            .filter_map(|entry| {
+                let id = entry.file_name().to_string_lossy().parse::<u64>().ok()?;
+                Some((id, entry.path()))
+            })
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, path)| path)
+            .expect("a flushed table")
+    }
+
+    fn new(steps: &[Step]) -> lsm_tree::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let mut wal = ReferenceWal::create(dir.path().join("wal.log"))?;
+        let mut w = 0;
+        let mut lost = None;
+        let floor = {
+            let tree = Self::config(dir.path()).open()?;
+            for step in steps {
+                match step {
+                    Step::Write(seqno, op) => {
+                        let record = WalRecord {
+                            seqno: *seqno,
+                            op: op.clone(),
+                        };
+                        wal.append(&record)?;
+                        apply(&tree, &record)?;
+                        w = *seqno;
+                    }
+                    Step::Flush => tree.flush_active_memtable(0)?,
+                    Step::FlushLost => {
+                        tree.flush_active_memtable(0)?;
+                        lost = Some(Self::newest_table(dir.path()));
+                    }
+                    Step::FlushFolding(watermark) => tree.flush_active_memtable(*watermark)?,
+                    Step::Compact(watermark) => {
+                        tree.major_compact(u64::MAX, *watermark)?;
+                    }
+                }
+            }
+            tree.retention_floor()
+        };
+
+        let lost = lost.expect("a step loses a table");
+        let mut bytes = std::fs::read(&lost)?;
+        for byte in bytes.get_mut(8..24).expect("a table is longer") {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&lost, bytes)?;
+        for entry in std::fs::read_dir(dir.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name
+                .strip_prefix('v')
+                .is_some_and(|rest| rest.parse::<u64>().is_ok())
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(Self { dir, wal, w, floor })
+    }
+
+    /// Repairs the store and replays its log.
+    fn recover(&self) -> lsm_tree::Result<AnyTree> {
+        let (tree, report) = Self::config(self.dir.path())
+            .repair_retention_floor(self.floor)
+            .open_or_repair(lsm_tree::RepairPolicy::default())?;
+        let report = report.expect("a repair ran");
+        assert_eq!(
+            report.lost_coverage.len(),
+            1,
+            "one table left out: {report:?}"
+        );
+        reconcile_after_repair(&tree, &self.wal, &report, self.w)?;
+        Ok(tree)
+    }
+}
+
+/// The value of `key` a read at snapshot `at` returns, as text.
+fn text_at(tree: &AnyTree, key: &str, at: u64) -> lsm_tree::Result<Option<String>> {
+    Ok(tree
+        .get(key, at)?
+        .map(|value| String::from_utf8_lossy(&value).into_owned()))
+}
+
+/// Nothing was folded, so the newer value that survived does not stand for the
+/// lost older one: a snapshot between the two reads the older one, and it is
+/// above the floor, so it is served.
+#[test]
+fn reconciled_replay_with_a_known_floor_restores_a_lost_record_below_a_newer_survivor()
+-> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "old"),
+        Step::FlushLost,
+        put(5, "k", "new"),
+        Step::Flush,
+    ])?;
+    assert_eq!(store.floor, 0, "premise: nothing was folded");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 3)?.as_deref(), Some("old"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("new"));
+    Ok(())
+}
+
+/// The value of `k` was zeroed before its next version was written and lost.
+/// Collecting another key then raised the floor above that version, which
+/// makes it neither folded nor superseded: it is the key's newest value.
+#[test]
+fn reconciled_replay_restores_a_record_newer_than_a_zeroed_survivor() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "zeroed"),
+        Step::Flush,
+        Step::Compact(3),
+        put(5, "k", "newest"),
+        Step::FlushLost,
+        put(6, "other", "a"),
+        put(7, "other", "b"),
+        Step::FlushFolding(9),
+    ])?;
+    assert_eq!(
+        store.floor, 8,
+        "premise: the floor rose past the lost record"
+    );
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("newest"));
+    Ok(())
+}
