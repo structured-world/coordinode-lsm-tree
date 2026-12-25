@@ -393,9 +393,11 @@ matching entry (and add one for a new subsystem).
   replay includes the lost records the newer one supersedes, which step 5
   there skips: folding, zeroing and collecting a record all raise the floor to
   its seqno or above, so above the floor a surviving record never stands for a
-  lost one. Step 5 applies at and below the floor, and to the whole history
-  when the floor was not recorded. A merge operand that survived is not
-  replayed on either side (test
+  lost one. Step 5 applies at and below a floor above 0, and to the whole
+  history when the floor is not known. A floor known to be 0 says that nothing
+  was folded, and `has_changed_in_range` then answers a window from seqno 0:
+  step 5 applies to no record, and the lost ones of seqno 0 are replayed too.
+  A merge operand that survived is not replayed in any of these cases (test
   `lost_record_below_a_surviving_newer_one_is_met_once_written_back`).
 
 - **Retention costs the superseded versions above the floor, the history

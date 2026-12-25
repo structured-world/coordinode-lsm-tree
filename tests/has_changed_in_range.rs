@@ -883,8 +883,22 @@ fn window_from_zero_is_never_answered_from_folded_records() -> lsm_tree::Result<
 /// caller's log it is met again, and reads are those of the tree before.
 #[test]
 fn lost_record_below_a_surviving_newer_one_is_met_once_written_back() -> lsm_tree::Result<()> {
-    const FLOOR: SeqNo = 3;
-    let log: [(SeqNo, &str); 2] = [(5, "in the window"), (9, "past the window")];
+    lost_record_is_met_once_written_back(3, 5, (4, 7))
+}
+
+/// A floor of 0 refuses no window, one from seqno 0 included, so the lost
+/// record of seqno 0 is written back though it does not lie above the floor.
+#[test]
+fn lost_record_of_seqno_zero_is_met_once_written_back_with_floor_zero() -> lsm_tree::Result<()> {
+    lost_record_is_met_once_written_back(0, 0, (0, 1))
+}
+
+fn lost_record_is_met_once_written_back(
+    floor: SeqNo,
+    lost: SeqNo,
+    (from, end): (SeqNo, SeqNo),
+) -> lsm_tree::Result<()> {
+    let log: [(SeqNo, &str); 2] = [(lost, "in the window"), (9, "past the window")];
 
     let folder = get_tmp_folder();
     {
@@ -893,7 +907,7 @@ fn lost_record_below_a_surviving_newer_one_is_met_once_written_back() -> lsm_tre
             tree.insert("k", value, seqno);
             tree.flush_active_memtable(0)?;
         }
-        assert!(tree.has_changed_in_range("a"..="z", 4, 7, always_changed)?);
+        assert!(tree.has_changed_in_range("a"..="z", from, end, always_changed)?);
     }
 
     // The first table no longer verifies, and the manifest is gone.
@@ -918,7 +932,7 @@ fn lost_record_below_a_surviving_newer_one_is_met_once_written_back() -> lsm_tre
         SequenceNumberCounter::default(),
         SequenceNumberCounter::default(),
     )
-    .repair_retention_floor(FLOOR)
+    .repair_retention_floor(floor)
     .open_or_repair(lsm_tree::RepairPolicy::default())?;
     let AnyTree::Standard(tree) = tree else {
         panic!("expected Standard tree");
@@ -933,15 +947,18 @@ fn lost_record_below_a_surviving_newer_one_is_met_once_written_back() -> lsm_tre
         Some(&b"past the window"[..])
     );
     assert!(
-        !tree.has_changed_in_range("a"..="z", 4, 7, always_changed)?,
+        !tree.has_changed_in_range("a"..="z", from, end, always_changed)?,
         "premise: the write is lost",
     );
 
-    for (seqno, value) in log.into_iter().filter(|&(seqno, _)| seqno > FLOOR) {
+    for (seqno, value) in log
+        .into_iter()
+        .filter(|&(seqno, _)| seqno > floor || floor == 0)
+    {
         tree.insert("k", value, seqno);
     }
-    assert!(tree.has_changed_in_range("a"..="z", 4, 7, always_changed)?);
-    assert_eq!(tree.get("k", 7)?.as_deref(), Some(&b"in the window"[..]));
+    assert!(tree.has_changed_in_range("a"..="z", from, end, always_changed)?);
+    assert_eq!(tree.get("k", end)?.as_deref(), Some(&b"in the window"[..]));
     assert_eq!(
         tree.get("k", SeqNo::MAX)?.as_deref(),
         Some(&b"past the window"[..])

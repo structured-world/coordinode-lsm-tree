@@ -3692,8 +3692,10 @@ impl Tree {
     ///   record above the boundary that did not survive, also one that a newer
     ///   surviving record of its key supersedes. A replay that restores only
     ///   the newest state leaves that one out, and the query then misses it.
-    ///   At or below the boundary a compaction may have folded the record into
-    ///   the surviving one, and no window there is answered. Neither
+    ///   At or below a boundary above 0 a compaction may have folded the record
+    ///   into the surviving one, and no window there is answered. A boundary
+    ///   of 0 says that nothing was folded, and a window from 0 is answered:
+    ///   there, the lost records of seqno 0 are written back too. Neither
     ///   a successful open nor a restart does that; a report not yet
     ///   [acknowledged](crate::AbstractTree::acknowledge_repair_report) is
     ///   handed out again by `Config::open_or_repair`, not by this query.
