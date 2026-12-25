@@ -388,7 +388,15 @@ matching entry (and add one for a new subsystem).
   repair excluded or salvaged in part, whatever its value: only the
   `RepairReport` names them, and neither call consults it. Their answers hold
   again once the caller has replayed the reported loss (see
-  [external-wal.md](external-wal.md#4-replay-after-repair)).
+  [external-wal.md](external-wal.md#4-replay-after-repair)). For a snapshot
+  read below a surviving newer record, and for `has_changed_in_range`, that
+  replay includes the lost records the newer one supersedes, which step 5
+  there skips: folding, zeroing and collecting a record all raise the floor to
+  its seqno or above, so above the floor a surviving record never stands for a
+  lost one. Step 5 applies at and below the floor, and to the whole history
+  when the floor was not recorded. A merge operand that survived is not
+  replayed on either side (test
+  `lost_record_below_a_surviving_newer_one_is_met_once_written_back`).
 
 - **Retention costs the superseded versions above the floor, the history
   below it that no compaction has consumed yet, and what open readers hold.**

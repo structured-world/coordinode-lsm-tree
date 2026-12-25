@@ -1062,6 +1062,50 @@ mod tests {
         Ok(())
     }
 
+    /// What a compaction reads to find an input without written entries is its
+    /// own work: counted to it, and never to the reads made for callers. Nor is
+    /// what it reads to look for an entry tied with the synthetic one.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn major_compact_charges_the_look_for_synthetic_records_to_itself() -> crate::Result<()> {
+        for columnar in [false, cfg!(feature = "columnar")] {
+            for beside_values in [false, true] {
+                let folder = tempfile::tempdir()?;
+                let config = Config::new(
+                    folder.path(),
+                    SequenceNumberCounter::default(),
+                    SequenceNumberCounter::default(),
+                )
+                .use_cache(alloc::sync::Arc::new(crate::Cache::with_capacity_bytes(0)))
+                .index_block_pinning_policy(PinningPolicy::all(false));
+                let (tree, _) = Tree::open(config, DirectoryLock::Acquire, NewFolderNames::Synced)?;
+                tree.update_runtime_config(|cfg| cfg.columnar = columnar)?;
+                if beside_values {
+                    // Its seqnos reach past the deletion's, so only the block
+                    // tells that no entry is tied with it.
+                    tree.insert("c", "value", 4);
+                    tree.insert("x", "value", 9);
+                    tree.flush_active_memtable(0)?;
+                }
+                for (seqno, (key, end)) in (5..).zip([("c", "f"), ("m", "p")]) {
+                    tree.remove_range(key, end, seqno);
+                    tree.flush_active_memtable(0)?;
+                }
+
+                let case = format!("columnar: {columnar}, beside values: {beside_values}");
+                let before = (tree.metrics().block_io(), tree.metrics().bytes_copied());
+                let ran = tree.major_compact(u64::MAX, 0)?;
+                assert!(ran.work.measured.read > 0, "{case}");
+                assert_eq!(
+                    (tree.metrics().block_io(), tree.metrics().bytes_copied()),
+                    before,
+                    "{case}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The one entry of a table that holds range tombstones too may be a
     /// written one of any kind: a compaction keeps it.
     #[test]

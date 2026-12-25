@@ -9472,7 +9472,7 @@ impl Table {
         Ok(out)
     }
 
-    /// Hands `visit` the rows of the row group `handle` names that `window`
+    /// Hands `visit` the rows of the row group `group` reads that `window`
     /// covers, in stored order and with the seqnos the table stores, until it
     /// answers `true`; whether it did. `all_seqnos` tells that the window
     /// covers every seqno of the group.
@@ -9486,18 +9486,19 @@ impl Table {
     #[cfg(feature = "columnar")]
     fn visit_columnar_window(
         &self,
-        handle: &BlockHandle,
+        group: &crate::table::row_group::GroupRead<'_>,
         window: &crate::changed_in_range::Window<'_>,
         all_seqnos: bool,
-        fd: &LookupFd,
         visit: &mut impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
     ) -> crate::Result<bool> {
         let mut built = 0usize;
-        let visited = self.walk_columnar_window(handle, window, all_seqnos, fd, visit, &mut built);
+        let visited = self.walk_columnar_window(group, window, all_seqnos, visit, &mut built);
         // Charged whether the walk then succeeded or not: the values were
         // built.
         #[cfg(feature = "metrics")]
-        self.metrics.record_gather(built);
+        if group.charge.is_counted() {
+            self.metrics.record_gather(built);
+        }
         #[cfg(not(feature = "metrics"))]
         let _ = built;
         visited
@@ -9508,10 +9509,9 @@ impl Table {
     #[cfg(feature = "columnar")]
     fn walk_columnar_window(
         &self,
-        handle: &BlockHandle,
+        group: &crate::table::row_group::GroupRead<'_>,
         window: &crate::changed_in_range::Window<'_>,
         all_seqnos: bool,
-        fd: &LookupFd,
         visit: &mut impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
         built: &mut usize,
     ) -> crate::Result<bool> {
@@ -9525,8 +9525,6 @@ impl Table {
 
         const OUT_OF_ORDER: crate::Error =
             crate::Error::InvalidHeader("columnar: pages out of row order");
-
-        let group = self.group_read(handle, ReadCharge::Foreground, fd);
 
         let [lower, upper] = [window.lo, window.hi].map(|bound| match bound {
             Bound::Included(key) | Bound::Excluded(key) => Some(key),
@@ -9558,7 +9556,7 @@ impl Table {
         let deletes = self
             .delete_block_starts
             .as_ref()
-            .and_then(|starts| starts.get(&handle.offset().0))
+            .and_then(|starts| starts.get(&group.group.offset().0))
             .map(|&start| (self.delete_bitmap.as_ref(), start));
         let mut budget = DecodeBudget::default();
         let mut pages: PerRowPage<WindowPage<'_>> = PerRowPage::new();
@@ -9675,18 +9673,46 @@ impl Table {
 
     /// The key and seqno of the entry the writer made up, if this table holds
     /// range tombstones and no entry somebody wrote. Reads the one block of a
-    /// table with a single entry and range tombstones, and of no other.
+    /// table with a single entry and range tombstones, and of no other, as
+    /// [`Self::holds_entry_for_maintenance`] does.
     ///
     /// # Errors
     ///
     /// As [`Self::visit_seqno_range`].
-    pub(crate) fn holds_no_written_entry(&self) -> crate::Result<Option<(&UserKey, SeqNo)>> {
+    pub(crate) fn holds_no_written_entry(
+        &self,
+        pace: Option<&crate::table::util::Pacer>,
+    ) -> crate::Result<Option<(&UserKey, SeqNo)>> {
         let Some(place) = self.synthetic_entry_place() else {
             return Ok(None);
         };
         let every_key = (Bound::Unbounded, Bound::Unbounded);
-        let written = self.visit_seqno_range(0, SeqNo::MAX, every_key, |_| Ok(true))?;
+        let written = self.holds_entry_for_maintenance(0, SeqNo::MAX, every_key, pace)?;
         Ok((!written).then_some(place))
+    }
+
+    /// Whether [`Self::visit_seqno_range`] would hand out an entry, asked by
+    /// maintenance: its reads are not counted as a caller's, and `pace` is told
+    /// of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::visit_seqno_range`].
+    pub(crate) fn holds_entry_for_maintenance(
+        &self,
+        target_seqno: SeqNo,
+        end_seqno: SeqNo,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        pace: Option<&crate::table::util::Pacer>,
+    ) -> crate::Result<bool> {
+        self.visit_seqno_range_charged(
+            target_seqno,
+            end_seqno,
+            keys,
+            ReadCharge::Maintenance,
+            pace,
+            |_| Ok(true),
+        )
     }
 
     /// Hands `visit` the entries with a key in `keys` and a global seqno in
@@ -9707,6 +9733,27 @@ impl Table {
         target_seqno: SeqNo,
         end_seqno: SeqNo,
         keys: (Bound<&[u8]>, Bound<&[u8]>),
+        visit: impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        self.visit_seqno_range_charged(
+            target_seqno,
+            end_seqno,
+            keys,
+            ReadCharge::Foreground,
+            None,
+            visit,
+        )
+    }
+
+    /// [`Self::visit_seqno_range`] with its reads charged as `charge` says and
+    /// told to `pace` when given.
+    fn visit_seqno_range_charged(
+        &self,
+        target_seqno: SeqNo,
+        end_seqno: SeqNo,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        charge: ReadCharge,
+        pace: Option<&crate::table::util::Pacer>,
         mut visit: impl FnMut(PointEntry<'_>) -> crate::Result<bool>,
     ) -> crate::Result<bool> {
         use block_index::BlockIndexIter;
@@ -9752,7 +9799,11 @@ impl Table {
             }
         }
 
-        let mut index = self.block_index.iter();
+        let mut index = self.index_walk_charged(charge);
+        if let Some(pace) = pace {
+            index = index.with_pace(Arc::clone(pace));
+        }
+        let pace = pace.map(AsRef::as_ref);
         if let Bound::Included(lo) | Bound::Excluded(lo) = lower
             && !index.seek_lower(lo, SeqNo::MAX)
         {
@@ -9802,7 +9853,10 @@ impl Table {
                     {
                         let (min, max) = bounds.unwrap_or(self.metadata.seqnos);
                         self.visit_columnar_window(
-                            handle.as_ref(),
+                            &crate::table::row_group::GroupRead {
+                                pace,
+                                ..self.group_read(handle.as_ref(), charge, &fd)
+                            },
                             &crate::changed_in_range::Window {
                                 lo: lower,
                                 hi: upper,
@@ -9811,14 +9865,13 @@ impl Table {
                                 comparator: self.comparator.as_ref(),
                             },
                             min >= local_target && max <= local_end,
-                            &fd,
                             &mut offer,
                         )?
                     }
                     #[cfg(not(feature = "columnar"))]
                     false
                 } else {
-                    self.load_row_block(handle.as_ref(), ReadCharge::Foreground, None, &fd)?
+                    self.load_row_block(handle.as_ref(), charge, pace, &fd)?
                         .visit_window(
                             (lower, upper),
                             (local_target, local_end),

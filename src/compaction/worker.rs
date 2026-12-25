@@ -1241,7 +1241,7 @@ fn create_compaction_stream<'a>(
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
-    let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id));
+    let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
 
     for run in version.iter_levels().flat_map(|lvl| lvl.iter()) {
         if run.len() > 1 {
@@ -1330,7 +1330,7 @@ fn create_bounded_compaction_stream<'a>(
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
-    let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id));
+    let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
 
     for run in version.iter_levels().flat_map(|lvl| lvl.iter()) {
         for table in run.iter().filter(|x| to_compact.contains(&x.metadata.id)) {
@@ -1387,9 +1387,13 @@ fn create_bounded_compaction_stream<'a>(
 /// is strictly older, so at that key it is this entry a read finds first, and
 /// without it the merge would bring the other one back. The other may lie in a
 /// table the merge does not take, so every table that can hold it is asked.
+///
+/// `pace` is told of the reads of inputs alone: it counts the run's input
+/// bytes.
 fn inputs_without_written_rows(
     version: &Version,
     is_input: impl Fn(&TableId) -> bool,
+    pace: Option<&crate::table::util::Pacer>,
 ) -> Vec<TableId> {
     use core::ops::Bound::Included;
 
@@ -1398,7 +1402,7 @@ fn inputs_without_written_rows(
         .filter(|table| is_input(&table.id()))
         .filter(|table| {
             // One that cannot be read is left for the merge to fail on.
-            let made_up = table.holds_no_written_entry().unwrap_or(None);
+            let made_up = table.holds_no_written_entry(pace).unwrap_or(None);
             made_up.is_some_and(|(key, seqno)| {
                 let at_key: (_, _) = (Included(key.as_ref()), Included(key.as_ref()));
                 !version.iter_tables().any(|other| {
@@ -1408,7 +1412,12 @@ fn inputs_without_written_rows(
                         .overlaps_with_bounds_cmp(&at_key, other.comparator.as_ref())
                         // One that cannot be read does not rule the tie out.
                         && other
-                            .visit_seqno_range(seqno, seqno, at_key, |_| Ok(true))
+                            .holds_entry_for_maintenance(
+                                seqno,
+                                seqno,
+                                at_key,
+                                pace.filter(|_| is_input(&other.id())),
+                            )
                             .unwrap_or(true)
                 })
             })

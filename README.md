@@ -203,8 +203,9 @@ A manifest repair cannot learn from the tables what was collected: give it the
 last known boundary with `Config::repair_retention_floor`, or the repaired tree
 answers as if it held its whole history. Nor does the query know of the records a
 repair had to leave out: write back what the `RepairReport` names as lost
-([Replay after repair](docs/external-wal.md#4-replay-after-repair)) before taking
-"no change" for an answer.
+([Replay after repair](docs/external-wal.md#4-replay-after-repair)), including
+the records above that boundary which a newer surviving one supersedes, before
+taking "no change" for an answer.
 
 | Engine | CDC granularity | Survives compaction | Embeddable | Block-skip |
 |--------|-----------------|---------------------|------------|------------|

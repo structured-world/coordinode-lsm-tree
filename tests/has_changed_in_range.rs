@@ -877,6 +877,78 @@ fn window_from_zero_is_never_answered_from_folded_records() -> lsm_tree::Result<
     Ok(())
 }
 
+/// A repair leaves out the table of the window's write, and a newer value of
+/// the key survives. Above the retention floor no compaction folded anything,
+/// so the newer value does not stand for the lost one: written back from the
+/// caller's log it is met again, and reads are those of the tree before.
+#[test]
+fn lost_record_below_a_surviving_newer_one_is_met_once_written_back() -> lsm_tree::Result<()> {
+    const FLOOR: SeqNo = 3;
+    let log: [(SeqNo, &str); 2] = [(5, "in the window"), (9, "past the window")];
+
+    let folder = get_tmp_folder();
+    {
+        let tree = open_tree(folder.path())?;
+        for (seqno, value) in log {
+            tree.insert("k", value, seqno);
+            tree.flush_active_memtable(0)?;
+        }
+        assert!(tree.has_changed_in_range("a"..="z", 4, 7, always_changed)?);
+    }
+
+    // The first table no longer verifies, and the manifest is gone.
+    let table = folder.path().join("tables").join("0");
+    let mut bytes = std::fs::read(&table)?;
+    for byte in bytes.get_mut(8..24).expect("a table is longer") {
+        *byte ^= 0xFF;
+    }
+    std::fs::write(&table, bytes)?;
+    for entry in std::fs::read_dir(folder.path())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let version = name.to_string_lossy();
+        let version = version.strip_prefix('v').map(str::parse::<u64>);
+        if matches!(version, Some(Ok(_))) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+
+    let (tree, report) = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .repair_retention_floor(FLOOR)
+    .open_or_repair(lsm_tree::RepairPolicy::default())?;
+    let AnyTree::Standard(tree) = tree else {
+        panic!("expected Standard tree");
+    };
+    let report = report.expect("a repair ran");
+    let [(_, lo, hi, _)] = report.lost_coverage.as_slice() else {
+        panic!("one table left out: {report:?}");
+    };
+    assert_eq!((&**lo, &**hi), (b"k".as_slice(), b"k".as_slice()));
+    assert_eq!(
+        tree.get("k", SeqNo::MAX)?.as_deref(),
+        Some(&b"past the window"[..])
+    );
+    assert!(
+        !tree.has_changed_in_range("a"..="z", 4, 7, always_changed)?,
+        "premise: the write is lost",
+    );
+
+    for (seqno, value) in log.into_iter().filter(|&(seqno, _)| seqno > FLOOR) {
+        tree.insert("k", value, seqno);
+    }
+    assert!(tree.has_changed_in_range("a"..="z", 4, 7, always_changed)?);
+    assert_eq!(tree.get("k", 7)?.as_deref(), Some(&b"in the window"[..]));
+    assert_eq!(
+        tree.get("k", SeqNo::MAX)?.as_deref(),
+        Some(&b"past the window"[..])
+    );
+    Ok(())
+}
+
 // --- an answer that decides nothing ---
 
 /// Asking for a value the record already carries decides nothing. Read as

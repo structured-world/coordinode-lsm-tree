@@ -3688,7 +3688,12 @@ impl Tree {
     ///   answers from the rest. After a repair, do not take `Ok(false)` as "no
     ///   change" until what its [`RepairReport`](crate::RepairReport) names as
     ///   lost is written back from the caller's log
-    ///   ([`wal_replay_scope`](crate::RepairReport::wal_replay_scope)). Neither
+    ///   ([`wal_replay_scope`](crate::RepairReport::wal_replay_scope)): every
+    ///   record above the boundary that did not survive, also one that a newer
+    ///   surviving record of its key supersedes. A replay that restores only
+    ///   the newest state leaves that one out, and the query then misses it.
+    ///   At or below the boundary a compaction may have folded the record into
+    ///   the surviving one, and no window there is answered. Neither
     ///   a successful open nor a restart does that; a report not yet
     ///   [acknowledged](crate::AbstractTree::acknowledge_repair_report) is
     ///   handed out again by `Config::open_or_repair`, not by this query.
