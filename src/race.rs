@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// One thread runs `a` in every round. The emulator a cross target's tests run
 /// under keeps about 250 KiB of each thread that ever ran, so a thread a round
 /// takes gigabytes over tens of thousands of them.
-pub fn race_rounds<A: Send, B, X: Send, Y, E: From<std::io::Error>>(
+pub(crate) fn race_rounds<A: Send, B, X: Send, Y, E: From<std::io::Error>>(
     rounds: usize,
     set_up: impl Fn() -> Result<(A, B), E>,
     a: impl Fn(A) -> X + Send,
