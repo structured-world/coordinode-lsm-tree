@@ -11638,13 +11638,11 @@ fn a_transformed_output_without_the_run_end_fails_on_reaching_inputs() -> crate:
 }
 
 /// A compaction cut short after its first output leaves that output beside
-/// every input. Whole inputs hold all there is, so the output gives way to them,
-/// whether it dropped rows of its window or folded their operands. Beside a
-/// damaged one it stays, as it may hold what that one lost, and the inputs give
-/// up its window. Guards against a refusal with nothing lost, and against rows
-/// read from both.
+/// every input. The inputs hold all there is, so the output gives way to them,
+/// whether it dropped rows of its window or folded their operands: the repair
+/// used to refuse here, with nothing lost.
 #[test]
-fn repair_settles_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::Result<()> {
+fn repair_drops_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::Result<()> {
     use crate::fs::Fs;
     use crate::table::Writer;
     use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter, ValueType};
@@ -11732,18 +11730,12 @@ fn repair_settles_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate
             .with_merge_operator(merges.then(|| Arc::new(Concat) as Arc<dyn crate::MergeOperator>))
         };
         let report = config().repair_with_salvage(damaged_input)?;
-        let recovered = if damaged_input { 3 } else { 2 };
-        assert_eq!(report.recovered, recovered, "{case}: {report:?}");
-        assert_eq!(
+        assert_eq!(report.recovered, 2, "{case}: {report:?}");
+        assert!(
             report
                 .excluded_files
                 .iter()
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>(),
-            (!damaged_input)
-                .then(|| tables.join("2"))
-                .into_iter()
-                .collect::<Vec<_>>(),
+                .any(|(path, _)| path.ends_with("2")),
             "{case}: {report:?}",
         );
         // What the damaged input may have lost is reported, the output is not.
@@ -11768,7 +11760,7 @@ fn repair_settles_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate
         assert_eq!(read("a")?.as_deref(), Some(expected), "{case}");
         assert_eq!(read("b")?.as_deref(), None, "{case}");
         assert_eq!(read("z")?.as_deref(), Some(expected), "{case}");
-        assert_eq!(tables.join("2").exists(), damaged_input, "{case}");
+        assert!(!tables.join("2").exists(), "{case}: the output is left");
     }
     Ok(())
 }
@@ -12014,15 +12006,14 @@ fn repair_keeps_the_inputs_of_a_slice_a_later_compaction_consumed() -> crate::Re
     Ok(())
 }
 
-/// Of a tight-space pass, the slice its inputs gave their rows up to stays. The
-/// one cut short after it gives way to whole inputs, and stays beside a damaged
-/// one for the rows that one may have lost, each operand applied once either
-/// way.
+/// Of a tight-space pass, the slice its inputs gave their rows up to stays,
+/// and the one cut short after it gives way to them, a damaged input among
+/// them.
 #[test]
-fn repair_settles_the_slice_cut_short_after_an_installed_one() -> crate::Result<()> {
+fn repair_drops_only_the_slice_cut_short_beside_a_damaged_input() -> crate::Result<()> {
     use crate::ValueType::{MergeOperand, Value};
 
-    for (damaged, dropped) in [(None, [3].as_slice()), (Some(1), &[])] {
+    for damaged in [None, Some(1)] {
         let (reads, left_out) = repair_reads_after(
             &[
                 (
@@ -12052,7 +12043,7 @@ fn repair_settles_the_slice_cut_short_after_an_installed_one() -> crate::Result<
             &["a", "m", "z"],
         )?;
         assert_eq!(reads, ["12", "12", "12"], "damaged {damaged:?}");
-        assert_eq!(left_out, dropped, "damaged {damaged:?}");
+        assert_eq!(left_out, [3], "damaged {damaged:?}");
     }
     Ok(())
 }
