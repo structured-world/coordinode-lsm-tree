@@ -609,7 +609,8 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
     );
     println!(
         "               after the replay, flush and run a major compaction, both at GC watermark \
-         0, before the first read",
+         0 and without a compaction filter, before the first read; it is done once every \
+         table is in the last level",
     );
     println!("               full procedure: docs/external-wal.md, Replay after repair");
     for (path, lo, hi, bound) in &report.lost_coverage {

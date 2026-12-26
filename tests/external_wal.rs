@@ -916,13 +916,28 @@ fn reconcile_after_repair(
     // records and the survivors are in one order.
     tree.flush_active_memtable(0)?;
     tree.major_compact(u64::MAX, 0)?;
+    assert!(
+        is_merged_whole(tree),
+        "the compaction left tables out: make room for it and run it again",
+    );
     Ok(())
 }
 
-/// The replay of section 4: the tail above `w`, then per lost zone the retained
-/// records at or below the bound of the loss or the floor, whichever is higher,
-/// less the merge operands that survived (a multiset from
-/// `scan_since_seqno_in_range`) and the records a survivor stands for.
+/// Whether every table is in the last level. A major compaction short of room or
+/// of write budget returns `Ok` too, having merged some of the tables or none.
+fn is_merged_whole(tree: &AnyTree) -> bool {
+    let last_level = (0..)
+        .map_while(|level| tree.level_table_count(level))
+        .last();
+    last_level == Some(tree.table_count())
+}
+
+/// The replay of section 4: the tail above `w` less the merge operands an
+/// earlier run persisted, then per lost zone the retained records at or below
+/// the bound of the loss or the floor, whichever is higher, less the merge
+/// operands that survived (a multiset from `scan_since_seqno_in_range`) and the
+/// records a survivor stands for. An operand tied with a replayed write of its
+/// key is replayed either way.
 /// `floor` is the retention floor of the lost tree, `None` when not known.
 /// An UNSCOPABLE loss (`unknowable_losses`) has no bounds, so the whole
 /// keyspace is reconciled in ONE pass — running the per-range passes on top
@@ -942,9 +957,56 @@ fn replay_lost(
 
     let records = wal.records().expect("wal records");
 
-    // Tail replay (section 3), unchanged.
+    // The logged writes that hide every older entry of their key, by key and
+    // seqno. Replayed, one is the newest entry of its seqno and hides the
+    // operands of that seqno in the tables, so those are replayed with it.
+    let mut point_writes = std::collections::HashSet::new();
+    let mut weak_deletes = std::collections::HashSet::new();
+    for record in &records {
+        for write in Write::all_of(&record.op) {
+            match write {
+                Write::Point { key } => {
+                    point_writes.insert((key, record.seqno));
+                }
+                Write::WeakDelete { key } => {
+                    weak_deletes.insert((key, record.seqno));
+                }
+                Write::Operand { .. } | Write::Range { .. } => {}
+            }
+        }
+    }
+
+    let AnyTree::Standard(standard) = tree else {
+        panic!("this guard drives a standard tree");
+    };
+
+    // Tail replay (section 3), less the operands an earlier run of this
+    // procedure persisted before it was cut short.
+    let mut persisted = SurvivingOperands::new();
+    if let Some(above_w) = w.checked_add(1) {
+        for event in standard.scan_since_seqno(above_w)? {
+            if let ScanSinceEvent::MergeOperand {
+                key,
+                operand,
+                seqno,
+            } = event
+            {
+                *persisted
+                    .entry((key.to_vec(), seqno, operand.to_vec()))
+                    .or_default() += 1;
+            }
+        }
+    }
     for record in records.iter().filter(|r| r.seqno > w) {
-        apply(tree, record)?;
+        let seqno = record.seqno;
+        apply_where(tree, record, |write| match write {
+            Write::Operand { key, value } => {
+                point_writes.contains(&(key, seqno))
+                    || weak_deletes.contains(&(key, seqno))
+                    || !take_survivor(&mut persisted, key, seqno, value)
+            }
+            Write::Point { .. } | Write::WeakDelete { .. } | Write::Range { .. } => true,
+        })?;
     }
 
     let ceiling = match report.wal_replay_scope() {
@@ -1011,11 +1073,7 @@ fn replay_lost(
         // Surviving merge applications inside the zone, as a multiset of
         // (key, seqno, operand): the scan delivers one event per application
         // the tree will make, which is exactly the set to subtract.
-        let AnyTree::Standard(standard) = tree else {
-            panic!("this guard drives a standard tree");
-        };
-        let mut survived: std::collections::HashMap<(Vec<u8>, u64, Vec<u8>), usize> =
-            std::collections::HashMap::new();
+        let mut survived = SurvivingOperands::new();
         // A compaction-FOLDED merge chain leaves a plain surviving value at
         // the chain head's seqno and no operand events, so absence from the
         // multiset does not prove an operand was lost. Track the highest
@@ -1120,82 +1178,110 @@ fn replay_lost(
             .iter()
             .filter(|r| r.seqno <= ceiling && r.seqno <= w)
         {
-            match &record.op {
-                WalOp::Merge { key, value } if zone.covers_key(key) => {
-                    let covered = survived
-                        .get_mut(&(key.clone(), record.seqno, value.clone()))
-                        .filter(|count| **count > 0);
-                    match covered {
-                        // The operand survived the repair: replaying it would
-                        // fold it twice.
-                        Some(count) => *count -= 1,
-                        // Folded into (or superseded by) a surviving value or
-                        // tombstone: already accounted for.
-                        None if operand_superseded(key, record.seqno) => {}
-                        None => apply(tree, record)?,
-                    }
+            let seqno = record.seqno;
+            apply_where(tree, record, |write| match write {
+                Write::Operand { key, value } => {
+                    let hidden_by_a_replayed_write = (point_writes.contains(&(key, seqno))
+                        && !point_superseded(key, seqno))
+                        || (weak_deletes.contains(&(key, seqno)) && !weak_superseded(key, seqno));
+                    // Left out if it survived, or is folded into (or hidden
+                    // by) a surviving value or tombstone.
+                    zone.covers_key(key)
+                        && (hidden_by_a_replayed_write
+                            || !(take_survivor(&mut survived, key, seqno, value)
+                                || operand_superseded(key, seqno)))
                 }
-                WalOp::RemoveWeak { key } if zone.covers_key(key) => {
-                    if !weak_superseded(key, record.seqno) {
-                        apply(tree, record)?;
-                    }
-                }
-                WalOp::Insert { key, .. } | WalOp::Remove { key } if zone.covers_key(key) => {
-                    // A record a survivor stands for is left out; one TIED
-                    // with that survivor replays (see `point_superseded`).
-                    if !point_superseded(key, record.seqno) {
-                        apply(tree, record)?;
-                    }
-                }
-                // A range deletion is selected by SPAN OVERLAP with the lost
-                // coverage (its half-open `[start, end)` against the
-                // inclusive `[lo, hi]`), and replays blindly like a point
-                // delete: idempotent at its original seqno.
-                WalOp::RemoveRange { start, end }
-                    if zone.overlaps_span(start.as_slice(), end.as_slice()) =>
-                {
-                    apply(tree, record)?;
-                }
-                // A batch is a group of standalone operations sharing one
-                // seqno: each entry the lost zone covers gets the same
-                // treatment its standalone form gets — merge entries
-                // subtract the survivors, the rest replay blindly. Entries
-                // outside the zone were never lost and are skipped.
-                WalOp::Batch { entries } => {
-                    for entry in entries {
-                        match entry {
-                            BatchEntry::Insert { key, value }
-                                if zone.covers_key(key) && !point_superseded(key, record.seqno) =>
-                            {
-                                tree.insert(key.as_slice(), value.as_slice(), record.seqno);
-                            }
-                            BatchEntry::Remove { key }
-                                if zone.covers_key(key) && !point_superseded(key, record.seqno) =>
-                            {
-                                tree.remove(key.as_slice(), record.seqno);
-                            }
-                            BatchEntry::RemoveWeak { key }
-                                if zone.covers_key(key) && !weak_superseded(key, record.seqno) =>
-                            {
-                                tree.remove_weak(key.as_slice(), record.seqno);
-                            }
-                            BatchEntry::Merge { key, value } if zone.covers_key(key) => {
-                                let covered = survived
-                                    .get_mut(&(key.clone(), record.seqno, value.clone()))
-                                    .filter(|count| **count > 0);
-                                match covered {
-                                    Some(count) => *count -= 1,
-                                    None if operand_superseded(key, record.seqno) => {}
-                                    None => {
-                                        tree.merge(key.as_slice(), value.as_slice(), record.seqno);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
+                Write::WeakDelete { key } => zone.covers_key(key) && !weak_superseded(key, seqno),
+                // A record a survivor stands for is left out; one TIED with
+                // that survivor replays (see `point_superseded`).
+                Write::Point { key } => zone.covers_key(key) && !point_superseded(key, seqno),
+                // Selected by SPAN OVERLAP with the lost coverage (its
+                // half-open `[start, end)` against the inclusive `[lo, hi]`),
+                // and replayed blindly: idempotent at its original seqno.
+                Write::Range { start, end } => zone.overlaps_span(start, end),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
+type SurvivingOperands = std::collections::HashMap<(Vec<u8>, u64, Vec<u8>), usize>;
+
+/// Whether the tree holds this operand, which is then taken out of `survived`.
+fn take_survivor(survived: &mut SurvivingOperands, key: &[u8], seqno: u64, value: &[u8]) -> bool {
+    match survived.get_mut(&(key.to_vec(), seqno, value.to_vec())) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One write of a logged record, by what decides whether it is replayed.
+enum Write<'a> {
+    /// A put or a point delete.
+    Point { key: &'a [u8] },
+    /// A weak (single) delete.
+    WeakDelete { key: &'a [u8] },
+    /// A merge operand.
+    Operand { key: &'a [u8], value: &'a [u8] },
+    /// A range deletion of `[start, end)`.
+    Range { start: &'a [u8], end: &'a [u8] },
+}
+
+impl<'a> Write<'a> {
+    fn of_entry(entry: &'a BatchEntry) -> Self {
+        match entry {
+            BatchEntry::Insert { key, .. } | BatchEntry::Remove { key } => Self::Point { key },
+            BatchEntry::RemoveWeak { key } => Self::WeakDelete { key },
+            BatchEntry::Merge { key, value } => Self::Operand { key, value },
+        }
+    }
+
+    /// The writes of `op`: one, or one per entry of a batch.
+    fn all_of(op: &'a WalOp) -> Vec<Self> {
+        match op {
+            WalOp::Insert { key, .. } | WalOp::Remove { key } => vec![Self::Point { key }],
+            WalOp::RemoveWeak { key } => vec![Self::WeakDelete { key }],
+            WalOp::Merge { key, value } => vec![Self::Operand { key, value }],
+            WalOp::RemoveRange { start, end } => vec![Self::Range { start, end }],
+            WalOp::Batch { entries } => entries.iter().map(Self::of_entry).collect(),
+        }
+    }
+}
+
+/// Applies the writes of `record` that `replays` picks, each at the record's
+/// seqno. A batch is a group of standalone writes sharing one seqno, so each of
+/// its entries is picked by itself.
+fn apply_where(
+    tree: &AnyTree,
+    record: &WalRecord,
+    mut replays: impl FnMut(Write<'_>) -> bool,
+) -> lsm_tree::Result<()> {
+    let WalOp::Batch { entries } = &record.op else {
+        if Write::all_of(&record.op).into_iter().all(replays) {
+            apply(tree, record)?;
+        }
+        return Ok(());
+    };
+    for entry in entries {
+        if !replays(Write::of_entry(entry)) {
+            continue;
+        }
+        match entry {
+            BatchEntry::Insert { key, value } => {
+                tree.insert(key.as_slice(), value.as_slice(), record.seqno);
+            }
+            BatchEntry::Remove { key } => {
+                tree.remove(key.as_slice(), record.seqno);
+            }
+            BatchEntry::RemoveWeak { key } => {
+                tree.remove_weak(key.as_slice(), record.seqno);
+            }
+            BatchEntry::Merge { key, value } => {
+                tree.merge(key.as_slice(), value.as_slice(), record.seqno);
             }
         }
     }
@@ -2802,6 +2888,114 @@ fn reconciled_replay_folds_a_surviving_operand_onto_a_lost_put() -> lsm_tree::Re
     let store = LossyStore::new(&[set_counter(1, 1), Step::FlushLost, add(2, 5), Step::Flush])?;
     let tree = store.recover()?;
     assert_eq!(counter_at(&tree, 2)?, Some(1));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// The process dies once the replay is flushed, or once it is merged too, and
+/// before the report is acknowledged: the next start gets the same report and
+/// runs the replay again. What the first run persisted of the tail counts once.
+#[test]
+fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::Result<()> {
+    for merged_before_the_crash in [false, true] {
+        let mut store = LossyStore::new(&[
+            set_counter(1, 1),
+            Step::Flush,
+            put(2, "other", "lost"),
+            Step::FlushLost,
+        ])?;
+        // Logged, and never flushed before the store went down.
+        for step in [
+            add(3, 5),
+            add(3, 5),
+            put(4, "k", "once"),
+            remove_weak(5, "k"),
+        ] {
+            let Step::Write(record) = step else {
+                unreachable!("writes only");
+            };
+            store.wal.append(&record)?;
+        }
+
+        let config = || LossyStore::config(store.dir.path());
+        let report = config().repair()?;
+        {
+            let tree = config().open()?;
+            replay_lost(&tree, &store.wal, &report, store.w, Some(store.floor))?;
+            tree.flush_active_memtable(0)?;
+            if merged_before_the_crash {
+                tree.major_compact(u64::MAX, 0)?;
+            }
+        }
+
+        let tree = config().open()?;
+        reconcile_after_repair(&tree, &store.wal, &report, store.w, Some(store.floor))?;
+        assert_eq!(
+            counter_at(&tree, MAX_SEQNO)?,
+            Some(1 + 5 + 5),
+            "merged before the crash: {merged_before_the_crash}",
+        );
+        assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+        tree.major_compact(u64::MAX, 30)?;
+        assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    }
+    Ok(())
+}
+
+/// The volume has no room for the merge that ends the replay. The call returns
+/// `Ok` all the same, so the place of the tables tells whether it has run.
+#[test]
+fn replay_is_not_done_while_its_merge_is_skipped_for_space() -> lsm_tree::Result<()> {
+    let mem = MemFs::with_capacity(u64::MAX);
+    let dir = tempfile::tempdir()?;
+    let tree = LossyStore::config(dir.path())
+        .with_shared_fs(Arc::new(mem.clone()))
+        .open()?;
+    // The operand survived; the put below it was lost and is replayed.
+    for step in [add(2, 5), Step::Flush, set_counter(1, 1), Step::Flush] {
+        step.run(&tree)?;
+    }
+
+    let used = tree.storage_stats()?.used_bytes;
+    mem.set_capacity(used + 1);
+    let AnyTree::Standard(standard) = &tree else {
+        panic!("a standard tree");
+    };
+    standard.update_runtime_config(|c| c.storage_admission_check = true)?;
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(!is_merged_whole(&tree), "nothing was merged");
+
+    mem.set_capacity(u64::MAX);
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(is_merged_whole(&tree));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// A put and an operand of one seqno were folded into a value that survived.
+/// The put ties with that value and is replayed on top of it, so the operand
+/// the value had taken in has to come back with the put.
+#[test]
+fn reconciled_replay_keeps_an_operand_folded_onto_a_put_of_its_own_seqno() -> lsm_tree::Result<()> {
+    let steps = || {
+        [
+            // The range tombstone covers the key, so the fold may not zero it.
+            remove_range(1, "c", "d"),
+            set_counter(2, 1),
+            add(2, 5),
+            Step::FlushFolding(4),
+        ]
+    };
+    assert_eq!(
+        value_seqnos(&steps(), b"counter")?,
+        [2],
+        "premise: folded into one value at their seqno",
+    );
+
+    let mut steps = Vec::from(steps());
+    steps.extend([put(5, "a", "lost"), put(6, "z", "lost"), Step::FlushLost]);
+    let store = LossyStore::new(&steps)?;
+    let tree = store.recover()?;
     assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
     Ok(())
 }

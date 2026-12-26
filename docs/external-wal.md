@@ -213,8 +213,10 @@ you from the call that repaired, or from `Error::RepairedButUnopened` when a
 step after the commit failed, and the rebuilt tree keeps it: every later
 `open_or_repair` hands it out again, under the same `RepairReport::id`, until
 you call `AbstractTree::acknowledge_repair_report(id)`. Acknowledge only after
-the replay below is done and durable, so a process that dies in between gets
-the report again; record the ids you applied to skip a repeat. A repair over a
+all six steps below are done and durable, so a process that dies in between gets
+the report again. Then run them all again from the same `W`: the report does not
+tell how far the first run came, and step 3 leaves out what it persisted. Record
+the ids you finished to skip a repeat. A repair over a
 tree that still owes a report carries the earlier repair's losses in its own,
 and lists the earlier id in `RepairReport::includes`.
 
@@ -223,7 +225,8 @@ and lists the earlier id in `RepairReport::includes`.
    copies — a copy that dropped corrupt blocks lost data too, scoped by the
    damaged SOURCE's coverage, not the shrunken copy's) and
    `unknowable_losses`:
-   - `TailOnly` — nothing was lost; run the section 3 replay unchanged.
+   - `TailOnly` — nothing was lost; replay the tail of section 3, by the rule
+     of step 3 for its merge operands, and end with step 6.
    - `LostUpTo(b)` — in addition to the tail, replay every RETAINED record
      whose key falls inside a `lost_coverage` range and whose seqno is at or
      below `b` or the retention floor `F` of step 5, whichever is higher (all
@@ -268,6 +271,17 @@ and lists the earlier id in `RepairReport::includes`.
    the WAL records NOT covered by that multiset (decrement on match). The
    scan's event stream mirrors the read path — an operand appears once per
    application the tree will make — which is exactly the set to subtract.
+
+   **The tail needs the same check.** An earlier run of this procedure may have
+   flushed it before the process died. Before applying the tail, collect the
+   operands `scan_since_seqno(W + 1)` delivers and leave those out of it (none
+   can exist if `W` is the highest seqno there is).
+
+   **An operand goes with a put or delete of its own key and seqno.** If the log
+   holds one, a weak delete included, and it is replayed, replay the operand
+   too, whatever this step and step 5 say of it: the replayed write is the
+   newest entry of that seqno and hides the operand in the tables, folded or
+   not.
 4. **Replay order**: tail and lost-range records alike in increasing seqno
    order, each with its original operation, exactly as in section 3.
 5. **Leave out what a survivor stands for.** A compaction may have folded
@@ -289,7 +303,8 @@ and lists the earlier id in `RepairReport::includes`.
    that stands for older records, and the range tombstones that do. Leave
    out of the replay:
    - an operand at or below that value or tombstone (the fold took in the
-     operands up to and including the chain head's seqno);
+     operands up to and including the chain head's seqno), unless step 3 has
+     it go with a replayed put or delete;
    - a put or delete strictly below it. One TIED with it is replayed: point
      values of one seqno are told apart by the order they were applied in,
      and replaying all of them in WAL order restores it, since the memtable
@@ -335,6 +350,20 @@ and lists the earlier id in `RepairReport::includes`.
    compaction brings the copies of a key into one table, where they are
    collected together. The watermark is 0 so that nothing is collected before
    that. The repaired tables have to be compacted out of level 0 in any case.
+
+   **`Ok` does not say that everything was merged.** Short of room
+   (`storage_admission_check`) or of write budget, `major_compact` merges some
+   of the tables or none and returns `Ok`, and `tables_in` of its result does
+   not tell a pass that stopped halfway from a whole one. The step is done once
+   every table is in the last level: `level_table_count` of that level equals
+   `table_count`. Until then keep the tree out of service and the report
+   unacknowledged, make room or wait for budget, and call it again.
+
+   **Run it without a compaction filter.** A filter applies its verdicts at any
+   watermark, 0 included: it would drop or rewrite records before the first
+   read, and raise the retention floor over snapshots the replay restored. Open
+   the repaired tree with `Config::with_compaction_filter_factory(None)`, and
+   with the filter again once the report is acknowledged.
 
 **Retention is what makes this recoverable.** Records at or below `W` were
 trimmable under section 2, and a trimmed record inside a lost range is gone
@@ -441,6 +470,10 @@ test rather than silently diverge from the prose:
   `reconciled_replay_*` tests cover each rule of step 5 with the floor known,
   known to be 0 and not known, and with the `weak_delete_after_replay_*` tests
   what step 6 is for.
+  `reconciled_replay_repeated_after_a_crash_counts_the_tail_once` cuts the
+  procedure short and runs it again, and
+  `replay_is_not_done_while_its_merge_is_skipped_for_space` checks the test of
+  step 6 for a whole merge.
 
 Keep this spec and that proof in sync: a change to the contract should update
 both.

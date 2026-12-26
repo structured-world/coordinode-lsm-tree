@@ -191,7 +191,8 @@ pub struct RepairReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalReplayScope {
     /// Nothing was excluded: the standard tail replay (`seqno > W`) is
-    /// sufficient.
+    /// sufficient, less the merge operands an earlier attempt at it persisted
+    /// before the report was acknowledged.
     TailOnly,
     /// Coverage was lost at or below this sequence number. In addition to the
     /// tail, replay every RETAINED record whose key falls inside a
