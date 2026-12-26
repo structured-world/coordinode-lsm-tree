@@ -1280,18 +1280,21 @@ impl Block {
             #[cfg(feature = "lz4")]
             CompressionType::Lz4 => {
                 // Decompress straight into the Slice allocation, skipping the
-                // zero-fill and the Vec -> Slice copy. SAFETY: the slice goes to
-                // this one decoder and no open trait. It copies a short match in
-                // blocks of a fixed size, which may take in bytes past the match
-                // that it has not written, but only through `copy_within`, whose
-                // `ptr::copy` is untyped and may move uninitialized bytes. They
-                // land past the match and are written over by what follows;
-                // every other read is of bytes already written, whatever the
-                // stream holds. The length check below rejects a short fill.
-                // `from_raw_parts_mut` asks for initialized elements, and the
-                // decoder offers no `MaybeUninit` output to meet that with:
-                // the buffer is left unzeroed knowingly, for the cost of
-                // zeroing it (see the blob frame decoder).
+                // zero-fill and the Vec -> Slice copy.
+                // SAFETY: a known exception, not a proof. A `&mut [u8]` must
+                // cover initialized bytes, and this one does not until the
+                // decoder has filled it; the decoder takes no `MaybeUninit`
+                // output that would avoid it. Accepted because zeroing the
+                // output of this decoder first makes scans of 16 KiB blobs
+                // about 9% slower and random reads of them 4% (blocks: within
+                // noise), and both decode paths are kept the same.
+                // It rests on what this one decoder does, so check it again
+                // when the decoder changes: it copies a short match in blocks
+                // of a fixed size, which may take in unwritten bytes past the
+                // match, but only through `copy_within`, an untyped copy, and
+                // what follows writes over them. Every other read is of bytes
+                // already written, whatever the stream holds, and the length
+                // check below rejects a short fill.
                 #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
                 let mut builder =
                     unsafe { Slice::builder_unzeroed(header.uncompressed_length as usize) };

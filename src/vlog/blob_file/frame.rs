@@ -1218,19 +1218,18 @@ fn decompress(
 
         #[cfg(feature = "lz4")]
         CompressionType::Lz4 => {
-            // Straight into the payload's allocation, unzeroed: zeroing a whole
-            // chunk about to be written slows a blob scan. SAFETY: the slice
-            // goes to this one decoder and no open trait. It copies a short
-            // match in blocks of a fixed size, which may take in bytes past the
-            // match that it has not written, but only through `copy_within`,
-            // whose `ptr::copy` is untyped and may move uninitialized bytes.
-            // They land past the match and are written over by what follows;
-            // every other read is of bytes already written, whatever the stream
-            // holds. The length check below rejects a short fill.
-            // `from_raw_parts_mut` asks for initialized elements, and the
-            // decoder offers no `MaybeUninit` output to meet that with: the
-            // buffer is left unzeroed knowingly, as zeroing it makes a scan of
-            // 16 KiB blobs about 9% slower and random reads of them 4%.
+            // Straight into the payload's allocation, unzeroed.
+            // SAFETY: a known exception, not a proof. A `&mut [u8]` must cover
+            // initialized bytes, and this one does not until the decoder has
+            // filled it; the decoder takes no `MaybeUninit` output that would
+            // avoid it. Accepted because zeroing the buffer first makes scans
+            // of 16 KiB blobs about 9% slower and random reads of them 4%.
+            // It rests on what this one decoder does, so check it again when
+            // the decoder changes: it copies a short match in blocks of a fixed
+            // size, which may take in unwritten bytes past the match, but only
+            // through `copy_within`, an untyped copy, and what follows writes
+            // over them. Every other read is of bytes already written, whatever
+            // the stream holds, and the length check below rejects a short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
             let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
             let written = lz4_flex::block::decompress_into(stored, &mut builder)
