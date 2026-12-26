@@ -1288,6 +1288,10 @@ impl Block {
                 // land past the match and are written over by what follows;
                 // every other read is of bytes already written, whatever the
                 // stream holds. The length check below rejects a short fill.
+                // `from_raw_parts_mut` asks for initialized elements, and the
+                // decoder offers no `MaybeUninit` output to meet that with:
+                // the buffer is left unzeroed knowingly, for the cost of
+                // zeroing it (see the blob frame decoder).
                 #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
                 let mut builder =
                     unsafe { Slice::builder_unzeroed(header.uncompressed_length as usize) };

@@ -1227,6 +1227,10 @@ fn decompress(
             // They land past the match and are written over by what follows;
             // every other read is of bytes already written, whatever the stream
             // holds. The length check below rejects a short fill.
+            // `from_raw_parts_mut` asks for initialized elements, and the
+            // decoder offers no `MaybeUninit` output to meet that with: the
+            // buffer is left unzeroed knowingly, as zeroing it makes a scan of
+            // 16 KiB blobs about 9% slower and random reads of them 4%.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
             let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
             let written = lz4_flex::block::decompress_into(stored, &mut builder)

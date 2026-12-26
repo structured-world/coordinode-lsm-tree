@@ -198,7 +198,10 @@ parking_lot_core = { version = "0.10", optional = true }
 # LZ4 block codec for hot-path blocks. `default-features = false` drops the
 # `std` and `frame` defaults: only the block API is used, and it needs `alloc`
 # alone. The crate forbids unsafe code, which verify and salvage rely on: they
-# decompress SST bytes that may be damaged.
+# decompress SST bytes that may be damaged. It takes its output as `&mut [u8]`,
+# and the engine hands it an unzeroed one on purpose, because zeroing slows blob
+# reads; a new major version needs the safety comments at both `decompress_into`
+# calls checked again.
 lz4_flex = { version = "1", optional = true, default-features = false, features = ["alloc"] }
 # The codec's default features less `dict-builder`: the runtime-dispatched
 # SIMD kernels (dropping them leaves the scalar path), long-distance matching
