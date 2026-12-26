@@ -298,10 +298,38 @@ impl<'a> Accessor<'a> {
         size: usize,
     ) -> crate::io::Result<crate::Slice> {
         #[cfg(feature = "std")]
-        if self.split && size >= crate::file::SPLIT_MIN && crate::file::is_cold(file, offset) {
+        if self.may_split(size) && crate::file::is_cold(file, offset) {
             return crate::file::read_exact_split(file, offset, size);
         }
         crate::file::read_exact(file, offset, size)
+    }
+
+    /// Whether a read of `size` bytes is issued in parts at once when cold.
+    #[cfg(feature = "std")]
+    const fn may_split(&self, size: usize) -> bool {
+        self.split && size >= crate::file::SPLIT_MIN
+    }
+
+    /// Whether the `size` bytes of `file` at `offset`, chunks that are
+    /// cached, are read chunk by chunk; the device is asked for a cold run of
+    /// them as a whole first.
+    ///
+    /// Each is then read into the memory it is kept in, and checked while the
+    /// processor still holds it: out of one read of them all each would be
+    /// copied there. Large cold reads go in parts at once instead.
+    fn by_chunk(&self, file: &dyn crate::fs::FsFile, offset: u64, size: usize) -> bool {
+        #[cfg(feature = "std")]
+        if crate::file::is_cold(file, offset) {
+            if self.may_split(size) {
+                return false;
+            }
+            if let Err(e) = file.prefetch(offset, size as u64) {
+                log::debug!("read of cold chunks not asked for ahead: {e}");
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = (file, offset, size);
+        true
     }
 
     /// This accessor reading for a scan when `scan` is set (see
@@ -1294,8 +1322,8 @@ impl<'a> Accessor<'a> {
 
     /// Chunks `covered` of the value `head`, frame `head_frame` of
     /// `blob_file`, names: from the cache, or from another read of them, and
-    /// each run of those left in one request to the file, where they lie back
-    /// to back. With them the bytes read, where one request read them all.
+    /// each run of those left, which lie back to back, asked of the device at
+    /// once. With them the bytes read, where one request read them all.
     ///
     /// # Errors
     ///
@@ -1361,7 +1389,7 @@ impl<'a> Accessor<'a> {
                 tree_id, blob_file, head, head_frame, &run, cache, &mut leads, &mut held,
             )?;
             if run == *covered {
-                return Ok((held, Some(read)));
+                return Ok((held, read));
             }
         }
         Ok((held, None))
@@ -1400,10 +1428,10 @@ impl<'a> Accessor<'a> {
         }
     }
 
-    /// Reads chunks `run`, not empty, in one request, each cached as this
-    /// read caches what it reads and handed to the reads waiting on the leads
-    /// of it, and adds them to `held`. `leads`, of chunks of the run alone,
-    /// are all taken. Returns the bytes read.
+    /// Reads chunks `run`, not empty, each cached as this read caches what it
+    /// reads and handed to the reads waiting on the leads of it, and adds them
+    /// to `held`. `leads`, of chunks of the run alone, are all taken. Returns
+    /// the bytes read, where one request read them all.
     #[expect(
         clippy::too_many_arguments,
         reason = "one request: its value's place and head, its chunks, and who takes them"
@@ -1418,26 +1446,36 @@ impl<'a> Accessor<'a> {
         cache: Option<&Cache>,
         leads: &mut Vec<(u32, crate::cache::BlobLead<'_>)>,
         held: &mut Vec<HeldFrame>,
-    ) -> crate::Result<crate::Slice> {
+    ) -> crate::Result<Option<crate::Slice>> {
         let malformed = super::blob_file::reader::invalid_blob;
         let timer = Cache::time_load();
         let (start, end) = chunks_span(blob_file, head_frame, run)?;
         let len = usize::try_from(end - start).map_err(|_| malformed())?;
         let file = self.file(tree_id, blob_file)?;
-        self.count_request(len);
-        let bytes = self.read_value(file.as_ref(), start, len)?;
         let alone = run.end - run.start == 1;
+        let bytes = if !alone && cache.is_some() && self.by_chunk(file.as_ref(), start, len) {
+            None
+        } else {
+            self.count_request(len);
+            Some(self.read_value(file.as_ref(), start, len)?)
+        };
         let mut leads = leads.drain(..).peekable();
         for at in run.clone() {
             let (from, to) = chunks_span(blob_file, head_frame, &(at..at + 1))?;
-            let part = usize::try_from(from - start).map_err(|_| malformed())?
-                ..usize::try_from(to - start).map_err(|_| malformed())?;
-            if part.end > bytes.len() {
-                return Err(malformed());
-            }
+            let stored = if let Some(bytes) = &bytes {
+                let part = usize::try_from(from - start).map_err(|_| malformed())?
+                    ..usize::try_from(to - start).map_err(|_| malformed())?;
+                if part.end > bytes.len() {
+                    return Err(malformed());
+                }
+                bytes.slice(part)
+            } else {
+                let len = usize::try_from(to - from).map_err(|_| malformed())?;
+                self.count_request(len);
+                crate::file::read_exact(file.as_ref(), from, len)?
+            };
             let mut decoded = 0;
-            let parsed =
-                Reader::decode_chunk(blob_file, head, at, &bytes.slice(part), &mut decoded);
+            let parsed = Reader::decode_chunk(blob_file, head, at, &stored, &mut decoded);
             self.count_decoded(decoded);
             let chunk = parsed?;
             let Some(cache) = cache else {
@@ -1445,12 +1483,13 @@ impl<'a> Accessor<'a> {
                 continue;
             };
             // Cached as a view it would keep the whole request.
-            let chunk = if alone {
-                chunk
-            } else {
-                let (chunk, copied) = own_frame(chunk, &bytes, true);
-                self.count_gather(copied);
-                chunk
+            let chunk = match &bytes {
+                Some(bytes) if !alone => {
+                    let (chunk, copied) = own_frame(chunk, bytes, true);
+                    self.count_gather(copied);
+                    chunk
+                }
+                _ => chunk,
             };
             let place = BlobFrameAt {
                 blob_file_id: blob_file.id(),
