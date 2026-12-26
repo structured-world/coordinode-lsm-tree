@@ -401,6 +401,11 @@ pub struct FaultInjector {
     /// How many changes in all pass before every later one is refused, when
     /// set: see [`Self::stop_after_changes`].
     change_limit: spin::Mutex<Option<ChangeLimit>>,
+    /// The thread of each change let through and not made yet.
+    // no-std: spin::Mutex, waited on by polling.
+    changing: parking_lot::Mutex<Vec<std::thread::ThreadId>>,
+    /// Signalled as a change leaves `changing`.
+    changed: parking_lot::Condvar,
     /// The thread whose file removals pass, and the paths other threads were
     /// told are removed, in order: see
     /// [`Self::hold_removals_of_other_threads`].
@@ -425,6 +430,22 @@ struct ChangeLimit {
     torn: usize,
     /// Called once, in the first change that does not pass.
     reached: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// A change let through, from its count to the end of the backend's part.
+#[must_use = "the change is taken for made once this is dropped"]
+struct Change<'a>(&'a FaultInjector);
+
+impl Drop for Change<'_> {
+    fn drop(&mut self) {
+        let thread = std::thread::current().id();
+        let mut changing = self.0.changing.lock();
+        if let Some(at) = changing.iter().position(|id| *id == thread) {
+            changing.swap_remove(at);
+        }
+        drop(changing);
+        self.0.changed.notify_all();
+    }
 }
 
 /// What a test runs inside a positional read at one offset.
@@ -782,7 +803,7 @@ impl FaultInjector {
     /// [`Self::stop_after_changes`] that ends inside the change it stops at:
     /// a write there still hands its first `torn` bytes on (all of them, for a
     /// shorter one), and `reached` is called before the change returns, with
-    /// every other change waiting. While `reached` runs, nothing the engine
+    /// every change let through before it made and every later one waiting. While `reached` runs, nothing the engine
     /// would do about a failure is done: one that never returns holds the
     /// process still, for another to kill it at that very point.
     ///
@@ -884,15 +905,13 @@ impl FaultInjector {
         }
     }
 
-    /// Counts one change; whether it is past [`Self::stop_after_changes`].
-    fn stops_change(&self) -> bool {
-        self.stops_change_torn(|_| Ok(())).is_err()
-    }
-
-    /// Counts one change; an error if it is past [`Self::stop_after_changes`].
-    /// The first one that is hands on what `tear` makes of the bytes a torn
-    /// write leaves, and has [`Self::stop_in_change`]'s call made.
-    fn stops_change_torn(&self, tear: impl FnOnce(usize) -> io::Result<()>) -> io::Result<()> {
+    /// Counts one change and lets it through, to be made while the returned
+    /// value lives; an error if it is past [`Self::stop_after_changes`]. The
+    /// first one that is waits for those let through, hands on what `tear`
+    /// makes of the bytes a torn write leaves, and has
+    /// [`Self::stop_in_change`]'s call made.
+    fn admit_change(&self, tear: impl FnOnce(usize) -> io::Result<()>) -> io::Result<Change<'_>> {
+        let thread = std::thread::current().id();
         // Counted under the limit's lock: no change takes a place the limit
         // set meanwhile counts as made, and none passes while the call runs.
         let mut limit = self.change_limit.lock();
@@ -900,9 +919,17 @@ impl FaultInjector {
             .changes
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let Some(limit) = limit.as_mut().filter(|limit| made >= limit.at) else {
-            return Ok(());
+            self.changing.lock().push(thread);
+            return Ok(Change(self));
         };
         if let Some(reached) = limit.reached.take() {
+            // This thread's own is one a wrapper above this one let through:
+            // it ends only after this change does.
+            let mut changing = self.changing.lock();
+            while changing.iter().any(|id| *id != thread) {
+                self.changed.wait(&mut changing);
+            }
+            drop(changing);
             // Called whatever the backend makes of the torn bytes: the change
             // is the last one either way.
             let torn = tear(limit.torn);
@@ -912,15 +939,23 @@ impl FaultInjector {
         Err(io::Error::new(io::ErrorKind::Other, "stopped"))
     }
 
-    /// [`Self::stops_change`] for a change of `op` the rules do not see.
-    fn pass_change(&self, op: &str) -> io::Result<()> {
-        if self.stops_change() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                alloc::format!("stopped before {op}"),
-            ));
+    /// [`Self::admit_change`] for a change of `op` the rules do not see.
+    fn pass_change(&self, op: &str) -> io::Result<Change<'_>> {
+        self.admit_change(|_| Ok(())).map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, alloc::format!("stopped before {op}"))
+        })
+    }
+
+    /// [`Self::admit_change`] for a change of `op` at `path`, which a rule may
+    /// fail.
+    fn begin_change(&self, op: FaultOp, path: &Path) -> io::Result<Change<'_>> {
+        let change = self
+            .admit_change(|_| Ok(()))
+            .map_err(|_| fault_error(io::ErrorKind::Other, op))?;
+        match self.check_counted(op, Some(path)) {
+            Some(Fault::Error(kind)) => Err(fault_error(kind, op)),
+            _ => Ok(change),
         }
-        Ok(())
     }
 
     /// Arms `rule`. Rules are evaluated in arm order; the first rule that
@@ -1066,6 +1101,12 @@ impl FaultInjector {
         self.opens.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Records `bytes` written to the file at `path`, a shortened or a torn
+    /// write as well as a whole one.
+    fn log_write(&self, path: &Path, bytes: usize) {
+        self.write_log.lock().push((path.to_path_buf(), bytes));
+    }
+
     /// Records one sync of `kind` on `path`.
     fn note_sync(&self, path: &Path, kind: SyncKind) {
         self.syncs.lock().push((path.to_path_buf(), kind));
@@ -1171,11 +1212,10 @@ impl FaultInjector {
 
     /// Consults the rules for an operation of `op` at `path`, advancing the
     /// matched rule's skip/fire counters. Returns the [`Fault`] to apply, or
-    /// `None` to let the operation proceed normally.
+    /// `None` to let the operation proceed normally. One that changes the disk
+    /// goes through [`Self::begin_change`].
     fn check(&self, op: FaultOp, path: Option<&Path>) -> Option<Fault> {
-        if op.changes_the_disk() && self.stops_change() {
-            return Some(Fault::Error(io::ErrorKind::Other));
-        }
+        debug_assert!(!op.changes_the_disk(), "{op:?} is not counted as a change");
         self.check_counted(op, path)
     }
 
@@ -1387,9 +1427,11 @@ impl<F: Fs> Fs for FaultFs<F> {
         if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::Open, Some(path)) {
             return Err(fault_error(kind, FaultOp::Open));
         }
-        if opts.create || opts.create_new || opts.truncate {
-            self.injector.pass_change("a creating open")?;
-        }
+        let _change = if opts.create || opts.create_new || opts.truncate {
+            Some(self.injector.pass_change("a creating open")?)
+        } else {
+            None
+        };
         let inner = self.inner.open(path, opts)?;
         // The descriptor a wrapper below shows only to a handle wrapping it.
         let fd = pass_through(|| inner.backing_fd());
@@ -1448,16 +1490,12 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::CreateDirAll, Some(path)) {
-            return Err(fault_error(kind, FaultOp::CreateDirAll));
-        }
+        let _change = self.injector.begin_change(FaultOp::CreateDirAll, path)?;
         self.inner.create_dir_all(path)
     }
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::CreateDir, Some(path)) {
-            return Err(fault_error(kind, FaultOp::CreateDir));
-        }
+        let _change = self.injector.begin_change(FaultOp::CreateDir, path)?;
         self.inner.create_dir(path)
     }
 
@@ -1471,9 +1509,7 @@ impl<F: Fs> Fs for FaultFs<F> {
         if self.injector.holds_removal(path) {
             return Ok(());
         }
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::RemoveFile, Some(path)) {
-            return Err(fault_error(kind, FaultOp::RemoveFile));
-        }
+        let _change = self.injector.begin_change(FaultOp::RemoveFile, path)?;
         if self.injector.removal_refused(path) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1486,18 +1522,14 @@ impl<F: Fs> Fs for FaultFs<F> {
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         #[cfg(test)]
         self.injector.run_removal_hooks(FaultOp::RemoveDirAll, path);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::RemoveDirAll, Some(path)) {
-            return Err(fault_error(kind, FaultOp::RemoveDirAll));
-        }
+        let _change = self.injector.begin_change(FaultOp::RemoveDirAll, path)?;
         self.inner.remove_dir_all(path)
     }
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
         #[cfg(test)]
         self.injector.run_removal_hooks(FaultOp::RemoveDir, path);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::RemoveDir, Some(path)) {
-            return Err(fault_error(kind, FaultOp::RemoveDir));
-        }
+        let _change = self.injector.begin_change(FaultOp::RemoveDir, path)?;
         self.inner.remove_dir(path)
     }
 
@@ -1519,7 +1551,7 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn symlink(&self, target: &Path, link: &Path, to_dir: bool) -> io::Result<()> {
-        self.injector.pass_change("a symbolic link")?;
+        let _change = self.injector.pass_change("a symbolic link")?;
         self.inner.symlink(target, link, to_dir)
     }
 
@@ -1530,9 +1562,7 @@ impl<F: Fs> Fs for FaultFs<F> {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         // Rename rules match the destination path: that is the stable name
         // (a published table, a sidecar) a test targets.
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::Rename, Some(to)) {
-            return Err(fault_error(kind, FaultOp::Rename));
-        }
+        let _change = self.injector.begin_change(FaultOp::Rename, to)?;
         self.inner.rename(from, to)?;
         self.injector.note_renamed(from, to);
         Ok(())
@@ -1547,9 +1577,7 @@ impl<F: Fs> Fs for FaultFs<F> {
 
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
         self.injector.note_sync(path, SyncKind::Directory);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncDirectory, Some(path)) {
-            return Err(fault_error(kind, FaultOp::SyncDirectory));
-        }
+        let _change = self.injector.begin_change(FaultOp::SyncDirectory, path)?;
         self.inner.sync_directory(path)
     }
 
@@ -1559,9 +1587,7 @@ impl<F: Fs> Fs for FaultFs<F> {
             .directory_sync_log
             .lock()
             .push((path.to_path_buf(), mode));
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncDirectory, Some(path)) {
-            return Err(fault_error(kind, FaultOp::SyncDirectory));
-        }
+        let _change = self.injector.begin_change(FaultOp::SyncDirectory, path)?;
         self.inner.sync_directory_with(path, mode)
     }
 
@@ -1572,9 +1598,10 @@ impl<F: Fs> Fs for FaultFs<F> {
     /// An injected failure is one of the flush itself.
     fn sync_device_noting(&self, path: &Path) -> Result<(), (io::Error, bool)> {
         self.injector.note_sync(path, SyncKind::Device);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncDevice, Some(path)) {
-            return Err((fault_error(kind, FaultOp::SyncDevice), true));
-        }
+        let _change = self
+            .injector
+            .begin_change(FaultOp::SyncDevice, path)
+            .map_err(|error| (error, true))?;
         self.inner.sync_device_noting(path)
     }
 
@@ -1590,9 +1617,7 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn hard_link(&self, src: &Path, dst: &Path) -> io::Result<()> {
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::HardLink, Some(dst)) {
-            return Err(fault_error(kind, FaultOp::HardLink));
-        }
+        let _change = self.injector.begin_change(FaultOp::HardLink, dst)?;
         self.inner.hard_link(src, dst)
     }
 
@@ -1632,9 +1657,7 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn punch_hole(&self, path: &Path, offset: u64, len: u64) -> io::Result<()> {
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::PunchHole, Some(path)) {
-            return Err(fault_error(kind, FaultOp::PunchHole));
-        }
+        let _change = self.injector.begin_change(FaultOp::PunchHole, path)?;
         self.injector
             .punch_log
             .lock()
@@ -1643,14 +1666,12 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn reflink_file(&self, src: &Path, dst: &Path) -> io::Result<()> {
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::Reflink, Some(dst)) {
-            return Err(fault_error(kind, FaultOp::Reflink));
-        }
+        let _change = self.injector.begin_change(FaultOp::Reflink, dst)?;
         self.inner.reflink_file(src, dst)
     }
 
     fn truncate_file(&self, path: &Path) -> io::Result<()> {
-        self.injector.pass_change("a truncation")?;
+        let _change = self.injector.pass_change("a truncation")?;
         self.inner.truncate_file(path)
     }
 
@@ -1817,17 +1838,6 @@ struct FaultFile {
     injector: Arc<FaultInjector>,
 }
 
-impl FaultFile {
-    /// Records `bytes` written to this file's backend, a shortened write as
-    /// well as a whole one.
-    fn log_write(&self, bytes: usize) {
-        self.injector
-            .write_log
-            .lock()
-            .push((self.path.clone(), bytes));
-    }
-}
-
 impl Drop for FaultFile {
     fn drop(&mut self) {
         self.injector.note_closed(self.handle);
@@ -1851,9 +1861,13 @@ impl std::io::Read for FaultFile {
 impl std::io::Write for FaultFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let inner = &mut self.inner;
-        self.injector.stops_change_torn(|torn| {
+        let _change = self.injector.admit_change(|torn| {
             let (head, _) = buf.split_at(torn.min(buf.len()));
-            Ok(inner.write_all(head)?)
+            if !head.is_empty() {
+                inner.write_all(head)?;
+                self.injector.log_write(&self.path, head.len());
+            }
+            Ok(())
         })?;
         match self
             .injector
@@ -1870,12 +1884,12 @@ impl std::io::Write for FaultFile {
                 }
                 let (head, _) = buf.split_at(take);
                 self.inner.write_all(head)?;
-                self.log_write(take);
+                self.injector.log_write(&self.path, take);
                 Ok(take)
             }
             None => {
                 let written = self.inner.write(buf)?;
-                self.log_write(written);
+                self.injector.log_write(&self.path, written);
                 Ok(written)
             }
         }
@@ -1898,35 +1912,27 @@ impl std::io::Seek for FaultFile {
 impl FsFile for FaultFile {
     fn sync_all(&self) -> io::Result<()> {
         self.injector.note_sync(&self.path, SyncKind::File);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncAll, Some(&self.path)) {
-            return Err(fault_error(kind, FaultOp::SyncAll));
-        }
+        let _change = self.injector.begin_change(FaultOp::SyncAll, &self.path)?;
         self.inner.sync_all()
     }
 
     fn sync_data(&self) -> io::Result<()> {
         self.injector.note_sync(&self.path, SyncKind::FileData);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncData, Some(&self.path)) {
-            return Err(fault_error(kind, FaultOp::SyncData));
-        }
+        let _change = self.injector.begin_change(FaultOp::SyncData, &self.path)?;
         self.inner.sync_data()
     }
 
     fn sync_all_with(&self, mode: SyncMode) -> io::Result<()> {
         self.injector.note_sync(&self.path, SyncKind::File);
         self.injector.record_sync(&self.path, mode);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncAll, Some(&self.path)) {
-            return Err(fault_error(kind, FaultOp::SyncAll));
-        }
+        let _change = self.injector.begin_change(FaultOp::SyncAll, &self.path)?;
         self.inner.sync_all_with(mode)
     }
 
     fn sync_data_with(&self, mode: SyncMode) -> io::Result<()> {
         self.injector.note_sync(&self.path, SyncKind::FileData);
         self.injector.record_sync(&self.path, mode);
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SyncData, Some(&self.path)) {
-            return Err(fault_error(kind, FaultOp::SyncData));
-        }
+        let _change = self.injector.begin_change(FaultOp::SyncData, &self.path)?;
         self.inner.sync_data_with(mode)
     }
 
@@ -1948,9 +1954,7 @@ impl FsFile for FaultFile {
     }
 
     fn set_len(&self, size: u64) -> io::Result<()> {
-        if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::SetLen, Some(&self.path)) {
-            return Err(fault_error(kind, FaultOp::SetLen));
-        }
+        let _change = self.injector.begin_change(FaultOp::SetLen, &self.path)?;
         self.inner.set_len(size)
     }
 
@@ -2040,12 +2044,12 @@ impl FsFile for FaultFile {
     }
 
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.injector.pass_change("a reservation")?;
+        let _change = self.injector.pass_change("a reservation")?;
         self.inner.reserve(offset, len)
     }
 
     fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.injector.pass_change("a released reservation")?;
+        let _change = self.injector.pass_change("a released reservation")?;
         self.inner.release_reserved(offset, len)
     }
 }

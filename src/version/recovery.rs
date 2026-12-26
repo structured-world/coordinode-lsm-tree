@@ -1173,7 +1173,8 @@ pub(crate) fn recover(
             // snapshot and of its log durable together, and what the install
             // replaces goes only after it. With another snapshot still there,
             // a power loss may have cut the install short before that sync,
-            // and nothing was appended to the log.
+            // and nothing was appended to the log. One whose removal failed
+            // reads the same, and hides the loss of a log that had edits.
             if !holds_another_snapshot(folder, curr_version_id, fs)? {
                 // The first install replaces nothing. It names nothing
                 // either, and no table was written before it returned: the

@@ -1879,6 +1879,59 @@ fn stop_in_change_tears_one_write_and_calls_once() -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes a torn write hands on are in the log of writes, and a write with
+/// none is not. Guards against a log that misses the last bytes on the disk.
+#[test]
+fn stop_in_change_logs_the_torn_bytes() -> io::Result<()> {
+    for (torn, logged) in [(2, &[4, 2][..]), (0, &[4]), (usize::MAX, &[4, 3])] {
+        let fs = FaultFs::new(MemFs::new());
+        let mut file = write_file(&fs, "f")?;
+        file.write_all(b"abcd")?;
+        fs.injector().stop_in_change(0, torn, || ());
+        assert!(file.write_all(b"efg").is_err());
+        assert_eq!(fs.injector().writes_for("f"), logged, "torn at {torn}");
+    }
+    Ok(())
+}
+
+/// A change let through before the changes stop is made by the time the call
+/// is, and one refused is not. Guards against a process killed in the call
+/// with a change of another thread half done.
+#[test]
+fn stop_in_change_waits_for_the_changes_let_through() -> io::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let backend = MemFs::new();
+    let below = FaultFs::new(backend.clone());
+    let slow = below.injector();
+    let fs = FaultFs::new(below);
+    drop(write_file(&fs, "f")?);
+    let mut file = write_file(&fs, "g")?;
+    let f = Path::new("/d/f");
+
+    let (entered, wait_entered) = std::sync::mpsc::channel();
+    slow.hook_removal(
+        "f",
+        Arc::new(move |_, _| {
+            entered.send(()).expect("the test waits");
+            std::thread::sleep(core::time::Duration::from_millis(100));
+        }),
+    );
+    let removed = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&removed);
+    fs.injector().stop_in_change(1, 0, move || {
+        seen.store(!backend.exists(f).expect("no fault"), Ordering::Relaxed);
+    });
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(|| fs.remove_file(f));
+        wait_entered.recv().expect("the removal starts");
+        assert!(file.write_all(b"refused").is_err());
+        removal.join().expect("the thread ends")
+    })?;
+    assert!(removed.load(Ordering::Relaxed));
+    Ok(())
+}
+
 /// The call is made where the changes stop even if the backend refuses the
 /// torn bytes. Guards against a process that waits for the call to end it
 /// running on past its last change.

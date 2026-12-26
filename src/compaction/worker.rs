@@ -2962,11 +2962,13 @@ fn run_tight_space_compaction(
     // the tombstone from the output — and a filter verdict would drop a record
     // that survives nowhere else. A crash window that leaves the survivor
     // unrestricted (sidecar not yet written, prefix not yet punched) would then
-    // let manifest repair re-expose the removed rows. Retaining every record makes
-    // the slice output a SUPERSET that shadows any surviving prefix in every crash
-    // window; a later normal last-level compaction reclaims
-    // the deferred GC. Space is still reclaimed here via the hole punch, which is
-    // what tight-space is for.
+    // let manifest repair re-expose the removed rows. Retaining the tombstones
+    // makes the slice output shadow any surviving prefix in every crash window; a
+    // later normal last-level compaction reclaims the deferred GC. The one pair
+    // still dropped is a weak delete with its put: the output is marked
+    // `lineage_transformed`, and repair cuts the survivor where the pass ended,
+    // not at the output's last key. Space is still reclaimed here via the hole
+    // punch, which is what tight-space is for.
     let bottommost_gc = false;
     let blobs_folder = opts.config.path.join(BLOBS_FOLDER);
     // Canonicalize range tombstones across all inputs (a boundary-spanning RT is

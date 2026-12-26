@@ -230,9 +230,11 @@ impl RepairReport {
     /// [`WalReplayScope::FullHistory`] when any loss is unscopable (an
     /// unknown seqno bound, or an excluded table whose coverage never
     /// parsed), else [`WalReplayScope::LostUpTo`] the highest lost bound. The
-    /// per-range detail (which KEYS are affected) stays in `lost_coverage`;
-    /// this is the aggregate a WAL uses to decide how far back its archive
-    /// must reach.
+    /// per-range detail (which KEYS are affected) stays in `lost_coverage`.
+    ///
+    /// The bound of [`WalReplayScope::LostUpTo`] is not yet where the replay
+    /// ends: that is the bound or the retention floor of the lost tree,
+    /// whichever is higher.
     #[must_use]
     pub fn wal_replay_scope(&self) -> WalReplayScope {
         if !self.unknowable_losses.is_empty() {
@@ -4281,6 +4283,11 @@ fn sweep_superseded_by_committed_manifest(
         // route the snapshot still records must be among them first: a flush
         // that returned may lie there. Whether the tree closed cleanly is in
         // the manifest that does not load, so it is taken as not.
+        //
+        // A snapshot that still reads under a lost edit log does not narrow
+        // the scan to the tables it names: one it does not name may have been
+        // installed by an edit that is gone, and leaving it out would lose
+        // live rows.
         Err(_) => {
             if let Some(routes) = crate::version::recovery::recorded_routes(
                 &config.path,
@@ -4985,6 +4992,47 @@ fn note_flush(
     }
 }
 
+/// The synced-flush number of the table an open set aside at `path` as a
+/// cut-short flush's; `None` for any other file, and for one that does not
+/// open.
+///
+/// An open reads such a table for the flush it names as returned. A rebuilt
+/// manifest whose watermark lies below it would have that open miss the flush,
+/// whose tables may long be compacted, and refuse the store. A manifest that
+/// loads has its watermark past it already.
+///
+/// # Errors
+///
+/// Propagates an environmental failure to open the file.
+#[cfg(feature = "std")]
+fn set_aside_flush_seq(
+    config: &Config,
+    fs: &Arc<dyn crate::fs::Fs>,
+    path: &std::path::Path,
+    file_name: &str,
+) -> crate::Result<Option<u64>> {
+    let Some(id) = file_name
+        .strip_suffix(crate::file::TORN_FLUSH_SUFFIX)
+        .and_then(|id| id.parse::<TableId>().ok())
+    else {
+        return Ok(None);
+    };
+    match Table::recover(repair_recover_params(
+        config,
+        path.to_path_buf(),
+        crate::Checksum::from_raw(0),
+        id,
+        Arc::clone(fs),
+        None,
+    )) {
+        Ok(table) => Ok(table.metadata.flush.map(|mark| mark.seq)),
+        // The open passes over one whose dictionary is gone as well.
+        Err(crate::Error::ZstdDictMismatch { .. }) => Ok(None),
+        Err(e) if is_environmental(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Whether one of `tables` (ids with what their folder was still writing
 /// below them) was finished after `id`'s file had its table written: one
 /// above it that does not list it.
@@ -5133,6 +5181,81 @@ fn refers_only_to_present_blob_files(config: &Config, table: &Table) -> crate::R
     Ok(true)
 }
 
+/// Whether the table file at `source`, which no bound is known of, had blocks
+/// reclaimed, or may have had: zeroed ones no backend can attribute count. The
+/// first block alone does not tell, since a reclaim goes on past a punch that
+/// failed.
+///
+/// A file that does not open as a table has its blocks walked by a salvage,
+/// whose copy goes to a name beside `replacement` and is removed again, so the
+/// answer does not depend on whether the run salvages.
+///
+/// # Errors
+///
+/// Propagates an environmental failure.
+#[cfg(feature = "std")]
+fn lost_its_punch_bound(
+    config: &Config,
+    fs: &Arc<dyn crate::fs::Fs>,
+    source: &std::path::Path,
+    replacement: &std::path::Path,
+    id: TableId,
+    position: Option<ManifestPosition>,
+) -> crate::Result<bool> {
+    match source_prefix_is_punched(&**fs, source) {
+        Ok(true) => return Ok(true),
+        Err(e) if is_environmental(&e) => return Err(e),
+        Ok(false) | Err(_) => {}
+    }
+    let geometry = compute_table_checksum(&**fs, source).and_then(|digest| {
+        let table = Table::recover(held_recover_params(
+            config,
+            source.to_path_buf(),
+            crate::Checksum::from_raw(digest),
+            id,
+            Arc::clone(fs),
+            position,
+        ))?;
+        let geometry = table.punch_geometry();
+        release_held(config, table);
+        geometry
+    });
+    match geometry {
+        Ok(geometry) => {
+            return Ok(!matches!(
+                geometry.verdict,
+                crate::table::PunchProbe::Unpunched
+            ));
+        }
+        Err(e) if is_environmental(&e) => return Err(e),
+        Err(_) => {}
+    }
+    let output = crate::salvage::next_arb_temp(fs, replacement)?;
+    match try_salvage_table(
+        config,
+        fs,
+        false,
+        TableSalvage {
+            source,
+            table_path: &output,
+            table_id: id,
+            reject_punched_without_bound: true,
+            blob_rewrite: None,
+            owner_promotions: None,
+            recovered_position: position,
+        },
+    ) {
+        Ok(SalvageOutcome::PunchedBoundLost) => Ok(true),
+        Ok(SalvageOutcome::Salvaged(table, _)) => {
+            release_held(config, table);
+            discard_unreferenced(&**fs, &output, config.sync_mode)?;
+            Ok(false)
+        }
+        Err(e) if is_environmental(&e) => Err(e),
+        Ok(SalvageOutcome::Unusable) | Err(_) => Ok(false),
+    }
+}
+
 /// The replacement an earlier repair left at `replacement`, opened to keep, if
 /// it yields more rows than its `source` does now; `None` when the source is
 /// the one to keep, or the replacement yields nothing.
@@ -5217,12 +5340,11 @@ fn fuller_replacement(
     if let Some(source) = source {
         // Punched, with nothing left to say up to where: a replacement built
         // of it with resurrection on holds rows this run must not bring back.
-        if bound.is_none() && !allow_resurrection {
-            match source_prefix_is_punched(&**fs, source) {
-                Ok(true) => return Ok(None),
-                Err(e) if is_environmental(&e) => return Err(e),
-                Ok(false) | Err(_) => {}
-            }
+        if bound.is_none()
+            && !allow_resurrection
+            && lost_its_punch_bound(config, fs, source, replacement, id, position)?
+        {
+            return Ok(None);
         }
         if let Some(table) = open_whole(config, fs, source, id, position, bound.as_ref())? {
             release_held(config, table);
@@ -5394,8 +5516,9 @@ fn scan_table_folders(
     // still being written when it was finished.
     let mut opened_tables: OpenedTables = crate::HashMap::default();
     // From the watermark taking in the synced flushes raised it to, past every
-    // flush found, a set-aside one included: the scan does not open a
-    // set-aside table, and below that watermark it no longer names a flush.
+    // flush found, a set-aside one included: below that watermark a set-aside
+    // table no longer names a flush. Without a manifest the scan reads the
+    // set-aside ones itself (see `set_aside_flush_seq`).
     let mut highest_flush: u64 =
         manifest_referenced.map_or(0, |manifest| manifest.floor.flush_watermark);
     let mut retention_floor = recorded_floor.floor;
@@ -5643,6 +5766,12 @@ fn scan_table_folders(
                 // to fix a problem the scanner invented, and the open no longer
                 // has that problem.
                 TableDirEntry::Foreign => {
+                    if manifest_referenced.is_none()
+                        && let Some(seq) =
+                            set_aside_flush_seq(config, &folder_fs, &table_path, &file_name)?
+                    {
+                        highest_flush = highest_flush.max(seq);
+                    }
                     log::debug!(
                         "repair: ignoring {} in the tables folder: not an engine file",
                         table_path.display(),
@@ -6702,20 +6831,20 @@ impl<I: Iterator<Item = crate::Result<crate::InternalValue>>> RowCursor<I> {
 }
 
 /// Whether `inputs` still hold every row `output` was compacted into, by the
-/// key and the seqno of each. A row whose seqno the compaction zeroed is
-/// looked for by its key alone.
+/// key and the seqno of each, or may have lost it to damage. A row whose seqno
+/// the compaction zeroed is looked for by its key alone.
 ///
 /// # Errors
 ///
 /// Propagates a failure to read a table.
 #[cfg(feature = "std")]
 fn hold_every_row(
-    inputs: &[&Table],
+    inputs: &[(&Table, &Loss<'_>)],
     output: &Table,
     comparator: &dyn crate::comparator::UserComparator,
 ) -> crate::Result<bool> {
     let lowest = lowest_served(output, comparator);
-    if !inputs.iter().any(|input| {
+    if !inputs.iter().any(|(input, _)| {
         comparator.compare(lowest_served(input, comparator), lowest) != core::cmp::Ordering::Greater
             && comparator.compare(lowest, input.metadata.key_range.max())
                 != core::cmp::Ordering::Greater
@@ -6724,12 +6853,18 @@ fn hold_every_row(
     }
     let mut cursors: Vec<_> = inputs
         .iter()
-        .map(|input| RowCursor(input.iter().peekable()))
+        .map(|(input, _)| RowCursor(input.iter().peekable()))
         .collect();
     for row in output.iter() {
         let key = row?.key;
         let seqno = (key.seqno != 0).then_some(key.seqno);
-        let mut held = false;
+        // A restricted input lost nothing it still had to serve below its bound.
+        let mut held = inputs.iter().any(|(input, loss)| {
+            loss.may_cover(&key.user_key, comparator)
+                && input.restrict_lower_bound().is_none_or(|bound| {
+                    comparator.compare(bound, &key.user_key) != core::cmp::Ordering::Greater
+                })
+        });
         for cursor in &mut cursors {
             if cursor.holds(&key.user_key, seqno, comparator)? {
                 held = true;
@@ -6755,6 +6890,8 @@ struct JudgedOutputs {
     /// rows is still in one: a row may fold what that input held. Kept where
     /// the inputs can give up all these outputs hold.
     unproven: crate::HashSet<TableId>,
+    /// Inputs that no longer reach what an installed slice dropped a key of.
+    settled_inputs: crate::HashSet<TableId>,
 }
 
 /// Tells the outputs whose inputs still hold all they do from the installed
@@ -6769,9 +6906,12 @@ struct JudgedOutputs {
 /// Without such a row, a slice of that earlier pass beside the output tells
 /// where the restricted input's rows went.
 ///
-/// A TRANSFORMED output is in no set: a compaction filter removed records
-/// from its window, so the inputs would revive them. It SUPERSEDES the inputs
-/// it covers, and only a run that cannot prove it holds them all gives way.
+/// A TRANSFORMED output is never derived or unproven: a compaction filter or a
+/// weak delete removed records from its window, so the inputs would revive
+/// them. It SUPERSEDES the inputs it covers, and only a run that cannot prove
+/// it holds them all gives way. A slice of a tight-space pass is transformed by
+/// a weak delete that met its write there, and is installed on the same proof
+/// as any.
 ///
 /// # Errors
 ///
@@ -6780,23 +6920,24 @@ struct JudgedOutputs {
 fn judge_outputs(
     recovered_tables: &[RecoveredTable],
     scanned_table_ids: &crate::HashSet<TableId>,
+    lost_keys: &crate::HashMap<PathBuf, LostKeys>,
     comparator: &dyn crate::comparator::UserComparator,
 ) -> crate::Result<JudgedOutputs> {
-    let by_id: crate::HashMap<TableId, (&Table, bool)> = recovered_tables
+    let by_id: crate::HashMap<TableId, (&Table, Loss<'_>)> = recovered_tables
         .iter()
-        .map(|(t, fidelity, ..)| (t.id(), (t, fidelity.is_complete())))
+        .map(|(t, fidelity, path, _)| (t.id(), (t, Loss::of(*fidelity, path, lost_keys))))
         .collect();
     let mut judged = JudgedOutputs {
         derived: crate::HashSet::default(),
         installed: crate::HashSet::default(),
         unproven: crate::HashSet::default(),
+        settled_inputs: crate::HashSet::default(),
     };
     let mut installed_runs: crate::HashSet<&[TableId]> = crate::HashSet::default();
     // By ascending id, which an output has above every input's and above every
     // earlier slice's.
     let mut outputs: Vec<(&Table, &[TableId])> = recovered_tables
         .iter()
-        .filter(|(t, ..)| !t.metadata.lineage_transformed)
         .filter_map(|(t, ..)| Some((t, t.metadata.lineage.as_deref()?)))
         .filter(|(t, inputs)| !inputs.is_empty() && !inputs.contains(&t.id()))
         .collect();
@@ -6804,44 +6945,55 @@ fn judge_outputs(
     for (output, inputs) in outputs {
         // An input that is itself left out for its own inputs is judged by
         // them: they are what stays.
-        let mut views: Vec<&Table> = Vec::new();
+        let mut views: Vec<(&Table, &Loss<'_>)> = Vec::new();
         let mut seen: crate::HashSet<TableId> = crate::HashSet::default();
         let mut worklist: Vec<TableId> = inputs.to_vec();
         while let Some(id) = worklist.pop() {
             if !seen.insert(id) {
                 continue;
             }
-            let Some((table, _)) = by_id.get(&id) else {
+            let Some((table, loss)) = by_id.get(&id) else {
                 continue;
             };
             if judged.derived.contains(&id) {
                 worklist.extend(table.metadata.lineage.iter().flatten().copied());
             } else {
-                views.push(table);
+                views.push((table, loss));
             }
         }
-        let is_complete = |id: &TableId| by_id.get(id).is_some_and(|(_, complete)| *complete);
+        let is_complete = |id: &TableId| {
+            by_id
+                .get(id)
+                .is_some_and(|(_, loss)| matches!(loss, Loss::None))
+        };
         let all_there = inputs.iter().all(is_complete);
+        // Damaged ones included, whose losses are known by their keys.
+        let all_readable = inputs.iter().all(|id| by_id.contains_key(id));
         // An earlier slice of the pass consumed the inputs that are gone.
         let consumed_or_there = installed_runs.contains(inputs)
             && inputs
                 .iter()
                 .all(|id| is_complete(id) || !scanned_table_ids.contains(id));
         let lowest = lowest_served(output, comparator);
-        let restricted_past = views.iter().any(|input| {
+        let restricted_past = views.iter().any(|(input, _)| {
             input.restrict_lower_bound().is_some_and(|bound| {
                 comparator.compare(bound, lowest) == core::cmp::Ordering::Greater
             })
         });
         let held = if all_there && !restricted_past {
-            true
-        } else if all_there || consumed_or_there {
+            // An input salvaged by an earlier repair looks whole, and may have
+            // lost the rows this output starts with.
+            views.iter().any(|(input, _)| {
+                comparator.compare(lowest_served(input, comparator), lowest)
+                    != core::cmp::Ordering::Greater
+            })
+        } else if all_there || consumed_or_there || (all_readable && restricted_past) {
             hold_every_row(&views, output, comparator)?
         } else {
-            // What a damaged or a missing input held cannot be read, so only
-            // the ranges speak.
+            // What a missing input held cannot be told, so only the ranges
+            // speak.
             !restricted_past
-                || views.iter().any(|input| {
+                || views.iter().any(|(input, _)| {
                     comparator.compare(lowest_served(input, comparator), lowest)
                         != core::cmp::Ordering::Greater
                         && comparator.compare(lowest, input.metadata.key_range.max())
@@ -6853,12 +7005,12 @@ fn judge_outputs(
         let explained = || {
             views
                 .iter()
-                .filter(|input| {
+                .filter(|(input, _)| {
                     input.restrict_lower_bound().is_some_and(|bound| {
                         comparator.compare(bound, lowest) == core::cmp::Ordering::Greater
                     })
                 })
-                .all(|input| {
+                .all(|(input, _)| {
                     judged.installed.iter().any(|slice| {
                         by_id.get(slice).is_some_and(|(slice, _)| {
                             slice
@@ -6873,7 +7025,7 @@ fn judge_outputs(
                 })
         };
         if held {
-            if all_there || consumed_or_there {
+            if !output.metadata.lineage_transformed && (all_there || consumed_or_there) {
                 // An input that is gone may have been consumed by this slice
                 // as well as by an earlier one, and its rows folded into rows
                 // whose seqnos the other inputs still have.
@@ -6896,10 +7048,16 @@ fn judge_outputs(
 /// each input is published on its own and the inputs it consumed whole are
 /// removed. Returns those inputs, each with a slice that consumed it.
 ///
-/// An input gives up a key only where a slice holds it: a slice drops no key
-/// of what it consumes, so one missing means a slice is gone, and the input
-/// stays as it is. So does one with a row a damaged slice may have lost. The
-/// next open publishes the restriction from the manifest.
+/// An input gives up a key only where a slice holds it: a slice that is not
+/// transformed drops no key of what it consumes, so one missing means a slice
+/// is gone, and the input stays as it is. So does one with a row a damaged
+/// slice may have lost. The next open publishes the restriction from the
+/// manifest.
+///
+/// A transformed slice lacks the keys a weak delete met its write at, and the
+/// input that held the delete may be the restricted one. The pass ends each
+/// slice before one key for all its inputs, so each gives up all it holds below
+/// that key, whether a slice has it or not.
 ///
 /// An output not proven installed is settled the same way where every input of
 /// its run can give up what it holds: it was compacted from all they had below
@@ -6925,14 +7083,9 @@ fn finish_installed_slices(
         if (judged.installed.contains(&table.id()) || judged.unproven.contains(&table.id()))
             && let Some(inputs) = &table.metadata.lineage
         {
-            let lost = match lost_keys.get(path) {
-                _ if fidelity.is_complete() => SliceLoss::None,
-                Some(ranges) => SliceLoss::Within(ranges),
-                None => SliceLoss::Unknown,
-            };
             runs.entry(inputs.clone()).or_default().push(Slice {
                 table: table.clone(),
-                lost,
+                lost: Loss::of(*fidelity, path, lost_keys),
             });
         }
     }
@@ -6943,9 +7096,7 @@ fn finish_installed_slices(
             .iter()
             .any(|slice| judged.unproven.contains(&slice.table.id()))
         {
-            let damaged = slices
-                .iter()
-                .any(|slice| !matches!(slice.lost, SliceLoss::None));
+            let damaged = slices.iter().any(|slice| !matches!(slice.lost, Loss::None));
             let input_gone = inputs
                 .iter()
                 .any(|id| recovered_tables.iter().all(|(table, ..)| table.id() != *id));
@@ -6964,6 +7115,13 @@ fn finish_installed_slices(
                 });
                 plan = plan_cuts(config, recovered_tables, judged, &inputs, &slices)?;
             }
+        }
+        if plan.settles_every_input
+            && slices
+                .iter()
+                .any(|slice| slice.table.metadata.lineage_transformed)
+        {
+            judged.settled_inputs.extend(&inputs);
         }
         for (index, cut) in plan.cuts {
             let Some((table, ..)) = recovered_tables.get_mut(index) else {
@@ -6989,12 +7147,13 @@ fn finish_installed_slices(
 #[cfg(feature = "std")]
 struct Slice<'a> {
     table: Table,
-    lost: SliceLoss<'a>,
+    lost: Loss<'a>,
 }
 
+/// What damage may have cost a table.
 #[cfg(feature = "std")]
-enum SliceLoss<'a> {
-    /// The slice is whole.
+enum Loss<'a> {
+    /// The table is whole.
     None,
     /// Rows of the keys in these ranges.
     Within(&'a LostKeys),
@@ -7003,8 +7162,20 @@ enum SliceLoss<'a> {
 }
 
 #[cfg(feature = "std")]
-impl SliceLoss<'_> {
-    /// Whether rows of `key` may be gone from the slice, though it holds others.
+impl<'a> Loss<'a> {
+    /// The loss of the table recovered from `path`.
+    fn of(
+        fidelity: Fidelity,
+        path: &std::path::Path,
+        lost_keys: &'a crate::HashMap<PathBuf, LostKeys>,
+    ) -> Self {
+        if fidelity.is_complete() {
+            return Self::None;
+        }
+        lost_keys.get(path).map_or(Self::Unknown, Self::Within)
+    }
+
+    /// Whether rows of `key` may be gone from the table, though it holds others.
     fn may_cover(&self, key: &[u8], comparator: &dyn crate::comparator::UserComparator) -> bool {
         match self {
             Self::None => false,
@@ -7071,37 +7242,51 @@ fn plan_cuts(
         plan.settles_every_input = false;
         return Ok(plan);
     };
-    for (index, (table, fidelity, ..)) in recovered_tables.iter().enumerate() {
-        if !inputs.contains(&table.id())
-            || comparator.compare(lowest_served(table, comparator), &last)
-                == core::cmp::Ordering::Greater
-        {
+    // The key the pass ended its last slice before, where a slice dropped keys
+    // and its last row does not tell. An earlier pass may have cut an input
+    // further on, never below what this one consumed. A bound a damaged input
+    // was given may lie past the one the pass set.
+    let transformed = slices
+        .iter()
+        .any(|slice| slice.table.metadata.lineage_transformed);
+    let end = if transformed {
+        recovered_tables
+            .iter()
+            .filter(|(table, fidelity, ..)| fidelity.is_complete() && inputs.contains(&table.id()))
+            .filter_map(|(table, ..)| table.restrict_lower_bound())
+            .filter(|bound| comparator.compare(bound, &last) == core::cmp::Ordering::Greater)
+            .min_by(|a, b| comparator.compare(a, b))
+            .cloned()
+    } else {
+        None
+    };
+    let is_past = |key: &[u8]| match &end {
+        Some(end) => comparator.compare(key, end) != core::cmp::Ordering::Less,
+        None => comparator.compare(key, &last) == core::cmp::Ordering::Greater,
+    };
+    for (index, (table, ..)) in recovered_tables.iter().enumerate() {
+        if !inputs.contains(&table.id()) || is_past(lowest_served(table, comparator)) {
             continue;
         }
-        // Rows of a damaged input are missing, and one left out itself is
-        // judged by its own inputs, which this run does not name.
-        if !fidelity.is_complete()
-            || judged.derived.contains(&table.id())
-            || !stand_for(slices, table, &last, comparator)?
+        // One left out itself is judged by its own inputs, which this run does
+        // not name. What a damaged input still has is judged as any.
+        if judged.derived.contains(&table.id())
+            || (!transformed && !stand_for(slices, table, &last, comparator)?)
         {
             plan.settles_every_input = false;
             continue;
         }
-        if comparator.compare(table.metadata.key_range.max(), &last) != core::cmp::Ordering::Greater
-        {
+        if !is_past(table.metadata.key_range.max()) {
             plan.cuts.push((index, InputCut::Whole(last_slice)));
             continue;
         }
-        // The least key above the last one consumed. Only byte order has one,
-        // and a key of the greatest length has none to store; such an input
-        // stays beside the slices, and the overlap is judged as any.
-        if !comparator.is_lexicographic() || last.len() >= usize::from(u16::MAX) {
+        // Without such a key the input stays beside the slices, and the
+        // overlap is judged as any.
+        let Some(bound) = end.clone().or_else(|| least_key_above(&last, comparator)) else {
             plan.settles_every_input = false;
             continue;
-        }
-        let mut bound = last.to_vec();
-        bound.push(0);
-        plan.cuts.push((index, InputCut::Below(bound.into())));
+        };
+        plan.cuts.push((index, InputCut::Below(bound)));
     }
     Ok(plan)
 }
@@ -7151,6 +7336,283 @@ fn stand_for(
         }
     }
     Ok(true)
+}
+
+/// The first outputs of a run that stay beside what is left of its inputs.
+#[cfg(feature = "std")]
+struct FirstOutputs {
+    kept: crate::HashSet<TableId>,
+    /// The last key they hold: all the inputs held up to it is theirs.
+    last: UserKey,
+    /// What each input that reaches below `last` gives up to them.
+    cuts: Vec<(usize, InputCut)>,
+}
+
+/// Finds the outputs of a run that hold rows its inputs no longer do.
+///
+/// A run writes its outputs in key order and names in each the one before it.
+/// The unbroken chain from its first output so holds all the run kept of its
+/// inputs up to the chain's last key, whatever became of the inputs since. Each
+/// input gives up that much, and no row is read from both. A chain that starts
+/// where the one before ended, with no row of an input between them, goes on
+/// from it.
+///
+/// That the inputs lack rows is read off them, so a later repair without a
+/// manifest decides as the first one did: one is damaged or gone, one was cut
+/// behind an output, or none reaches down to where the chain starts, as after
+/// the salvage of an input that lost its first rows.
+///
+/// `None` where the inputs hold all their rows, or where the chain cannot be
+/// shown to start the run, or where a table outside the run may hold the same
+/// rows: an older table an input was compacted from, or a later output of one
+/// of its tables.
+///
+/// # Errors
+///
+/// Propagates a failure to read a table.
+#[cfg(feature = "std")]
+#[expect(clippy::too_many_arguments, reason = "the state of one scan")]
+fn first_outputs_for_lost_rows(
+    config: &Config,
+    recovered_tables: &[RecoveredTable],
+    scanned_table_ids: &crate::HashSet<TableId>,
+    excluded: &crate::HashSet<TableId>,
+    lineage_by_id: &crate::HashMap<TableId, Vec<TableId>>,
+    installed: &crate::HashSet<TableId>,
+    inputs: &[TableId],
+    outputs: &[TableId],
+) -> crate::Result<Option<FirstOutputs>> {
+    let comparator = config.comparator.as_ref();
+    let by_id: crate::HashMap<TableId, (&Table, bool)> = recovered_tables
+        .iter()
+        .map(|(t, fidelity, ..)| (t.id(), (t, fidelity.is_complete())))
+        .collect();
+    if inputs.iter().any(|id| excluded.contains(id)) {
+        return Ok(None);
+    }
+
+    let after = |prev: Option<TableId>| {
+        outputs
+            .iter()
+            .filter_map(|id| by_id.get(id))
+            .filter(move |(table, _)| table.metadata.lineage_prev == prev)
+    };
+    // Each part of a run split by key ranges has a first output of its own.
+    // Parts that are installed whole are settled already.
+    let mut chains = Vec::new();
+    for (head, complete) in after(None) {
+        let mut chain = vec![*head];
+        while let Some((next, true)) = chain.last().and_then(|t| after(Some(t.id())).next()) {
+            if chain.iter().any(|table| table.id() == next.id()) {
+                return Ok(None);
+            }
+            chain.push(next);
+        }
+        if !chain.iter().all(|table| installed.contains(&table.id())) {
+            chains.push((chain, *complete));
+        }
+    }
+    chains.sort_by(|(a, _), (b, _)| match (a.first(), b.first()) {
+        (Some(a), Some(b)) => {
+            comparator.compare(lowest_served(a, comparator), lowest_served(b, comparator))
+        }
+        (a, b) => a.is_some().cmp(&b.is_some()),
+    });
+    let mut chains = chains.into_iter();
+    let Some((mut chain, true)) = chains.next() else {
+        return Ok(None);
+    };
+    let Some(&head) = chain.first() else {
+        return Ok(None);
+    };
+    // The slices of a tight-space pass each start a chain too. The next one
+    // goes on where this one ends if no input has a row between the two; a row
+    // there may be one the run dropped or one of an output that is gone.
+    'chains: for (next, complete) in chains {
+        let (Some(first), Some(tail)) = (next.first(), chain.last()) else {
+            break;
+        };
+        let Some(row) = tail.iter().next_back() else {
+            break;
+        };
+        let (from, to) = (row?.key.user_key, lowest_served(first, comparator));
+        if comparator.compare(&from, to) != core::cmp::Ordering::Less {
+            return Ok(None);
+        }
+        if !complete {
+            break;
+        }
+        for (input, _) in inputs.iter().filter_map(|id| by_id.get(id)) {
+            for row in input.iter() {
+                let key = row?.key.user_key;
+                if comparator.compare(&key, to) != core::cmp::Ordering::Less {
+                    break;
+                }
+                if comparator.compare(&key, &from) == core::cmp::Ordering::Greater {
+                    break 'chains;
+                }
+            }
+        }
+        chain.extend(next);
+    }
+    let Some(tail) = chain.last() else {
+        return Ok(None);
+    };
+    let lowest = lowest_served(head, comparator);
+    let mut reaches_the_start = false;
+    let mut lacks_rows = false;
+    for id in inputs {
+        let Some((input, true)) = by_id.get(id) else {
+            lacks_rows = true;
+            continue;
+        };
+        reaches_the_start |= comparator.compare(lowest_served(input, comparator), lowest)
+            != core::cmp::Ordering::Greater;
+        lacks_rows |= input
+            .restrict_lower_bound()
+            .is_some_and(|bound| comparator.compare(bound, lowest) == core::cmp::Ordering::Greater);
+    }
+    if reaches_the_start && !lacks_rows {
+        return Ok(None);
+    }
+    let kept: crate::HashSet<TableId> = chain.iter().map(|table| table.id()).collect();
+    // The last ROW, not the end of the range: a clipped range tombstone
+    // carries that past the last key consumed.
+    let Some(row) = tail.iter().next_back() else {
+        return Ok(None);
+    };
+    let last = row?.key.user_key;
+
+    // The tables the inputs were compacted from hold rows the chain holds too.
+    // Those of an unreadable table are not known by name, only as older.
+    let mut unknown: Vec<TableId> = Vec::new();
+    let mut seen: crate::HashSet<TableId> = inputs.iter().copied().collect();
+    let mut worklist: Vec<TableId> = Vec::new();
+    for id in inputs {
+        if let Some(from) = lineage_by_id.get(id) {
+            worklist.extend(from.iter().filter(|from| *from != id));
+        } else if !by_id.contains_key(id) && scanned_table_ids.contains(id) {
+            unknown.push(*id);
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        if by_id.contains_key(&id) || inputs.contains(&id) || excluded.contains(&id) {
+            return Ok(None);
+        }
+        if seen.insert(id) && scanned_table_ids.contains(&id) {
+            unknown.push(id);
+        }
+    }
+
+    let mut cuts = Vec::new();
+    for (index, (table, ..)) in recovered_tables.iter().enumerate() {
+        let id = table.id();
+        let from = lowest_served(table, comparator);
+        let max = table.metadata.key_range.max();
+        if !inputs.contains(&id) {
+            let lineage = table.metadata.lineage.as_deref();
+            if outputs.contains(&id) || lineage == Some(inputs) {
+                continue;
+            }
+            let of_the_run = |id: &TableId| inputs.contains(id) || outputs.contains(id);
+            let may_be_read_twice = unknown.iter().any(|input| id < *input)
+                && comparator.compare(from, &last) != core::cmp::Ordering::Greater
+                && comparator.compare(lowest, max) != core::cmp::Ordering::Greater;
+            if may_be_read_twice || lineage.is_some_and(|from| from.iter().any(of_the_run)) {
+                return Ok(None);
+            }
+            continue;
+        }
+        if comparator.compare(from, lowest) == core::cmp::Ordering::Less {
+            // An output before the head is gone, or the run dropped what the
+            // input starts with; only the first would lose rows.
+            return Ok(None);
+        }
+        if comparator.compare(from, &last) == core::cmp::Ordering::Greater {
+            continue;
+        }
+        if comparator.compare(max, &last) != core::cmp::Ordering::Greater {
+            cuts.push((index, InputCut::Whole(head.id())));
+            continue;
+        }
+        let Some(bound) = least_key_above(&last, comparator) else {
+            return Ok(None);
+        };
+        cuts.push((index, InputCut::Below(bound)));
+    }
+    Ok(Some(FirstOutputs { kept, last, cuts }))
+}
+
+/// The inputs of each run that was installed and has all its outputs, some
+/// damaged, each with the run's first output.
+///
+/// An input emptied or gone tells the install, and the chain from the first
+/// output to the one that closed the run tells that none is missing. The inputs
+/// left are then the ones the tree was removing, and what an output lost to
+/// damage is lost, and reported, as from any table: a repair with the manifest
+/// ends the same. Only where an input cannot be read beside the outputs, under
+/// a merge operator or with rows the run removed: elsewhere it stays, as it may
+/// still hold what an output lost.
+#[cfg(feature = "std")]
+fn inputs_of_damaged_installed_runs(
+    recovered_tables: &[RecoveredTable],
+    scanned_table_ids: &crate::HashSet<TableId>,
+    emptied_table_ids: &crate::HashSet<TableId>,
+    merges: bool,
+) -> Vec<(TableId, TableId)> {
+    let mut incorporated = Vec::new();
+    for (head, fidelity, ..) in recovered_tables {
+        let Some(inputs) = &head.metadata.lineage else {
+            continue;
+        };
+        let was_installed = inputs
+            .iter()
+            .any(|id| emptied_table_ids.contains(id) || !scanned_table_ids.contains(id));
+        if head.metadata.lineage_prev.is_some() || !was_installed {
+            continue;
+        }
+        let mut chain = vec![head.id()];
+        let mut tail = head;
+        let mut damaged = !fidelity.is_complete();
+        let mut transformed = head.metadata.lineage_transformed;
+        while !tail.metadata.lineage_last {
+            let Some((next, fidelity, ..)) = recovered_tables.iter().find(|(table, ..)| {
+                table.metadata.lineage_prev == Some(tail.id())
+                    && table.metadata.lineage.as_ref() == Some(inputs)
+                    && !chain.contains(&table.id())
+            }) else {
+                break;
+            };
+            chain.push(next.id());
+            damaged |= !fidelity.is_complete();
+            transformed |= next.metadata.lineage_transformed;
+            tail = next;
+        }
+        if tail.metadata.lineage_last && damaged && (merges || transformed) {
+            incorporated.extend(
+                inputs
+                    .iter()
+                    .filter(|input| !chain.contains(input))
+                    .map(|input| (*input, head.id())),
+            );
+        }
+    }
+    incorporated
+}
+
+/// The least key above `key`. Only byte order has one, and a key of the
+/// greatest length has none to store.
+#[cfg(feature = "std")]
+fn least_key_above(
+    key: &UserKey,
+    comparator: &dyn crate::comparator::UserComparator,
+) -> Option<UserKey> {
+    if !comparator.is_lexicographic() || key.len() >= usize::from(u16::MAX) {
+        return None;
+    }
+    let mut above = key.to_vec();
+    above.push(0);
+    Some(above.into())
 }
 
 /// Phase 2 of [`repair_tree`]: build a manifest from what the scan recovered,
@@ -7728,6 +8190,7 @@ fn rebuild_from_scan(
     let mut judged = judge_outputs(
         &recovered_tables,
         &scanned_table_ids,
+        &lost_keys,
         config.comparator.as_ref(),
     )?;
     let consumed_by_slices =
@@ -7825,6 +8288,22 @@ fn rebuild_from_scan(
                         if covers {
                             incorporated.push((*input, candidate.0.id()));
                             continue;
+                        }
+                        // A clipped range tombstone carries the range past the
+                        // last row, and an input cut or begun behind that row
+                        // shares none with the output. A transformed one may
+                        // have dropped rows there, unless its inputs were cut
+                        // behind them.
+                        if !candidate.0.metadata.lineage_transformed
+                            || judged.settled_inputs.contains(input)
+                        {
+                            let last = candidate.0.iter().next_back().transpose()?;
+                            if last.is_some_and(|row| {
+                                cmp.compare(in_min, &row.key.user_key)
+                                    == core::cmp::Ordering::Greater
+                            }) {
+                                continue;
+                            }
                         }
                         let lo =
                             if cmp.compare(out_range.min(), in_min) == core::cmp::Ordering::Less {
@@ -7950,6 +8429,13 @@ fn rebuild_from_scan(
         }
     }
 
+    incorporated.extend(inputs_of_damaged_installed_runs(
+        &recovered_tables,
+        &scanned_table_ids,
+        &emptied_table_ids,
+        config.merge_operator.is_some(),
+    ));
+
     // A run that proves some input NOT incorporated and still has every one of
     // them on disk gives way to them. It was cut short before it committed: the
     // inputs hold all there is, and publishing its outputs beside them would
@@ -7960,12 +8446,21 @@ fn rebuild_from_scan(
     // Failing the repair over that would leave a store no run can open, and
     // keeping the outputs instead would drop rows of the output that is gone;
     // the report names the consequence.
-    // An input found damaged counts as there: the scan reports its loss either
-    // way. An emptied one does not: a tree empties an input only once the run
-    // is installed, and the outputs hold the only copy of its rows. Nor does an
+    // An input found damaged counts as there, but the outputs may hold what it
+    // lost: the first of them, up to the first one gone, then stay in place of
+    // what the inputs held that far, and only the rest gives way. They stay too
+    // where an input is gone, though nothing gives way then. An emptied input
+    // does not count as there: a tree empties an input only once the run is
+    // installed, and the outputs hold the only copy of its rows. Nor does an
     // installed slice of a tight-space pass give way, for the same reason; the
     // slices after it do, and an input that is gone was consumed by it.
-    let gave_way: crate::HashSet<TableId> = {
+    struct Conflict {
+        inputs: Vec<TableId>,
+        /// The outputs not known to be installed.
+        outputs: Vec<TableId>,
+        may_give_way: bool,
+    }
+    let conflicts: Vec<Conflict> = {
         let mut runs: crate::HashMap<&[TableId], Vec<&Table>> = crate::HashMap::default();
         let mut installed_runs: crate::HashSet<&[TableId]> = crate::HashSet::default();
         for (table, ..) in &recovered_tables {
@@ -8004,15 +8499,85 @@ fn rebuild_from_scan(
                 // An output written over its input's name is that input's only
                 // copy.
                 conflicts
-                    && inputs.iter().all(|input| {
-                        (scanned_table_ids.contains(input) || installed_runs.contains(*inputs))
-                            && !emptied_table_ids.contains(input)
-                            && !is_output(input)
-                    })
+                    && inputs
+                        .iter()
+                        .all(|input| !emptied_table_ids.contains(input) && !is_output(input))
             })
-            .flat_map(|(_, outputs)| outputs.into_iter().map(Table::id))
+            .map(|(inputs, outputs)| Conflict {
+                may_give_way: installed_runs.contains(inputs)
+                    || inputs.iter().all(|id| scanned_table_ids.contains(id)),
+                inputs: inputs.to_vec(),
+                outputs: outputs.into_iter().map(Table::id).collect(),
+            })
             .collect()
     };
+    let mut gave_way: crate::HashSet<TableId> = crate::HashSet::default();
+    // Inputs that no longer reach what the kept outputs of their run hold.
+    let mut settled_inputs = core::mem::take(&mut judged.settled_inputs);
+    // Damaged inputs left out for the outputs that hold their rows up to a key.
+    let mut superseded_damaged: Vec<(PathBuf, UserKey)> = Vec::new();
+    for Conflict {
+        inputs,
+        outputs,
+        may_give_way,
+    } in conflicts
+    {
+        let all_outputs: Vec<TableId> = recovered_tables
+            .iter()
+            .filter(|(table, ..)| table.metadata.lineage.as_ref() == Some(&inputs))
+            .map(|(table, ..)| table.id())
+            .collect();
+        let Some(FirstOutputs { kept, last, cuts }) = first_outputs_for_lost_rows(
+            config,
+            &recovered_tables,
+            &scanned_table_ids,
+            &redundant_excluded_ids,
+            &lineage_by_id,
+            &judged.installed,
+            &inputs,
+            &all_outputs,
+        )?
+        else {
+            if may_give_way {
+                gave_way.extend(outputs);
+            }
+            continue;
+        };
+        log::info!(
+            "repair: the inputs {inputs:?} of a compaction no longer hold all their rows; its \
+             outputs {kept:?} stay for all the inputs held up to {last:?}",
+        );
+        for (index, cut) in cuts {
+            let Some((table, fidelity, path, _)) = recovered_tables.get_mut(index) else {
+                continue;
+            };
+            match cut {
+                InputCut::Whole(output) => {
+                    incorporated.push((table.id(), output));
+                    if !fidelity.is_complete() {
+                        superseded_damaged.push((path.clone(), last.clone()));
+                    }
+                }
+                InputCut::Below(bound) => {
+                    *table = table.reopen_restricted_with(bound, held_descriptors(config))?;
+                }
+            }
+        }
+        let kept_paths: Vec<&PathBuf> = recovered_tables
+            .iter()
+            .filter(|(table, ..)| kept.contains(&table.id()))
+            .map(|(_, _, path, _)| path)
+            .collect();
+        lineage_partial
+            .retain(|(input, output, ..)| !inputs.contains(input) || !kept_paths.contains(&output));
+        // Beside an input that is gone, an output behind the kept ones holds the
+        // only copy of what that one had there: it stays, and an overlap with
+        // the inputs left is judged as any.
+        if may_give_way {
+            gave_way.extend(outputs.into_iter().filter(|id| !kept.contains(id)));
+        }
+        settled_inputs.extend(inputs);
+    }
     if !gave_way.is_empty() {
         incorporated.retain(|(_, by)| !gave_way.contains(by));
         let candidates = core::mem::take(&mut recovered_tables);
@@ -8164,7 +8729,11 @@ fn rebuild_from_scan(
         let mut visited: crate::HashSet<TableId> = crate::HashSet::default();
         let mut worklist: Vec<TableId> = inputs.clone();
         while let Some(id) = worklist.pop() {
-            if id == table.id() || !visited.insert(id) || inputs_superseded.contains(&id) {
+            if id == table.id()
+                || !visited.insert(id)
+                || inputs_superseded.contains(&id)
+                || settled_inputs.contains(&id)
+            {
                 continue;
             }
             if redundant_excluded_ids.contains(&id) {
@@ -8298,7 +8867,7 @@ fn rebuild_from_scan(
     // (whole-file recovery failed before the coverage was captured) is
     // unscopable and joins `unknowable_losses` instead.
     let mut salvaged_unknowable: Vec<PathBuf> = Vec::new();
-    let salvaged_coverage: Vec<(PathBuf, UserKey, UserKey, Option<SeqNo>)> = recovered_tables
+    let mut salvaged_coverage: Vec<(PathBuf, UserKey, UserKey, Option<SeqNo>)> = recovered_tables
         .iter()
         .filter(|(_, fidelity, ..)| !fidelity.is_complete())
         .filter_map(|(_, _, source_path, _)| {
@@ -8315,6 +8884,27 @@ fn rebuild_from_scan(
             }
         })
         .collect();
+    // What such an input held past the outputs that stand for it is in neither.
+    for (path, last) in superseded_damaged {
+        match coverage_by_path
+            .get(&path)
+            .filter(|_| !earlier_replacements.contains(&path))
+        {
+            Some((_, hi, bound))
+                if config.comparator.compare(hi, &last) == core::cmp::Ordering::Greater =>
+            {
+                salvaged_coverage.push((path, last, hi.clone(), *bound));
+            }
+            Some(_) => {}
+            None => salvaged_unknowable.push(path),
+        }
+    }
+    // A replacement may have been restricted since it was queued.
+    for (_, _, dest, restricted) in &mut swap_after_commit {
+        if let Some((table, ..)) = recovered_tables.iter().find(|(_, _, at, _)| at == dest) {
+            *restricted = table.is_restricted();
+        }
+    }
     // Every table carries its L0 recency key (a table without one is refused
     // as it is read), so the order rebuilt from it is the order the live tree
     // kept and ties in it need no report.
@@ -8925,6 +9515,37 @@ fn publish_repaired_manifest(
     if let Some(descriptors) = &config.descriptor_table {
         descriptors.remove_trees_from(first_tree_id);
     }
+    // The sidecar of each restriction comes first, a replacement's beside its
+    // temp name: if this manifest is lost as well, an input cut behind an
+    // output is told from a whole one by it alone, and until the swap by the
+    // damage. So whatever step a crash stops at, one of the two is there. Never
+    // before the commit: the bound would then stand against a manifest that
+    // does not have it. One that cannot be written is republished by the next
+    // open.
+    if post_commit_error.is_none() {
+        let encryption = config.encryption.as_deref();
+        for table in version.iter_tables() {
+            let Some(bound) = table.restrict_lower_bound() else {
+                continue;
+            };
+            let (fs, path, id) = (&*table.fs, table.path.as_path(), table.id());
+            if let Ok(crate::restrict_bound::SidecarRead::Present(of, at)) =
+                crate::restrict_bound::read(fs, path, encryption)
+                && of == id
+                && at.as_slice() == bound.as_ref()
+            {
+                continue;
+            }
+            if let Err(e) =
+                crate::restrict_bound::write(fs, path, encryption, id, bound, config.sync_mode)
+            {
+                log::warn!(
+                    "repair: cannot record the restriction of table {id} beside it ({e}); \
+                     the next open does",
+                );
+            }
+        }
+    }
     if post_commit_error.is_none() {
         for (fs, tmp_path, table_path, restricted) in swap_after_commit {
             if let Err(e) =
@@ -9083,5 +9704,7 @@ fn publish_repaired_manifest(
 #[cfg(feature = "std")]
 mod report_marker;
 
+#[cfg(test)]
+mod cut_short_tests;
 #[cfg(test)]
 mod tests;

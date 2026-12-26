@@ -536,22 +536,33 @@ impl CrashFs {
     pub fn synced_content(&self, path: &Path) -> Option<Vec<u8>> {
         let name = self.name_after(path);
         let state = self.state.lock();
-        // An image is of the file, whichever of its names it was synced
-        // through; an entry step is of the one name it moves.
-        let names = state.names_of(&name);
+        // The names the file had at each step, walking back: an image is of the
+        // file, whichever of them it was synced through, and an entry step
+        // takes a name from the file that had it or gives it to another.
+        let group = state.link_group.get(&name);
+        let mut names = state.names_of(&name);
         for step in state.ordered.iter().rev() {
             match step {
                 Ordered::Image(of, bytes) if names.contains(of) => return Some(bytes.clone()),
-                Ordered::Renamed { to, bytes, .. } if *to == name => return bytes.clone(),
-                Ordered::Removed(gone, _) | Ordered::Renamed { from: gone, .. }
-                    if *gone == name =>
+                Ordered::Renamed { to, bytes, .. } if names.contains(to) => return bytes.clone(),
+                Ordered::Removed(gone, _)
+                    if group.is_some() && state.unlinked.get(gone) == group =>
                 {
-                    return None;
+                    names.push(gone.clone());
+                }
+                Ordered::Removed(gone, _) | Ordered::Renamed { from: gone, .. } => {
+                    names.retain(|name| name != gone);
+                    if names.is_empty() {
+                        return None;
+                    }
                 }
                 _ => {}
             }
         }
-        state.durable.get(&name).cloned()
+        names
+            .iter()
+            .find_map(|name| state.durable.get(name))
+            .cloned()
     }
 
     /// Simulates a power loss that keeps the first `kept` of the

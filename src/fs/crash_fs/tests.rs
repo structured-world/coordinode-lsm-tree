@@ -2265,6 +2265,65 @@ fn synced_content_is_known_under_every_hard_link() {
     }
 }
 
+/// The bytes a barrier synced are known under every link of the file they were
+/// synced in, wherever it was renamed to since, and under no name a later file
+/// took over. Guards against a rename being followed for the name asked alone.
+#[cfg(any(unix, windows))]
+#[test]
+fn synced_content_follows_a_renamed_file_to_its_links() {
+    for mode in [SyncMode::Normal, SyncMode::Barrier] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let fs = CrashFs::new(crate::fs::StdFs);
+        let [a, b, c] = ["a", "b", "c"].map(|name| dir.path().join(name));
+        write_synced(&fs, folder, a.to_str().unwrap(), b"A", mode);
+        fs.rename(&a, &b).unwrap();
+        fs.hard_link(&b, &c).unwrap();
+        for name in [&b, &c] {
+            assert_eq!(
+                fs.synced_content(name).as_deref(),
+                Some(&b"A"[..]),
+                "{mode:?} {}",
+                name.display()
+            );
+        }
+        // A link outlives the name it was made from.
+        fs.remove_file(&b).unwrap();
+        assert_eq!(
+            fs.synced_content(&c).as_deref(),
+            Some(&b"A"[..]),
+            "{mode:?}"
+        );
+        assert_eq!(fs.synced_content(&b), None, "{mode:?}");
+    }
+}
+
+/// A name linked to another file than the one last synced under it has the
+/// synced bytes of its new file. Guards against the old file's bytes being
+/// found through the name it had.
+#[cfg(any(unix, windows))]
+#[test]
+fn synced_content_of_a_link_is_not_that_of_the_file_it_replaced() {
+    for mode in [SyncMode::Normal, SyncMode::Barrier] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let fs = CrashFs::new(crate::fs::StdFs);
+        let [old, new] = ["old", "new"].map(|name| dir.path().join(name));
+        write_synced(&fs, folder, new.to_str().unwrap(), b"new", mode);
+        write_synced(&fs, folder, old.to_str().unwrap(), b"old", mode);
+        fs.remove_file(&old).unwrap();
+        fs.hard_link(&new, &old).unwrap();
+        for name in [&old, &new] {
+            assert_eq!(
+                fs.synced_content(name).as_deref(),
+                Some(&b"new"[..]),
+                "{mode:?} {}",
+                name.display()
+            );
+        }
+    }
+}
+
 /// A file the simulator never touched, removed behind a barrier sync, keeps
 /// the bytes it had before the run when a power loss loses the removal.
 #[test]

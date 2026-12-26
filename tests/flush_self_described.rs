@@ -1017,6 +1017,50 @@ fn a_set_aside_table_still_names_the_flush_before_it() -> lsm_tree::Result<()> {
     Ok(())
 }
 
+/// A repair without a manifest leaves a store that opens beside a table set
+/// aside by an earlier open: its manifest covers the flushes that table names,
+/// which no other file may tell of any more. Guards against a repair that
+/// passes the set-aside table over while the next open reads it and refuses.
+#[test]
+fn a_repair_without_a_manifest_covers_the_flushes_a_set_aside_table_names() -> lsm_tree::Result<()>
+{
+    let disk = Disk::new();
+    let tree = config(disk.fs()).open()?;
+    tree.insert("a", "old", 0);
+    tree.flush_active_memtable(0)?;
+    let tables = at(DB).join("tables");
+    let returned = added_by(&disk.crash, &tables, || {
+        tree.insert("a", "new", 1);
+        tree.flush_active_memtable(0).map(drop)
+    })?;
+    let witness = added_by(&disk.crash, &tables, || {
+        tree.insert("b", "2", 2);
+        tree.flush_active_memtable(0).map(drop)
+    })?;
+    let crash = disk.power_loss(tree);
+    crash.remove_file(&tables.join(returned[0].to_string()))?;
+    crash.rename(
+        &tables.join(witness[0].to_string()),
+        &tables.join(format!("{}.torn-flush", witness[0])),
+    )?;
+    for entry in crash.read_dir(&at(DB))? {
+        if entry.file_name.starts_with('v') || entry.file_name.starts_with("edits-") {
+            crash.remove_file(&entry.path)?;
+        }
+    }
+
+    let report = config(Arc::new(crash.clone())).repair()?;
+    assert_eq!(
+        report.wal_replay_scope(),
+        lsm_tree::WalReplayScope::FullHistory,
+        "the lost manifest is reported: {report:?}"
+    );
+    let tree = config(Arc::new(crash)).open()?;
+    assert_eq!(tree.get("a", u64::MAX)?.as_deref(), Some(&b"old"[..]));
+    assert_eq!(tree.get("b", u64::MAX)?, None, "set aside, not taken in");
+    Ok(())
+}
+
 /// A repair of a store that lost a returned flush, named only by a later flush
 /// it sets aside, leaves a store that opens: its manifest covers the flushes
 /// the set-aside tables name. Guards against a repair that reports success

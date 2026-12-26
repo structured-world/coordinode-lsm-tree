@@ -266,15 +266,19 @@ which still holds all the slice took from it. What a repair makes of the two
 side by side is under [Compaction outputs beside their
 inputs](#compaction-outputs-beside-their-inputs).
 
-A tight-space slice output is a **superset** of its consumed inputs: the slice
-merge applies no removal semantics at all, no bottommost GC (no tombstone drop,
-no seqno zeroing) and no user compaction filter (its verdicts are deferred to
-the next normal compaction). Merge operands it may fold into one record, at the
-sequence number of the newest. So the output holds every key it consumed,
-including a tombstone whose deleted key also lived in a surviving input's prefix
-but whose tombstone-bearing sibling was fully consumed; an input can give up its
-prefix to it without a deleted key coming back. Space is reclaimed by the hole
-punch, and a later normal compaction does the deferred GC.
+A tight-space slice output holds every key it consumed, with one exception. The
+slice merge applies no bottommost GC (no tombstone drop, no seqno zeroing) and no
+user compaction filter (its verdicts are deferred to the next normal
+compaction). Merge operands it may fold into one record, at the sequence number
+of the newest. So the output has even a tombstone whose deleted key also lived in
+a surviving input's prefix but whose tombstone-bearing sibling was fully
+consumed; an input can give up its prefix to it without a deleted key coming
+back. The exception is a weak delete that meets its put: both go, and the slice
+says in its metadata that it dropped rows. Until the put's input is cut, the put
+reads as live again beside such a slice, so a repair has to cut it even at a key
+the slice does not hold ([below](#compaction-outputs-beside-their-inputs)). Space
+is reclaimed by the hole punch, and a later normal compaction does the deferred
+GC.
 
 ## Blob frontier resolution
 
@@ -394,7 +398,11 @@ without a manifest decides, run by run:
   are recorded input by input, and a crash can come between two of them. The
   repair then completes them: an input not yet restricted is cut behind the last
   key of the slices kept, or left out where they hold it whole. It gives up no
-  key they do not hold, and no row a damaged slice may have lost. Under a
+  key they do not hold, and no row a damaged slice may have lost. Where a weak
+  delete took a put with it in one of the slices, the missing key is no sign of a
+  loss, and their last key does not tell how far the pass came. A pass ends each
+  slice before one key for all its inputs, so the least restriction above the
+  slices is taken for the cut instead. Under a
   comparator other than the byte order there is no key to name for the cut, so
   only an input held whole gives way there. An input that has to stay overlaps
   the slices: without a merge operator both are kept and read right, with one
@@ -406,18 +414,40 @@ without a manifest decides, run by run:
   unbroken row or because every output of the run is there, is left out. So are
   the inputs that input was itself compacted from, except one restricted past a
   slice, which still holds the rest of its rows.
-- **A run that proves neither, with every input still there**, a damaged one
-  included, gives way to its inputs: it is taken for one cut short before its
-  install. One that was installed and lost an output before its inputs were
-  removed looks the same. While every input is whole, no row is lost by this.
-  The rows a damaged input no longer yields are lost, even where the output held
-  them, and the report names that input in `lost_coverage` or, when its metadata
-  does not read, in `unknowable_losses`. Rows a compaction filter removed can be
-  read again until the next compaction asks the filter; the report's
-  `excluded_files` says so for such an output.
-- **A run that proves neither, with an input gone or emptied**, was installed
-  and has lost an output since. Where keeping the two would count operands twice or bring
-  filtered rows back, the repair fails with `Unrecoverable`. A tight-space slice
+- **A run that proves neither, with every input still there whole**, gives way to
+  its inputs: it is taken for one cut short before its install. One that was
+  installed and lost an output before its inputs were removed looks the same. No
+  row is lost by this. Rows a compaction filter removed can be read again until
+  the next compaction asks the filter; the report's `excluded_files` says so for
+  such an output.
+- **A run whose inputs no longer hold all their rows** keeps its first outputs.
+  A run writes its outputs in key order, so the unbroken row of them from the
+  first holds all the run kept of its inputs up to its last key. Each input is
+  cut behind that key or, where it ends below it, left out, so no row is read
+  twice; the outputs behind the first one gone are left out where all the inputs
+  are still there. What a damaged input held behind that key is lost and
+  reported: in `lost_coverage` or, when its metadata does not read, in
+  `unknowable_losses`. That the inputs lack rows is read off the tables, never
+  noted anywhere: one is damaged or gone, one is restricted past the first
+  output, or none reaches down to where that output starts. The repair records
+  each cut in a `.restrict-bound` sidecar right after its commit and before it
+  replaces a damaged input, so wherever it is stopped, and with the manifest it
+  wrote lost as well, the next repair finds one or the other and decides the
+  same.
+- **A run with an input gone or emptied and every output there, one or more
+  damaged**, was installed, and the inputs left are the ones the tree was
+  removing. Under a merge operator, or where the run removed rows, they are left
+  out, and the damaged outputs are salvaged as any table is: the report names
+  what they lost. Elsewhere the inputs stay beside the outputs, as they may still
+  hold a row an output lost.
+- **Where the first outputs cannot be told**, a run with an input gone or
+  emptied was installed and has lost an output since. This is so when an output
+  starts above an input that still has rows below it, when an output behind the
+  one gone overlaps an input still there, when the run was split by key ranges,
+  when an older table one of the inputs was compacted from is still
+  there, or when the comparator is not the byte order and an input would have to
+  be cut. Where keeping the two would count operands twice or bring filtered
+  rows back, the repair fails with `Unrecoverable`. A tight-space slice
   reads the same when none of its restrictions could be written, the process ran
   on and removed an input the slice had consumed whole, and the manifest was lost
   before the next open, which writes them again.

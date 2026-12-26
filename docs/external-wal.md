@@ -231,7 +231,11 @@ and lists the earlier id in `RepairReport::includes`.
 **With the whole log and no manifest, start over.** If `unknowable_losses` lists
 `manifest` and the log holds every record since the store was created or last
 cleared, do not reconcile: call `clear()`, replay the log from its beginning,
-flush, and acknowledge the report. The tables add nothing to such a log, and they
+flush, and acknowledge the report. The log must then cover everything that
+changed what the store holds, not only the writes: a `drop_range`, an ingestion
+or a `clear` it has no record of is not repeated by the replay, so dropped keys
+come back and ingested ones are gone. With such a gap, go on with the steps below
+instead. The tables add nothing to such a log, and they
 can mislead: without the manifest nothing says which of them the store still
 held. A `clear` or a `drop_range` removes tables whose files a power loss may
 bring back, and what it dropped then reads as live. A compaction empties the

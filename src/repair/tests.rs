@@ -2448,6 +2448,41 @@ fn repair_sets_aside_a_partially_punched_sst_without_a_trustworthy_bound() -> cr
     Ok(())
 }
 
+/// A replacement built of a partially punched table with resurrection on holds
+/// the consumed rows of its intact first block. A repair without resurrection
+/// that finds it beside its source, whose bound is lost, must not take it for
+/// the fuller copy, with salvage or without.
+#[test]
+fn repair_does_not_take_a_replacement_for_a_partially_punched_source() -> crate::Result<()> {
+    use crate::fs::{Fs, MemFs};
+    use crate::{Config, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    for salvage in [true, false] {
+        let memfs = Arc::new(MemFs::new());
+        let fs: Arc<dyn Fs> = memfs.clone();
+        let root = std::path::absolute("/db")?;
+        let tables = root.join("tables");
+        fs.create_dir_all(&tables)?;
+        let sst = build_partially_punched_prefix_sst(&memfs, &fs, &tables)?;
+        let replacement = super::repair_tmp_path(&sst);
+        crate::salvage::salvage_sst(&sst, replacement.clone(), &fs)?;
+        assert!(fs.exists(&replacement)?, "self-check: a replacement");
+
+        let report = Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_fs(memfs.as_ref().clone())
+        .repair_with_salvage(salvage)?;
+        assert_eq!(report.recovered, 0, "salvage {salvage}: {report:?}");
+        assert_eq!(report.unreadable, 1, "salvage {salvage}: {report:?}");
+        assert!(!fs.exists(&replacement)?, "salvage {salvage}: {report:?}");
+    }
+    Ok(())
+}
+
 /// Zeroed data blocks the backend CANNOT attribute must fail closed, not
 /// read as "unpunched". On a punch-capable mount whose `extent_contains_hole`
 /// answers the trait-default `None`, a tight-space-punched SST that lost its
@@ -11572,16 +11607,18 @@ fn repair_keeps_an_input_when_the_sibling_chain_is_broken() -> crate::Result<()>
     Ok(())
 }
 
-/// A TRANSFORMED output without the run-closing marker (a parallel
-/// sub-compaction or tight-space slice, or a run whose later outputs are
-/// lost) supersedes only what its WRITTEN range covers — and an input
-/// reaching beyond that proof FAILS the repair even on a value-only tree:
-/// the input may still hold a key the filter removed inside the overlap,
-/// reads would resurrect it, and `lost_coverage` cannot repair the
-/// deletion because a compaction-filter verdict is not an external-WAL
-/// event.
-#[test]
-fn a_transformed_output_without_the_run_end_fails_on_reaching_inputs() -> crate::Result<()> {
+/// Repairs a tree left with input 0 over [a, z] and one output of the
+/// compaction of [0, 1], whose rows are `output_keys`: input 1 is gone, and so
+/// is the output after it. Returns the tree's folder with the outcome.
+fn repair_beside_a_lost_input_and_output(
+    output_keys: &[&str],
+    transformed: bool,
+    merges: bool,
+) -> crate::Result<(
+    tempfile::TempDir,
+    crate::Config,
+    crate::Result<super::RepairReport>,
+)> {
     use crate::table::Writer;
     use crate::{Config, InternalValue, SequenceNumberCounter, ValueType};
     use std::sync::Arc;
@@ -11590,59 +11627,96 @@ fn a_transformed_output_without_the_run_end_fails_on_reaching_inputs() -> crate:
     let tables = dir.path().join("tables");
     std::fs::create_dir_all(&tables)?;
     let fs: Arc<dyn crate::fs::Fs> = Arc::new(StdFs);
-
-    // Input 0 spans [a, z]; the TRANSFORMED output 2 covers only [a, m] and
-    // does NOT close the run (no last-output marker — its successor is lost).
-    {
-        let mut w = Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?;
-        for key in [b"a".as_slice(), b"z".as_slice()] {
-            w.write(InternalValue::from_components(
-                key.to_vec(),
-                b"v".to_vec(),
-                1,
+    let write = |mut writer: Writer, keys: &[&str], value: &str, seqno: u64| {
+        for key in keys {
+            writer.write(InternalValue::from_components(
+                key.as_bytes(),
+                value.as_bytes(),
+                seqno,
                 ValueType::Value,
             ))?;
         }
-        assert!(w.finish()?.is_some(), "the input is non-empty");
-    }
-    {
-        let mut w = Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?
+        assert!(writer.finish()?.is_some(), "a table with rows");
+        crate::Result::Ok(())
+    };
+    write(
+        Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?,
+        &["a", "z"],
+        "v",
+        1,
+    )?;
+    write(
+        Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?
             .use_recency(1)
             .use_lineage(Some(vec![0, 1]))
-            .use_lineage_transformed(true);
-        for key in [b"a".as_slice(), b"m".as_slice()] {
-            w.write(InternalValue::from_components(
-                key.to_vec(),
-                b"w".to_vec(),
-                2,
-                ValueType::Value,
-            ))?;
-        }
-        assert!(w.finish()?.is_some(), "the output is non-empty");
-    }
+            .use_lineage_transformed(transformed),
+        output_keys,
+        "w",
+        2,
+    )?;
+    let config = || {
+        Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_merge_operator(
+            merges.then(|| Arc::new(JoinOperands) as Arc<dyn crate::MergeOperator>),
+        )
+    };
+    let result = config().repair();
+    let config = config();
+    Ok((dir, config, result))
+}
 
-    let result = Config::new(
-        dir.path(),
-        SequenceNumberCounter::default(),
-        SequenceNumberCounter::default(),
-    )
-    .repair();
+/// The first output of a run stands for all its inputs held up to its last
+/// key, so an input reaching past it is cut there: neither what the filter
+/// removed nor an operand folded into the output is read from it again.
+#[test]
+fn repair_cuts_an_input_behind_the_first_output_of_a_run() -> crate::Result<()> {
+    use crate::AbstractTree;
+
+    for transformed in [false, true] {
+        let (_dir, config, result) =
+            repair_beside_a_lost_input_and_output(&["a", "m"], transformed, true)?;
+        let report = result?;
+        assert_eq!(report.recovered, 2, "transformed {transformed}: {report:?}");
+        let tree = config.open()?;
+        for (key, value) in [("a", "w"), ("m", "w"), ("z", "v")] {
+            assert_eq!(
+                tree.get(key, crate::MAX_SEQNO)?.as_deref(),
+                Some(value.as_bytes()),
+                "transformed {transformed}: {key}",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An output that starts above its input may follow a lost one, or the run may
+/// have removed what the input starts with. Neither can be told, and the input
+/// may still hold a key the filter removed inside the overlap: reads would
+/// resurrect it, and a filter's verdict is not an external-WAL event a replay
+/// brings back. The repair fails closed even without a merge operator.
+#[test]
+fn a_transformed_output_without_the_run_start_fails_on_reaching_inputs() -> crate::Result<()> {
+    let (_dir, _, result) = repair_beside_a_lost_input_and_output(&["c", "m"], true, false)?;
     assert!(
         matches!(result, Err(crate::Error::Unrecoverable)),
-        "a residual overlap against a TRANSFORMED output resurrects \
-         filter-removed keys no replay can re-delete; the repair must fail \
-         closed even without a merge operator: {:?}",
+        "{:?}",
         result.map(|r| r.recovered),
     );
     Ok(())
 }
 
 /// A compaction cut short after its first output leaves that output beside
-/// every input. The inputs hold all there is, so the output gives way to them,
-/// whether it dropped rows of its window or folded their operands: the repair
-/// used to refuse here, with nothing lost.
+/// every input. Whole inputs hold all there is, so the output gives way to them,
+/// whether it dropped rows of its window or folded their operands. Beside a
+/// damaged one it stays, as it may hold what that one lost, and the inputs give
+/// up its window. Guards against a refusal with nothing lost, and against rows
+/// read from both.
 #[test]
-fn repair_drops_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::Result<()> {
+fn repair_settles_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::Result<()> {
     use crate::fs::Fs;
     use crate::table::Writer;
     use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter, ValueType};
@@ -11730,12 +11804,18 @@ fn repair_drops_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::
             .with_merge_operator(merges.then(|| Arc::new(Concat) as Arc<dyn crate::MergeOperator>))
         };
         let report = config().repair_with_salvage(damaged_input)?;
-        assert_eq!(report.recovered, 2, "{case}: {report:?}");
-        assert!(
+        let recovered = if damaged_input { 3 } else { 2 };
+        assert_eq!(report.recovered, recovered, "{case}: {report:?}");
+        assert_eq!(
             report
                 .excluded_files
                 .iter()
-                .any(|(path, _)| path.ends_with("2")),
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            (!damaged_input)
+                .then(|| tables.join("2"))
+                .into_iter()
+                .collect::<Vec<_>>(),
             "{case}: {report:?}",
         );
         // What the damaged input may have lost is reported, the output is not.
@@ -11760,7 +11840,7 @@ fn repair_drops_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::
         assert_eq!(read("a")?.as_deref(), Some(expected), "{case}");
         assert_eq!(read("b")?.as_deref(), None, "{case}");
         assert_eq!(read("z")?.as_deref(), Some(expected), "{case}");
-        assert!(!tables.join("2").exists(), "{case}: the output is left");
+        assert_eq!(tables.join("2").exists(), damaged_input, "{case}");
     }
     Ok(())
 }
@@ -11800,6 +11880,17 @@ fn repair_reads_after(
     damaged: Option<u64>,
     keys: &[&str],
 ) -> crate::Result<(Vec<String>, Vec<u64>)> {
+    repair_reads_after_dropping(&[], tables, damaged, keys)
+}
+
+/// [`repair_reads_after`] with the outputs `dropping` of a compaction that
+/// dropped a key of its inputs, as a weak delete does with the write it meets.
+fn repair_reads_after_dropping(
+    dropping: &[u64],
+    tables: &[PassTable<'_>],
+    damaged: Option<u64>,
+    keys: &[&str],
+) -> crate::Result<(Vec<String>, Vec<u64>)> {
     use crate::fs::Fs;
     use crate::table::Writer;
     use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter};
@@ -11815,7 +11906,8 @@ fn repair_reads_after(
         if let Some(newest) = lineage.iter().max() {
             writer = writer
                 .use_recency(*newest)
-                .use_lineage(Some(lineage.to_vec()));
+                .use_lineage(Some(lineage.to_vec()))
+                .use_lineage_transformed(dropping.contains(id));
         }
         for (key, value, seqno, kind) in *rows {
             writer.write(InternalValue::from_components(
@@ -11922,6 +12014,194 @@ fn repair_finishes_a_slice_restricted_on_some_of_its_inputs() -> crate::Result<(
             reads,
             ["12", "123", "12", "12"],
             "restricted at {first:?} and {second:?}",
+        );
+    }
+    Ok(())
+}
+
+/// A slice drops a weak delete with the write it meets, so it lacks a key its
+/// inputs held. The input the pass had restricted no longer has the delete,
+/// and the write must not come back from the other one.
+#[test]
+fn repair_beside_a_slice_that_met_a_weak_delete_does_not_bring_the_write_back() -> crate::Result<()>
+{
+    use crate::ValueType::{MergeOperand, Value, WeakTombstone};
+
+    for (first, second) in [
+        (None, Some("m")),
+        (Some("m"), None),
+        (Some("m"), Some("m")),
+        (None, None),
+    ] {
+        let (reads, _) = repair_reads_after_dropping(
+            &[2],
+            &[
+                (
+                    0,
+                    &[],
+                    first,
+                    &[
+                        ("a", "1", 1, Value),
+                        ("b", "1", 2, Value),
+                        ("c", "1", 3, Value),
+                        ("m", "1", 4, Value),
+                    ],
+                ),
+                (
+                    1,
+                    &[],
+                    second,
+                    &[
+                        ("a", "2", 5, MergeOperand),
+                        ("b", "", 6, WeakTombstone),
+                        ("c", "2", 7, MergeOperand),
+                        ("m", "2", 8, MergeOperand),
+                    ],
+                ),
+                (
+                    2,
+                    &[0, 1],
+                    None,
+                    &[("a", "12", 5, Value), ("c", "12", 7, Value)],
+                ),
+            ],
+            None,
+            &["a", "b", "c", "m"],
+        )?;
+        assert_eq!(
+            reads,
+            ["12", "", "12", "12"],
+            "restricted at {first:?} and {second:?}",
+        );
+    }
+    Ok(())
+}
+
+/// Each slice of a tight-space pass starts a chain of its own. Several of them
+/// that dropped a key are all the inputs gave up, and all of them stay.
+#[test]
+fn repair_keeps_every_slice_that_met_a_weak_delete() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value, WeakTombstone};
+
+    for (first, second) in [
+        (Some("m"), Some("m")),
+        (Some("e"), Some("m")),
+        (Some("m"), Some("e")),
+        (Some("m"), None),
+        (None, Some("m")),
+    ] {
+        let (reads, left_out) = repair_reads_after_dropping(
+            &[2, 3],
+            &[
+                (
+                    0,
+                    &[],
+                    first,
+                    &[
+                        ("a", "1", 1, Value),
+                        ("b", "1", 2, Value),
+                        ("c", "1", 3, Value),
+                        ("e", "1", 4, Value),
+                        ("f", "1", 5, Value),
+                        ("g", "1", 6, Value),
+                        ("m", "1", 7, Value),
+                    ],
+                ),
+                (
+                    1,
+                    &[],
+                    second,
+                    &[
+                        ("a", "2", 8, MergeOperand),
+                        ("b", "", 9, WeakTombstone),
+                        ("c", "2", 10, MergeOperand),
+                        ("e", "2", 11, MergeOperand),
+                        ("f", "", 12, WeakTombstone),
+                        ("g", "2", 13, MergeOperand),
+                        ("m", "2", 14, MergeOperand),
+                    ],
+                ),
+                (
+                    2,
+                    &[0, 1],
+                    None,
+                    &[("a", "12", 8, Value), ("c", "12", 10, Value)],
+                ),
+                (
+                    3,
+                    &[0, 1],
+                    None,
+                    &[("e", "12", 11, Value), ("g", "12", 13, Value)],
+                ),
+            ],
+            None,
+            &["a", "b", "c", "e", "f", "g", "m"],
+        )?;
+        assert_eq!(
+            reads,
+            ["12", "", "12", "12", "", "12", "12"],
+            "restricted at {first:?} and {second:?}",
+        );
+        assert!(left_out.is_empty(), "{left_out:?}");
+    }
+    Ok(())
+}
+
+/// A key dropped at either end of a slice lies between two slices or behind
+/// the last, where no slice reaches. The input whose restriction was not yet
+/// written, whole or damaged, gives it up all the same: the pass ended for
+/// every input before one key.
+#[test]
+fn repair_cuts_an_input_where_the_pass_ended_not_at_the_last_row_it_kept() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value, WeakTombstone};
+
+    for (first, damaged) in [
+        (None, None),
+        (Some("e"), None),
+        (Some("m"), None),
+        (None, Some(0)),
+    ] {
+        let (reads, _) = repair_reads_after_dropping(
+            &[2, 3],
+            &[
+                (
+                    0,
+                    &[],
+                    first,
+                    &[
+                        ("a", "1", 1, Value),
+                        ("b", "1", 2, Value),
+                        ("d", "1", 3, Value),
+                        ("e", "1", 4, Value),
+                        ("f", "1", 5, Value),
+                        ("h", "1", 6, Value),
+                        ("m", "1", 7, Value),
+                    ],
+                ),
+                (
+                    1,
+                    &[],
+                    Some("m"),
+                    &[
+                        ("a", "", 8, WeakTombstone),
+                        ("b", "2", 9, MergeOperand),
+                        ("d", "", 10, WeakTombstone),
+                        ("e", "", 11, WeakTombstone),
+                        ("f", "2", 12, MergeOperand),
+                        ("h", "", 13, WeakTombstone),
+                        ("m", "2", 14, Value),
+                    ],
+                ),
+                (2, &[0, 1], None, &[("b", "12", 9, Value)]),
+                (3, &[0, 1], None, &[("f", "12", 12, Value)]),
+            ],
+            damaged,
+            &["a", "b", "d", "e", "f", "h", "m"],
+        )?;
+        assert_eq!(
+            reads,
+            ["", "12", "", "", "12", "", "2"],
+            "restricted at {first:?}, damaged {damaged:?}",
         );
     }
     Ok(())
@@ -12044,14 +12324,15 @@ fn repair_keeps_the_last_slice_with_one_of_its_inputs_removed() -> crate::Result
     Ok(())
 }
 
-/// Of a tight-space pass, the slice its inputs gave their rows up to stays,
-/// and the one cut short after it gives way to them, a damaged input among
-/// them.
+/// Of a tight-space pass, the slice its inputs gave their rows up to stays. The
+/// one cut short after it gives way to whole inputs, and stays beside a damaged
+/// one for the rows that one may have lost, each operand applied once either
+/// way.
 #[test]
-fn repair_drops_only_the_slice_cut_short_beside_a_damaged_input() -> crate::Result<()> {
+fn repair_settles_the_slice_cut_short_after_an_installed_one() -> crate::Result<()> {
     use crate::ValueType::{MergeOperand, Value};
 
-    for damaged in [None, Some(1)] {
+    for (damaged, dropped) in [(None, [3].as_slice()), (Some(1), &[])] {
         let (reads, left_out) = repair_reads_after(
             &[
                 (
@@ -12081,7 +12362,7 @@ fn repair_drops_only_the_slice_cut_short_beside_a_damaged_input() -> crate::Resu
             &["a", "m", "z"],
         )?;
         assert_eq!(reads, ["12", "12", "12"], "damaged {damaged:?}");
-        assert_eq!(left_out, [3], "damaged {damaged:?}");
+        assert_eq!(left_out, dropped, "damaged {damaged:?}");
     }
     Ok(())
 }
@@ -12406,6 +12687,180 @@ fn repair_keeps_the_output_of_a_run_that_emptied_an_input() -> crate::Result<()>
         std::fs::metadata(tables.join("2"))?.len() > 0,
         "the only copy of `a` is left as it was"
     );
+    Ok(())
+}
+
+/// An output behind one that is gone holds the only copy of what a consumed
+/// input held there. It must not give way to the inputs left, which never had
+/// those rows: the repair refuses and removes nothing. Guards against a silent
+/// loss reported as an output cut short.
+#[test]
+fn repair_does_not_drop_the_last_output_of_a_run_whose_input_is_gone() -> crate::Result<()> {
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{Config, InternalValue, MergeOperator, SequenceNumberCounter, ValueType};
+    use std::sync::Arc;
+
+    for (transformed, merges) in [(true, false), (false, true)] {
+        let case = format!("transformed {transformed}, merges {merges}");
+        let dir = tempfile::tempdir()?;
+        let tables = dir.path().join("tables");
+        std::fs::create_dir_all(&tables)?;
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let write = |mut writer: Writer, rows: &[(&str, u64)]| -> crate::Result<()> {
+            for (key, seqno) in rows {
+                writer.write(InternalValue::from_components(
+                    key.as_bytes(),
+                    b"v",
+                    *seqno,
+                    ValueType::Value,
+                ))?;
+            }
+            assert!(writer.finish()?.is_some(), "a table with rows");
+            Ok(())
+        };
+        write(
+            Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?,
+            &[("a", 1), ("m", 2), ("z", 3)],
+        )?;
+        // Input 1 is gone, and so is output 3. `x` was in input 1 alone.
+        let output = |id: u64, prev: Option<u64>| -> crate::Result<Writer> {
+            Ok(
+                Writer::new(tables.join(id.to_string()), id, 0, Arc::clone(&fs))?
+                    .use_recency(1)
+                    .use_lineage(Some(vec![0, 1]))
+                    .use_lineage_prev(prev)
+                    .use_lineage_last(prev.is_some())
+                    .use_lineage_transformed(transformed),
+            )
+        };
+        write(output(2, None)?, &[("a", 1), ("b", 4)])?;
+        write(output(4, Some(3))?, &[("x", 5), ("z", 3)])?;
+
+        let result = Config::new(
+            dir.path(),
+            SequenceNumberCounter::new(100),
+            SequenceNumberCounter::new(100),
+        )
+        .with_merge_operator(merges.then(|| Arc::new(JoinOperands) as Arc<dyn MergeOperator>))
+        .repair();
+        assert!(
+            matches!(result, Err(crate::Error::Unrecoverable)),
+            "{case}: {result:?}",
+        );
+        assert!(
+            tables.join("4").exists(),
+            "{case}: the only copy of `x` is left as it was"
+        );
+    }
+    Ok(())
+}
+
+/// A run whose first and last outputs are there, with an input emptied or gone,
+/// was installed: what it lost to damage since is lost as from any table, and
+/// the inputs left are the ones the tree was removing. Guards against a refusal
+/// over a damaged output, which a repair with the manifest salvages, and against
+/// reading from an input what the run removed or folded.
+#[test]
+fn repair_salvages_a_damaged_output_of_a_whole_run_past_its_leftover_inputs() -> crate::Result<()> {
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{
+        AbstractTree, Config, InternalValue, MAX_SEQNO, MergeOperator, SequenceNumberCounter,
+        ValueType,
+    };
+    use std::sync::Arc;
+
+    for (transformed, merges, emptied) in [
+        (true, false, true),
+        (true, false, false),
+        (false, true, true),
+        (false, true, false),
+    ] {
+        let case = format!("transformed {transformed}, merges {merges}, emptied {emptied}");
+        let dir = tempfile::tempdir()?;
+        let tables = dir.path().join("tables");
+        std::fs::create_dir_all(&tables)?;
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let write = |mut writer: Writer, rows: &[(&str, &str, u64)]| -> crate::Result<()> {
+            for (key, value, seqno) in rows {
+                writer.write(InternalValue::from_components(
+                    key.as_bytes(),
+                    value.as_bytes(),
+                    *seqno,
+                    ValueType::Value,
+                ))?;
+            }
+            assert!(writer.finish()?.is_some(), "a table with rows");
+            Ok(())
+        };
+        write(
+            Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?,
+            &[
+                ("a", "old", 1),
+                ("c", "old", 2),
+                ("m", "old", 3),
+                ("z", "old", 4),
+            ],
+        )?;
+        if emptied {
+            std::fs::File::create(tables.join("1"))?;
+        }
+        // The run removed `c`; the block of `m` is damaged below.
+        let output = |id: u64, prev: Option<u64>| -> crate::Result<Writer> {
+            Ok(
+                Writer::new(tables.join(id.to_string()), id, 0, Arc::clone(&fs))?
+                    .use_data_block_size(1)
+                    .use_recency(1)
+                    .use_lineage(Some(vec![0, 1]))
+                    .use_lineage_prev(prev)
+                    .use_lineage_last(prev.is_some())
+                    .use_lineage_transformed(transformed),
+            )
+        };
+        write(output(2, None)?, &[("a", "new", 5), ("m", "-lost-", 7)])?;
+        write(output(3, Some(2))?, &[("n", "new", 6), ("z", "new", 8)])?;
+        let mut bytes = std::fs::read(tables.join("2"))?;
+        let Some(at) = bytes.windows(6).position(|window| window == b"-lost-") else {
+            panic!("self-check: the output holds the value to damage");
+        };
+        for byte in bytes.iter_mut().skip(at).take(6) {
+            *byte ^= 0xff;
+        }
+        std::fs::write(tables.join("2"), bytes)?;
+
+        let config = || {
+            Config::new(
+                dir.path(),
+                SequenceNumberCounter::new(100),
+                SequenceNumberCounter::new(100),
+            )
+            .with_merge_operator(merges.then(|| Arc::new(JoinOperands) as Arc<dyn MergeOperator>))
+        };
+        let report = config().repair_with_salvage(true)?;
+        assert!(
+            report
+                .lost_coverage
+                .iter()
+                .any(|(path, ..)| path.ends_with("2")),
+            "{case}: the lost row is not reported: {report:?}",
+        );
+        let read = || -> crate::Result<Vec<Option<Vec<u8>>>> {
+            let tree = config().open()?;
+            ["a", "c", "m", "n", "z"]
+                .into_iter()
+                .map(|key| Ok(tree.get(key, MAX_SEQNO)?.map(|value| value.to_vec())))
+                .collect()
+        };
+        let new = Some(b"new".to_vec());
+        let expected = [new.clone(), None, None, new.clone(), new];
+        assert_eq!(read()?, expected, "{case}: {report:?}");
+
+        // With the manifest it wrote lost as well, it reads the same.
+        remove_manifest(&StdFs, dir.path())?;
+        let report = config().repair_with_salvage(true)?;
+        assert_eq!(read()?, expected, "{case}, again: {report:?}");
+    }
     Ok(())
 }
 
@@ -14300,76 +14755,16 @@ fn live_history_carrier_case(input_lost: bool) -> crate::Result<()> {
 
 /// A RESIDUAL overlap fails closed under a merge operator: the kept input's
 /// records inside the overlap are also folded into the kept output, and no
-/// replay can remove that operand multiplicity — the same rule the legacy
-/// ambiguity takes. This is the crash shape a parallel compaction leaves
-/// when input cleanup is partial: an input spanning several sub-compaction
-/// ranges survives while no output (or provable chain) covers it whole.
-/// Value-only deployments keep the report-and-publish path pinned by
-/// [`repair_reports_the_overlap_of_a_partially_covered_input`].
+/// replay can remove that operand multiplicity. The output does not start its
+/// run, so the input cannot be cut behind it: what it holds below may be of an
+/// output that is lost. Value-only deployments keep the report-and-publish path
+/// pinned by [`repair_reports_the_overlap_of_a_partially_covered_input`].
 #[test]
 fn repair_rejects_a_residual_overlap_under_a_merge_operator() -> crate::Result<()> {
-    use crate::table::Writer;
-    use crate::{Config, InternalValue, SequenceNumberCounter, ValueType};
-    use std::sync::Arc;
-
-    struct SumMerge;
-    impl crate::MergeOperator for SumMerge {
-        fn merge(
-            &self,
-            _key: &[u8],
-            _base_value: Option<&[u8]>,
-            _operands: &[&[u8]],
-        ) -> crate::Result<crate::UserValue> {
-            Ok(b"sum".to_vec().into())
-        }
-    }
-
-    let dir = tempfile::tempdir()?;
-    let tables = dir.path().join("tables");
-    std::fs::create_dir_all(&tables)?;
-    let fs: Arc<dyn crate::fs::Fs> = Arc::new(StdFs);
-
-    // Input 0 spans [a, z]; output 2 (lineage [0, 1], no run-closing proof)
-    // covers only [a, m] — the input's remainder belonged to output 3, which
-    // is LOST.
-    {
-        let mut w = Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?;
-        for key in [b"a".as_slice(), b"z".as_slice()] {
-            w.write(InternalValue::from_components(
-                key.to_vec(),
-                b"v".to_vec(),
-                1,
-                ValueType::Value,
-            ))?;
-        }
-        assert!(w.finish()?.is_some(), "the input is non-empty");
-    }
-    {
-        let mut w = Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?
-            .use_recency(1)
-            .use_lineage(Some(vec![0, 1]));
-        for key in [b"a".as_slice(), b"m".as_slice()] {
-            w.write(InternalValue::from_components(
-                key.to_vec(),
-                b"w".to_vec(),
-                2,
-                ValueType::Value,
-            ))?;
-        }
-        assert!(w.finish()?.is_some(), "the output is non-empty");
-    }
-
-    let result = Config::new(
-        dir.path(),
-        SequenceNumberCounter::default(),
-        SequenceNumberCounter::default(),
-    )
-    .with_merge_operator(Some(Arc::new(SumMerge)))
-    .repair();
+    let (_dir, _, result) = repair_beside_a_lost_input_and_output(&["c", "m"], false, true)?;
     assert!(
         matches!(result, Err(crate::Error::Unrecoverable)),
-        "a residual overlap under a merge operator must fail the repair, not \
-         publish a double-applying pair: {:?}",
+        "{:?}",
         result.map(|r| r.recovered),
     );
     Ok(())

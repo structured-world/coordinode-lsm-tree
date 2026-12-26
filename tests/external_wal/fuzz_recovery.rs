@@ -21,7 +21,9 @@
 //! `FUZZ_RECOVERY_CASE=<number>` runs that case alone. What the recovery began
 //! from is written out too, and with `FUZZ_RECOVERY_DISK=<that folder>` beside
 //! the number only the recovery is run, over that disk: so a case killed at any
-//! moment, which its number does not bring back, can be run again as well.
+//! moment, which its number does not bring back, can be run again as well. If
+//! the recovery had been cut and it was the step after that failed, only that
+//! step is run.
 
 use super::reference_wal::ReferenceWal;
 use super::{BatchEntry, CounterMerge, WalOp, WalRecord, apply, hides_older_history, replay_lost};
@@ -1031,7 +1033,7 @@ impl Coverage {
 }
 
 /// What a case did to the disk besides stopping the writes to it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Harm {
     damaged: bool,
     /// Pages of what was not synced may be missing.
@@ -1625,6 +1627,101 @@ fn live_tables(image: &Image, shape: &Shape, caller: &Caller) -> Vec<PathBuf> {
     )
 }
 
+/// Leaves the store in `image` as a compaction of all its tables does that is
+/// cut short after some of its outputs, with its manifest lost since and one of
+/// its inputs damaged. Returns that input, or `None`, and the image as it was,
+/// where the store does not open or has nothing to merge into several outputs.
+fn strand_outputs(
+    image: &mut Image,
+    shape: &Shape,
+    caller: &Caller,
+    policy: Policy,
+    rng: &mut Rng,
+    coverage: &Coverage,
+) -> Option<(String, PathBuf)> {
+    let is_table = |path: &Path| path.starts_with("tables");
+    let disk = Disk::simulated(image);
+    disk.injector.hold_removals_of_other_threads();
+    let tree = shape
+        .config(disk.fs.clone(), caller.next_seqno)
+        .open()
+        .ok()?;
+    let inputs: Vec<PathBuf> = tree
+        .current_version()
+        .iter_tables()
+        .map(|table| Path::new("tables").join(table.id().to_string()))
+        .collect();
+    if inputs.len() < 2 {
+        return None;
+    }
+    let mut before = Image::of(&*disk.fs, &disk.root);
+    let watermark = Run::watermark(caller.w + 1, rng);
+    let target = *rng.pick(&[1, 4_000, 12_000]);
+    tree.major_compact(target, watermark).ok()?;
+    let after = Image::of(&*disk.fs, &disk.root);
+    let mut outputs: Vec<PathBuf> = tree
+        .current_version()
+        .iter_tables()
+        .map(|table| Path::new("tables").join(table.id().to_string()))
+        .filter(|path| !inputs.contains(path))
+        .collect();
+    drop(tree);
+    // A run writes its outputs in key order, and so by rising ids.
+    outputs.sort_by_key(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.and_then(|name| name.parse::<u64>().ok())
+    });
+    if outputs.len() < 2 {
+        return None;
+    }
+    outputs.truncate(1 + rng.below(outputs.len() - 1));
+    for (path, bytes) in after.files {
+        let is_new_blob =
+            !is_table(&path) && path.starts_with("blobs") && !before.files.contains_key(&path);
+        if outputs.contains(&path) || is_new_blob {
+            before.files.insert(path, bytes);
+        }
+    }
+    before
+        .files
+        .retain(|path, _| !["v#", "edits-#"].contains(&kind_of(path).as_str()));
+
+    // The oldest input as often as any other: with a newer one unread, the
+    // caller begins with a clear, and what the repair kept is not read.
+    let oldest = inputs.iter().min_by_key(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.and_then(|name| name.parse::<u64>().ok())
+    });
+    let input = if rng.one_in(2) {
+        oldest?.clone()
+    } else {
+        rng.pick(&inputs).clone()
+    };
+    let bytes = before.files.get_mut(&input).filter(|b| !b.is_empty())?;
+    let from = rng.below(bytes.len());
+    let len = (1 + rng.below(64)).min(bytes.len() - from);
+    for byte in &mut bytes[from..from + len] {
+        *byte = !*byte;
+    }
+
+    let report = shape
+        .config(Arc::new(before.disk()), caller.next_seqno)
+        .repair_with_resurrection(policy.salvage, policy.allow_resurrection);
+    if let Ok(report) = report {
+        let left_out = report
+            .excluded_files
+            .iter()
+            .any(|(path, _)| outputs.iter().any(|output| path.ends_with(output)));
+        coverage.hit(if left_out {
+            "run cut short left out"
+        } else {
+            "run cut short kept beside a damaged input"
+        });
+    }
+    *image = before;
+    Some(("input of a run cut short".into(), input))
+}
+
 /// Runs case `seed`. `scene` is left holding what the recovery last began
 /// from.
 fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), String> {
@@ -1648,10 +1745,17 @@ fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), Str
     let live = live_tables(&image, &shape, &caller);
     let undamaged = image.clone();
     let mut damage = Vec::new();
-    for _ in 0..*rng.pick(&[0, 1, 1, 2]) {
-        if let Some((what, path)) = image.damage(&mut rng) {
-            coverage.hit(&what);
-            damage.push((what, path));
+    if rng.one_in(4) {
+        damage.extend(strand_outputs(
+            &mut image, &shape, &caller, policy, &mut rng, coverage,
+        ));
+    }
+    if damage.is_empty() {
+        for _ in 0..*rng.pick(&[0, 1, 1, 2]) {
+            if let Some((what, path)) = image.damage(&mut rng) {
+                coverage.hit(&what);
+                damage.push((what, path));
+            }
         }
     }
     let harm = Harm {
@@ -1671,6 +1775,7 @@ fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), Str
         caller: caller.clone(),
         harm,
         unharmed,
+        next: NextStep::Recovery,
     };
     recover(seed, scene, &mut rng, coverage).map_err(|e| {
         format!(
@@ -1688,7 +1793,8 @@ fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), Str
     })
 }
 
-/// Recovers the store of `scene` in every way there is and checks each.
+/// Recovers the store of `scene` in every way there is and checks each. Begins
+/// at the step the scene was left at.
 fn recover(
     seed: u64,
     Scene {
@@ -1696,14 +1802,23 @@ fn recover(
         caller,
         harm,
         unharmed,
+        next,
     }: &mut Scene,
     rng: &mut Rng,
     coverage: &Coverage,
 ) -> Result<(), String> {
     let (_, shape, policy) = plan(seed);
-    let harm = *harm;
+    match *next {
+        NextStep::Recovery => {}
+        NextStep::RepairAgain => {
+            return repair_again(image, &shape, caller, *harm, policy, coverage);
+        }
+        NextStep::ReplayAgain(noted) => {
+            return replay_again(image, &shape, caller, noted, *harm, policy, coverage);
+        }
+    }
     let config = |fs: Arc<dyn Fs>| shape.config(fs, caller.next_seqno);
-    check_open(image, &shape, caller, harm, coverage)?;
+    check_open(image, &shape, caller, *harm, coverage)?;
 
     // The same bytes, repaired twice: the same outcome. Counts the changes
     // the repair and the replay make, to stop them below.
@@ -1732,7 +1847,7 @@ fn recover(
             path.display()
         ));
     }
-    check_repaired(first, caller, harm, coverage, "repaired")?;
+    check_repaired(first, caller, *harm, coverage, "repaired")?;
 
     // Ended anywhere from the start of the repair to the end of the replay,
     // and begun again.
@@ -1744,15 +1859,22 @@ fn recover(
     (*image, lost) = end_process("recovery", seed, end, folder.path())?;
     // The process drew seqnos of its own.
     caller.next_seqno += 64;
-    let config = |fs: Arc<dyn Fs>| shape.config(fs, caller.next_seqno);
     let note = std::fs::read_to_string(folder.path().join("repaired")).ok();
     let Some(note) = note.filter(|_| !lost) else {
         // The repair was cut, or is gone behind a barrier: the caller begins
         // with another.
         coverage.hit("repair cut short");
-        let again = repair(config(Arc::new(image.disk())), caller, policy)
-            .map_err(|e| format!("after a repair cut short, {end:?}: {e}"))?;
-        return check_repaired(again, caller, harm, coverage, "repaired again")
+        if rng.one_in(4) {
+            // The manifest it may have written goes as well: only the tables
+            // tell the next one what this one decided.
+            coverage.hit("repair cut short, its manifest lost");
+            image
+                .files
+                .retain(|path, _| !["v#", "edits-#"].contains(&kind_of(path).as_str()));
+            harm.damaged = true;
+        }
+        *next = NextStep::RepairAgain;
+        return repair_again(image, &shape, caller, *harm, policy, coverage)
             .map_err(|e| format!("{e}\n  the recovery {end:?}"));
     };
     coverage.hit("replay cut short");
@@ -1761,17 +1883,36 @@ fn recover(
     let w: u64 = note[1].parse().expect("a watermark");
     let floor: Option<u64> = note[2].parse().ok();
     let noted = (id, w, floor);
-    replay_again(image, &shape, caller, noted, harm, policy, coverage)
+    *next = NextStep::ReplayAgain(noted);
+    replay_again(image, &shape, caller, noted, *harm, policy, coverage)
         .map_err(|e| format!("{e}\n  the recovery {end:?}"))
 }
 
+/// Repairs the store a repair was cut short over.
+fn repair_again(
+    image: &Image,
+    shape: &Shape,
+    caller: &Caller,
+    harm: Harm,
+    policy: Policy,
+    coverage: &Coverage,
+) -> Result<(), String> {
+    let config = shape.config(Arc::new(image.disk()), caller.next_seqno);
+    let again =
+        repair(config, caller, policy).map_err(|e| format!("after a repair cut short: {e}"))?;
+    check_repaired(again, caller, harm, coverage, "repaired again")
+}
+
+/// What the caller noted after a repair: its report's id, `W` and the floor.
+type Noted = (u128, u64, Option<u64>);
+
 /// Opens the store a replay was cut short over and replays again, by what the
-/// caller noted after the repair: its report's id, `W` and the floor.
+/// caller noted after the repair.
 fn replay_again(
     image: &Image,
     shape: &Shape,
     caller: &Caller,
-    (id, w, floor): (u128, u64, Option<u64>),
+    (id, w, floor): Noted,
     harm: Harm,
     policy: Policy,
     coverage: &Coverage,
@@ -1861,7 +2002,19 @@ fn describe(log: &[WalRecord]) -> String {
         .collect()
 }
 
-/// What a recovery begins from.
+/// What is to be done with the store of a [`Scene`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum NextStep {
+    /// The whole recovery.
+    #[default]
+    Recovery,
+    /// The repair after one that was cut short.
+    RepairAgain,
+    /// The replay after one that was cut short.
+    ReplayAgain(Noted),
+}
+
+/// What a recovery begins from, or goes on from.
 #[derive(Default)]
 struct Scene {
     image: Image,
@@ -1869,6 +2022,7 @@ struct Scene {
     harm: Harm,
     /// The live tables nothing happened to.
     unharmed: Vec<PathBuf>,
+    next: NextStep,
 }
 
 impl Scene {
@@ -1883,8 +2037,13 @@ impl Scene {
         }
         // A case may fail before it leaves a disk.
         std::fs::create_dir_all(&folder).expect("a folder for the dump");
+        self.dump_to(&folder);
+        folder
+    }
+
+    fn dump_to(&self, folder: &Path) {
         self.image.write_to(&StdFs, &folder.join("store"));
-        Journal::new(&folder, &self.caller).expect("the caller's journal");
+        Journal::new(folder, &self.caller).expect("the caller's journal");
         let Harm {
             damaged,
             power_lost,
@@ -1898,7 +2057,15 @@ impl Scene {
         let unharmed: Vec<_> = self.unharmed.iter().map(|path| path.display()).collect();
         let unharmed = unharmed.iter().map(ToString::to_string).collect::<Vec<_>>();
         std::fs::write(folder.join("unharmed"), unharmed.join("\n")).expect("a dumped file");
-        folder
+        let next = match self.next {
+            NextStep::Recovery => "recovery".into(),
+            NextStep::RepairAgain => "repair".into(),
+            NextStep::ReplayAgain((id, w, floor)) => {
+                let floor = floor.map_or_else(|| "unknown".into(), |floor| floor.to_string());
+                format!("replay {id} {w} {floor}")
+            }
+        };
+        std::fs::write(folder.join("next"), next).expect("a dumped file");
     }
 
     /// Reads back what [`Self::dump`] wrote to `folder`.
@@ -1906,7 +2073,19 @@ impl Scene {
         let harm = std::fs::read_to_string(folder.join("harm")).expect("a dump");
         let mut harm = harm.split(' ').map(|word| word == "true");
         let mut word = || harm.next().expect("three words");
+        let next = std::fs::read_to_string(folder.join("next")).expect("a dump");
+        let next = match *next.split(' ').collect::<Vec<_>>() {
+            ["recovery"] => NextStep::Recovery,
+            ["repair"] => NextStep::RepairAgain,
+            ["replay", id, w, floor] => NextStep::ReplayAgain((
+                id.parse().expect("an id"),
+                w.parse().expect("a watermark"),
+                floor.parse().ok(),
+            )),
+            _ => panic!("not a step: {next}"),
+        };
         Self {
+            next,
             image: Image::of(&StdFs, &folder.join("store")),
             caller: Caller::load(folder).expect("the caller's journal").0,
             harm: Harm {
@@ -2030,6 +2209,35 @@ fn fuzz_recovery_a_case_leaves_the_same_disk_each_time() -> Result<(), String> {
     Ok(())
 }
 
+/// A case that failed after its recovery was cut goes on from there when it is
+/// run over its dump: with the same disk, harm, caller and step to take.
+#[test]
+fn fuzz_recovery_a_dump_goes_on_from_the_step_that_failed() -> Result<(), String> {
+    let (mut repairs, mut replays) = (0, 0);
+    for seed in FIRST_CASE.. {
+        if repairs > 0 && replays > 0 {
+            break;
+        }
+        let mut scene = Scene::default();
+        run_case(seed, &mut scene, &Coverage::default())?;
+        match scene.next {
+            NextStep::Recovery => continue,
+            NextStep::RepairAgain => repairs += 1,
+            NextStep::ReplayAgain(_) => replays += 1,
+        }
+        let folder = tempfile::tempdir().expect("a folder");
+        scene.dump_to(folder.path());
+        let mut loaded = Scene::load(folder.path());
+        assert_eq!(loaded.next, scene.next, "case {seed}");
+        assert_eq!(loaded.harm, scene.harm, "case {seed}");
+        assert_eq!(loaded.caller, scene.caller, "case {seed}");
+        assert!(loaded.image.files == scene.image.files, "case {seed}");
+        recover(seed, &mut loaded, &mut Rng(seed), &Coverage::default())?;
+        assert_eq!(loaded.next, scene.next, "case {seed}: another step taken");
+    }
+    Ok(())
+}
+
 /// A fixed set of cases in every run of the suite.
 #[test]
 fn fuzz_recovery_fixed_cases_recover_what_the_log_says() {
@@ -2048,6 +2256,7 @@ fn fuzz_recovery_crash_and_bitrot() {
         "steps lost behind a barrier",
         "torn edit refused",
         "repair cut short",
+        "repair cut short, its manifest lost",
         "replay cut short",
         "open refused",
         "open served an undamaged store",
@@ -2061,6 +2270,8 @@ fn fuzz_recovery_crash_and_bitrot() {
         "loss scoped",
         "table salvaged",
         "blob file salvaged",
+        "run cut short left out",
+        "run cut short kept beside a damaged input",
     ]
     .map(String::from)
     .to_vec();
