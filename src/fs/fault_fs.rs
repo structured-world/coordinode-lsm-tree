@@ -903,8 +903,11 @@ impl FaultInjector {
             return Ok(());
         };
         if let Some(reached) = limit.reached.take() {
-            tear(limit.torn)?;
+            // Called whatever the backend makes of the torn bytes: the change
+            // is the last one either way.
+            let torn = tear(limit.torn);
             reached();
+            torn?;
         }
         Err(io::Error::new(io::ErrorKind::Other, "stopped"))
     }

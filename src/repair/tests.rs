@@ -17442,6 +17442,135 @@ fn repair_after_a_cut_repair_of_a_damaged_table_does_not_dead_end() -> crate::Re
     Ok(())
 }
 
+/// A replacement an earlier repair built lacks the rows that repair could not
+/// read, and its own metadata does not say which. Taken into the tree without
+/// the source it was made from, it is a loss nothing can scope; beside a source
+/// that is damaged more than when the replacement was made, the copy that
+/// yields more rows is the one to keep, and an intact source always is.
+/// Guards against a report that calls such a copy whole, so that a caller's
+/// log replays nothing, and against rows dropped with the fuller copy.
+#[test]
+fn repair_keeps_the_fuller_copy_of_a_cut_repair_and_reports_its_loss() -> crate::Result<()> {
+    use crate::fs::{Fs, FsOpenOptions, MemFs};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    let tmp = super::repair_tmp_path(&sst);
+    let config = |fs: &Arc<MemFs>| {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(fs.clone())
+    };
+    // A store whose one table holds `rows`, and the bytes of that table.
+    let store = |rows: std::ops::Range<u32>| -> crate::Result<(Arc<MemFs>, Vec<u8>)> {
+        let fs = Arc::new(MemFs::new());
+        let tree = config(&fs).open()?;
+        for i in rows {
+            tree.insert(format!("k{i:04}"), "v".repeat(64), u64::from(i) + 1);
+        }
+        tree.flush_active_memtable(0)?;
+        tree.persist_flushes()?;
+        drop(tree);
+        let mut bytes = Vec::new();
+        fs.open(&sst, &FsOpenOptions::new().read(true))?
+            .read_to_end(&mut bytes)?;
+        Ok((fs, bytes))
+    };
+    let damaged = |bytes: &[u8], count: usize| -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        for byte in bytes.iter_mut().skip(100).take(count) {
+            *byte ^= 0xFF;
+        }
+        bytes
+    };
+
+    let (_, whole) = store(0..400)?;
+    // What a repair makes of the table once its first rows do not read, and
+    // of one of which hardly anything does.
+    let (_, most) = store(40..400)?;
+    let (_, little) = store(380..400)?;
+    let half = whole.len() / 2;
+
+    // The source and the replacement as the crash left them, the lowest row
+    // that has to be read back, and whether the replacement is what is kept.
+    let cases = [
+        ("no source", None, Some(most.clone()), 40, true),
+        (
+            "intact source",
+            Some(whole.clone()),
+            Some(most.clone()),
+            0,
+            false,
+        ),
+        (
+            "source damaged more since",
+            Some(damaged(&whole, half)),
+            Some(most),
+            40,
+            true,
+        ),
+        (
+            "source damaged less",
+            Some(damaged(&whole, 10)),
+            Some(little),
+            200,
+            false,
+        ),
+    ];
+    for salvage in [true, false] {
+        for (case, source, replacement, lowest, replaced) in &cases {
+            let intact = source.as_ref().is_some_and(|bytes| *bytes == whole);
+            if !salvage && !replaced && !intact {
+                // Without salvage a damaged source yields nothing, and the
+                // replacement that holds little is what is left.
+                continue;
+            }
+            let (fs, _) = store(0..400)?;
+            fs.remove_file(&sst)?;
+            for (path, bytes) in [(&sst, source), (&tmp, replacement)] {
+                if let Some(bytes) = bytes {
+                    let new = FsOpenOptions::new().write(true).create_new(true);
+                    fs.open(path, &new)?.write_all(bytes)?;
+                }
+            }
+
+            let report = config(&fs).repair_with_salvage(salvage)?;
+            let what = format!("{case}, salvage {salvage}: {report:?}");
+            assert_eq!(report.recovered, 1, "{what}");
+            let unscoped: &[std::path::PathBuf] = if *replaced {
+                std::slice::from_ref(&sst)
+            } else {
+                &[]
+            };
+            assert_eq!(report.unknowable_losses, unscoped, "{what}");
+            let scoped = !replaced && !intact;
+            assert_eq!(report.lost_coverage.is_empty(), !scoped, "{what}");
+
+            let tree = config(&fs).open()?;
+            for i in *lowest..400 {
+                assert!(
+                    tree.get(format!("k{i:04}"), u64::MAX)?.is_some(),
+                    "k{i:04}, {what}"
+                );
+            }
+            drop(tree);
+            let left: Vec<String> = fs
+                .read_dir(&root.join("tables"))?
+                .into_iter()
+                .map(|entry| entry.file_name)
+                .collect();
+            assert_eq!(left, ["0"], "{what}");
+        }
+    }
+    Ok(())
+}
+
 /// A standard tree with data flushed and its manifest (version snapshots +
 /// edit logs) removed — the manifest-loss fixture the progress / entry-point
 /// tests below repair.
@@ -17784,6 +17913,51 @@ fn repair_propagates_a_transient_manifest_probe_failure() -> crate::Result<()> {
         manifest_names, after,
         "a rebuild would have written a fresh manifest generation",
     );
+    Ok(())
+}
+
+/// An edit log that cannot be opened for a reason of its own, not of the
+/// host, is one more damaged part of the manifest: the repair rebuilds from
+/// the tables and says the manifest is lost, as it does for a log whose bytes
+/// do not read. Guards against a repair that ends on the damage it is for.
+#[test]
+fn repair_rebuilds_a_store_whose_edit_log_does_not_open() -> crate::Result<()> {
+    use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, MemFs};
+    use crate::io::ErrorKind;
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+
+    let memfs = MemFs::new();
+    let root = std::path::absolute("/db")?;
+    let config = || {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+    };
+    {
+        let tree = config().with_fs(memfs.clone()).open()?;
+        tree.insert(b"k", b"v", 1);
+        tree.flush_active_memtable(0)?;
+        tree.persist_flushes()?;
+    }
+
+    let fault = FaultFs::new(memfs.clone());
+    fault.injector().arm(
+        FaultRule::new(FaultOp::Open, Fault::Error(ErrorKind::Other))
+            // The damaged manifest's own log, not the one the repair installs.
+            .on_path(root.join("edits-0").to_string_lossy()),
+    );
+    let report = config().with_fs(fault).repair()?;
+    assert_eq!(report.recovered, 1, "{report:?}");
+    assert_eq!(
+        report.unknowable_losses,
+        [root.join("manifest")],
+        "{report:?}"
+    );
+
+    let tree = config().with_fs(memfs).open()?;
+    assert_eq!(tree.get(b"k", u64::MAX)?.as_deref(), Some(&b"v"[..]));
     Ok(())
 }
 

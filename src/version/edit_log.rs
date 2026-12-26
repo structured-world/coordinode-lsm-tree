@@ -176,7 +176,8 @@ pub(crate) fn replay_log(
 ///
 /// # Errors
 ///
-/// Propagates an environmental failure to open or read the log.
+/// Propagates any failure to open a log that is there, and an environmental
+/// failure to read it.
 #[cfg(feature = "std")]
 pub(crate) fn readable_log(fs: &dyn Fs, path: &Path) -> crate::Result<Vec<VersionEdit>> {
     match fs.open(path, &FsOpenOptions::new().read(true)) {

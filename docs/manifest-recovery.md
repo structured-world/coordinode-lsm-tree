@@ -71,18 +71,25 @@ writes before that displaces a source. A replacement is built under a name no
 scan adopts (`{id}.repair-tmp` for a table, a fresh id for a blob file) and only
 swapped onto the name the manifest gives it afterwards. A crash at any earlier
 point therefore leaves the tree byte-for-byte as it was found, plus unpublished
-files a later run discards — so the retry re-derives the same answer from the
-same bytes. This is the copy-on-write discipline, not a journal: the old tree
-stays intact until the rebuilt snapshot's rename installs it.
+files — so the retry re-derives the same answer from the same bytes. This is
+the copy-on-write discipline, not a journal: the old tree stays intact until the
+rebuilt snapshot's rename installs it.
+
+A replacement such a crash leaves is graded as one more damaged copy of its
+table, by the rows it yields. It is dropped unless its source has been damaged
+further since, or is gone, and it yields more rows. It is then kept, and its
+path is in the report's `unknowable_losses`: what the earlier run could not read
+is on no record.
 
 **Durable intermediate state, if it exists at all, records absolute facts —
 never deltas.** A journal replays block *contents* because only absolute
 writes are idempotent under repeated replay; a recorded `old place -> new
 place` mapping is a delta, and re-applying one to already-relocated handles
 destroys live data. Recovery therefore persists no relocation records. It also
-carries **nothing between runs**: a leftover from a crashed attempt cannot be
+carries **no decision between runs**: what a crashed attempt concluded cannot be
 validated against a tree that may have changed underneath it, so each run
-re-derives its whole picture from a fresh scan.
+re-derives its whole picture from a fresh scan of the files, a leftover
+replacement among them.
 
 **In-place mutation is legal only when its result can be re-derived by
 scanning.** When free space allows a copy, a damaged artifact is rebuilt into
@@ -382,7 +389,10 @@ without a manifest decides, run by run:
   the inputs that input was itself compacted from.
 - **A run that proves neither, with every input still there**, a damaged one
   included, gives way to its inputs: it is taken for one cut short before its
-  install.
+  install. One that was installed and lost an output before its inputs were
+  removed looks the same. No row is lost by this, but rows a compaction filter
+  removed can be read again until the next compaction asks the filter; the
+  report's `excluded_files` says so for such an output.
 - **A run that proves neither, with an input gone or emptied**, was installed
   and has lost an output since. Where keeping the two would count operands twice or bring
   filtered rows back, the repair fails with `Unrecoverable`.

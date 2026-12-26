@@ -651,7 +651,7 @@ pub(crate) fn recorded_floor(
     // The log is this snapshot's by name, and an edit carries whole values, so
     // it counts whether the snapshot reads or not.
     let log = super::edit_log::log_path(folder, id);
-    for edit in super::edit_log::readable_log(fs, &log)? {
+    for edit in readable(super::edit_log::readable_log(fs, &log))?.unwrap_or_default() {
         if let Some(floor) = edit.retention_floor {
             recorded.floor = floor;
         }

@@ -253,7 +253,9 @@ them differently:
 | `TolerateCorruptedTailRecords` | Dropped; the tree opens at the last complete edit | Fails the open |
 
 A log that is missing altogether fails the open in both modes; `open_or_repair`
-repairs it. A log whose *end* was cut off by later damage is not told from a torn
+repairs it. The one exception is an install a power loss cut short: the
+generation before it is still there, or it was the tree's first. Nothing was
+appended to such a log yet, so it is taken as empty and the tree opens. A log whose *end* was cut off by later damage is not told from a torn
 append: cut inside a record it reads as torn, cut between two records it reads as
 the whole log it once was, and the tree opens as of the last record left. A caller
 with a journal of its own sees that in `get_highest_persisted_seqno`, which is

@@ -68,7 +68,8 @@ pub struct RepairReport {
     /// block-level salvage (their original failed whole-file recovery, so the
     /// salvaged copy may be missing the key ranges of corrupt blocks). Always
     /// zero unless repair ran with salvage enabled
-    /// ([`Config::repair_with_salvage`]).
+    /// ([`Config::repair_with_salvage`]), or kept the copy an earlier repair
+    /// salvaged and did not live to publish.
     pub salvaged: usize,
 
     /// Number of SST-named files that could not be opened or parsed and were
@@ -4336,18 +4337,15 @@ fn sweep_superseded_by_committed_manifest(
                         Err(e) if is_environmental(&e) => return Err(e),
                         // Neither file is the one the manifest names: both are
                         // damaged, or the build was cut short beside a damaged
-                        // source. The swap is what destroys the source, so one
-                        // still there holds every row the build was made from,
-                        // and the scan salvages it again. Without a source the
-                        // swap was under way, and the build is graded in its
-                        // place.
+                        // source. Both stay for the scan, which grades them
+                        // against each other (see `fuller_replacement`).
                         Err(e) => {
                             log::warn!(
                                 "repair: neither table {id} nor its replacement is the file \
                                  the manifest names ({e}); grading what is left",
                             );
                             undescribed_source = true;
-                            !folder_fs.exists(&table_path)?
+                            continue;
                         }
                     },
                     None => false,
@@ -4888,6 +4886,10 @@ struct TableScan {
     /// Every replace mark found, as `(ingestion, bound, path, fs)`, judged
     /// against the FINAL rebuilt set as the open judges them.
     replace_marks: Vec<(TableId, TableId, PathBuf, Arc<dyn crate::fs::Fs>)>,
+    /// The sources in whose place a replacement of an earlier repair is kept.
+    /// What that repair could not read is on no record left, so the loss of
+    /// each cannot be scoped.
+    earlier_replacements: crate::HashSet<PathBuf>,
 }
 
 /// The tables that opened in one folder: each id with the ids below it its
@@ -4946,6 +4948,256 @@ fn written_before_one_of<'a>(
     tables.any(|(table, writing_below)| id < table && !writing_below.contains(&id))
 }
 
+/// The place in the tree the file at `path` has as table `id`, `None` when
+/// nothing durable says.
+///
+/// A CLEAN manifest record carries the table's `global_seqno` and L0 recency:
+/// table files are immutable once published and ids are never reused, so the
+/// record describes THIS logical table even when its bytes have since been
+/// damaged. Reusing it keeps a healthy bulk-ingested SST (and its real sequence
+/// and L0 position) where the manifest-loss rule would have to fail closed.
+///
+/// Without a record, the mark of a replacing install stands in for it: made
+/// once that install was durable, it proves every table of its ingestion was
+/// installed, at offset 0 as every replacing install is, and names the recency
+/// of the run. The table names its ingestion in its meta block, so it is opened
+/// once for that, and only where a mark was found at all. The open reads the
+/// trailer, the meta block and the index, and checks no digest, so a table with
+/// a data block that does not read still names its ingestion, and its salvage
+/// needs the place as much as a whole table does. A replacing ingestion's table
+/// with neither was never installed, and fails closed as any ingested table
+/// without a recoverable offset does.
+///
+/// # Errors
+///
+/// Propagates an environmental failure to open the file.
+#[cfg(feature = "std")]
+fn manifest_position_of(
+    config: &Config,
+    manifest: Option<&CommittedManifest>,
+    replace_runs: &crate::HashMap<TableId, TableId>,
+    fs: &Arc<dyn crate::fs::Fs>,
+    path: &std::path::Path,
+    id: TableId,
+) -> crate::Result<Option<ManifestPosition>> {
+    if let Some(record) = manifest.and_then(|m| m.tables.get(&id)) {
+        return Ok(Some(ManifestPosition::of_record(record)));
+    }
+    if replace_runs.is_empty() {
+        return Ok(None);
+    }
+    match Table::recover(repair_recover_params(
+        config,
+        path.to_path_buf(),
+        crate::Checksum::from_raw(0),
+        id,
+        Arc::clone(fs),
+        None,
+    )) {
+        Ok(table) => Ok(table
+            .metadata
+            .replacing
+            .and_then(|run| replace_runs.get(&run))
+            .map(|&bound| ManifestPosition {
+                global_seqno: 0,
+                recency: bound,
+            })),
+        Err(e) if is_environmental(&e) => Err(e),
+        // Graded where the table is opened to keep.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Opens the file at `path` as table `id` if every live block of it reads;
+/// `None` when it does not, or has no place in the tree.
+///
+/// # Errors
+///
+/// Propagates an environmental failure.
+#[cfg(feature = "std")]
+fn open_whole(
+    config: &Config,
+    fs: &Arc<dyn crate::fs::Fs>,
+    path: &std::path::Path,
+    id: TableId,
+    position: Option<ManifestPosition>,
+    bound: Option<&crate::UserKey>,
+) -> crate::Result<Option<Table>> {
+    let opened = compute_table_checksum(&**fs, path).and_then(|digest| {
+        let table = Table::recover(held_recover_params(
+            config,
+            path.to_path_buf(),
+            crate::Checksum::from_raw(digest),
+            id,
+            Arc::clone(fs),
+            position,
+        ))?;
+        match bound {
+            Some(bound) => table.reopen_restricted_with(bound.clone(), held_descriptors(config)),
+            None => Ok(table),
+        }
+    });
+    let table = match opened {
+        Ok(table) => table,
+        Err(e) if is_environmental(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let placed = position.is_some()
+        || !has_unrecoverable_ingest_offset(
+            table.metadata.bulk_ingested,
+            table.metadata.item_count,
+            table.max_local_seqno(),
+        );
+    if placed
+        && matches!(
+            verify_keep_decision(config, fs, path, &table, false, false)?,
+            RepairKeepDecision::Keep
+        )
+    {
+        return Ok(Some(table));
+    }
+    release_held(config, table);
+    Ok(None)
+}
+
+/// The replacement an earlier repair left at `replacement`, opened to keep, if
+/// it yields more rows than its `source` does now; `None` when the source is
+/// the one to keep, or the replacement yields nothing.
+///
+/// A replacement holds what its source yielded when it was built, so an intact
+/// source always wins, and an equal one does. Rows are counted by reading: a
+/// damaged file, of the two, counts for what a salvage gets out of it, so with
+/// salvage off it counts for nothing. The source is only read here.
+///
+/// # Errors
+///
+/// Propagates an environmental failure: a retry grades the same two files.
+#[cfg(feature = "std")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two files and the policy of the run"
+)]
+fn fuller_replacement(
+    config: &Config,
+    fs: &Arc<dyn crate::fs::Fs>,
+    replacement: &std::path::Path,
+    source: Option<&std::path::Path>,
+    id: TableId,
+    position: Option<ManifestPosition>,
+    restriction: &ManifestRestriction,
+    salvage: bool,
+    allow_resurrection: bool,
+) -> crate::Result<Option<Table>> {
+    // The bound is the source's; its replacement carries a copy of it.
+    let mut bound = None;
+    for path in source.into_iter().chain([replacement]) {
+        if bound.is_none() {
+            bound = trustworthy_restriction_bound(config, &**fs, path, id, restriction)?;
+        }
+    }
+    // What a salvage of `path` gets, written to a name the next open or repair
+    // sweeps; `None` when it gets nothing, or nothing it may keep.
+    let salvaged = |path: &std::path::Path| -> crate::Result<Option<(PathBuf, Table)>> {
+        if !salvage {
+            return Ok(None);
+        }
+        let output = crate::salvage::next_arb_temp(fs, replacement)?;
+        match try_salvage_table(
+            config,
+            fs,
+            allow_resurrection,
+            TableSalvage {
+                source: path,
+                table_path: &output,
+                table_id: id,
+                reject_punched_without_bound: bound.is_none() && !allow_resurrection,
+                blob_rewrite: None,
+                owner_promotions: None,
+                recovered_position: position,
+            },
+        ) {
+            Ok(SalvageOutcome::Salvaged(table)) => Ok(Some((output, table))),
+            Err(e) if is_environmental(&e) => Err(e),
+            Ok(SalvageOutcome::Unusable | SalvageOutcome::PunchedBoundLost) | Err(_) => Ok(None),
+        }
+    };
+
+    let mut source_rows = 0;
+    if let Some(source) = source {
+        // Punched, with nothing left to say up to where: a replacement built
+        // of it with resurrection on holds rows this run must not bring back.
+        if bound.is_none() && !allow_resurrection {
+            match source_prefix_is_punched(&**fs, source) {
+                Ok(true) => return Ok(None),
+                Err(e) if is_environmental(&e) => return Err(e),
+                Ok(false) | Err(_) => {}
+            }
+        }
+        if let Some(table) = open_whole(config, fs, source, id, position, bound.as_ref())? {
+            release_held(config, table);
+            return Ok(None);
+        }
+        if let Some((output, table)) = salvaged(source)? {
+            source_rows = table.metadata.item_count;
+            release_held(config, table);
+            discard_unreferenced(&**fs, &output, config.sync_mode)?;
+        }
+    }
+
+    let whole = open_whole(config, fs, replacement, id, position, bound.as_ref())?;
+    let (output, table) = match whole {
+        Some(table) => (None, table),
+        None => match salvaged(replacement)? {
+            Some((output, table)) => (Some(output), table),
+            None => return Ok(None),
+        },
+    };
+    // The values of a key-value separated tree lie in blob files. One the
+    // replacement refers to and that is gone was the earlier repair's own, and
+    // the source refers to the files it was rewritten from.
+    let mut holds_its_values = true;
+    if source.is_some() {
+        let blobs = config.path.join(crate::file::BLOBS_FOLDER);
+        match table.list_blob_file_references() {
+            Ok(files) => {
+                for file in files.into_iter().flatten() {
+                    holds_its_values &= config
+                        .fs
+                        .exists(&blobs.join(file.blob_file_id.to_string()))?;
+                }
+            }
+            Err(e) if is_environmental(&e) => return Err(e),
+            Err(_) => holds_its_values = false,
+        }
+    }
+    let is_fuller = holds_its_values && table.metadata.item_count > source_rows;
+    let Some(output) = output else {
+        if is_fuller {
+            return Ok(Some(table));
+        }
+        release_held(config, table);
+        return Ok(None);
+    };
+    release_held(config, table);
+    if !is_fuller {
+        discard_unreferenced(&**fs, &output, config.sync_mode)?;
+        return Ok(None);
+    }
+    // What the damaged replacement still yields takes its name, the one a swap
+    // is finished from; the source stays as it is.
+    commit_repair_tmp(&**fs, &output, replacement, config.sync_mode, false)?;
+    let digest = compute_table_checksum(&**fs, replacement)?;
+    let table = Table::recover(held_recover_params(
+        config,
+        replacement.to_path_buf(),
+        crate::Checksum::from_raw(digest),
+        id,
+        Arc::clone(fs),
+        position,
+    ))?;
+    restrict_salvaged_output(&**fs, config, replacement, table, bound, allow_resurrection).map(Some)
+}
+
 /// Phase 1 of [`repair_tree`]: classify every entry of every table folder and
 /// recover what can be recovered. See [`TableScan`] for what it hands on.
 ///
@@ -5002,6 +5254,7 @@ fn scan_table_folders(
     // Judged against the FINAL rebuilt set after the dedup: one whose table
     // survived is preserved, an orphan is removed post-commit.
     let mut live_sidecars: Vec<(TableId, PathBuf, Arc<dyn crate::fs::Fs>)> = Vec::new();
+    let mut earlier_replacements: crate::HashSet<PathBuf> = crate::HashSet::default();
 
     // Empty files under table names no committed manifest names:
     // `(id, folder, path, fs)`, judged against the tables their folder
@@ -5157,15 +5410,86 @@ fn scan_table_folders(
                     ));
                     continue;
                 }
-                // `{id}.repair-tmp` is a replacement a previous repair was
-                // building and never published: no manifest names it (one that
-                // did was swapped in before this scan started), and its source
-                // is whatever this scan finds under `{id}`. It is therefore
-                // garbage, and it is removed NOW rather than after the commit —
-                // this run needs the name free to build its own replacement.
-                // Removing it cannot lose rows: every row it holds came from a
-                // file this scan is about to read.
-                TableDirEntry::RepairTmp(_) => {
+                // `{id}.repair-tmp` is a replacement a previous repair built,
+                // which no readable manifest names (one that does was swapped
+                // in before this scan started). Every row it holds came from
+                // the source under `{id}`, but that source may have been
+                // damaged further since, or be gone: whichever yields more is
+                // the one to keep.
+                TableDirEntry::RepairTmp(id) => {
+                    let source = table_path.with_file_name(id.to_string());
+                    let source_exists = folder_fs.exists(&source)?;
+                    let position = manifest_position_of(
+                        config,
+                        manifest_referenced,
+                        &replace_runs,
+                        &folder_fs,
+                        &table_path,
+                        id,
+                    )?;
+                    let restriction = manifest_referenced
+                        .map_or(ManifestRestriction::Unknown, |m| m.restriction_of(id));
+                    if let Some(table) = fuller_replacement(
+                        config,
+                        &folder_fs,
+                        &table_path,
+                        source_exists.then_some(&*source),
+                        id,
+                        position,
+                        &restriction,
+                        salvage,
+                        allow_resurrection,
+                    )? {
+                        log::warn!(
+                            "repair: keeping the replacement an earlier repair built for table \
+                             {id}, which holds more rows than {}",
+                            source.display(),
+                        );
+                        if let Some(p) = &config.recovery_progress
+                            && !source_exists
+                        {
+                            p.table_discovered();
+                        }
+                        scanned_table_ids.insert(id);
+                        note_opened(&mut opened_tables, &table_base_folder, &table);
+                        note_flush(
+                            &mut highest_flush,
+                            &mut retention_floor,
+                            recorded_floor.flush_watermark,
+                            replace_bound,
+                            &table,
+                        );
+                        earlier_replacements.insert(source.clone());
+                        keep_salvaged_replacement(
+                            &mut recovered_by_id,
+                            &mut unreadable_files,
+                            &mut redundant_unreadable,
+                            &mut discard_after_commit,
+                            &mut swap_after_commit,
+                            id,
+                            table,
+                            &folder_fs,
+                            &source,
+                            table_path,
+                        )?;
+                        continue;
+                    }
+                    if !source_exists {
+                        // Damaged data and the last copy of it: it goes with
+                        // the commit, as any table that yields nothing does.
+                        set_aside_path(
+                            &folder_fs,
+                            &table_path,
+                            "replacement built by an earlier repair, its source gone; \
+                             nothing in it can be kept",
+                            &mut unreadable_files,
+                            &mut discard_after_commit,
+                        );
+                        continue;
+                    }
+                    // The source is kept, and this run needs the name free to
+                    // build its own replacement: removed NOW rather than after
+                    // the commit.
                     // The removal also takes the temp's restriction
                     // companion, whose own directory entry is visited LATER
                     // in this scan — by then its stat returns NotFound and
@@ -5225,18 +5549,20 @@ fn scan_table_folders(
                 p.table_discovered();
             }
 
-            // A CLEAN manifest record for this id carries the table's
-            // `global_seqno` and L0 recency: table files are immutable once
-            // published and ids are never reused, so the record describes THIS
-            // logical table even when its bytes have since been damaged.
-            // Reusing it keeps a healthy bulk-ingested SST (and its real
-            // sequence and L0 position) where the manifest-loss rule would have
-            // to fail closed.
-            //
-            let recorded_position: Option<ManifestPosition> = manifest_referenced
-                .as_ref()
-                .and_then(|m| m.tables.get(&table_id))
-                .map(ManifestPosition::of_record);
+            // The replacement of an earlier repair is kept in its place, and
+            // the swap that publishes it replaces this file.
+            if earlier_replacements.contains(&table_path) {
+                continue;
+            }
+
+            let manifest_position = manifest_position_of(
+                config,
+                manifest_referenced,
+                &replace_runs,
+                &folder_fs,
+                &table_path,
+                table_id,
+            )?;
             // What the committed manifest says about this id's restriction —
             // authoritative in both directions (see `ManifestRestriction`).
             let manifest_restriction = manifest_referenced
@@ -5253,45 +5579,6 @@ fn scan_table_folders(
                 // A fault in the ENVIRONMENT is not evidence about these bytes.
                 Err(e) if is_environmental(&e) => return Err(e),
                 Err(e) => Err(e),
-            };
-            // Without a record, the mark of a replacing install stands in for
-            // it: made once that install was durable, it proves every table of
-            // its ingestion was installed, at offset 0 as every replacing
-            // install is, and names the recency of the run. The table names
-            // its ingestion in its meta block, so it is opened once for that,
-            // and only where a mark was found at all. The open reads the
-            // trailer, the meta block and the index, and checks no digest, so
-            // it is made whether the file hashed or not: a table with a data
-            // block that does not read still names its ingestion, and its
-            // salvage needs the place as much as a whole table does. A
-            // replacing ingestion's table with neither was never installed,
-            // and fails closed below as any ingested table without a
-            // recoverable offset does.
-            let manifest_position: Option<ManifestPosition> = match recorded_position {
-                Some(position) => Some(position),
-                None if !replace_runs.is_empty() => {
-                    match Table::recover(repair_recover_params(
-                        config,
-                        table_path.clone(),
-                        crate::Checksum::from_raw(0),
-                        table_id,
-                        folder_fs.clone(),
-                        None,
-                    )) {
-                        Ok(table) => table
-                            .metadata
-                            .replacing
-                            .and_then(|run| replace_runs.get(&run))
-                            .map(|&bound| ManifestPosition {
-                                global_seqno: 0,
-                                recency: bound,
-                            }),
-                        Err(e) if is_environmental(&e) => return Err(e),
-                        // Graded below, where the table is opened to keep.
-                        Err(_) => None,
-                    }
-                }
-                None => None,
             };
             let committed_digest = manifest_referenced
                 .as_ref()
@@ -6168,6 +6455,7 @@ fn scan_table_folders(
         retention_floor,
         replace_bound,
         replace_marks,
+        earlier_replacements,
     })
 }
 
@@ -6207,6 +6495,7 @@ fn rebuild_from_scan(
         retention_floor,
         replace_bound,
         replace_marks,
+        earlier_replacements,
     } = scan;
 
     // Collect the best copy per id, carrying each candidate's completeness so
@@ -6966,6 +7255,9 @@ fn rebuild_from_scan(
     // That it did commit, and lost an output since with no input deleted yet,
     // cannot be told apart and reads the same but for what a compaction filter
     // removed, which the filter is asked about again at the next compaction.
+    // Failing the repair over that would leave a store no run can open, and
+    // keeping the outputs instead would drop rows of the output that is gone;
+    // the report names the consequence.
     // An input found damaged counts as there: the scan reports its loss either
     // way. An emptied one does not: a tree empties an input only once the run
     // is installed, and the outputs hold the only copy of its rows.
@@ -7027,10 +7319,16 @@ fn rebuild_from_scan(
                 table.id(),
             );
             redundant_excluded_ids.insert(table.id());
+            let reason = if table.metadata.lineage_transformed {
+                "output of a compaction cut short whose inputs are all there; excluded in \
+                 their favour. Rows its compaction filter removed can be read again until \
+                 the next compaction asks the filter"
+            } else {
+                "output of a compaction cut short whose inputs are all there; excluded in \
+                 their favour"
+            };
             drop(table);
             lineage_partial.retain(|(_, output, ..)| *output != path);
-            let reason = "output of a compaction cut short whose inputs are all there; \
-                          excluded in their favour";
             excluded_files.push((path.clone(), reason.to_string()));
             discard_after_commit.push((fs, path, reason.to_string()));
         }
@@ -7275,7 +7573,12 @@ fn rebuild_from_scan(
         .iter()
         .filter(|(_, fidelity, ..)| !fidelity.is_complete())
         .filter_map(|(_, _, source_path, _)| {
-            if let Some((lo, hi, bound)) = coverage_by_path.get(source_path) {
+            // A replacement of an earlier repair has no coverage here: its
+            // source was not graded, or is gone.
+            if let Some((lo, hi, bound)) = coverage_by_path
+                .get(source_path)
+                .filter(|_| !earlier_replacements.contains(source_path))
+            {
                 Some((source_path.clone(), lo.clone(), hi.clone(), *bound))
             } else {
                 salvaged_unknowable.push(source_path.clone());

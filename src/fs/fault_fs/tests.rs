@@ -1879,6 +1879,26 @@ fn stop_in_change_tears_one_write_and_calls_once() -> io::Result<()> {
     Ok(())
 }
 
+/// The call is made where the changes stop even if the backend refuses the
+/// torn bytes. Guards against a process that waits for the call to end it
+/// running on past its last change.
+#[test]
+fn stop_in_change_calls_even_if_the_torn_write_fails() -> io::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let fs = FaultFs::new(MemFs::new());
+    drop(write_file(&fs, "f")?);
+    let mut unwritable = fs.open(Path::new("/d/f"), &FsOpenOptions::new().read(true))?;
+    let called = Arc::new(AtomicBool::new(false));
+    let call = Arc::clone(&called);
+    fs.injector()
+        .stop_in_change(0, 2, move || call.store(true, Ordering::Relaxed));
+
+    assert!(unwritable.write_all(b"abcd").is_err());
+    assert!(called.load(Ordering::Relaxed));
+    Ok(())
+}
+
 /// Only a removal asked by another thread is held, and it takes no place
 /// among the counted changes. Guards against a background deletion shifting
 /// the point [`FaultInjector::stop_after_changes`] stops a run at.

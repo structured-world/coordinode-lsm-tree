@@ -2239,6 +2239,32 @@ fn synced_content_follows_the_file_not_the_name() {
     }
 }
 
+/// A sync through one hard link is known under the other in both sync modes,
+/// before a device flush as after it. Guards against a barrier's bytes being
+/// looked up by the name they were synced through alone.
+#[cfg(any(unix, windows))]
+#[test]
+fn synced_content_is_known_under_every_hard_link() {
+    for mode in [SyncMode::Normal, SyncMode::Barrier] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let fs = CrashFs::new(crate::fs::StdFs);
+        let src = dir.path().join("src");
+        let link = dir.path().join("link");
+        write_synced(&fs, folder, src.to_str().unwrap(), b"v1", mode);
+        fs.hard_link(&src, &link).unwrap();
+        write_synced(&fs, folder, link.to_str().unwrap(), b"v2", mode);
+        for name in [&src, &link] {
+            assert_eq!(
+                fs.synced_content(name).as_deref(),
+                Some(&b"v2"[..]),
+                "{mode:?} {}",
+                name.display()
+            );
+        }
+    }
+}
+
 /// A file the simulator never touched, removed behind a barrier sync, keeps
 /// the bytes it had before the run when a power loss loses the removal.
 #[test]

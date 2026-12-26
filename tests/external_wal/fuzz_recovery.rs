@@ -113,7 +113,8 @@ impl Shape {
             blobs: rng.one_in(2),
             deferred_flush: rng.one_in(4),
             deferred_compaction: rng.one_in(4),
-            ecc: rng.one_in(4),
+            // Drawn either way, so a seed names one case in every build.
+            ecc: rng.one_in(4) && cfg!(feature = "page_ecc"),
             barrier: rng.one_in(4),
             drops_torn_tail: rng.one_in(2),
             pool: *rng.pick(&[0, 0, 2]),

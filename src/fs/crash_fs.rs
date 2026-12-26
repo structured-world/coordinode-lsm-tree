@@ -536,9 +536,12 @@ impl CrashFs {
     pub fn synced_content(&self, path: &Path) -> Option<Vec<u8>> {
         let name = self.name_after(path);
         let state = self.state.lock();
+        // An image is of the file, whichever of its names it was synced
+        // through; an entry step is of the one name it moves.
+        let names = state.names_of(&name);
         for step in state.ordered.iter().rev() {
             match step {
-                Ordered::Image(of, bytes) if *of == name => return Some(bytes.clone()),
+                Ordered::Image(of, bytes) if names.contains(of) => return Some(bytes.clone()),
                 Ordered::Renamed { to, bytes, .. } if *to == name => return bytes.clone(),
                 Ordered::Removed(gone, _) | Ordered::Renamed { from: gone, .. }
                     if *gone == name =>
