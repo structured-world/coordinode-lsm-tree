@@ -1807,6 +1807,200 @@ fn a_flush_a_repair_left_out_stays_out() -> lsm_tree::Result<()> {
     Ok(())
 }
 
+/// Two versions of `"a"` in one flush that collects the older, taken from
+/// `seqno`. Returns the retention floor the flush raised.
+fn flush_collecting(tree: &AnyTree, seqno: &SequenceNumberCounter) -> lsm_tree::Result<u64> {
+    tree.insert("a", "x".repeat(512), seqno.next());
+    tree.insert("a", "y".repeat(512), seqno.next());
+    tree.flush_active_memtable(seqno.get())?;
+    let floor = tree.retention_floor();
+    assert!(floor > 0, "self-check: the flush collected history");
+    Ok(floor)
+}
+
+/// Two flushed versions of `"a"` and a compaction that collects the older, so
+/// the floor it raises is in the manifest alone. Returns that floor.
+fn compact_collecting(tree: &AnyTree, seqno: &SequenceNumberCounter) -> lsm_tree::Result<u64> {
+    for version in ["1", "2"] {
+        tree.insert("a", version, seqno.next());
+        tree.flush_active_memtable(0)?;
+    }
+    tree.major_compact(u64::MAX, seqno.get())?;
+    let floor = tree.retention_floor();
+    assert!(floor > 0, "self-check: the compaction collected history");
+    Ok(floor)
+}
+
+/// Removes every manifest file of the tree at [`DB`].
+fn lose_manifest(crash: &CrashFs) -> lsm_tree::Result<()> {
+    for entry in crash.read_dir(&at(DB))? {
+        if entry.file_name.starts_with('v') || entry.file_name.starts_with("edits-") {
+            crash.remove_file(&at(DB).join(&entry.file_name))?;
+        }
+    }
+    Ok(())
+}
+
+/// The one manifest file of the tree at [`DB`] whose name begins with `prefix`.
+fn manifest_file(crash: &CrashFs, prefix: &str) -> lsm_tree::Result<PathBuf> {
+    let mut names = crash
+        .read_dir(&at(DB))?
+        .into_iter()
+        .map(|entry| entry.file_name)
+        .filter(|name| name.starts_with(prefix));
+    let name = names.next().expect("a manifest file");
+    assert_eq!(names.next(), None, "self-check: one generation");
+    Ok(at(DB).join(name))
+}
+
+/// The retention floor of the tree a repair of the disk `crash` leaves, with
+/// `next` the counter's restored value.
+fn floor_after_repair(crash: CrashFs, next: u64) -> lsm_tree::Result<u64> {
+    let open =
+        |crash: &CrashFs| counted_config(Arc::new(crash.clone()), SequenceNumberCounter::new(next));
+    open(&crash).repair()?;
+    Ok(open(&crash).open()?.retention_floor())
+}
+
+/// A returned flush the medium damaged is not taken in whole, and the history
+/// it collected is gone all the same: the repair beside the readable manifest
+/// keeps the floor its tables record. Guards against a repair serving the
+/// snapshots that flush had made unanswerable.
+#[test]
+fn a_repair_keeps_the_floor_of_a_damaged_returned_flush() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let seqno = SequenceNumberCounter::default();
+    let tree = counted_config(disk.fs(), seqno.clone()).open()?;
+    let tables = at(DB).join("tables");
+    let mut floor = 0;
+    let damaged = added_by(&disk.crash, &tables, || {
+        floor = flush_collecting(&tree, &seqno)?;
+        Ok(())
+    })?;
+    // A later flush, whose table names the damaged one as returned.
+    tree.insert("b", "2", seqno.next());
+    tree.flush_active_memtable(0)?;
+    let crash = disk.power_loss(tree);
+    damage(&crash, &tables.join(damaged[0].to_string()), 40)?;
+
+    assert_eq!(floor_after_repair(crash, seqno.get())?, floor);
+    Ok(())
+}
+
+/// With the manifest gone, a floor a flush raised is still in its table, and
+/// the repair takes it from there. Guards against a rebuilt tree answering
+/// snapshots its own tables say were collected.
+#[test]
+fn a_repair_without_a_manifest_keeps_the_floor_a_flush_records() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let seqno = SequenceNumberCounter::default();
+    let tree = counted_config(disk.fs(), seqno.clone()).open()?;
+    let floor = flush_collecting(&tree, &seqno)?;
+    let crash = disk.power_loss(tree);
+    lose_manifest(&crash)?;
+
+    assert_eq!(floor_after_repair(crash, seqno.get())?, floor);
+    Ok(())
+}
+
+/// A table a `clear` dropped says nothing about the content that followed,
+/// for which the caller lowered the floor. Guards against a repair raising the
+/// floor again from a replaced table the power loss left behind.
+#[test]
+fn a_repair_takes_no_floor_from_a_table_a_clear_dropped() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let seqno = SequenceNumberCounter::default();
+    let tree = counted_config(disk.fs(), seqno.clone()).open()?;
+    let tables = at(DB).join("tables");
+    let dropped = added_by(&disk.crash, &tables, || {
+        flush_collecting(&tree, &seqno).map(drop)
+    })?;
+    let dropped = tables.join(dropped[0].to_string());
+    disk.fs.injector().arm(
+        FaultRule::new(
+            FaultOp::RemoveFile,
+            Fault::Error(lsm_tree::io::ErrorKind::Other),
+        )
+        .on_path(dropped.to_str().unwrap_or_default()),
+    );
+    tree.clear()?;
+    tree.lower_retention_floor(0)?;
+    tree.insert("b", "2", seqno.next());
+    tree.flush_active_memtable(0)?;
+    let crash = disk.power_loss(tree);
+    assert!(
+        crash.exists(&dropped)?,
+        "self-check: the dropped table is on disk"
+    );
+    lose_manifest(&crash)?;
+
+    assert_eq!(floor_after_repair(crash, seqno.get())?, 0);
+    Ok(())
+}
+
+/// An edit log damaged at its end still says, before the damage, what floor
+/// the tree had, a lowered one included: the table of a flush that log
+/// already decided does not raise it again. Guards against a repair that
+/// drops the whole manifest over one damaged edit.
+#[test]
+fn a_repair_keeps_the_floor_recorded_before_a_damaged_edit() -> lsm_tree::Result<()> {
+    for lowered in [false, true] {
+        let disk = Disk::new();
+        let seqno = SequenceNumberCounter::default();
+        let tree = counted_config(disk.fs(), seqno.clone()).open()?;
+        let mut floor = if lowered {
+            flush_collecting(&tree, &seqno)?
+        } else {
+            compact_collecting(&tree, &seqno)?
+        };
+        if lowered {
+            tree.lower_retention_floor(floor - 1)?;
+            floor -= 1;
+        }
+        let intact = edit_log_bytes(&disk.crash)?;
+        tree.insert("b", "2", seqno.next());
+        tree.flush_active_memtable(0)?;
+        tree.persist_flushes()?;
+        assert!(
+            edit_log_bytes(&disk.crash)? > intact,
+            "self-check: one more edit"
+        );
+        let crash = disk.power_loss(tree);
+        // Past the record's length and checksum, in its payload.
+        damage(&crash, &manifest_file(&crash, "edits-")?, intact + 12)?;
+
+        assert_eq!(
+            floor_after_repair(crash, seqno.get())?,
+            floor,
+            "lowered: {lowered}"
+        );
+    }
+    Ok(())
+}
+
+/// A snapshot that does not open leaves its edit log readable, and the log
+/// says the floor. Guards against a repair that reads the log only through
+/// the snapshot.
+#[test]
+fn a_repair_keeps_the_floor_the_log_of_a_lost_snapshot_records() -> lsm_tree::Result<()> {
+    let disk = Disk::new();
+    let seqno = SequenceNumberCounter::default();
+    let tree = counted_config(disk.fs(), seqno.clone()).open()?;
+    let floor = compact_collecting(&tree, &seqno)?;
+    let crash = disk.power_loss(tree);
+    crash
+        .open(
+            &manifest_file(&crash, "v")?,
+            &lsm_tree::fs::FsOpenOptions::new()
+                .write(true)
+                .truncate(true),
+        )?
+        .sync_all()?;
+
+    assert_eq!(floor_after_repair(crash, seqno.get())?, floor);
+    Ok(())
+}
+
 /// A compaction of flushed tables decides their flushes: the inputs it
 /// replaced, still on disk after a power loss that took their deletion, are
 /// not installed beside its output. Guards against a flush's tables coming

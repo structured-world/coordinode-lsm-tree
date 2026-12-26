@@ -936,7 +936,7 @@ impl<'a> Accessor<'a> {
         // Each chunk where the frame index places it, of the length its row
         // in the head's table gives.
         let mut placed =
-            smallvec::SmallVec::<[(crate::vlog::blob_file::frame::ChunkSpec, u64); 8]>::new();
+            smallvec::SmallVec::<(crate::vlog::blob_file::frame::ChunkSpec, u64), 8>::new();
         for (spec, frame) in specs.zip(chunks) {
             let spec = spec?;
             let (start, end) = blob_file.frame_span(frame).ok_or_else(malformed)?;

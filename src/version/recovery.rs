@@ -584,6 +584,84 @@ pub(crate) fn recorded_routes(
     }
 }
 
+/// What the readable parts of a manifest say of the retention floor.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordedFloor {
+    /// The last floor recorded, `0` when none reads.
+    pub floor: SeqNo,
+
+    /// The highest synced flush the parts that read decide: [`Self::floor`]
+    /// counts what a flush up to it collected, and a lowering since.
+    pub flush_watermark: u64,
+}
+
+/// The retention floor the installed manifest of the tree in `folder` still
+/// records, for a manifest that does not load: from the floor's own section of
+/// the snapshot, and the edits of its log up to the first damaged one. Zeros
+/// when there is no snapshot or nothing of it reads.
+///
+/// What an unreadable part said is unknown, so the tree's own floor may have
+/// been another one: higher after a collection recorded there, lower after a
+/// lowering.
+///
+/// # Errors
+///
+/// Propagates a failure to list the folder, and an environmental failure to
+/// read the snapshot or its log.
+#[cfg(feature = "std")]
+pub(crate) fn recorded_floor(
+    folder: &Path,
+    fs: &dyn Fs,
+    encryption: Option<alloc::sync::Arc<dyn crate::encryption::EncryptionProvider>>,
+) -> crate::Result<RecordedFloor> {
+    /// `None` for what does not read because of its bytes.
+    fn readable<T>(result: crate::Result<T>) -> crate::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.is_environmental() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    let mut recorded = RecordedFloor::default();
+    let Some(id) = installed_snapshot(folder, fs)? else {
+        return Ok(recorded);
+    };
+    if let Some(mut archive) = readable(open_snapshot(folder, id, fs, encryption))?
+        // Another generation's snapshot under this name says nothing here. A
+        // damaged identity leaves the sections readable.
+        && readable(named_version(&mut archive))?.is_none_or(|named| named == id)
+        && let Some(floor) = readable(
+            archive
+                .read_section("retention_floor")
+                .and_then(|bytes| parse_retention_floor_section(&bytes)),
+        )?
+    {
+        recorded.floor = floor;
+        // Absent or damaged, no flush counts as decided: its table then adds
+        // the floor it records, which can only refuse more.
+        recorded.flush_watermark = readable(
+            archive
+                .read_section("flush_watermark")
+                .and_then(|bytes| parse_flush_watermark_section(&bytes)),
+        )?
+        .unwrap_or(0);
+    }
+    // The log is this snapshot's by name, and an edit carries whole values, so
+    // it counts whether the snapshot reads or not.
+    let log = super::edit_log::log_path(folder, id);
+    for edit in readable(super::edit_log::readable_log(fs, &log))?.unwrap_or_default() {
+        if let Some(floor) = edit.retention_floor {
+            recorded.floor = floor;
+        }
+        if let Some(watermark) = edit.flush_watermark {
+            recorded.flush_watermark = watermark;
+        }
+    }
+    Ok(recorded)
+}
+
 /// A repair report the installed snapshot owes.
 #[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -778,9 +856,60 @@ pub(crate) struct Recovery {
     /// Whether the log ends with the edit a clean close appends: every flush
     /// is in the manifest then, wherever its tables lie.
     pub closed_cleanly: bool,
+    /// Whether the snapshot is a creation's and has no log: a creation a
+    /// power loss cut short, unless a tables or blob folder holds a file (see
+    /// [`Self::check_creation_log`]).
+    pub creation_log_missing: bool,
+}
+
+/// The error for the edit log at `path`, lost with every edit in it.
+fn lost_edit_log(path: &Path) -> crate::Error {
+    log::error!(
+        "the edit log {} is gone, and with it every change of the tree since its snapshot",
+        path.display()
+    );
+    crate::Error::TornManifestEditLog { kind: "missing" }
+}
+
+/// Whether `folder` holds an installed snapshot besides `v{id}`.
+fn holds_another_snapshot(folder: &Path, id: VersionId, fs: &dyn Fs) -> crate::Result<bool> {
+    Ok(fs.read_dir(folder)?.iter().any(|entry| {
+        !entry.is_dir && snapshot_id_of(&entry.file_name).is_some_and(|other| other != id)
+    }))
 }
 
 impl Recovery {
+    /// Whether this is the snapshot a creation writes: the first, of a tree
+    /// that holds nothing.
+    fn is_as_created(&self) -> bool {
+        self.snapshot_id == 0
+            && self.table_ids.iter().all(Vec::is_empty)
+            && self.blob_file_ids.is_empty()
+    }
+
+    /// Refuses a lost log of the first snapshot in the tree folder `folder`.
+    /// `holds_files` tells whether a tables or blob folder of the tree holds
+    /// a file: one was written after the creation returned, when the log was
+    /// durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::TornManifestEditLog`] for a lost log, and
+    /// propagates a failure of `holds_files`.
+    pub(crate) fn check_creation_log(
+        &self,
+        folder: &Path,
+        holds_files: impl FnOnce() -> crate::Result<bool>,
+    ) -> crate::Result<()> {
+        if self.creation_log_missing && holds_files()? {
+            return Err(lost_edit_log(&super::edit_log::log_path(
+                folder,
+                self.snapshot_id,
+            )));
+        }
+        Ok(())
+    }
+
     /// Applies one edit-log [`VersionEdit`](super::edit::VersionEdit) on top of
     /// the recovered snapshot state, in place — the consumer side of the
     /// incremental manifest. Edits are replayed in order after the snapshot to
@@ -1025,6 +1154,7 @@ pub(crate) fn recover(
         // A snapshot is written by an open, a rotation or a repair, with the
         // tree in use; only a clean close's edit after it says otherwise.
         closed_cleanly: false,
+        creation_log_missing: false,
     };
 
     // Replay the incremental edit log layered on top of the snapshot. The log
@@ -1037,7 +1167,26 @@ pub(crate) fn recover(
     // accepted. Each applied edit advances `recovery.curr_version_id` past the
     // snapshot's id.
     let log_path = super::edit_log::log_path(folder, curr_version_id);
-    let edits = super::edit_log::replay_log(fs, &log_path, mode)?;
+    let edits = match super::edit_log::replay_log(fs, &log_path, mode) {
+        Err(crate::Error::Io(e)) if e.kind() == crate::io::ErrorKind::NotFound => {
+            // The folder sync that ends an install makes the names of a
+            // snapshot and of its log durable together, and what the install
+            // replaces goes only after it. With another snapshot still there,
+            // a power loss may have cut the install short before that sync,
+            // and nothing was appended to the log.
+            if !holds_another_snapshot(folder, curr_version_id, fs)? {
+                // The first install replaces nothing. It names nothing
+                // either, and no table was written before it returned: the
+                // caller, who knows the tables folders, looks.
+                if !recovery.is_as_created() {
+                    return Err(lost_edit_log(&log_path));
+                }
+                recovery.creation_log_missing = true;
+            }
+            Vec::new()
+        }
+        edits => edits?,
+    };
     if snapshot_floor.is_none() {
         // An edit carries the whole floor, so the last that has one settles it
         // without the snapshot's. With none, 0 would be a guess that serves

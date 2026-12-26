@@ -142,6 +142,42 @@ pub enum FaultOp {
     RemoveDir,
 }
 
+impl FaultOp {
+    /// Whether the operation changes what the disk holds or keeps, whatever
+    /// its arguments. An open is not among them: only its options tell.
+    const fn changes_the_disk(self) -> bool {
+        match self {
+            Self::CreateDirAll
+            | Self::CreateDir
+            | Self::RemoveFile
+            | Self::Rename
+            | Self::SyncDirectory
+            | Self::SyncDevice
+            | Self::Write
+            | Self::SyncAll
+            | Self::SyncData
+            | Self::SetLen
+            | Self::HardLink
+            | Self::PunchHole
+            | Self::Reflink
+            | Self::RemoveDirAll
+            | Self::RemoveDir => true,
+            Self::Open
+            | Self::Flush
+            | Self::ReadAt
+            | Self::Read
+            | Self::Metadata
+            | Self::HardLinkCount
+            | Self::AvailableSpace
+            | Self::AllocatedSize
+            | Self::SameFile
+            | Self::StartWriteback
+            | Self::Prefetch
+            | Self::VolumeId => false,
+        }
+    }
+}
+
 /// What a sync seen by a [`FaultFs`] made durable (see
 /// [`FaultInjector::take_syncs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -359,6 +395,16 @@ pub struct FaultInjector {
     /// How many more syncs pass before the power is off, when set: see
     /// [`Self::power_off_after_syncs`].
     power: spin::Mutex<Option<usize>>,
+    /// Changes asked of the backend, refused ones included: see
+    /// [`Self::change_count`].
+    changes: core::sync::atomic::AtomicUsize,
+    /// How many changes in all pass before every later one is refused, when
+    /// set: see [`Self::stop_after_changes`].
+    change_limit: spin::Mutex<Option<ChangeLimit>>,
+    /// The thread whose file removals pass, and the paths other threads were
+    /// told are removed, in order: see
+    /// [`Self::hold_removals_of_other_threads`].
+    held_removals: spin::Mutex<Option<(std::thread::ThreadId, Vec<PathBuf>)>>,
     /// Called on a positional read at the paired offset (any offset for
     /// `None`) of a file whose path contains the paired text, before the
     /// read is served, so a test can hold a read in flight while other
@@ -369,6 +415,16 @@ pub struct FaultInjector {
     /// removal is done, so a test can see the state the removal happens in.
     #[cfg(test)]
     removal_hooks: spin::Mutex<Vec<(String, RemovalHook)>>,
+}
+
+/// Where [`FaultInjector::stop_in_change`] stops the changes.
+struct ChangeLimit {
+    /// How many changes in all pass.
+    at: usize,
+    /// How many bytes of a write there still reach the backend.
+    torn: usize,
+    /// Called once, in the first change that does not pass.
+    reached: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What a test runs inside a positional read at one offset.
@@ -693,6 +749,180 @@ impl FaultInjector {
         }
     }
 
+    /// Lets `changes` more changes through, then refuses every later one with
+    /// [`io::ErrorKind::Other`]: the disk stays as a process killed at that
+    /// point leaves it, whatever the code that sees the failures goes on to
+    /// do. A change is a file created or truncated, a write, a new length, a
+    /// reservation, a sync, a rename, a link, a removal, a folder made, a hole
+    /// punched. Reads pass.
+    ///
+    /// Over a [`CrashFs`](crate::fs::CrashFs) it is a killed process as it
+    /// stands, whose writes the system still holds, and a power loss at the
+    /// same point after [`CrashFs::crash`](crate::fs::CrashFs::crash).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::fs::{FaultFs, Fs, MemFs};
+    /// use std::path::Path;
+    ///
+    /// let fs = FaultFs::new(MemFs::new());
+    /// fs.injector().stop_after_changes(1);
+    /// fs.create_dir_all(Path::new("/made"))?;
+    /// assert!(fs.create_dir_all(Path::new("/refused")).is_err());
+    /// assert!(fs.exists(Path::new("/made"))?);
+    /// assert!(!fs.exists(Path::new("/refused"))?);
+    /// assert_eq!(fs.injector().change_count(), 2);
+    /// # Ok::<(), lsm_tree::io::Error>(())
+    /// ```
+    pub fn stop_after_changes(&self, changes: usize) {
+        self.stop_in_change(changes, 0, || ());
+    }
+
+    /// [`Self::stop_after_changes`] that ends inside the change it stops at:
+    /// a write there still hands its first `torn` bytes on (all of them, for a
+    /// shorter one), and `reached` is called before the change returns, with
+    /// every other change waiting. While `reached` runs, nothing the engine
+    /// would do about a failure is done: one that never returns holds the
+    /// process still, for another to kill it at that very point.
+    ///
+    /// `reached` must not change anything through this wrapper, nor clear or
+    /// stop its injector: it would wait for itself. The backend below is free.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::fs::{FaultFs, Fs, FsOpenOptions, MemFs};
+    /// use std::io::Write;
+    /// use std::path::Path;
+    /// use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    ///
+    /// let fs = FaultFs::new(MemFs::new());
+    /// let path = Path::new("/log");
+    /// let mut log = fs.open(path, &FsOpenOptions::new().write(true).create(true))?;
+    /// let reached = Arc::new(AtomicBool::new(false));
+    /// let flag = reached.clone();
+    /// fs.injector().stop_in_change(1, 3, move || flag.store(true, Ordering::Relaxed));
+    /// log.write_all(b"whole;")?;
+    /// assert!(log.write_all(b"torn;").is_err());
+    /// assert!(reached.load(Ordering::Relaxed));
+    /// assert_eq!(fs.metadata(path)?.len, 9);
+    /// # Ok::<(), lsm_tree::io::Error>(())
+    /// ```
+    pub fn stop_in_change(
+        &self,
+        changes: usize,
+        torn: usize,
+        reached: impl FnOnce() + Send + 'static,
+    ) {
+        let mut limit = self.change_limit.lock();
+        let made = self.changes.load(core::sync::atomic::Ordering::Relaxed);
+        // Past the last count a run can reach is no limit at all.
+        *limit = made.checked_add(changes).map(|at| ChangeLimit {
+            at,
+            torn,
+            reached: Some(Box::new(reached)),
+        });
+    }
+
+    /// Changes asked of the backend since the injector was created (or since
+    /// the last [`Self::clear`]), refused ones included: how many points
+    /// [`Self::stop_after_changes`] can stop a run at.
+    #[must_use]
+    pub fn change_count(&self) -> usize {
+        self.changes.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// From here on answers a file removal asked by any thread but this one
+    /// with `Ok` and leaves the file, for
+    /// [`Self::take_held_removals`] to list. A tree deletes the files it no
+    /// longer needs on a thread of its own, at no fixed point of a run: held,
+    /// they take no place among the changes [`Self::stop_after_changes`]
+    /// counts, and the test decides how far that thread came.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::fs::{FaultFs, Fs, FsOpenOptions, MemFs};
+    /// use std::path::{Path, PathBuf};
+    ///
+    /// let fs = FaultFs::new(MemFs::new());
+    /// let file = Path::new("/f");
+    /// drop(fs.open(file, &FsOpenOptions::new().write(true).create(true))?);
+    /// fs.injector().hold_removals_of_other_threads();
+    /// std::thread::scope(|scope| {
+    ///     scope.spawn(|| assert!(fs.remove_file(file).is_ok()));
+    /// });
+    /// assert!(fs.exists(file)?);
+    /// assert_eq!(fs.injector().take_held_removals(), [PathBuf::from("/f")]);
+    /// fs.remove_file(file)?;
+    /// assert!(!fs.exists(file)?);
+    /// # Ok::<(), lsm_tree::io::Error>(())
+    /// ```
+    pub fn hold_removals_of_other_threads(&self) {
+        *self.held_removals.lock() = Some((std::thread::current().id(), Vec::new()));
+    }
+
+    /// Takes the paths [`Self::hold_removals_of_other_threads`] held, in the
+    /// order they were asked for. Holding goes on.
+    #[must_use]
+    pub fn take_held_removals(&self) -> Vec<PathBuf> {
+        self.held_removals
+            .lock()
+            .as_mut()
+            .map_or_default(|(_, held)| core::mem::take(held))
+    }
+
+    /// Whether the removal of `path` is held, noting it.
+    fn holds_removal(&self, path: &Path) -> bool {
+        match self.held_removals.lock().as_mut() {
+            Some((passes, held)) if *passes != std::thread::current().id() => {
+                held.push(path.to_path_buf());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Counts one change; whether it is past [`Self::stop_after_changes`].
+    fn stops_change(&self) -> bool {
+        self.stops_change_torn(|_| Ok(())).is_err()
+    }
+
+    /// Counts one change; an error if it is past [`Self::stop_after_changes`].
+    /// The first one that is hands on what `tear` makes of the bytes a torn
+    /// write leaves, and has [`Self::stop_in_change`]'s call made.
+    fn stops_change_torn(&self, tear: impl FnOnce(usize) -> io::Result<()>) -> io::Result<()> {
+        // Counted under the limit's lock: no change takes a place the limit
+        // set meanwhile counts as made, and none passes while the call runs.
+        let mut limit = self.change_limit.lock();
+        let made = self
+            .changes
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let Some(limit) = limit.as_mut().filter(|limit| made >= limit.at) else {
+            return Ok(());
+        };
+        if let Some(reached) = limit.reached.take() {
+            // Called whatever the backend makes of the torn bytes: the change
+            // is the last one either way.
+            let torn = tear(limit.torn);
+            reached();
+            torn?;
+        }
+        Err(io::Error::new(io::ErrorKind::Other, "stopped"))
+    }
+
+    /// [`Self::stops_change`] for a change of `op` the rules do not see.
+    fn pass_change(&self, op: &str) -> io::Result<()> {
+        if self.stops_change() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                alloc::format!("stopped before {op}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Arms `rule`. Rules are evaluated in arm order; the first rule that
     /// matches an operation owns that occurrence (whether it is skipping,
     /// firing, or exhausted), so a later rule never fires on an operation an
@@ -796,8 +1026,10 @@ impl FaultInjector {
     }
 
     /// Removes all armed rules AND the recorded observations (sync modes, the
-    /// read count and the open count), and turns the power back on (see
-    /// [`Self::power_off_after_syncs`]), resetting the injector so a later
+    /// read, open and change counts), turns the power back on (see
+    /// [`Self::power_off_after_syncs`]), lets changes through again (see
+    /// [`Self::stop_after_changes`]) and stops holding removals (see
+    /// [`Self::hold_removals_of_other_threads`]), resetting the injector so a later
     /// phase cannot see state recorded before the `clear()`.
     pub fn clear(&self) {
         {
@@ -825,6 +1057,12 @@ impl FaultInjector {
         #[cfg(test)]
         self.removal_hooks.lock().clear();
         *self.power.lock() = None;
+        {
+            let mut limit = self.change_limit.lock();
+            *limit = None;
+            self.changes.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        *self.held_removals.lock() = None;
         self.opens.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -935,6 +1173,15 @@ impl FaultInjector {
     /// matched rule's skip/fire counters. Returns the [`Fault`] to apply, or
     /// `None` to let the operation proceed normally.
     fn check(&self, op: FaultOp, path: Option<&Path>) -> Option<Fault> {
+        if op.changes_the_disk() && self.stops_change() {
+            return Some(Fault::Error(io::ErrorKind::Other));
+        }
+        self.check_counted(op, path)
+    }
+
+    /// [`Self::check`] of an operation already counted as a change, if it is
+    /// one.
+    fn check_counted(&self, op: FaultOp, path: Option<&Path>) -> Option<Fault> {
         if self.powered_off(op) {
             return Some(Fault::Error(io::ErrorKind::Other));
         }
@@ -1140,6 +1387,9 @@ impl<F: Fs> Fs for FaultFs<F> {
         if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::Open, Some(path)) {
             return Err(fault_error(kind, FaultOp::Open));
         }
+        if opts.create || opts.create_new || opts.truncate {
+            self.injector.pass_change("a creating open")?;
+        }
         let inner = self.inner.open(path, opts)?;
         // The descriptor a wrapper below shows only to a handle wrapping it.
         let fd = pass_through(|| inner.backing_fd());
@@ -1218,6 +1468,9 @@ impl<F: Fs> Fs for FaultFs<F> {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         #[cfg(test)]
         self.injector.run_removal_hooks(FaultOp::RemoveFile, path);
+        if self.injector.holds_removal(path) {
+            return Ok(());
+        }
         if let Some(Fault::Error(kind)) = self.injector.check(FaultOp::RemoveFile, Some(path)) {
             return Err(fault_error(kind, FaultOp::RemoveFile));
         }
@@ -1266,6 +1519,7 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn symlink(&self, target: &Path, link: &Path, to_dir: bool) -> io::Result<()> {
+        self.injector.pass_change("a symbolic link")?;
         self.inner.symlink(target, link, to_dir)
     }
 
@@ -1396,6 +1650,7 @@ impl<F: Fs> Fs for FaultFs<F> {
     }
 
     fn truncate_file(&self, path: &Path) -> io::Result<()> {
+        self.injector.pass_change("a truncation")?;
         self.inner.truncate_file(path)
     }
 
@@ -1595,7 +1850,15 @@ impl std::io::Read for FaultFile {
 
 impl std::io::Write for FaultFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.injector.check(FaultOp::Write, Some(&self.path)) {
+        let inner = &mut self.inner;
+        self.injector.stops_change_torn(|torn| {
+            let (head, _) = buf.split_at(torn.min(buf.len()));
+            Ok(inner.write_all(head)?)
+        })?;
+        match self
+            .injector
+            .check_counted(FaultOp::Write, Some(&self.path))
+        {
             Some(Fault::Error(kind)) => Err(fault_error_std(kind, FaultOp::Write)),
             Some(Fault::ShortWrite(n)) => {
                 // Honour the contract deterministically: accept EXACTLY `take`
@@ -1777,10 +2040,12 @@ impl FsFile for FaultFile {
     }
 
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.injector.pass_change("a reservation")?;
         self.inner.reserve(offset, len)
     }
 
     fn release_reserved(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.injector.pass_change("a released reservation")?;
         self.inner.release_reserved(offset, len)
     }
 }

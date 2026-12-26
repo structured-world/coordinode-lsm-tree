@@ -925,6 +925,10 @@ pub struct Writer {
     /// [`crate::table::file_pool::Writing`]).
     writing: Option<crate::table::file_pool::Writing>,
 
+    /// The `writing_below` of the table this one copies under the same id;
+    /// used when the file has no place of its own ([`Self::writing`]).
+    copied_writing_below: Vec<TableId>,
+
     /// The age to record instead of the clock or the inputs' age, set by
     /// tests; `None` for every table the engine writes.
     created_at: Option<u128>,
@@ -1404,6 +1408,7 @@ impl Writer {
             lineage_last: false,
             flush_mark: None,
             writing: None,
+            copied_writing_below: Vec::new(),
             created_at: None,
             clock: None,
 
@@ -1742,10 +1747,10 @@ impl Writer {
             lineage_transformed: self.lineage_transformed,
             lineage_last: self.lineage_last,
             flush_mark: self.flush_mark,
-            writing_below: self
-                .writing
-                .as_ref()
-                .map_or_default(crate::table::file_pool::Writing::below),
+            writing_below: self.writing.as_ref().map_or_else(
+                || self.copied_writing_below.clone(),
+                crate::table::file_pool::Writing::below,
+            ),
             range_tombstone_count,
             delete_bitmap_len: delete_bitmap.0,
             delete_bitmap_hash: delete_bitmap.1,
@@ -2477,6 +2482,9 @@ impl Writer {
             // The copy takes the source's id and name, so the mark beside the
             // source stays the copy's.
             .use_replacing(meta.replacing)
+            // Likewise the files its folder was still writing below it, which
+            // a repair must not take for tables that lost their bytes.
+            .use_copied_writing_below(meta.writing_below.clone())
             // A rewrite keeps the source's L0 recency key AND its compaction
             // lineage: the copy carries the same content, so it belongs at the
             // same position and stays recognizable as the same derived output
@@ -2736,6 +2744,16 @@ impl Writer {
     pub(crate) fn use_replacing(mut self, replacing: Option<TableId>) -> Self {
         self.assert_not_started("use_replacing");
         self.replacing = replacing;
+        self
+    }
+
+    /// Records `below`, the `writing_below` of the table this one copies under
+    /// the same id.
+    #[cfg(feature = "std")]
+    #[must_use]
+    fn use_copied_writing_below(mut self, below: Vec<TableId>) -> Self {
+        self.assert_not_started("use_copied_writing_below");
+        self.copied_writing_below = below;
         self
     }
 

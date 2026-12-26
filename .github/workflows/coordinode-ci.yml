@@ -465,14 +465,22 @@ jobs:
         run: cargo nextest run
 
   fuzz-heal:
-    # Reproducible single-byte-bitrot fuzzer over the SST read / heal path:
-    # flips one bit in a corpus of SSTs (varied block size, per-KV checksum,
-    # columnar, compression, encryption, Page-ECC) for a fixed ~45s budget and
-    # asserts the read path never panics and never returns a wrong value (a
-    # flipped block heals via ECC or fails its checksum, never silent corruption).
-    # `#[ignore]`d, so it is excluded from the normal `test` job and run here with
-    # `--run-ignored=only`. Ubuntu-only (the invariant is platform-independent);
-    # not a required check.
+    # Two fuzzers, both `#[ignore]`d, so they are excluded from the normal `test`
+    # job and run here with `--run-ignored`:
+    #
+    # - a reproducible single-byte-bitrot fuzzer over the SST read / heal path:
+    #   flips one bit in a corpus of SSTs (varied block size, per-KV checksum,
+    #   columnar, compression, encryption, Page-ECC) for a fixed ~45s budget and
+    #   asserts the read path never panics and never returns a wrong value (a
+    #   flipped block heals via ECC or fails its checksum, never silent
+    #   corruption);
+    # - a recovery fuzzer over a whole store: kills a process in its writes,
+    #   repairs and replays, damages files of every kind, and compares what the
+    #   documented recovery makes of it with a model of the log. ~45s, and longer
+    #   while a kind of case it is for has not come up.
+    #
+    # Ubuntu-only: a fixed set of the second one's cases runs in the suite on
+    # every platform.
     needs: [changes, lint]
     if: ${{ needs.changes.outputs.code != 'false' && needs.lint.result == 'success' }}
     timeout-minutes: 15
@@ -513,6 +521,26 @@ jobs:
         # hundreds of integration-test binaries the filter would skip anyway
         # and whose debug builds fill the runner's disk.
         run: cargo nextest run --profile ci --all-features --lib --run-ignored=ignored-only --retries 0 -E 'test(fuzz_heal_bitrot)'
+      - name: Run crash recovery fuzzer
+        # Also after a failure of the other one: neither says anything about the
+        # other.
+        if: ${{ !cancelled() }}
+        # `--retries 0` for the same reason: a case killed at any moment is not
+        # there again on a retry.
+        env:
+          FUZZ_RECOVERY_DUMP_DIR: ${{ runner.temp }}/fuzz-recovery
+        run: cargo nextest run --profile ci --all-features --test external_wal --run-ignored=ignored-only --retries 0 -E 'test(fuzz_recovery_crash_and_bitrot)'
+      - name: Dump the recovery reproducers on failure
+        if: failure()
+        # Each folder is what FUZZ_RECOVERY_DISK takes to run the case again.
+        env:
+          FUZZ_RECOVERY_DUMP_DIR: ${{ runner.temp }}/fuzz-recovery
+        run: |
+          for case in "$FUZZ_RECOVERY_DUMP_DIR"/fuzz_recovery_*; do
+            [ -d "$case" ] || continue
+            echo "=== $(basename "$case").tar.gz (base64) ==="
+            tar -C "$FUZZ_RECOVERY_DUMP_DIR" -cz "$(basename "$case")" | base64
+          done
       - name: Dump reproducer on failure
         if: failure()
         # The corpus is not byte-deterministic (encrypted / timestamped SSTs), so

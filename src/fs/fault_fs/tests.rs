@@ -1788,6 +1788,144 @@ fn clear_turns_the_power_back_on() -> io::Result<()> {
     Ok(())
 }
 
+/// Every kind of change counts and is refused past the limit, creating opens
+/// and new lengths included; what was let through stays and reads still pass.
+/// Guards against a stop that lets some change through, which would leave a
+/// disk no killed process leaves.
+#[test]
+fn a_change_past_the_limit_is_refused_whatever_its_kind() -> io::Result<()> {
+    let fs = FaultFs::new(MemFs::new());
+    let mut file = write_file(&fs, "f")?;
+    file.write_all(b"kept")?;
+    let made = fs.injector().change_count();
+    assert_eq!(made, 3, "a folder, a file and a write");
+
+    fs.injector().stop_after_changes(1);
+    file.write_all(b"!")?;
+    let f = Path::new("/d/f");
+    let g = Path::new("/d/g");
+    assert!(file.write_all(b"lost").is_err());
+    assert!(file.set_len(0).is_err());
+    assert!(file.sync_all().is_err());
+    assert!(
+        fs.open(g, &FsOpenOptions::new().write(true).create(true))
+            .is_err()
+    );
+    assert!(
+        fs.open(f, &FsOpenOptions::new().write(true).truncate(true))
+            .is_err()
+    );
+    assert!(fs.truncate_file(f).is_err());
+    assert!(fs.rename(f, g).is_err());
+    assert!(fs.hard_link(f, g).is_err());
+    assert!(fs.remove_file(f).is_err());
+    assert!(fs.remove_dir_all(Path::new("/d")).is_err());
+    assert!(fs.create_dir_all(Path::new("/e")).is_err());
+    assert!(fs.sync_directory(Path::new("/d")).is_err());
+    assert_eq!(fs.injector().change_count(), made + 1 + 12);
+
+    let mut read = String::new();
+    fs.open(f, &FsOpenOptions::new().read(true))?
+        .read_to_string(&mut read)?;
+    assert_eq!(read, "kept!");
+    assert!(!fs.exists(g)?);
+
+    fs.injector().clear();
+    assert_eq!(fs.injector().change_count(), 0);
+    fs.rename(f, g)?;
+    Ok(())
+}
+
+/// The write the changes stop in leaves its first bytes and has the call made
+/// once; a change after it leaves nothing. Guards against a tear that repeats,
+/// which no single crash leaves.
+#[test]
+fn stop_in_change_tears_one_write_and_calls_once() -> io::Result<()> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let fs = FaultFs::new(MemFs::new());
+    let mut file = write_file(&fs, "f")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop_in = |torn| {
+        let calls = Arc::clone(&calls);
+        fs.injector().stop_in_change(0, torn, move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+    };
+    let content = || -> io::Result<String> {
+        let mut read = String::new();
+        fs.open(Path::new("/d/f"), &FsOpenOptions::new().read(true))?
+            .read_to_string(&mut read)?;
+        Ok(read)
+    };
+
+    stop_in(2);
+    assert!(file.write_all(b"abcd").is_err());
+    assert!(file.write_all(b"efgh").is_err());
+    assert_eq!(content()?, "ab");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Longer than the write: all of it, and still an error.
+    stop_in(usize::MAX);
+    assert!(file.write_all(b"cd").is_err());
+    assert_eq!(content()?, "abcd");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // A change with no bytes to tear is not made.
+    stop_in(1);
+    assert!(fs.remove_file(Path::new("/d/f")).is_err());
+    assert_eq!(content()?, "abcd");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+/// The call is made where the changes stop even if the backend refuses the
+/// torn bytes. Guards against a process that waits for the call to end it
+/// running on past its last change.
+#[test]
+fn stop_in_change_calls_even_if_the_torn_write_fails() -> io::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let fs = FaultFs::new(MemFs::new());
+    drop(write_file(&fs, "f")?);
+    let mut unwritable = fs.open(Path::new("/d/f"), &FsOpenOptions::new().read(true))?;
+    let called = Arc::new(AtomicBool::new(false));
+    let call = Arc::clone(&called);
+    fs.injector()
+        .stop_in_change(0, 2, move || call.store(true, Ordering::Relaxed));
+
+    assert!(unwritable.write_all(b"abcd").is_err());
+    assert!(called.load(Ordering::Relaxed));
+    Ok(())
+}
+
+/// Only a removal asked by another thread is held, and it takes no place
+/// among the counted changes. Guards against a background deletion shifting
+/// the point [`FaultInjector::stop_after_changes`] stops a run at.
+#[test]
+fn a_held_removal_of_another_thread_is_not_counted() -> io::Result<()> {
+    let fs = FaultFs::new(MemFs::new());
+    drop(write_file(&fs, "f")?);
+    drop(write_file(&fs, "g")?);
+    fs.injector().clear();
+    fs.injector().hold_removals_of_other_threads();
+    let f = Path::new("/d/f");
+    std::thread::scope(|scope| scope.spawn(|| fs.remove_file(f)).join())
+        .expect("the thread ends")?;
+    assert!(fs.exists(f)?);
+    assert_eq!(fs.injector().change_count(), 0);
+
+    fs.remove_file(Path::new("/d/g"))?;
+    assert!(!fs.exists(Path::new("/d/g"))?);
+    assert_eq!(fs.injector().change_count(), 1);
+    assert_eq!(fs.injector().take_held_removals(), [f.to_path_buf()]);
+    assert_eq!(
+        fs.injector().take_held_removals(),
+        [] as [std::path::PathBuf; 0]
+    );
+    Ok(())
+}
+
 #[test]
 fn identity_probes_forward_to_inner_backend() {
     let mem = MemFs::new();
