@@ -105,13 +105,6 @@ impl Slice {
         builder
     }
 
-    /// A buffer of `len` zeroes to write the slice into, for a writer that may
-    /// look at bytes it has not written.
-    #[cfg(feature = "lz4")]
-    pub(crate) fn builder_zeroed(len: usize) -> Builder {
-        Builder::zeroed(len)
-    }
-
     #[doc(hidden)]
     #[must_use]
     pub fn slice(&self, range: impl core::ops::RangeBounds<usize>) -> Self {

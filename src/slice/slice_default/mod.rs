@@ -84,13 +84,6 @@ impl Slice {
         unsafe { ByteView::builder_unzeroed(len) }
     }
 
-    /// A buffer of `len` zeroes to write the slice into, for a writer that may
-    /// look at bytes it has not written.
-    #[cfg(feature = "lz4")]
-    pub(crate) fn builder_zeroed(len: usize) -> Builder {
-        ByteView::builder(len)
-    }
-
     pub(crate) fn slice(&self, range: impl core::ops::RangeBounds<usize>) -> Self {
         Self(self.0.slice(range))
     }

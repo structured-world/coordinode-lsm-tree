@@ -1218,10 +1218,17 @@ fn decompress(
 
         #[cfg(feature = "lz4")]
         CompressionType::Lz4 => {
-            // Straight into the payload's allocation. Zeroed: the decoder
-            // copies a short match in blocks of a fixed size, which may take in
-            // bytes past the match that it has not written yet.
-            let mut builder = Slice::builder_zeroed(raw_len);
+            // Straight into the payload's allocation, unzeroed: zeroing a whole
+            // chunk about to be written slows a blob scan. SAFETY: the slice
+            // goes to this one decoder and no open trait. It copies a short
+            // match in blocks of a fixed size, which may take in bytes past the
+            // match that it has not written, but only through `copy_within`,
+            // whose `ptr::copy` is untyped and may move uninitialized bytes.
+            // They land past the match and are written over by what follows;
+            // every other read is of bytes already written, whatever the stream
+            // holds. The length check below rejects a short fill.
+            #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
+            let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
             let written = lz4_flex::block::decompress_into(stored, &mut builder)
                 .map_err(|_| crate::Error::Decompress(compression))?;
             *decoded = written;
