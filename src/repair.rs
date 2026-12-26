@@ -135,6 +135,11 @@ pub struct RepairReport {
     /// [`WalReplayScope::FullHistory`], since no bound can prove a retained
     /// record is NOT affected. Blob files are not listed: losing blob content
     /// surfaces through the referencing tables, which the other fields cover.
+    ///
+    /// While this is empty, the repaired tree's
+    /// [`retention_floor`](crate::AbstractTree::retention_floor) is the one the
+    /// tree had. Any entry means a record of that floor may be lost too, and
+    /// the tree may serve snapshots whose history was collected.
     pub unknowable_losses: Vec<PathBuf>,
 
     /// Damaged blob files whose salvaged replacement IS installed in the
@@ -1401,6 +1406,17 @@ fn block_verify_verdict(
         }
     }
 
+    for e in &report.errors {
+        log::warn!("repair: {e}");
+    }
+    // The verdict alone does not say which check a table failed.
+    let fails = |res: crate::Result<()>| {
+        if let Err(e) = &res {
+            log::warn!("repair: table {} does not check: {e}", table_path.display());
+        }
+        is_corruption(res)
+    };
+
     // A non-parity error is corruption regardless of any warnings.
     let verdict = if !report
         .errors
@@ -1421,7 +1437,7 @@ fn block_verify_verdict(
         // self-describing meta blocks must not mask the skipped data /
         // index sections.
         BlockVerifyVerdict::DegradedUnscanned
-    } else if is_corruption(table.verify_blob_links())? {
+    } else if fails(table.verify_blob_links())? {
         // Same reasoning for the blob-link list: the section carries no
         // per-section checksum, so the walk can only validate its SHAPE — a
         // flipped blob id passes it. Cross-check against the table's own
@@ -1429,7 +1445,7 @@ fn block_verify_verdict(
         // corruption, and salvage derives the links from the recovered
         // indirections rather than copying the forged list.
         BlockVerifyVerdict::Corrupt
-    } else if is_corruption(table.verify_tli_mirrors())? {
+    } else if fails(table.verify_tli_mirrors())? {
         // Each TLI mirror is independently checksum-clean to the walk, but a
         // forged copy that DECODES to a different handle list would steer
         // the next recovery (which prefers the tail) away from real blocks.
@@ -1442,14 +1458,14 @@ fn block_verify_verdict(
         // hidden block is recovered (or reported dropped), never silently
         // missing from an apparently complete copy.
         BlockVerifyVerdict::Corrupt
-    } else if is_corruption(table.verify_block_layout())? {
+    } else if fails(table.verify_block_layout())? {
         // A checksum-clean block_layout re-stamped to another structurally
         // valid boundary set mis-maps the partial range-read path's
         // decompression bounds, silently omitting keys. Boundaries that
         // disagree with the frames' actual inner blocks are corruption;
         // salvage re-derives the layout when re-encoding.
         BlockVerifyVerdict::Corrupt
-    } else if is_corruption(
+    } else if fails(
         table
             .verify_reconcile_gates(config.prefix_extractor.as_ref(), false)
             .map_err(|(_, e)| e),
@@ -4140,9 +4156,10 @@ struct CommittedManifest {
     blob_checksums: crate::HashMap<crate::vlog::BlobFileId, crate::Checksum>,
     /// The synced flushes that returned and of which no table was found.
     lost_flushes: Vec<u64>,
-    /// The flush watermark past every synced flush found, set-aside ones
-    /// included.
-    flush_watermark: u64,
+    /// The retention floor the manifest records, with what the synced flushes
+    /// it does not name yet collected, and the flush watermark past every one
+    /// of them found, set-aside ones included.
+    floor: crate::version::recovery::RecordedFloor,
 }
 
 #[cfg(feature = "std")]
@@ -4192,7 +4209,13 @@ fn sweep_superseded_by_committed_manifest(
         &*config.fs,
         crate::config::ManifestRecoveryMode::AbsoluteConsistency,
         config.encryption.clone(),
-    ) {
+    )
+    .and_then(|recovery| {
+        recovery.check_creation_log(&config.path, || {
+            crate::tree::holds_table_or_blob_files(config)
+        })?;
+        Ok(recovery)
+    }) {
         Ok(recovery) => recovery,
         // A one-shot read fault on an otherwise healthy manifest must NOT be
         // read as "no committed manifest exists": the repair would then scan
@@ -4280,6 +4303,9 @@ fn sweep_superseded_by_committed_manifest(
             .flatten()
             .map(|t| (t.id, *t))
             .collect();
+    // Whether a table is left for the scan that the manifest does not describe
+    // as it is on disk.
+    let mut undescribed_source = false;
     for (table_base_folder, folder_fs) in config.all_tables_folders() {
         if !folder_fs.exists(&table_base_folder)? {
             continue;
@@ -4298,14 +4324,32 @@ fn sweep_superseded_by_committed_manifest(
             if let Some(id) = table_id_from_repair_tmp_name(&dirent.file_name) {
                 let table_path = table_base_folder.join(id.to_string());
                 let published = match referenced_tables.get(&id).map(|t| t.checksum) {
-                    Some(manifest_checksum) => repair_tmp_is_published(
+                    Some(manifest_checksum) => match repair_tmp_is_published(
                         config,
                         &folder_fs,
                         &dirent.path,
                         id,
                         manifest_checksum,
                         recovery.restrictions.get(&id),
-                    )?,
+                    ) {
+                        Ok(published) => published,
+                        Err(e) if is_environmental(&e) => return Err(e),
+                        // Neither file is the one the manifest names: both are
+                        // damaged, or the build was cut short beside a damaged
+                        // source. The swap is what destroys the source, so one
+                        // still there holds every row the build was made from,
+                        // and the scan salvages it again. Without a source the
+                        // swap was under way, and the build is graded in its
+                        // place.
+                        Err(e) => {
+                            log::warn!(
+                                "repair: neither table {id} nor its replacement is the file \
+                                 the manifest names ({e}); grading what is left",
+                            );
+                            undescribed_source = true;
+                            !folder_fs.exists(&table_path)?
+                        }
+                    },
                     None => false,
                 };
                 if published {
@@ -4353,8 +4397,9 @@ fn sweep_superseded_by_committed_manifest(
     // Tables kept for the scan may refer to blob files no manifest names, and
     // one that does not open names none it can be asked for: the blob files
     // stay for the scan, whose own pass removes what nothing it adopts refers
-    // to.
-    if config.kv_separation_opts.is_some() && for_the_scan.is_empty() {
+    // to. So may the source of a replacement the manifest names: it refers to
+    // the blob files that replacement was rewritten away from.
+    if config.kv_separation_opts.is_some() && for_the_scan.is_empty() && !undescribed_source {
         let referenced_blobs: crate::HashSet<crate::vlog::BlobFileId> =
             recovery.blob_file_ids.iter().map(|(id, _)| *id).collect();
         let blobs_folder = config.path.join(crate::file::BLOBS_FOLDER);
@@ -4389,7 +4434,10 @@ fn sweep_superseded_by_committed_manifest(
         blob_frontiers: recovery.blob_restrictions,
         blob_checksums: recovery.blob_file_ids.iter().copied().collect(),
         lost_flushes,
-        flush_watermark: recovery.flush_watermark,
+        floor: crate::version::recovery::RecordedFloor {
+            floor: recovery.retention_floor,
+            flush_watermark: recovery.flush_watermark,
+        },
     }))
 }
 
@@ -4652,6 +4700,18 @@ fn repair_tree(
     #[cfg(not(feature = "std"))]
     let manifest_referenced: Option<CommittedManifest> = None;
 
+    // A manifest that does not load as a whole may still say what floor the
+    // tree had: without it the rebuilt tree would answer snapshots whose data
+    // is gone.
+    let recorded_floor = match &manifest_referenced {
+        Some(manifest) => manifest.floor,
+        None => crate::version::recovery::recorded_floor(
+            &config.path,
+            &*config.fs,
+            config.encryption.clone(),
+        )?,
+    };
+
     // An earlier repair whose report never reached the caller: the installed
     // snapshot still owes it. This rebuild replaces that snapshot, so the
     // earlier losses travel in its report. Only that one section is read, so
@@ -4690,6 +4750,7 @@ fn repair_tree(
         salvage,
         allow_resurrection,
         manifest_referenced.as_ref(),
+        recorded_floor,
     )?;
 
     // Phase 2: turn what the scan found into a manifest, commit it, and carry
@@ -4811,10 +4872,15 @@ struct TableScan {
     /// Every table id the scan actually SAW on disk, joined against the
     /// committed manifest to report ids whose file is gone entirely.
     scanned_table_ids: crate::HashSet<TableId>,
+    /// Those of them whose file is there but emptied, its rows gone.
+    emptied_table_ids: crate::HashSet<TableId>,
     /// The highest synced-flush number of a table that opened, kept or not:
     /// the rebuilt manifest decides every flush the scan found, so a table
     /// it leaves out is not installed by an open from its own description.
     highest_flush: u64,
+    /// The highest retention floor on record: what the manifest says, and what
+    /// the flushes it does not decide say in their tables (see [`note_flush`]).
+    retention_floor: SeqNo,
     /// The recency of the latest replacing install a mark tells of (see
     /// [`crate::replace_mark`]): every table whose recency lies below it was
     /// in the tree before that install, which dropped it.
@@ -4840,11 +4906,32 @@ fn note_opened(opened: &mut OpenedTables, folder: &std::path::Path, table: &Tabl
         .push((table.id(), table.metadata.writing_below.clone()));
 }
 
-/// Raises `highest` to the synced-flush number `table` carries.
+/// Raises `highest` to the synced-flush number `table` carries, and `floor` to
+/// the retention floor that flush raised.
+///
+/// The floor counts whether the rebuild keeps the table or not: what the flush
+/// collected is gone either way. Two kinds of table say nothing of the tree's
+/// floor any more. A flush up to `decided` is in the floor the manifest
+/// records, which the caller may have lowered since; and one the replacing
+/// install at `replace_bound` dropped describes content the tree no longer
+/// holds.
 #[cfg(feature = "std")]
-fn note_flush(highest: &mut u64, table: &Table) {
-    if let Some(mark) = &table.metadata.flush {
-        *highest = (*highest).max(mark.seq);
+fn note_flush(
+    highest: &mut u64,
+    floor: &mut SeqNo,
+    decided: u64,
+    replace_bound: Option<TableId>,
+    table: &Table,
+) {
+    let Some(mark) = &table.metadata.flush else {
+        return;
+    };
+    *highest = (*highest).max(mark.seq);
+    if let Some(raised) = mark.floor
+        && mark.seq > decided
+        && replace_bound.is_none_or(|bound| table.l0_recency() >= bound)
+    {
+        *floor = (*floor).max(raised);
     }
 }
 
@@ -4872,8 +4959,10 @@ fn scan_table_folders(
     salvage: bool,
     allow_resurrection: bool,
     manifest_referenced: Option<&CommittedManifest>,
+    recorded_floor: crate::version::recovery::RecordedFloor,
 ) -> crate::Result<TableScan> {
     let mut scanned_table_ids: crate::HashSet<TableId> = crate::HashSet::default();
+    let mut emptied_table_ids: crate::HashSet<TableId> = crate::HashSet::default();
 
     // Best recovered copy per table id: a complete recovery beats a lossy salvage,
     // so a duplicate id across aliased / routed table folders keeps only the best
@@ -4926,7 +5015,9 @@ fn scan_table_folders(
     // From the watermark taking in the synced flushes raised it to, past every
     // flush found, a set-aside one included: the scan does not open a
     // set-aside table, and below that watermark it no longer names a flush.
-    let mut highest_flush: u64 = manifest_referenced.map_or(0, |manifest| manifest.flush_watermark);
+    let mut highest_flush: u64 =
+        manifest_referenced.map_or(0, |manifest| manifest.floor.flush_watermark);
+    let mut retention_floor = recorded_floor.floor;
     // The marks replacing installs left, in any folder, read before any
     // table: a mark gives every table of its ingestion the place the install
     // recorded in the lost manifest (see `replace_mark`), and its bound holds
@@ -5281,7 +5372,13 @@ fn scan_table_folders(
                     // kept copy lives.
                     .inspect(|table| {
                         note_opened(&mut opened_tables, &table_base_folder, table);
-                        note_flush(&mut highest_flush, table);
+                        note_flush(
+                            &mut highest_flush,
+                            &mut retention_floor,
+                            recorded_floor.flush_watermark,
+                            replace_bound,
+                            table,
+                        );
                     })
                     // The digest was recomputed from THESE bytes, so recovery
                     // can only prove the file is self-consistent — and it stops
@@ -5399,7 +5496,13 @@ fn scan_table_folders(
             // distinguish from "the key was simply never rewritten".
             if let Ok(t) = &recovered {
                 note_opened(&mut opened_tables, &table_base_folder, t);
-                note_flush(&mut highest_flush, t);
+                note_flush(
+                    &mut highest_flush,
+                    &mut retention_floor,
+                    recorded_floor.flush_watermark,
+                    replace_bound,
+                    t,
+                );
                 let range = t.metadata.key_range.clone();
                 // The bound is UNKNOWN when the table's sequence base lived in
                 // the LOST manifest: that open passes offset 0, so
@@ -6035,6 +6138,7 @@ fn scan_table_folders(
         );
         if written {
             scanned_table_ids.insert(table_id);
+            emptied_table_ids.insert(table_id);
             set_aside_path(
                 &folder_fs,
                 &table_path,
@@ -6059,7 +6163,9 @@ fn scan_table_folders(
         swap_after_commit,
         live_sidecars,
         scanned_table_ids,
+        emptied_table_ids,
         highest_flush,
+        retention_floor,
         replace_bound,
         replace_marks,
     })
@@ -6096,7 +6202,9 @@ fn rebuild_from_scan(
         mut swap_after_commit,
         live_sidecars,
         scanned_table_ids,
+        emptied_table_ids,
         highest_flush,
+        retention_floor,
         replace_bound,
         replace_marks,
     } = scan;
@@ -6595,17 +6703,29 @@ fn rebuild_from_scan(
     // for its surviving inputs may itself be named in a later output's
     // lineage, but every exclusion keeps the excluded table's own inputs, so
     // the remaining set always bottoms out at lineage-less leaves carrying
-    // the full history. An output with PARTIALLY surviving inputs is KEPT —
-    // it is the only complete copy of its span — alongside the surviving
-    // inputs, and each overlap is reported below as ambiguity coverage so a
-    // reconciling deployment knows reads in that span may double-apply
-    // operands. Presence is judged AFTER the blob-dependency filter above: an
-    // input dropped for an unrecoverable blob does not count as surviving —
-    // and only a COMPLETE recovery counts at all: a salvaged or
+    // the full history. An output some of whose inputs are GONE is kept, the
+    // only complete copy of its span, and the surviving inputs it does not
+    // prove incorporated stay beside it: each overlap is reported below, or
+    // refused where reads would go wrong. A run whose inputs are all still on
+    // the disk, but not all complete, gives way to them instead where it would
+    // conflict with them (`gave_way`). Presence is judged AFTER the
+    // blob-dependency filter above: an input dropped for an unrecoverable blob
+    // does not count as surviving, and only a COMPLETE recovery counts at all:
+    // a salvaged or
     // geometry-restricted input already lost records, so its id proves
     // nothing about the output's contents surviving elsewhere, and trading a
     // healthy output for damaged inputs would convert recoverable data into
     // permanent loss.
+    for (table, fidelity, ..) in &recovered_tables {
+        log::debug!(
+            "repair: table {} (complete: {}) holds {:?} up to seqno {}, compacted from {:?}",
+            table.id(),
+            fidelity.is_complete(),
+            table.metadata.key_range,
+            table.get_highest_seqno(),
+            table.metadata.lineage,
+        );
+    }
     let present_ids: crate::HashSet<TableId> = recovered_tables
         .iter()
         .filter(|(_, fidelity, ..)| fidelity.is_complete())
@@ -6638,7 +6758,8 @@ fn rebuild_from_scan(
     // the kept input's copies are not byte-identical duplicates there.
     let mut lineage_partial: Vec<(TableId, PathBuf, UserKey, UserKey, Option<SeqNo>, bool)> =
         Vec::new();
-    let mut inputs_superseded: crate::HashSet<TableId> = crate::HashSet::default();
+    // Each input an output proves incorporated, with that output.
+    let mut incorporated: Vec<(TableId, TableId)> = Vec::new();
     // Files excluded as REDUNDANT (a derived output whose inputs all
     // survived, an input a complete output fully covers): their content
     // lives on in the kept tables, so they join `excluded_files` with NO
@@ -6650,10 +6771,11 @@ fn rebuild_from_scan(
         for candidate in candidates {
             let lineage = candidate.0.metadata.lineage.clone();
             match lineage.as_deref() {
-                // A TRANSFORMED output never trades back for its inputs: a
-                // compaction filter removed records from its window, so the
-                // resurrected inputs would revive them. It takes the partial
-                // arm below instead and SUPERSEDES the inputs it covers.
+                // A TRANSFORMED output is not traded back here: a compaction
+                // filter removed records from its window, so the inputs would
+                // revive them. It takes the partial arm below and SUPERSEDES
+                // the inputs it covers; only a run that cannot prove it holds
+                // them all gives way, further down.
                 Some(inputs)
                     if !candidate.0.metadata.lineage_transformed
                         && !inputs.is_empty()
@@ -6710,7 +6832,7 @@ fn rebuild_from_scan(
                             && cmp.compare(out_range.min(), in_min) != core::cmp::Ordering::Greater
                             && cmp.compare(in_max, out_range.max()) != core::cmp::Ordering::Greater;
                         if covers {
-                            inputs_superseded.insert(*input);
+                            incorporated.push((*input, candidate.0.id()));
                             continue;
                         }
                         let lo =
@@ -6831,11 +6953,90 @@ fn rebuild_from_scan(
                     || (cmp.compare(&union_min, in_min) != core::cmp::Ordering::Greater
                         && cmp.compare(in_max, &union_max) != core::cmp::Ordering::Greater)
                 {
-                    inputs_superseded.insert(*input);
+                    incorporated.push((*input, head_id));
                 }
             }
         }
     }
+
+    // A run that proves some input NOT incorporated and still has every one of
+    // them on disk gives way to them. It was cut short before it committed: the
+    // inputs hold all there is, and publishing its outputs beside them would
+    // bring back what the run removed, or apply the operands it folded twice.
+    // That it did commit, and lost an output since with no input deleted yet,
+    // cannot be told apart and reads the same but for what a compaction filter
+    // removed, which the filter is asked about again at the next compaction.
+    // An input found damaged counts as there: the scan reports its loss either
+    // way. An emptied one does not: a tree empties an input only once the run
+    // is installed, and the outputs hold the only copy of its rows.
+    let gave_way: crate::HashSet<TableId> = {
+        let mut runs: crate::HashMap<&[TableId], Vec<&Table>> = crate::HashMap::default();
+        for (table, ..) in &recovered_tables {
+            if let Some(inputs) = table.metadata.lineage.as_deref() {
+                runs.entry(inputs).or_default().push(table);
+            }
+        }
+        runs.into_iter()
+            .filter(|(inputs, outputs)| {
+                let is_output = |id: &TableId| outputs.iter().any(|table| table.id() == *id);
+                let is_proven = |input: &TableId| {
+                    incorporated
+                        .iter()
+                        .any(|(id, by)| id == input && is_output(by))
+                };
+                let transformed = outputs
+                    .iter()
+                    .any(|table| table.metadata.lineage_transformed);
+                let conflicts = inputs
+                    .iter()
+                    .filter(|input| all_ranges.contains_key(*input) && !is_proven(input))
+                    .any(|input| {
+                        transformed
+                            || (config.merge_operator.is_some()
+                                && lineage_partial.iter().any(|(id, path, ..)| {
+                                    id == input
+                                        && recovered_tables.iter().any(|(table, _, at, _)| {
+                                            at == path && is_output(&table.id())
+                                        })
+                                }))
+                    });
+                // An output written over its input's name is that input's only
+                // copy.
+                conflicts
+                    && inputs.iter().all(|input| {
+                        scanned_table_ids.contains(input)
+                            && !emptied_table_ids.contains(input)
+                            && !is_output(input)
+                    })
+            })
+            .flat_map(|(_, outputs)| outputs.into_iter().map(Table::id))
+            .collect()
+    };
+    if !gave_way.is_empty() {
+        incorporated.retain(|(_, by)| !gave_way.contains(by));
+        let candidates = core::mem::take(&mut recovered_tables);
+        for candidate in candidates {
+            if !gave_way.contains(&candidate.0.id()) {
+                recovered_tables.push(candidate);
+                continue;
+            }
+            let (table, _, path, fs) = candidate;
+            log::info!(
+                "repair: table {} is an output of a compaction cut short, whose inputs are \
+                 all there; excluding it in their favour",
+                table.id(),
+            );
+            redundant_excluded_ids.insert(table.id());
+            drop(table);
+            lineage_partial.retain(|(_, output, ..)| *output != path);
+            let reason = "output of a compaction cut short whose inputs are all there; \
+                          excluded in their favour";
+            excluded_files.push((path.clone(), reason.to_string()));
+            discard_after_commit.push((fs, path, reason.to_string()));
+        }
+    }
+    let mut inputs_superseded: crate::HashSet<TableId> =
+        incorporated.into_iter().map(|(input, _)| input).collect();
 
     // Transitive-supersession closure over the lineage edges: a superseded
     // table's content is PROVEN incorporated into a retained output, and it
@@ -7110,6 +7311,7 @@ fn rebuild_from_scan(
             first_tree_id,
             outstanding,
             highest_flush,
+            retention_floor,
             #[cfg(zstd_any)]
             damaged_dictionaries,
         },
@@ -7155,6 +7357,9 @@ struct RepairPublication<'a> {
     /// The highest synced-flush number of a table the scan opened (see
     /// [`TableScan::highest_flush`]).
     highest_flush: u64,
+    /// The highest retention floor on record (see
+    /// [`TableScan::retention_floor`]).
+    retention_floor: SeqNo,
     /// Dictionaries found damaged at the start; those still damaged when the
     /// report is assembled are set aside after the commit.
     #[cfg(zstd_any)]
@@ -7199,6 +7404,7 @@ fn publish_repaired_manifest(
         first_tree_id,
         outstanding,
         highest_flush,
+        retention_floor,
         #[cfg(zstd_any)]
         damaged_dictionaries,
     } = publication;
@@ -7280,20 +7486,20 @@ fn publish_repaired_manifest(
     // observed by a future compaction, so an empty map would pin every punched
     // file's stale count below its whole-file metadata totals forever.
     //
-    // The retention floor comes from the caller (`Config::repair_retention_floor`).
-    // The lost manifest was the only record of which snapshots a past GC
-    // compaction or `clear` invalidated, and the tables cannot stand in for
-    // it: a GC compaction zeroes the seqnos of the rows it settles, so a
-    // table's highest seqno reads as `0` exactly on the trees where history
-    // WAS collected. Nor may the floor be guessed high (say, at the highest
-    // persisted seqno): the external-WAL reconciliation that follows a repair
-    // restores intermediate snapshots and reads them back, so a guessed floor
-    // would refuse history the caller has just made whole. Only the
-    // deployment that ran the compactions knows the watermark; it supplies
-    // it, and the default (`0`) serves everything, as before the floor
-    // existed.
+    // The retention floor is the highest the store records: in its manifest, or
+    // in the readable parts of one that does not load, and in the tables of
+    // the flushes that manifest does not decide. What a compaction or `clear`
+    // collected is on record in the manifest alone, and the seqnos of the
+    // tables cannot stand in for it: a GC compaction zeroes those of the rows
+    // it settles, so a table's highest reads as `0` exactly on the trees where
+    // history WAS collected. Nor may the floor be guessed high (say, at the
+    // highest persisted seqno): the external-WAL reconciliation that follows a
+    // repair restores intermediate snapshots and reads them back, so a guessed
+    // floor would refuse history the caller has just made whole. A deployment
+    // that knows a higher floor supplies it (`Config::repair_retention_floor`);
+    // it never lowers the one on record.
     let version = Version::from_levels(version_id, tree_type, levels, blob_file_list, blob_frag)
-        .with_retention_floor(config.repair_retention_floor);
+        .with_retention_floor(retention_floor.max(config.repair_retention_floor));
 
     // Register the dictionaries the recovered files name. A rebuilt version
     // starts with none, and nothing later puts them back once the write policy

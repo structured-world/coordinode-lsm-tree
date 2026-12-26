@@ -2210,6 +2210,35 @@ fn untouched_files_renamed_behind_a_lost_barrier_keep_their_bytes() {
     assert_eq!(read(&fs, "/d/b"), b"B");
 }
 
+/// The synced content of a file is known under the name it has now, in both
+/// sync modes, and a file made anew under an old name has none of it.
+#[test]
+fn synced_content_follows_the_file_not_the_name() {
+    for mode in [SyncMode::Normal, SyncMode::Barrier] {
+        let fs = CrashFs::new(MemFs::new());
+        fs.create_dir_all(Path::new("/d")).unwrap();
+        write_synced(&fs, "/d", "/d/a", b"A", mode);
+        fs.rename(Path::new("/d/a"), Path::new("/d/b")).unwrap();
+        assert_eq!(
+            fs.synced_content(Path::new("/d/b")).as_deref(),
+            Some(&b"A"[..]),
+            "{mode:?}"
+        );
+        assert_eq!(fs.synced_content(Path::new("/d/a")), None, "{mode:?}");
+
+        let mut file = fs
+            .open(
+                Path::new("/d/a"),
+                &FsOpenOptions::new().write(true).create(true),
+            )
+            .unwrap();
+        file.write_all(b"new").unwrap();
+        assert_eq!(fs.synced_content(Path::new("/d/a")), None, "{mode:?}");
+        fs.remove_file(Path::new("/d/b")).unwrap();
+        assert_eq!(fs.synced_content(Path::new("/d/b")), None, "{mode:?}");
+    }
+}
+
 /// A file the simulator never touched, removed behind a barrier sync, keeps
 /// the bytes it had before the run when a power loss loses the removal.
 #[test]

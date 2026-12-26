@@ -587,7 +587,8 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
             println!(
                 "wal replay:    REQUIRED — a loss could not be localized at all: reconcile \
                  every retained record across the ENTIRE KEYSPACE, in ONE pass (iterating \
-                 the ranges below on top of it would subtract the same survivors twice)",
+                 the ranges below on top of it would subtract the same survivors twice), \
+                 with the retention floor not known",
             );
         }
         WalReplayScope::FullHistory => {

@@ -378,13 +378,15 @@ matching entry (and add one for a new subsystem).
   (`upgrade_version_with_seqno` clamps), so after a counter reset a drop or a
   filtering compaction cannot install below the current version and raise the
   floor only that far. A
-  manifest rebuilt by `Config::repair` seeds the floor from
-  `Config::repair_retention_floor` (default `0`): the tables cannot record it
-  and the engine must not guess it (see
-  [manifest-recovery.md](manifest-recovery.md#retention-floor)). Left at `0`
-  on a tree that had collected history, the repaired tree refuses nothing:
-  a read, and a `has_changed_in_range` over a window from before the lost
-  floor, answer from what is left. The floor does not cover the tables a
+  manifest rebuilt by `Config::repair` takes the highest floor the store
+  records: in its manifest, or, where that does not load, in what still reads
+  of it and in the tables of the synced flushes that part does not decide (see
+  [manifest-recovery.md](manifest-recovery.md#retention-floor)).
+  `Config::repair_retention_floor` raises it and never lowers it. A record that
+  was lost is not guessed: `RepairReport::unknowable_losses` is then not
+  empty, the floor may be too low, and a read, or a `has_changed_in_range`
+  over a window from before the lost floor, answers from what is left. The
+  floor does not cover the tables a
   repair excluded or salvaged in part, whatever its value: only the
   `RepairReport` names them, and neither call consults it. Their answers hold
   again once the caller has replayed the reported loss with the floor known, by
@@ -437,6 +439,16 @@ matching entry (and add one for a new subsystem).
   seqno is newer than the point's; ordering vs point writes is by seqno, same as
   point deletes. Enforced in `src/range_tombstone.rs` /
   `src/range_tombstone_filter.rs` and the range-delete tests.
+- **A table's key range does not bound its range tombstones from above.** A
+  compaction cuts a tombstone at the next output's first key, or just past the
+  last output's last key, and leaves the recorded range at the rows, so that
+  outputs stay disjoint. None starts below the range, and a table of tombstones
+  alone takes its range from them. Every reader therefore finds a tombstone by its
+  own span, whatever the table's key range, and a repair takes such a table for
+  whole. Enforced in `src/table/multi_writer.rs` (`write_rts_to_writer`),
+  `src/range.rs`, `src/tree/mod.rs` and `src/table/mod.rs`
+  (`finish_meta_bounds`; test
+  `repair_keeps_compacted_tables_whose_range_tombstone_ends_past_their_keys`).
 - **A compaction drops a piece of a range tombstone only where no table outside
   it holds a key.** Each output takes the pieces of the tombstones within its
   share of the key space, so the pieces below the first output's first key and
@@ -479,8 +491,12 @@ matching entry (and add one for a new subsystem).
   operands oldest-to-newest on top of the base value; a partial fold during
   compaction must yield the same result as a full fold at read time, so the
   operator is required to be associative. A non-associative operator would make
-  the answer depend on compaction timing. Enforced in `src/merge.rs` /
-  `src/merge_source.rs` and the merge-operator tests.
+  the answer depend on compaction timing. A chain ends at a delete of the key, a
+  range tombstone's included: operands above it never fold with those below,
+  neither in a flush, whose tombstones lie in the memtables beside them, nor in a
+  compaction. Enforced in `src/merge.rs` /
+  `src/merge_source.rs` and the merge-operator tests
+  (`merge_flush_across_a_range_deletion_folds_only_what_is_above_it`).
 
 ## Recovery / ECC
 

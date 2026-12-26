@@ -509,6 +509,48 @@ impl CrashFs {
         self.state.lock().ordered.len()
     }
 
+    /// The content finished syncs cover of the file now at `path`, whether or
+    /// not a crash would keep that name; `None` for a file no sync covered or
+    /// this run never wrote.
+    ///
+    /// A file renamed after its sync and before the sync of its folder may be
+    /// missing after a power loss, but is whole if it is there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::fs::{CrashFs, Fs, FsOpenOptions, MemFs};
+    /// use std::{io::Write, path::Path};
+    ///
+    /// let fs = CrashFs::new(MemFs::new());
+    /// let new = FsOpenOptions::new().write(true).create(true);
+    /// let mut file = fs.open(Path::new("/new"), &new)?;
+    /// file.write_all(b"synced")?;
+    /// file.sync_all()?;
+    /// fs.rename(Path::new("/new"), Path::new("/file"))?;
+    /// file.write_all(b", not synced")?;
+    /// assert_eq!(fs.synced_content(Path::new("/file")).as_deref(), Some(&b"synced"[..]));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn synced_content(&self, path: &Path) -> Option<Vec<u8>> {
+        let name = self.name_after(path);
+        let state = self.state.lock();
+        for step in state.ordered.iter().rev() {
+            match step {
+                Ordered::Image(of, bytes) if *of == name => return Some(bytes.clone()),
+                Ordered::Renamed { to, bytes, .. } if *to == name => return bytes.clone(),
+                Ordered::Removed(gone, _) | Ordered::Renamed { from: gone, .. }
+                    if *gone == name =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        state.durable.get(&name).cloned()
+    }
+
     /// Simulates a power loss that keeps the first `kept` of the
     /// [ordered steps](Self::ordered_steps), in the order they were issued,
     /// and loses the rest, then rolls back as [`crash`](Self::crash) does.

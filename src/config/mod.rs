@@ -216,6 +216,11 @@ impl core::fmt::Debug for LevelRoute {
 /// losing acknowledged data for good. `RocksDB` and Pebble refuse the same
 /// way; the remedy is [`Config::repair`], which rebuilds the manifest from
 /// the table files themselves.
+///
+/// A log whose end was cut off by later damage is told from a torn append by
+/// neither mode: cut inside a record it reads as torn, cut between two records
+/// it reads as the whole log it once was, and the edits behind the cut are gone
+/// without a trace. A log that is missing altogether fails the open.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum ManifestRecoveryMode {
     /// Any defect fails the open, a torn last edit included, so an operator
@@ -225,9 +230,9 @@ pub enum ManifestRecoveryMode {
     AbsoluteConsistency,
 
     /// A torn last edit is rolled back and the tree opens at the durable
-    /// prefix, with a `warn!`. The torn edit was never acknowledged, so
-    /// nothing a caller was told is durable is lost. Any other defect still
-    /// fails the open.
+    /// prefix, with a `warn!`. An edit torn by a crash was never acknowledged,
+    /// so nothing a caller was told is durable is lost with it; one cut by
+    /// later damage may have been. Any other defect still fails the open.
     TolerateCorruptedTailRecords,
 }
 
@@ -1220,14 +1225,9 @@ pub struct Config {
     /// [`Config::table_file_refill_inline`].
     pub(crate) table_file_refill: crate::table::file_pool::RefillOn,
 
-    /// Retention floor a manifest REPAIR seeds the rebuilt version with: the
-    /// highest snapshot seqno the repaired tree refuses to serve. The lost
-    /// manifest was the only record of the floor a past GC compaction or
-    /// `clear` established, and the tables cannot stand in for it, so the
-    /// deployment that ran those compactions (and knows the watermark it
-    /// passed) supplies it here. Defaults to `0`: a repaired tree serves
-    /// every snapshot, which is right only if history was never collected.
-    /// Set via [`Config::repair_retention_floor`].
+    /// The least retention floor a manifest REPAIR gives the rebuilt version:
+    /// it raises the highest one the store records, and never lowers it. Set
+    /// via [`Config::repair_retention_floor`].
     pub(crate) repair_retention_floor: crate::SeqNo,
 
     /// Compaction I/O rate limit in bytes per second.
@@ -3067,9 +3067,10 @@ impl Config {
     /// never finished appending (power loss mid-append): the default
     /// ([`ManifestRecoveryMode::AbsoluteConsistency`]) fails the open,
     /// [`ManifestRecoveryMode::TolerateCorruptedTailRecords`] drops it and
-    /// opens at the last complete edit. That record was never acknowledged, so
-    /// dropping it loses no committed state. Damage to anything committed (a
-    /// snapshot section, a fully written edit) fails the open in either mode;
+    /// opens at the last complete edit. After a crash that record was never
+    /// acknowledged, so dropping it loses no committed state. Damage inside
+    /// anything committed (a snapshot section, a fully written edit) fails the
+    /// open in either mode;
     /// [`Config::repair`] rebuilds the manifest from the tables on disk.
     ///
     /// See the [`ManifestRecoveryMode`] doc for per-variant semantics.
@@ -3330,29 +3331,26 @@ impl Config {
         self
     }
 
-    /// Sets the retention floor a manifest repair seeds the rebuilt tree with
+    /// Sets the least retention floor a manifest repair gives the rebuilt tree
     /// (default `0`): after [`repair`](Self::repair) /
     /// [`open_or_repair`](Self::open_or_repair) every snapshot at or below
     /// `floor` is refused with
-    /// [`Error::SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention),
-    /// exactly as the tree refused it before the manifest was lost.
+    /// [`Error::SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention).
     ///
-    /// A normal open needs no help: the manifest carries the floor every
-    /// retention-advancing install established (a GC compaction, `clear`, a
-    /// table drop, a filtering compaction; see
-    /// [`AbstractTree::retention_floor`](crate::AbstractTree::retention_floor)).
-    /// A repair rebuilds the manifest from the tables, which do not record it
-    /// (a GC compaction zeroes the seqnos of the rows it settles), so only the
-    /// deployment knows it. Keep an upper bound of it in your own durable
-    /// state, recorded before each operation that raises it: with a value that
-    /// is too low, a replay after the repair counts folded merge operands
-    /// twice. Pass here the lower of that bound and the highest seqno you
-    /// wrote, since the value is taken as it is and one above your newest
-    /// write refuses the latest state too. `docs/external-wal.md` § Replay after
-    /// repair says what to record before which operation, and when the floor
-    /// counts as not known. Left at `0`, a repaired tree serves every
-    /// snapshot, which is correct only if history was never collected. Has no
-    /// effect on an open that finds a manifest.
+    /// Most callers leave it alone. A repair keeps the highest floor the store
+    /// still records (see
+    /// [`AbstractTree::retention_floor`](crate::AbstractTree::retention_floor)):
+    /// in the manifest, in what still reads of a damaged one, and in the tables
+    /// of synced flushes that collected history. This setting raises that
+    /// floor and never lowers it, for a caller that knows a higher one when the
+    /// record may be lost, which a non-empty
+    /// [`RepairReport::unknowable_losses`](crate::RepairReport::unknowable_losses)
+    /// tells. The repaired tree may otherwise serve snapshots whose history was
+    /// collected.
+    ///
+    /// The value is taken as it is: one above your newest write refuses the
+    /// latest state too. Has no effect on an open that repairs nothing. See
+    /// `docs/external-wal.md` § Replay after repair.
     #[must_use]
     pub fn repair_retention_floor(mut self, floor: crate::SeqNo) -> Self {
         self.repair_retention_floor = floor;

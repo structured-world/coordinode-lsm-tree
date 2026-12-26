@@ -468,8 +468,7 @@ pub enum Error {
     ///   overflow `u64`, an in-memory section would exceed the
     ///   on-disk Block-size cap, etc.
     /// - **No installed snapshot to recover:** recovery found no
-    ///   `v{N}` in the tree folder (a missing `edits-{N}` log is
-    ///   read as empty), so `Tree::open`'s outer
+    ///   `v{N}` in the tree folder, so `Tree::open`'s outer
     ///   `Io(NotFound) => create_new` arm cannot mistake a
     ///   half-applied recovery / corrupted state for a clean
     ///   first-open.
@@ -522,7 +521,9 @@ pub enum Error {
     /// rolled back by
     /// [`TolerateCorruptedTailRecords`](crate::config::ManifestRecoveryMode::TolerateCorruptedTailRecords)),
     /// or a fully-framed record whose checksum doesn't match (bit-rot) /
-    /// whose header is forged, which every mode rejects.
+    /// whose header is forged, which every mode rejects. It also reports, in
+    /// every mode, a log that is gone: its edits went with it, and an open
+    /// without them would serve the older state of the snapshot.
     ///
     /// Recover by running [`Config::repair`](crate::Config::repair), which
     /// rebuilds a clean standalone snapshot from the table files (dropping
@@ -532,10 +533,11 @@ pub enum Error {
         /// The trailing defect detected: `"truncated"` (partial record
         /// from a power-loss-interrupted append), `"checksum-mismatch"`
         /// (fully-framed record whose payload bit-rotted),
-        /// `"bad-header"` (implausible framing length), or
+        /// `"bad-header"` (implausible framing length),
         /// `"len-mismatch"` (record length disagrees with the expected
-        /// fixed size). Static so callers can branch without parsing
-        /// the message string.
+        /// fixed size), or `"missing"` (the snapshot has no log, and no
+        /// install cut short explains it). Static so callers can branch
+        /// without parsing the message string.
         kind: &'static str,
     },
 

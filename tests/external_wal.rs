@@ -11,6 +11,8 @@
 
 #![cfg(feature = "std")]
 
+#[path = "external_wal/fuzz_recovery.rs"]
+mod fuzz_recovery;
 #[path = "external_wal/reference_wal.rs"]
 mod reference_wal;
 
@@ -906,12 +908,12 @@ fn hides_older_history(op: &WalOp, key: &[u8]) -> bool {
 /// so until then a replayed record hides a newer survivor.
 fn reconcile_after_repair(
     tree: &AnyTree,
-    wal: &ReferenceWal,
+    records: &[WalRecord],
     report: &lsm_tree::RepairReport,
     w: u64,
     floor: Option<u64>,
 ) -> lsm_tree::Result<()> {
-    replay_lost(tree, wal, report, w, floor)?;
+    replay_lost(tree, records, report, w, floor)?;
     // At a watermark of 0, so that nothing is collected before the replayed
     // records and the survivors are in one order.
     tree.flush_active_memtable(0)?;
@@ -944,7 +946,7 @@ fn is_merged_whole(tree: &AnyTree) -> bool {
 /// of it would subtract the same survivors twice and double-fold merges.
 fn replay_lost(
     tree: &AnyTree,
-    wal: &ReferenceWal,
+    records: &[WalRecord],
     report: &lsm_tree::RepairReport,
     w: u64,
     floor: Option<u64>,
@@ -955,14 +957,12 @@ fn replay_lost(
     // floor known to be 0 says that nothing was, seqno 0 included.
     let folded_through = floor.unwrap_or(u64::MAX);
 
-    let records = wal.records().expect("wal records");
-
     // The logged writes that hide every older entry of their key, by key and
     // seqno. Replayed, one is the newest entry of its seqno and hides the
     // operands of that seqno in the tables, so those are replayed with it.
     let mut point_writes = std::collections::HashSet::new();
     let mut weak_deletes = std::collections::HashSet::new();
-    for record in &records {
+    for record in records {
         for write in Write::all_of(&record.op) {
             match write {
                 Write::Point { key } => {
@@ -976,15 +976,12 @@ fn replay_lost(
         }
     }
 
-    let AnyTree::Standard(standard) = tree else {
-        panic!("this guard drives a standard tree");
-    };
-
     // Tail replay (section 3), less the operands an earlier run of this
     // procedure persisted before it was cut short.
     let mut persisted = SurvivingOperands::new();
     if let Some(above_w) = w.checked_add(1) {
-        for event in standard.scan_since_seqno(above_w)? {
+        let everywhere = LostZone::WholeKeyspace.scan_bounds();
+        for event in events_since(tree, above_w, everywhere)? {
             if let ScanSinceEvent::MergeOperand {
                 key,
                 operand,
@@ -1037,7 +1034,7 @@ fn replay_lost(
             let mut grew = true;
             while grew {
                 grew = false;
-                for record in &records {
+                for record in records {
                     if let WalOp::RemoveRange { start, end } = &record.op
                         && LostZone::Range(lo, hi).overlaps_span(start, end)
                         && (start.as_slice() < *lo || end.as_slice() > *hi)
@@ -1087,7 +1084,7 @@ fn replay_lost(
         // unknown age.
         let mut zeroed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut surviving_range_tombstones: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
-        for event in standard.scan_since_seqno_in_range::<&[u8], _>(0, zone.scan_bounds())? {
+        for event in events_since(tree, 0, zone.scan_bounds())? {
             match event {
                 ScanSinceEvent::MergeOperand {
                     key,
@@ -1203,6 +1200,22 @@ fn replay_lost(
         }
     }
     Ok(())
+}
+
+/// Every record of `tree` within `bounds` at or above `seqno`.
+fn events_since(
+    tree: &AnyTree,
+    seqno: u64,
+    bounds: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>),
+) -> lsm_tree::Result<Vec<lsm_tree::ScanSinceEvent>> {
+    Ok(match tree {
+        AnyTree::Standard(tree) => tree
+            .scan_since_seqno_in_range::<&[u8], _>(seqno, bounds)?
+            .collect(),
+        AnyTree::Blob(tree) => tree
+            .scan_since_seqno_in_range::<&[u8], _>(seqno, bounds)?
+            .collect(),
+    })
 }
 
 /// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
@@ -1335,7 +1348,7 @@ fn repair_and_reconciled_replay_recover_identical_state() -> lsm_tree::Result<()
     // W: everything through the last flush (seqno 5) was applied and
     // persisted before the crash; the WAL retained the full history (the
     // archive-retention deployment).
-    reconcile_after_repair(&tree, &wal, &report, 5, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1465,7 +1478,7 @@ fn reconciled_replay_coalesces_overlapping_loss_ranges() -> lsm_tree::Result<()>
         "both overlapping coverages are reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 4, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 4, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1594,7 +1607,7 @@ fn reconciled_replay_keeps_records_tied_with_surviving_range_tombstones() -> lsm
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 3, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 3, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1698,7 +1711,7 @@ fn reconciled_replay_restores_the_put_a_surviving_weak_delete_pairs_with() -> ls
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 3, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 3, None)?;
 
     assert_eq!(
         tree.get(b"w1", 3)?.as_deref(),
@@ -1808,7 +1821,7 @@ fn reconciled_replay_restores_a_weak_delete_under_a_newer_survivor() -> lsm_tree
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 4, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 4, None)?;
 
     assert_eq!(
         tree.get(b"w", 3)?,
@@ -1908,7 +1921,7 @@ fn reconciled_replay_restores_a_put_tied_with_a_surviving_older_put() -> lsm_tre
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 7, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 7, None)?;
 
     assert_eq!(
         tree.get(b"tie", 8)?.as_deref(),
@@ -2068,7 +2081,7 @@ fn reconciled_replay_skips_operands_folded_into_surviving_values() -> lsm_tree::
         "the coarse lost range must cover the folded key for this scenario: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 5, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -2137,7 +2150,7 @@ fn reconciled_replay_covers_the_whole_keyspace_for_unknowable_losses() -> lsm_tr
         "no bound can scope the damage",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 5, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -2185,7 +2198,7 @@ fn reconciled_replay_covers_range_deletions_and_batches() -> lsm_tree::Result<()
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 5, None)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -2368,8 +2381,13 @@ impl LossyStore {
         let mut newest = None;
         for entry in std::fs::read_dir(folder.join("tables"))? {
             let entry = entry?;
-            if entry.metadata()?.len() == 0 {
-                continue;
+            // The tree removes what a compaction consumed in the background,
+            // so a file listed here may be gone by now: not the newest one.
+            match entry.metadata() {
+                Ok(metadata) if metadata.len() == 0 => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             }
             if let Ok(id) = entry.file_name().to_string_lossy().parse::<u64>() {
                 newest = newest.max(Some((id, entry.path())));
@@ -2437,13 +2455,21 @@ impl LossyStore {
     }
 
     /// Repairs the store beside its manifest, so the report scopes the loss,
-    /// and replays its log for the lost range alone, the floor being known.
+    /// and replays its log for the lost range alone. The repair is given no
+    /// floor: it takes the one the manifest records, which is the one to
+    /// reconcile by.
     fn recover_beside_manifest(&self, lost_up_to: u64) -> lsm_tree::Result<AnyTree> {
-        self.repair_and_replay(
-            Some(self.floor.min(self.w)),
+        let tree = self.repair_and_replay(
+            None,
             Some(self.floor),
             lsm_tree::WalReplayScope::LostUpTo(lost_up_to),
-        )
+        )?;
+        assert_eq!(
+            tree.retention_floor(),
+            self.floor,
+            "the repair keeps the recorded floor",
+        );
+        Ok(tree)
     }
 
     fn repair_and_replay(
@@ -2464,7 +2490,7 @@ impl LossyStore {
         );
         assert_eq!(report.wal_replay_scope(), scope, "{report:?}");
         let tree = config.open()?;
-        reconcile_after_repair(&tree, &self.wal, &report, self.w, floor)?;
+        reconcile_after_repair(&tree, &self.wal.records()?, &report, self.w, floor)?;
         Ok(tree)
     }
 }
@@ -2921,7 +2947,8 @@ fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::
         let report = config().repair()?;
         {
             let tree = config().open()?;
-            replay_lost(&tree, &store.wal, &report, store.w, Some(store.floor))?;
+            let records = store.wal.records()?;
+            replay_lost(&tree, &records, &report, store.w, Some(store.floor))?;
             tree.flush_active_memtable(0)?;
             if merged_before_the_crash {
                 tree.major_compact(u64::MAX, 0)?;
@@ -2929,7 +2956,8 @@ fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::
         }
 
         let tree = config().open()?;
-        reconcile_after_repair(&tree, &store.wal, &report, store.w, Some(store.floor))?;
+        let records = store.wal.records()?;
+        reconcile_after_repair(&tree, &records, &report, store.w, Some(store.floor))?;
         assert_eq!(
             counter_at(&tree, MAX_SEQNO)?,
             Some(1 + 5 + 5),

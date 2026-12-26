@@ -7374,14 +7374,19 @@ impl Table {
                 None => {}
             }
         }
-        // Range tombstones mask entries in OLDER tables during reads and
-        // merges, so a key range narrowed below a tombstone's extent routes
-        // reads around this table and resurrects the data it deletes. Reuse the
-        // list loaded up front (for the sentinel derivation) rather than
-        // re-reading the block.
+        // No tombstone starts below the key range, and a table of tombstones
+        // alone takes its range from them. Past the last key of a table with
+        // rows they may reach: a compaction cuts them at the next output's
+        // first key, or just past its last key, and leaves the range at the
+        // rows so that outputs stay disjoint. Reads find a tombstone by its own
+        // span, not by the range. Reuse the list loaded up front (for the
+        // sentinel derivation) rather than re-reading the block.
         if let Some(tombstones) = &tombstones {
+            let alone = seqno_hi.is_none();
             for rt in tombstones {
-                if !(covers(rt.start.as_ref()) && covers(rt.end.as_ref())) {
+                let below = cmp.compare(rt.start.as_ref(), meta.key_range.min().as_ref())
+                    == core::cmp::Ordering::Less;
+                if below || (alone && !covers(rt.end.as_ref())) {
                     return Err(crate::Error::InvalidHeader(
                         "meta key range does not cover a recorded range tombstone",
                     ));

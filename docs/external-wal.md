@@ -99,6 +99,12 @@ appliers, or a failed apply that leaves a gap), the maximum is NOT contiguous, s
 track the applied-and-persisted prefix yourself and never trim against the raw
 maximum.
 
+The value can also **fall**: a compaction into the last level sets the seqnos it
+no longer needs to 0, or drops the record that had the highest one. What was
+persisted stays persisted, so note the watermark when you read it and keep the
+highest you have noted. That note is the `W` of the sections below. Only a
+`clear` or another replacement of the whole content starts it anew.
+
 `create_checkpoint` gives the same guarantee for a point-in-time copy: it flushes
 the active memtable first, then hard-links every resulting SST into the checkpoint
 directory, so the checkpoint contains every write that had reached the active
@@ -173,7 +179,10 @@ in `Error::InstallOutcomeUnknown`. After open:
 1. Recover from your **trim watermark `W`**, not the raw persisted maximum. `W` is
    the gap-free applied-and-persisted prefix you trimmed to (section 2); replay
    every WAL record that survived the trim, i.e. `seqno > W`. With strict gap-free
-   in-order apply `W == get_highest_persisted_seqno()`, but if you retained a lower
+   in-order apply, take the higher of your noted `W` and
+   `get_highest_persisted_seqno()`: the tree shows more than you noted if the
+   process died between a flush and the note, and less if a compaction dropped
+   the highest seqno (section 2). If you retained a lower
    record across a gap (a logged-but-unapplied seqno below a flushed higher one) it
    is still in the WAL and MUST be replayed, so never use the raw maximum as the
    boundary, which would skip it. (Phrase the bound as `> W`, not a literal
@@ -190,9 +199,8 @@ in `Error::InstallOutcomeUnknown`. After open:
    but a weak delete collected with one of the two leaves the other to be read
    again. The strict `> W` boundary is correct for every record type, so use it
    unconditionally rather than relying on over-replay being idempotent. For
-   workloads that merge or weakly delete, apply gap-free so that `W` equals the
-   persisted maximum and no already-persisted record can sit above `W` to be
-   replayed.
+   workloads that merge or weakly delete, apply gap-free, so that the boundary of
+   step 1 leaves no already-persisted record above it to be replayed.
 
 The strict boundary still covers the crash window in step 1 of
 [Log before apply](#1-log-before-apply): a record that was logged and applied but
@@ -219,6 +227,33 @@ tell how far the first run came, and step 3 leaves out what it persisted. Record
 the ids you finished to skip a repeat. A repair over a
 tree that still owes a report carries the earlier repair's losses in its own,
 and lists the earlier id in `RepairReport::includes`.
+
+**With the whole log and no manifest, start over.** If `unknowable_losses` lists
+`manifest` and the log holds every record since the store was created or last
+cleared, do not reconcile: call `clear()`, replay the log from its beginning,
+flush, and acknowledge the report. The tables add nothing to such a log, and they
+can mislead: without the manifest nothing says which of them the store still
+held. A `clear` or a `drop_range` removes tables whose files a power loss may
+bring back, and what it dropped then reads as live. A compaction empties the
+tables it consumed, and a later one empties its output in turn; a power loss may
+keep the second and undo the first, and the operands of the older table are then
+counted twice, with no record left that they were folded. A log that was trimmed
+cannot be replayed alone. Go on with the steps below; they restore what the log
+still holds, and what those cases bring back stays.
+
+**The watermark of the tail after a repair.** Read
+`P = get_highest_persisted_seqno()` and the retention floor `F` (step 5) before
+the replay, and take as `W` for all steps the higher of `P` and your noted `W`
+capped at `F`; if `F` is not known, the higher of `P` and the noted `W`. A noted
+`W` above both says that the table which held those seqnos is gone. Above `F` a
+compaction drops only deletes that hide nothing, and replaying one of them
+changes no read. Note the result: a repeat of the steps begins at it, not at
+what the first run persisted, and at a lower one only if a further repair lost
+more.
+
+For this to hold, give no compaction a GC watermark above `W + 1`. Step 5 leaves
+operands up to `F` out beside a zeroed value, and with `F` above `W` that would
+take in operands only the log holds.
 
 1. **Ask the report.** `RepairReport::wal_replay_scope()` aggregates
    `lost_coverage` (which covers excluded tables AND kept lossy salvaged
@@ -384,61 +419,47 @@ replacing ingestion, a
 table drop (the tables a range tombstone spans, FIFO eviction) or a
 filtering compaction each raise
 that boundary, and the manifest carries it across a normal reopen. A repair
-rebuilds the manifest from the tables, which do not record it, so keep the
-floor in your own durable state and seed the repair with it through
-`Config::repair_retention_floor` on the repairing `Config`: the repaired tree
-then refuses the snapshots the source refused, and the reconciled replay above
-the floor stays readable. Left at `0`, the repaired tree serves every snapshot,
-including ones a past compaction or drop collected.
+carries it too, and you record nothing for it: the rebuilt tree gets the highest
+floor the store still holds a record of, from the manifest, or from what still
+reads of a damaged one and the tables of synced flushes that collected history
+([manifest-recovery.md](manifest-recovery.md#retention-floor)). The repaired
+tree refuses the snapshots at or below that value, and the reconciled replay
+above it stays readable.
 
-**Seed the repair with the lower of the recorded floor and the highest seqno you
-wrote.** That seqno is the highest in your log, or the watermark you trimmed the
-log to if nothing above it is left. The recorded floor is an upper bound and may
-lie far above it (`SeqNo::MAX - 1` after a compaction that collects everything),
-and the repair takes the value as it is: a floor above your newest write refuses
-the latest state too. The cap serves nothing that was collected, because every
-snapshot above the newest write reads the latest state. Step 5 still uses the
-recorded floor, uncapped.
+**When the floor counts as known.** `F` of step 5 is the `retention_floor()` of
+the repaired tree, `0` included, if `RepairReport::unknowable_losses` is empty.
+If it is not empty, `F` is not known: a record of the floor may be among what was
+lost, the repaired tree's floor may lie below the real one, and the tree may then
+serve snapshots whose history was collected. Until such a loss is made good from
+another source, trust its latest state only. That outlasts the repair. The tree
+no longer says that its floor was too low, so at a later repair take `F` as not
+known as well, unless the floor has since reached the highest seqno written
+before the first one.
 
-**When the floor counts as known.** Step 5 trusts the recorded floor, and the two
-ways of being wrong are not alike. Too high, it refuses more snapshots and leaves
-out more records, and the latest state is still right, except for a key that has
-only operands left in the log beside a zeroed value (the end of step 5). Too low,
-it lets the replay count operands twice that were folded after the value was
-recorded, and nothing shows it. So the
-recorded value has to be an upper bound at every moment, made durable BEFORE the
-operation that raises the floor:
+One loss leaves no entry: a manifest edit log that later damage cut off between
+two records reads as the shorter log it once was. Tables the lost edits named are
+then missed or found unnamed, but the floor of an edit that named none (a `clear`
+of a store without tables) is gone unseen. The floor then reads too low where
+nothing was folded, and the replay is still right.
 
-- Before a flush or a compaction at GC watermark `w > 0`, record `w - 1` if that
-  is above the recorded value. A watermark of `0` collects nothing and changes
-  no record.
-- Before a `clear`, a replacing ingestion, a table drop or a compaction with a
-  filter, which raise the floor to a seqno drawn during the operation, record
-  that the floor is not known. Once it returned `Ok`, record
-  `retention_floor()`. After an error leave the floor not known: the install may
-  still have reached the disk (`Error::InstallOutcomeUnknown`), and the open
-  tree does not show it. `retention_floor()` of the tree reopened from its
-  manifest settles it.
-- `lower_retention_floor` lowers it: record the lower value once the call
-  returned `Ok`.
+The two ways of being wrong are not alike. Too high a floor refuses more
+snapshots and leaves out more records, and the latest state is still right,
+except for a key that has only operands left in the log beside a zeroed value
+(the end of step 5). Too low a floor lets the replay count operands twice that
+were folded above it, and nothing shows it.
 
-These records and the operations they belong to have to follow one another: hold
-one lock over a record, its operation and the record after it. Otherwise a value
-read before a concurrent compaction raised the floor can overwrite the bound
-that compaction recorded.
+**A caller that knows a higher floor** can pass it as
+`Config::repair_retention_floor`. It only raises the floor the store records,
+and it is taken as it is: pass no more than the highest seqno you wrote, or the
+repaired tree refuses the latest state too.
 
-`retention_floor()` read from the tree is such a bound only if the seqnos of your
-writes come from the counter given to `Config`. The tree caps the floor at the
-seqno it draws from that counter for the install, so with another source of
-seqnos the cap can lie below records that were folded. Then record `w - 1`, and
-never the value read back.
-
-A floor recorded by these rules is known, `0` included. Without them, or without
-a record, it is not known, and `Config::repair_retention_floor` cannot tell the
-two apart: both are its default `0`. Keep the difference in your own state. A tree
-that release 8.1.3 or earlier flushed or compacted at a watermark of 1 may have
-folded records of seqno 0 under a floor of 0; if its log has any, that floor is
-not known either.
+`retention_floor()` bounds what was folded only if the seqnos of your writes come
+from the counter given to `Config`. The tree caps the floor at the seqno it draws
+from that counter for the install, so with another source of seqnos the cap can
+lie below records that were folded, and the floor is not known. A tree that
+release 8.1.3 or earlier flushed or compacted at a watermark of 1 may have folded
+records of seqno 0 under a floor of 0; if its log has any, that floor is not
+known either.
 
 ## Executable companion
 
@@ -474,6 +495,13 @@ test rather than silently diverge from the prose:
   procedure short and runs it again, and
   `replay_is_not_done_while_its_merge_is_skipped_for_space` checks the test of
   step 6 for a whole merge.
+- **Recovery fuzzer:**
+  [`tests/external_wal/fuzz_recovery.rs`](../tests/external_wal/fuzz_recovery.rs)
+  kills a process in the middle of a random history, by a signal or as a power
+  loss that keeps any part of what was not synced, damages any of the store's
+  files, and recovers by sections 3 and 4, killing the recovery too. What the
+  tree then reads is compared with the log. A failing case prints the number that
+  runs it again.
 
 Keep this spec and that proof in sync: a change to the contract should update
 both.

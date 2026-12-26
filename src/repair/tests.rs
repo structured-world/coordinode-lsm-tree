@@ -66,6 +66,71 @@ fn a_repair_without_a_manifest_owes_the_full_history() -> crate::Result<()> {
     Ok(())
 }
 
+/// A compaction cuts a range tombstone just past its last output's last key,
+/// or at the next output's first key, and leaves the output's key range at its
+/// keys. A repair keeps such tables: they are whole, and dropping one loses
+/// its rows and brings back what the tombstone deleted.
+#[test]
+fn repair_keeps_compacted_tables_whose_range_tombstone_ends_past_their_keys() -> crate::Result<()> {
+    use crate::{AbstractTree, AnyTree, Config, MAX_SEQNO, SequenceNumberCounter};
+
+    // Each a block of its own, so that outputs can close between them.
+    let [old, new] = ["o", "n"].map(|byte| byte.repeat(8_192));
+    for (target_size, one_output) in [(u64::MAX, true), (8_192, false)] {
+        let dir = tempfile::tempdir()?;
+        let config = || {
+            Config::new(
+                dir.path(),
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .data_block_compression_policy(crate::config::CompressionPolicy::all(
+                crate::CompressionType::None,
+            ))
+        };
+        {
+            let tree = config().open()?;
+            for (key, seqno) in [("a", 0), ("c", 1), ("e", 2), ("g", 3)] {
+                tree.insert(key, old.as_str(), seqno);
+            }
+            tree.flush_active_memtable(0)?;
+            tree.remove_range("b", "z", 4);
+            tree.insert("c", new.as_str(), 5);
+            tree.flush_active_memtable(0)?;
+            tree.major_compact(target_size, 0)?;
+            assert_eq!(tree.table_count() == 1, one_output);
+            let AnyTree::Standard(tree) = tree else {
+                panic!("a standard tree");
+            };
+            assert!(
+                tree.current_version().iter_tables().any(|table| {
+                    let max = table.metadata.key_range.max();
+                    table.range_tombstones().iter().any(|rt| rt.end > *max)
+                }),
+                "a tombstone ends past the keys of its table"
+            );
+        }
+        remove_manifest(&StdFs, dir.path())?;
+
+        let report = config().repair()?;
+        assert_eq!(report.unreadable_files, [], "target {target_size}");
+
+        let tree = config().open()?;
+        for (key, value) in [
+            ("a", Some(&old)),
+            ("c", Some(&new)),
+            ("e", None),
+            ("g", None),
+        ] {
+            assert!(
+                tree.get(key, MAX_SEQNO)?.as_deref() == value.map(String::as_bytes),
+                "{key}, target {target_size}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A file one write was still filling when another, numbered above it,
 /// finished its table is no table that lost its bytes: after a power loss
 /// without a manifest the empty file is an output cut short, left out rather
@@ -11513,6 +11578,196 @@ fn a_transformed_output_without_the_run_end_fails_on_reaching_inputs() -> crate:
     Ok(())
 }
 
+/// A compaction cut short after its first output leaves that output beside
+/// every input. The inputs hold all there is, so the output gives way to them,
+/// whether it dropped rows of its window or folded their operands: the repair
+/// used to refuse here, with nothing lost.
+#[test]
+fn repair_drops_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::Result<()> {
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter, ValueType};
+    use std::sync::Arc;
+
+    struct Concat;
+    impl crate::MergeOperator for Concat {
+        fn merge(
+            &self,
+            _key: &[u8],
+            base_value: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> crate::Result<crate::UserValue> {
+            let mut out = base_value.unwrap_or_default().to_vec();
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Ok(out.into())
+        }
+    }
+
+    for (transformed, merges, damaged_input) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let case = format!("transformed {transformed}, merges {merges}, damaged {damaged_input}");
+        let dir = tempfile::tempdir()?;
+        let tables = dir.path().join("tables");
+        std::fs::create_dir_all(&tables)?;
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let write = |writer: Writer, rows: &[(&str, &str, u64, ValueType)]| -> crate::Result<()> {
+            let mut writer = writer;
+            for (key, value, seqno, kind) in rows {
+                writer.write(InternalValue::from_components(
+                    key.as_bytes(),
+                    value.as_bytes(),
+                    *seqno,
+                    *kind,
+                ))?;
+            }
+            assert!(writer.finish()?.is_some(), "a table with rows");
+            Ok(())
+        };
+        let newer = if merges {
+            ValueType::MergeOperand
+        } else {
+            ValueType::Value
+        };
+        write(
+            Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?,
+            &[
+                ("a", "1", 1, ValueType::Value),
+                ("b", "1", 2, ValueType::Value),
+                ("z", "1", 3, ValueType::Value),
+            ],
+        )?;
+        write(
+            Writer::new(tables.join("1"), 1, 0, Arc::clone(&fs))?,
+            &[
+                ("a", "2", 4, newer),
+                ("b", "", 5, ValueType::WeakTombstone),
+                ("z", "2", 6, newer),
+            ],
+        )?;
+        // The run would have gone on to `z` in a second output.
+        write(
+            Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?
+                .use_recency(1)
+                .use_lineage(Some(vec![0, 1]))
+                .use_lineage_transformed(transformed),
+            &[("a", if merges { "12" } else { "2" }, 4, ValueType::Value)],
+        )?;
+        if damaged_input {
+            forge_unrecognized_ecc_descriptor(&tables.join("0"))?;
+        }
+
+        let config = || {
+            Config::new(
+                dir.path(),
+                SequenceNumberCounter::new(100),
+                SequenceNumberCounter::new(100),
+            )
+            .with_merge_operator(merges.then(|| Arc::new(Concat) as Arc<dyn crate::MergeOperator>))
+        };
+        let report = config().repair_with_salvage(damaged_input)?;
+        assert_eq!(report.recovered, 2, "{case}: {report:?}");
+        assert!(
+            report
+                .excluded_files
+                .iter()
+                .any(|(path, _)| path.ends_with("2")),
+            "{case}: {report:?}",
+        );
+        // What the damaged input may have lost is reported, the output is not.
+        assert_eq!(
+            report
+                .lost_coverage
+                .iter()
+                .map(|(path, ..)| path.clone())
+                .chain(report.unknowable_losses.iter().cloned())
+                .filter(|path| path.starts_with(&tables))
+                .collect::<Vec<_>>(),
+            damaged_input
+                .then(|| tables.join("0"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{case}: {report:?}",
+        );
+
+        let tree = config().open()?;
+        let read = |key: &str| tree.get(key, MAX_SEQNO);
+        let expected = if merges { b"12".as_slice() } else { b"2" };
+        assert_eq!(read("a")?.as_deref(), Some(expected), "{case}");
+        assert_eq!(read("b")?.as_deref(), None, "{case}");
+        assert_eq!(read("z")?.as_deref(), Some(expected), "{case}");
+        assert!(!tables.join("2").exists(), "{case}: the output is left");
+    }
+    Ok(())
+}
+
+/// A tree empties the tables a compaction consumed only once it is installed,
+/// so an empty input proves the run committed. With another output of the run
+/// lost the one left holds the only copy of that input's rows in its window:
+/// it must not give way to inputs that no longer have them.
+#[test]
+fn repair_keeps_the_output_of_a_run_that_emptied_an_input() -> crate::Result<()> {
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{Config, InternalValue, SequenceNumberCounter, ValueType};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let tables = dir.path().join("tables");
+    std::fs::create_dir_all(&tables)?;
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let write = |mut writer: Writer, rows: &[(&str, u64)]| -> crate::Result<()> {
+        for (key, seqno) in rows {
+            writer.write(InternalValue::from_components(
+                key.as_bytes(),
+                b"v",
+                *seqno,
+                ValueType::Value,
+            ))?;
+        }
+        assert!(writer.finish()?.is_some(), "a table with rows");
+        Ok(())
+    };
+    write(
+        Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?,
+        &[("a", 1), ("z", 2)],
+    )?;
+    write(
+        Writer::new(tables.join("1"), 1, 0, Arc::clone(&fs))?,
+        &[("b", 3), ("z", 4)],
+    )?;
+    // `z` went to a second output, which is lost.
+    write(
+        Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?
+            .use_recency(1)
+            .use_lineage(Some(vec![0, 1]))
+            .use_lineage_transformed(true),
+        &[("a", 1), ("b", 3)],
+    )?;
+    std::fs::File::create(tables.join("0"))?.set_len(0)?;
+
+    let result = Config::new(
+        dir.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .repair();
+    assert!(
+        matches!(result, Err(crate::Error::Unrecoverable)),
+        "{result:?}"
+    );
+    assert!(
+        std::fs::metadata(tables.join("2"))?.len() > 0,
+        "the only copy of `a` is left as it was"
+    );
+    Ok(())
+}
+
 /// A table the CLEAN manifest references but whose FILE is gone entirely
 /// has no directory entry to report through: the scan never sees it, so
 /// without consulting the manifest the report would answer `TailOnly` over
@@ -13256,15 +13511,20 @@ fn repair_supersedes_ancestry_through_an_excluded_intermediate() -> crate::Resul
     Ok(())
 }
 
-/// The UNPROVABLE ancestry configuration fails closed: the transformed C's
-/// run is incomplete (no run-closing marker) and its written range is
-/// disjoint from B's, so nothing proves C incorporated B — yet C's filter
-/// removed rows that live on in B's history carrier (A, after B's
-/// exclusion). No range test can see this, so a retained transformed
-/// output whose input history still has a live unsuperseded carrier
-/// rejects the rebuild.
+/// The UNPROVABLE ancestry: the transformed C's run is incomplete (no
+/// run-closing marker) and its written range is disjoint from B's, so nothing
+/// proves C incorporated B, yet C's filter removed rows that live on in B's
+/// history carrier (A, after B's exclusion). No range test can see this. With
+/// an input of C gone, C holds rows nothing else does, and the rebuild is
+/// rejected; with every input there, C gives way to them.
 #[test]
-fn repair_rejects_a_transformed_output_with_a_live_history_carrier() -> crate::Result<()> {
+fn a_transformed_output_with_a_live_history_carrier_is_never_published_beside_it()
+-> crate::Result<()> {
+    live_history_carrier_case(true)?;
+    live_history_carrier_case(false)
+}
+
+fn live_history_carrier_case(input_lost: bool) -> crate::Result<()> {
     use crate::table::Writer;
     use crate::{Config, InternalValue, SequenceNumberCounter, ValueType};
     use std::sync::Arc;
@@ -13303,7 +13563,7 @@ fn repair_rejects_a_transformed_output_with_a_live_history_carrier() -> crate::R
     {
         let mut w = Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?
             .use_recency(1)
-            .use_lineage(Some(vec![1]))
+            .use_lineage(Some(if input_lost { vec![1, 9] } else { vec![1] }))
             .use_lineage_transformed(true);
         w.write(InternalValue::from_components(
             b"m".to_vec(),
@@ -13320,12 +13580,24 @@ fn repair_rejects_a_transformed_output_with_a_live_history_carrier() -> crate::R
         SequenceNumberCounter::default(),
     )
     .repair();
-    assert!(
-        matches!(result, Err(crate::Error::Unrecoverable)),
-        "a retained transformed output whose input history keeps a live \
-         unsuperseded carrier must fail the repair: {:?}",
-        result.map(|r| r.recovered),
-    );
+    if input_lost {
+        assert!(
+            matches!(result, Err(crate::Error::Unrecoverable)),
+            "a retained transformed output whose input history keeps a live \
+             unsuperseded carrier must fail the repair: {:?}",
+            result.map(|r| r.recovered),
+        );
+        return Ok(());
+    }
+    let report = result?;
+    let mut excluded: Vec<_> = report
+        .excluded_files
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    excluded.sort();
+    assert_eq!(report.recovered, 1, "{report:?}");
+    assert_eq!(excluded, [tables.join("1"), tables.join("2")], "{report:?}");
     Ok(())
 }
 
@@ -17079,6 +17351,94 @@ fn repair_discards_an_uncommitted_repair_replacement() -> crate::Result<()> {
         !memfs.exists(&tmp)?,
         "the unpublished replacement is garbage and is swept",
     );
+    Ok(())
+}
+
+/// A repair of a damaged table was cut short while it built the replacement:
+/// neither the damaged source nor the unfinished build is the file the
+/// manifest names. The next repair must not end on that: until the swap the
+/// source holds all the build was made from, so the build goes and the source
+/// is graded again. Without a source the build is all there is, and is graded
+/// in its place.
+#[test]
+fn repair_after_a_cut_repair_of_a_damaged_table_does_not_dead_end() -> crate::Result<()> {
+    use crate::fs::{Fs, FsOpenOptions, MemFs};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    /// What lies at `{id}` and at `{id}.repair-tmp`.
+    enum Left {
+        DamagedSourceAndPartOfABuild,
+        DamagedSourceAndWholeBuild,
+        WholeBuildAlone,
+    }
+
+    for left in [
+        Left::DamagedSourceAndPartOfABuild,
+        Left::DamagedSourceAndWholeBuild,
+        Left::WholeBuildAlone,
+    ] {
+        let memfs = Arc::new(MemFs::new());
+        let root = std::path::absolute("/db")?;
+        let config = || {
+            Config::new(
+                &root,
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .with_shared_fs(memfs.clone())
+        };
+        let build = |rows: std::ops::Range<u32>| -> crate::Result<()> {
+            let tree = config().open()?;
+            for i in rows {
+                tree.insert(format!("k{i:04}"), "v".repeat(64), u64::from(i) + 1);
+            }
+            tree.flush_active_memtable(0)?;
+            tree.persist_flushes()
+        };
+        build(0..400)?;
+
+        let sst = root.join("tables").join("0");
+        let tmp = super::repair_tmp_path(&sst);
+        let mut bytes = Vec::new();
+        memfs
+            .open(&sst, &FsOpenOptions::new().read(true))?
+            .read_to_end(&mut bytes)?;
+        let write = |path: &std::path::Path, bytes: &[u8]| -> crate::Result<()> {
+            let options = FsOpenOptions::new().write(true).create(true).truncate(true);
+            Ok(memfs.open(path, &options)?.write_all(bytes)?)
+        };
+        // Rows of the first block, as bit rot leaves them.
+        let mut damaged = bytes.clone();
+        for byte in damaged.iter_mut().skip(100).take(10) {
+            *byte ^= 0xFF;
+        }
+        match left {
+            Left::DamagedSourceAndPartOfABuild => {
+                write(&sst, &damaged)?;
+                let part: Vec<u8> = bytes.iter().copied().take(64).collect();
+                write(&tmp, &part)?;
+            }
+            Left::DamagedSourceAndWholeBuild => {
+                write(&sst, &damaged)?;
+                write(&tmp, &damaged)?;
+            }
+            Left::WholeBuildAlone => {
+                memfs.remove_file(&sst)?;
+                write(&tmp, &damaged)?;
+            }
+        }
+
+        let report = config().repair_with_salvage(true)?;
+        assert_eq!(report.salvaged, 1, "{report:?}");
+        let tree = config().open()?;
+        assert!(
+            tree.get("k0399", u64::MAX)?.is_some(),
+            "a row of an undamaged block is kept",
+        );
+        assert!(!memfs.exists(&tmp)?, "nothing of the cut repair is left");
+    }
     Ok(())
 }
 

@@ -26,6 +26,8 @@ pub(crate) const SNAPSHOT_TEMPORARY_SUFFIX: &str = ".tmp";
 ///
 /// The log needs no sync either: until the first edit appends to it, a log a
 /// power loss took reads as the empty log it was, and that append syncs it.
+/// Recovery tells that log from one lost later by the generation before,
+/// which is still in the folder: it is removed only after the directory sync.
 ///
 /// A temporary or a log of the same id left by an earlier attempt is
 /// replaced, and so is a snapshot of that id, by the rename. Ids only grow,

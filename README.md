@@ -198,12 +198,12 @@ that found nothing to delete may be missing without that error: it changed
 nothing, and a compaction drops it whatever the watermark. So may records of
 seqno 0 in a tree that release 8.1.3 or earlier flushed or compacted with a
 watermark of 1: there, a query from seqno 0 may miss a change.
-A manifest repair cannot learn from the tables what was collected: give it the
-boundary with `Config::repair_retention_floor`, or the repaired tree answers as
-if it held its whole history. Nor does the query know of the records a repair had
-to leave out: write back what the `RepairReport` names as lost before taking "no
-change" for an answer. [Replay after repair](docs/external-wal.md#4-replay-after-repair)
-says how to do both.
+A manifest repair keeps the boundary the store records. If the record itself may
+be lost, as it is with the whole manifest, `RepairReport::unknowable_losses` is
+not empty, and the repaired tree may answer for history that was collected. Nor
+does the query know of the records a repair had to leave out: write back what the
+`RepairReport` names as lost before taking "no change" for an answer.
+[Replay after repair](docs/external-wal.md#4-replay-after-repair) covers both.
 
 | Engine | CDC granularity | Survives compaction | Embeddable | Block-skip |
 |--------|-----------------|---------------------|------------|------------|

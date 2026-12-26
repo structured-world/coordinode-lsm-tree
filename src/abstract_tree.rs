@@ -1572,6 +1572,11 @@ pub trait AbstractTree: sealed::Sealed {
     /// Under [`FlushDurability::Deferred`](crate::config::FlushDurability::Deferred)
     /// only the flushes a persist made durable count: a flush that is
     /// installed but not yet persisted would be lost by a power loss.
+    ///
+    /// The value can fall: a compaction into the last level sets seqnos it no
+    /// longer needs to `0`, or drops the record that had the highest one. What
+    /// was persisted stays so. A caller that trims a log of its own by this
+    /// value keeps the highest it has read.
     fn get_highest_persisted_seqno(&self) -> Option<SeqNo>;
 
     /// Returns the retention floor: the lower bound of the readable snapshot
@@ -1592,10 +1597,12 @@ pub trait AbstractTree: sealed::Sealed {
     /// reopen: after a GC with watermark `w` it is `w - 1`, capped at the
     /// install's own seqno; after a `clear`, a table drop or a compaction
     /// whose filter transformed rows it is that install's seqno. A manifest
-    /// rebuilt by [`Config::repair`](crate::Config::repair) cannot know what
-    /// the lost manifest recorded and seeds the boundary from
-    /// [`Config::repair_retention_floor`](crate::Config::repair_retention_floor)
-    /// (default `0`: every snapshot served).
+    /// rebuilt by [`Config::repair`](crate::Config::repair) keeps the highest
+    /// boundary the store still records. It may be too low when that record was
+    /// lost, which a non-empty
+    /// [`RepairReport::unknowable_losses`](crate::RepairReport::unknowable_losses)
+    /// tells; [`Config::repair_retention_floor`](crate::Config::repair_retention_floor)
+    /// raises it.
     ///
     /// # Examples
     ///
@@ -1639,11 +1646,9 @@ pub trait AbstractTree: sealed::Sealed {
     /// seqno it draws from the counter given to `Config`, so it bounds what
     /// was folded only if the seqnos of the writes come from that counter.
     ///
-    /// A deployment keeps a bound of it for a later manifest repair
-    /// ([`Config::repair_retention_floor`](crate::Config::repair_retention_floor)).
-    /// That bound has to be durable before the operation that raises the
-    /// floor, so this value read back afterwards is not enough:
-    /// `docs/external-wal.md` § Replay after repair says what to record.
+    /// After a manifest repair it also tells which records a surviving one may
+    /// stand for in a replay of the caller's log: see `docs/external-wal.md`
+    /// § Replay after repair.
     fn retention_floor(&self) -> SeqNo;
 
     /// Lowers the persisted retention floor to `floor`, so snapshots above it
@@ -2382,7 +2387,9 @@ fn flush_sealed<T: AbstractTree + ?Sized>(
     which: SealedToFlush,
 ) -> crate::Result<Option<u64>> {
     use crate::{
-        compaction::stream::CompactionStream, merge::Merger, range_tombstone::RangeTombstone,
+        compaction::stream::{CompactionStream, RangeTombstoneUse},
+        merge::Merger,
+        range_tombstone::RangeTombstone,
     };
 
     let gc_watermark = crate::version::RetentionEffect::recordable_watermark(gc_watermark);
@@ -2498,13 +2505,24 @@ fn flush_sealed<T: AbstractTree + ?Sized>(
         .is_some_and(|kv| kv.lifetime_classifier().is_grouping())
         .then_some(&overwritten);
     let merger = crate::blob_tree::overwritten::MarkOverwritten::new(merger, marks);
-    // RT suppression is not needed here: flush writes both entries and RTs
-    // to the output tables. Suppression happens at read time, not write time.
-    let stream = CompactionStream::new(merger, gc_watermark)
+    // A flush drops nothing for a range tombstone's coverage: it writes both
+    // the entries and the tombstones, and reads suppress what is covered.
+    let mut stream = CompactionStream::new(merger, gc_watermark)
         .with_merge_operator(tree.tree_config().merge_operator.clone())
         // A flush reads no blob object, so a chain the cell operator
         // folds waits for a compaction.
         .with_cell_merge(tree.tree_config().merges_cells());
+    // A merge chain ends at one, though: folded across it, what it deleted
+    // would come back under the seqno of a newer operand. The memtables'
+    // own are all there are between their entries: a table's are older, a
+    // newer memtable's newer.
+    if tree.tree_config().merge_operator.is_some() && !range_tombstones.is_empty() {
+        stream = stream.with_range_tombstones(
+            range_tombstones.clone(),
+            tree.tree_config().comparator.clone(),
+            RangeTombstoneUse::Boundary,
+        );
+    }
     // Versions that go in and do not come out, so the install can tell a
     // flush that collected history from one that collected none and only
     // raise the retention floor for the former. Read once the stream is

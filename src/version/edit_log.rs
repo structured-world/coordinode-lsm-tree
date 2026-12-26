@@ -15,8 +15,8 @@
 //!
 //! Rotation (writing a fresh snapshot and starting a new log) is driven by
 //! [`log_size`] exceeding a threshold. Recovery takes the highest `v{N}` and
-//! replays its `edits-{N}`; a log that is not there is empty (see the
-//! recovery / persist layers).
+//! replays its `edits-{N}`; one that is not there is damage, unless a power
+//! loss cut the install of `v{N}` short (see the recovery / persist layers).
 
 use super::edit::{VersionEdit, replay_edits};
 use crate::fs::{Fs, FsOpenOptions, SyncMode};
@@ -147,8 +147,7 @@ pub(crate) fn append_edit(
     Ok(Some(appended))
 }
 
-/// Replays the durable prefix of the log at `path`. An absent log is an empty
-/// edit list (a snapshot with no edits yet).
+/// Replays the durable prefix of the log at `path`.
 ///
 /// `mode` selects the trailing-record policy (see [`replay_edits`]): a clean
 /// end-of-log is always tolerated, a writer-incomplete tail is rolled back
@@ -157,7 +156,9 @@ pub(crate) fn append_edit(
 ///
 /// # Errors
 ///
-/// Returns an I/O error if the open (other than not-found) or a read fails,
+/// Returns an I/O error if the open or a read fails (`NotFound` for a log
+/// that is not there: an install makes it with its snapshot, so the caller
+/// has to tell an install cut short from the loss of the edits),
 /// [`crate::Error::InvalidHeader`] if a checksum-valid record fails to decode,
 /// or [`crate::Error::TornManifestEditLog`] when the trailing record is
 /// torn / bit-rotted / mis-framed and `mode` does not tolerate that defect.
@@ -166,8 +167,20 @@ pub(crate) fn replay_log(
     path: &Path,
     mode: crate::config::ManifestRecoveryMode,
 ) -> crate::Result<Vec<VersionEdit>> {
+    let mut file = fs.open(path, &FsOpenOptions::new().read(true))?;
+    replay_edits(&mut file, mode)
+}
+
+/// The edits of the log at `path` before the first that does not read (see
+/// [`readable_edits`](super::edit::readable_edits)); none for an absent log.
+///
+/// # Errors
+///
+/// Propagates an environmental failure to open or read the log.
+#[cfg(feature = "std")]
+pub(crate) fn readable_log(fs: &dyn Fs, path: &Path) -> crate::Result<Vec<VersionEdit>> {
     match fs.open(path, &FsOpenOptions::new().read(true)) {
-        Ok(mut file) => replay_edits(&mut file, mode),
+        Ok(mut file) => super::edit::readable_edits(&mut file),
         Err(e) if e.kind() == crate::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(crate::Error::from(e)),
     }
