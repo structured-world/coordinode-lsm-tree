@@ -182,8 +182,9 @@ pub struct RepairReport {
 /// survived), so the standard `seqno > W` tail replay is not always
 /// sufficient. See `docs/external-wal.md` § Replay after repair for the full
 /// recipe, including why a merge operand needs a presence check
-/// ([`scan_since_seqno_in_range`]) while a put / delete does not, and which
-/// records a surviving one stands for and must not be replayed.
+/// ([`scan_since_seqno_in_range`]) while a put / delete does not, which
+/// records a surviving one stands for and must not be replayed, and the flush
+/// and major compaction that have to follow the replay before the first read.
 ///
 /// [`get_highest_persisted_seqno`]: crate::AbstractTree::get_highest_persisted_seqno
 /// [`scan_since_seqno_in_range`]: crate::Tree::scan_since_seqno_in_range
@@ -195,7 +196,10 @@ pub enum WalReplayScope {
     /// Coverage was lost at or below this sequence number. In addition to the
     /// tail, replay every RETAINED record whose key falls inside a
     /// [`RepairReport::lost_coverage`] range and whose seqno is at or below
-    /// this bound (presence-checking merge operands).
+    /// this bound or the retention floor of the lost tree, whichever is higher
+    /// (presence-checking merge operands). The bound is what the lost tables
+    /// still showed: up to the floor a compaction may have zeroed their seqnos,
+    /// or dropped a delete above the bound together with a put below it.
     LostUpTo(SeqNo),
     /// At least one excluded table's sequence base was itself lost with the
     /// manifest, so no seqno bound scopes the damage: the whole retained

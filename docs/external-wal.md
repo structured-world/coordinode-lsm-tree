@@ -184,14 +184,15 @@ in `Error::InstallOutcomeUnknown`. After open:
    `merge` for a merge operand, or the original `WriteBatch` for a batch). Never
    collapse every record to `insert`, which loses deletes, range tombstones, and
    merge semantics.
-3. Do NOT re-apply records at or below `W`. For put / delete that would be harmless
-   (the same record once more at the same seqno, which reads the same), but a
-   **merge operand** re-applied on top of its already-persisted
-   self is folded twice by merge resolution, so a counter would double-count. The
-   strict `> W` boundary is correct for every record type, so use it
+3. Do NOT re-apply records at or below `W`. A **merge operand** re-applied on top
+   of its already-persisted self is folded twice by merge resolution, so a counter
+   would double-count. A **put** re-applied is in the tree twice: it reads the same,
+   but a weak delete collected with one of the two leaves the other to be read
+   again. The strict `> W` boundary is correct for every record type, so use it
    unconditionally rather than relying on over-replay being idempotent. For
-   merge-bearing workloads, apply gap-free so that `W` equals the persisted maximum
-   and no already-persisted operand can sit above `W` to be replayed.
+   workloads that merge or weakly delete, apply gap-free so that `W` equals the
+   persisted maximum and no already-persisted record can sit above `W` to be
+   replayed.
 
 The strict boundary still covers the crash window in step 1 of
 [Log before apply](#1-log-before-apply): a record that was logged and applied but
@@ -225,7 +226,11 @@ and lists the earlier id in `RepairReport::includes`.
    - `TailOnly` — nothing was lost; run the section 3 replay unchanged.
    - `LostUpTo(b)` — in addition to the tail, replay every RETAINED record
      whose key falls inside a `lost_coverage` range and whose seqno is at or
-     below `b`.
+     below `b` or the retention floor `F` of step 5, whichever is higher (all
+     of them if `F` is not known). `b` is the highest seqno the lost tables
+     still showed, and up to `F` that says too little: a compaction may have
+     zeroed the seqnos they held, or dropped a delete above `b` together with
+     the put below it, which a replay up to `b` alone would bring back.
    - `FullHistory` — same, with no seqno filter: a loss whose sequence base
      died with the manifest, or an excluded table whose coverage never
      parsed (`unknowable_losses`), leaves no bound that scopes the damage.
@@ -244,7 +249,8 @@ and lists the earlier id in `RepairReport::includes`.
    merge-operand exception of step 3, and a pointer back to this section.
 2. **Puts and deletes need no presence check.** One that survived and is
    re-applied at its original seqno reads the same, and a surviving NEWER
-   version still wins by seqno. Step 5 names the few that must be left out.
+   version wins by seqno once step 6 is done. Step 5 names the few that must
+   be left out.
    This covers EVERY logged write kind: a range deletion is selected by SPAN
    OVERLAP with a lost range (its half-open `[start, end)` against the
    inclusive coverage bounds), and a batch replays per entry: each entry the
@@ -303,9 +309,7 @@ and lists the earlier id in `RepairReport::includes`.
    The log decides, key by key:
    - The log holds a put, a delete or a range deletion of the key at or below
      `F`: it then holds everything after that too. Ignore the zeroed value
-     and replay the key by the rules above; the result hides it. Replay up to
-     `F` here even if step 1 gave a lower bound, because what the value stood
-     for may lie above that bound.
+     and replay the key by the rules above; the result hides it.
    - The log holds only operands of the key there: they fold onto a base that
      is no longer logged. Leave out every operand up to `F`, unless a survivor
      above seqno 0 stands for older records of the key and so decides. An
@@ -315,6 +319,22 @@ and lists the earlier id in `RepairReport::includes`.
 
    If the floor may be unknown at a repair, start the WAL seqnos at 1, or a
    genuine write at seqno 0 is taken for a zeroed one.
+6. **Merge the replay with the survivors.** Call `flush_active_memtable(0)`,
+   then `major_compact(target_size, 0)`, and only then read, weakly delete, or
+   run a flush or compaction at another watermark. From the repair up to this
+   point run no compaction at all. A read takes a key from the memtable before
+   it looks at any table, and from a level before it looks at the ones below,
+   trusting that a newer source holds newer records. The replay breaks that:
+   - a replayed put hides a newer value that survived, and a surviving operand
+     that has to fold onto it;
+   - a put that survived and was replayed is there twice, and a weak delete
+     collected with one of the two leaves the other to be read again.
+
+   A repair leaves every surviving table in level 0, whose tables are compared
+   by seqno, so the flush puts the replayed records in order with them; the
+   compaction brings the copies of a key into one table, where they are
+   collected together. The watermark is 0 so that nothing is collected before
+   that. The repaired tables have to be compacted out of level 0 in any case.
 
 **Retention is what makes this recoverable.** Records at or below `W` were
 trimmable under section 2, and a trimmed record inside a lost range is gone
@@ -322,9 +342,10 @@ from both the engine and the log — that is precisely the loss
 `lost_coverage` reports. A deployment that wants repairs to be lossless must
 ARCHIVE trimmed segments (a retention window) instead of deleting them at the
 watermark, and `wal_replay_scope()` tells it how deep the archive must reach:
-up to `b` for `LostUpTo(b)`, unbounded for `FullHistory`.
+up to `b` or `F`, whichever is higher, for `LostUpTo(b)`, unbounded for
+`FullHistory`.
 
-Run the replay BEFORE publishing your visible watermark, so readers never
+Run all six steps BEFORE publishing your visible watermark, so readers never
 observe the repaired-but-not-yet-reconciled state.
 
 **Snapshots below the retention boundary stay refused.** A live tree refuses
@@ -418,7 +439,8 @@ test rather than silently diverge from the prose:
   `blindly_replaying_lost_range_merges_double_counts` proves that skipping the
   survivor subtraction double-folds a surviving merge operand, and the
   `reconciled_replay_*` tests cover each rule of step 5 with the floor known,
-  known to be 0 and not known.
+  known to be 0 and not known, and with the `weak_delete_after_replay_*` tests
+  what step 6 is for.
 
 Keep this spec and that proof in sync: a change to the contract should update
 both.

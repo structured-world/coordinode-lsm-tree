@@ -900,15 +900,34 @@ fn hides_older_history(op: &WalOp, key: &[u8]) -> bool {
     }
 }
 
-/// The section 4 reconciliation, exactly as specified: tail replay above `w`,
-/// then per lost zone replay the retained records at or below the bound, less
-/// the merge operands that survived (a multiset from
+/// The section 4 reconciliation, exactly as specified: [`replay_lost`], then
+/// one major compaction of what it wrote and what survived. A read takes a key
+/// from the memtable before it looks at a table, however old the record there,
+/// so until then a replayed record hides a newer survivor.
+fn reconcile_after_repair(
+    tree: &AnyTree,
+    wal: &ReferenceWal,
+    report: &lsm_tree::RepairReport,
+    w: u64,
+    floor: Option<u64>,
+) -> lsm_tree::Result<()> {
+    replay_lost(tree, wal, report, w, floor)?;
+    // At a watermark of 0, so that nothing is collected before the replayed
+    // records and the survivors are in one order.
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(u64::MAX, 0)?;
+    Ok(())
+}
+
+/// The replay of section 4: the tail above `w`, then per lost zone the retained
+/// records at or below the bound of the loss or the floor, whichever is higher,
+/// less the merge operands that survived (a multiset from
 /// `scan_since_seqno_in_range`) and the records a survivor stands for.
 /// `floor` is the retention floor of the lost tree, `None` when not known.
 /// An UNSCOPABLE loss (`unknowable_losses`) has no bounds, so the whole
 /// keyspace is reconciled in ONE pass — running the per-range passes on top
 /// of it would subtract the same survivors twice and double-fold merges.
-fn reconcile_after_repair(
+fn replay_lost(
     tree: &AnyTree,
     wal: &ReferenceWal,
     report: &lsm_tree::RepairReport,
@@ -930,7 +949,11 @@ fn reconcile_after_repair(
 
     let ceiling = match report.wal_replay_scope() {
         WalReplayScope::TailOnly => return Ok(()),
-        WalReplayScope::LostUpTo(b) => b,
+        // The bound is the highest seqno the lost tables still showed. Up to
+        // the floor a compaction may have zeroed the seqnos they held, or
+        // dropped a delete together with what it hid: replaying the put below
+        // the bound without the delete above it would bring the key back.
+        WalReplayScope::LostUpTo(b) => b.max(folded_through),
         WalReplayScope::FullHistory => u64::MAX,
     };
 
@@ -1052,14 +1075,6 @@ fn reconcile_after_repair(
                 }
             }
         }
-        // What was folded into a zeroed value may lie above the bound of the
-        // loss, and a record replayed below it would hide it: with one in the
-        // zone, everything up to `folded_through` is reconciled.
-        let ceiling = if zeroed.is_empty() {
-            ceiling
-        } else {
-            ceiling.max(folded_through)
-        };
         // A zeroed value may be older than a lost record at or below
         // `folded_through`, or newer. The log decides: holding a write that
         // hides older history, it holds everything after it too, so replaying
@@ -2161,6 +2176,8 @@ enum Step {
     Flush,
     /// Flush into a table the crash damages.
     FlushLost,
+    /// The crash damages the table written last.
+    LoseNewest,
     /// Flush at this GC watermark: the memtable's chains fold below it.
     FlushFolding(u64),
     /// Major compaction at this GC watermark: chains fold below it, and the
@@ -2176,6 +2193,7 @@ impl Step {
     fn run(&self, tree: &AnyTree) -> lsm_tree::Result<()> {
         match self {
             Self::Write(record) => apply(tree, record),
+            Self::LoseNewest => Ok(()),
             Self::Flush | Self::FlushLost => tree.flush_active_memtable(0),
             Self::FlushFolding(watermark) => tree.flush_active_memtable(*watermark),
             Self::Compact(watermark) => tree.major_compact(u64::MAX, *watermark).map(|_| ()),
@@ -2211,6 +2229,13 @@ fn add(seqno: u64, delta: i64) -> Step {
             key: b"counter".to_vec(),
             value: delta.to_le_bytes().to_vec(),
         },
+    })
+}
+
+fn remove_weak(seqno: u64, key: &str) -> Step {
+    Step::Write(WalRecord {
+        seqno,
+        op: WalOp::RemoveWeak { key: key.into() },
     })
 }
 
@@ -2281,7 +2306,7 @@ impl LossyStore {
                     w = w.max(record.seqno);
                 }
                 step.run(&tree)?;
-                if matches!(step, Step::FlushLost) {
+                if matches!(step, Step::FlushLost | Step::LoseNewest) {
                     lost = Some(Self::newest_table(dir.path())?);
                 }
             }
@@ -2703,6 +2728,124 @@ fn reconciled_replay_without_a_known_floor_restores_the_latest_state() -> lsm_tr
             Some("x")
         );
     }
+    Ok(())
+}
+
+/// Weakly deletes `k`, which was written once, and collects the delete first in
+/// the memtable, then in the whole tree: it must never read as present again.
+fn assert_weak_delete_holds(tree: &AnyTree) -> lsm_tree::Result<()> {
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?.as_deref(), Some("once"));
+    tree.remove_weak("k", 20);
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?, None);
+    tree.flush_active_memtable(30)?;
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?, None);
+    tree.major_compact(u64::MAX, 30)?;
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// The zeroed value of a key and its replayed put are one write: a weak delete
+/// that takes the put must not bring the zeroed copy back.
+#[test]
+fn weak_delete_after_replay_keeps_a_zeroed_survivor_deleted() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "once"),
+        Step::Flush,
+        Step::Compact(3),
+        put(5, "other", "lost"),
+        Step::FlushLost,
+    ])?;
+    assert_weak_delete_holds(&store.recover()?)
+}
+
+/// The same for a put that survived at its own seqno.
+#[test]
+fn weak_delete_after_replay_keeps_a_survivor_of_the_same_seqno_deleted() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "once"),
+        Step::Flush,
+        put(5, "other", "lost"),
+        Step::FlushLost,
+    ])?;
+    assert_eq!(store.floor, 0, "premise: nothing was folded");
+    assert_weak_delete_holds(&store.recover()?)
+}
+
+/// The put survived zeroed and its weak delete was lost: replayed, the delete
+/// has to take the survivor with it, not a second copy of the put alone.
+#[test]
+fn reconciled_replay_pairs_a_lost_weak_delete_with_a_zeroed_put() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "once"),
+        Step::Flush,
+        Step::Compact(3),
+        remove_weak(5, "k"),
+        Step::FlushLost,
+        put(6, "other", "a"),
+        put(7, "other", "b"),
+        Step::FlushFolding(9),
+    ])?;
+    assert_eq!(store.floor, 8, "premise: the floor covers the weak delete");
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    tree.flush_active_memtable(30)?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    tree.major_compact(u64::MAX, 30)?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// The base of a chain was lost and its operand survived: the replayed put is
+/// written after the operand, which still has to fold onto it.
+#[test]
+fn reconciled_replay_folds_a_surviving_operand_onto_a_lost_put() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[set_counter(1, 1), Step::FlushLost, add(2, 5), Step::Flush])?;
+    let tree = store.recover()?;
+    assert_eq!(counter_at(&tree, 2)?, Some(1));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// Every seqno in the lost table was zeroed, so the bound of the loss is 0,
+/// below all that the table held.
+#[test]
+fn reconciled_replay_restores_a_lost_table_of_zeroed_values() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "a", "x"),
+        put(2, "z", "y"),
+        Step::Flush,
+        Step::Compact(5),
+        Step::LoseNewest,
+    ])?;
+    assert_eq!(store.floor, 4, "premise: the floor covers both");
+    let tree = store.recover_beside_manifest(0)?;
+    assert_eq!(text_at(&tree, "a", MAX_SEQNO)?.as_deref(), Some("x"));
+    assert_eq!(text_at(&tree, "z", MAX_SEQNO)?.as_deref(), Some("y"));
+    Ok(())
+}
+
+/// A delete the bottom level dropped with the put it hid leaves no survivor. It
+/// may lie above the bound of the loss, and the put below it: replaying the put
+/// alone would bring the key back.
+#[test]
+fn reconciled_replay_keeps_a_key_deleted_above_the_bound_of_the_loss() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "deleted"),
+        Step::Flush,
+        Step::Write(WalRecord {
+            seqno: 6,
+            op: WalOp::Remove { key: b"k".to_vec() },
+        }),
+        Step::Flush,
+        Step::Compact(7),
+        // Concurrent writers apply their lower seqnos late.
+        put(3, "a", "lost"),
+        put(4, "z", "lost"),
+        Step::FlushLost,
+    ])?;
+    let tree = store.recover_beside_manifest(4)?;
+    assert_eq!(text_at(&tree, "a", MAX_SEQNO)?.as_deref(), Some("lost"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
     Ok(())
 }
 

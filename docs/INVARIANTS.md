@@ -414,12 +414,21 @@ matching entry (and add one for a new subsystem).
 - **Re-applying a put / delete at its original seqno changes no read; a merge
   operand does.** An insert replaces no entry: the memtable keeps every entry of
   one key and seqno, and a read finds the one applied last. A put or delete
-  applied again therefore reads the same, which is what makes external-WAL
-  replay safe. A merge operand re-applied on top of its already-persisted self is folded
+  applied again therefore reads the same, as long as the tables hold nothing
+  newer of the key. A merge operand re-applied on top of its already-persisted self is folded
   a second time by merge resolution (see [Merge operators](#merge-operators)
   below), so a counter would double-count. External-WAL replay must therefore
   apply each record exactly once, strictly above the durable watermark, never
   relying on over-replay being harmless (see [external-wal.md](external-wal.md)).
+
+- **A point read trusts a newer source to hold the newer records of a key.** It
+  returns what the memtable has without asking the tables, and what a level has
+  without asking the levels below; only level 0, and a deeper level of several
+  runs, is compared by seqno. A caller that writes a record older than one a
+  table already holds breaks this until both are in one level. A replay after a
+  repair does so, and ends with a flush and a major compaction for that reason
+  ([external-wal.md](external-wal.md#4-replay-after-repair), step 6; test
+  `reconciled_replay_folds_a_surviving_operand_onto_a_lost_put`).
 
 ## Range tombstones
 
