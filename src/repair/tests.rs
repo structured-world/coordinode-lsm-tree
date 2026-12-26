@@ -203,6 +203,65 @@ fn a_repair_reports_no_loss_for_an_output_cut_short_below_a_newer_table() -> cra
     Ok(())
 }
 
+/// The table finished above an output cut short is damaged, and the repair
+/// salvages it. The copy takes its id, so it has to say what the table said of
+/// the files still filling below it. Guards against the empty file being
+/// reported lost, which calls for a replay of the whole retained history.
+#[test]
+fn a_repair_reports_no_loss_for_an_output_cut_short_below_a_salvaged_table() -> crate::Result<()> {
+    use crate::{AbstractTree, AnyTree, Config, SequenceNumberCounter};
+
+    let dir = tempfile::tempdir()?;
+    let config = || {
+        Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .table_file_pool(4)
+        .data_block_compression_policy(crate::config::CompressionPolicy::all(
+            crate::CompressionType::None,
+        ))
+    };
+    let (cut_short, finished) = {
+        let AnyTree::Standard(tree) = config().open()? else {
+            panic!("a standard tree");
+        };
+        let (folder, fs) = tree.config.tables_folder_for_level(0);
+        let in_flight = tree.table_files.claim(&folder, &fs, None, false)?;
+        for i in 0..400u32 {
+            tree.insert(
+                format!("k{i:04}"),
+                format!("row-{i:04}-{}", "v".repeat(64)),
+                u64::from(i),
+            );
+        }
+        tree.flush_active_memtable(0)?;
+        let version = tree.current_version();
+        let Some(finished) = version.iter_tables().next() else {
+            panic!("the table");
+        };
+        assert_eq!(
+            finished.metadata.writing_below,
+            vec![in_flight.id],
+            "self-check: the table finished while the file was filling lists it"
+        );
+        (in_flight.path, finished.path.to_path_buf())
+    };
+    let mut bytes = std::fs::read(&finished)?;
+    damage_row(&mut bytes, 200);
+    std::fs::write(&finished, &bytes)?;
+    remove_manifest(&StdFs, dir.path())?;
+
+    let report = config().repair_with_salvage(true)?;
+    assert_eq!(report.salvaged, 1, "self-check: {report:?}");
+    assert!(
+        !report.unknowable_losses.contains(&cut_short),
+        "the output cut short is no loss: {report:?}"
+    );
+    Ok(())
+}
+
 /// The same tree with nothing emptied: the output cut short alone is no
 /// loss; only the lost manifest is.
 #[test]
