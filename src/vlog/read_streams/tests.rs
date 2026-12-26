@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use super::{CHUNK_BITS, MOST_BYTES, ReadStreams};
+use super::{CHUNK_BITS, MOST_BYTES, MOST_CHUNKS, REQUEST_BYTES, ReadStreams};
 use core::ops::Range;
 use test_log::test;
 
@@ -29,6 +29,39 @@ fn chunks_read_in_order_are_each_asked_for_once() {
     assert_eq!(next, Some(100));
 }
 
+/// What is asked for at once a reader waits for as a whole when it catches up
+/// with it: no more than twice what it took itself, or than what costs a device
+/// as much to come to as to read. All that may be is still ahead of it.
+#[test]
+fn a_request_ahead_is_little_more_than_the_reader_took() {
+    for (chunk, step) in [
+        (256 << 10, 1),
+        (256 << 10, 2),
+        (64 << 10, 1),
+        (64 << 10, 3),
+        (4 << 10, 1),
+    ] {
+        let streams = ReadStreams::new();
+        let most = (MOST_BYTES / chunk).min(MOST_CHUNKS);
+        let at_once = (2 * step).max(REQUEST_BYTES / chunk);
+        let mut end = 0;
+        for read in 0..400 {
+            let from = read * step;
+            let ahead = streams.note(7, &(from..from + step), 10_000, chunk);
+            if let Some(ahead) = ahead {
+                assert!(ahead.len() <= at_once as usize, "{ahead:?} by {step}");
+                end = ahead.end;
+            }
+            if read >= most {
+                assert!(
+                    end + at_once > from + step + most,
+                    "{end} at {from} by {step}"
+                );
+            }
+        }
+    }
+}
+
 /// A read of the chunk read last changes nothing: small ranges of one chunk
 /// neither end the run nor ask again.
 #[test]
@@ -40,7 +73,7 @@ fn ranges_within_a_chunk_keep_the_run() {
     assert_eq!(asked(&streams, 7, 1..2, 9), Some(2..4));
     assert_eq!(asked(&streams, 7, 1..2, 9), None);
     // A range from the last chunk into the next goes on too.
-    assert_eq!(asked(&streams, 7, 1..3, 9), None);
+    assert_eq!(asked(&streams, 7, 1..3, 9), Some(4..6));
 }
 
 /// A read that lands elsewhere, back or ahead, ends the run.
