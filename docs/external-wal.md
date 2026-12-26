@@ -283,8 +283,9 @@ take in operands only the log holds.
      that pass would subtract the same survivors twice.
    An operator repairing from the command line does not have to reach for the
    API: `sst-dump <db> repair` prints the same obligation as a `wal replay:`
-   line, followed by one line per lost range or unscopable file, the
-   merge-operand exception of step 3, and a pointer back to this section.
+   line, followed by the merge-operand exception of step 3, for the tail too,
+   how the replay ends, a pointer back to this section, and one line per lost
+   range or unscopable file.
 2. **Puts and deletes need no presence check.** One that survived and is
    re-applied at its original seqno reads the same, and a surviving NEWER
    version wins by seqno once step 6 is done. Step 5 names the few that must

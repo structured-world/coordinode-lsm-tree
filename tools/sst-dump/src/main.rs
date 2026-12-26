@@ -572,10 +572,10 @@ fn print_report(report: &lsm_tree::RepairReport, db_dir: &std::path::Path) {
 fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
     use lsm_tree::WalReplayScope;
 
-    match report.wal_replay_scope() {
+    let scope = report.wal_replay_scope();
+    match scope {
         WalReplayScope::TailOnly => {
             println!("wal replay:    tail only (no coverage was lost)");
-            return;
         }
         WalReplayScope::LostUpTo(bound) => {
             println!(
@@ -609,10 +609,18 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
     // surviving operands must be subtracted first, and a folded chain leaves
     // none to subtract: there a survivor at or below the retention floor
     // stands for the older records.
+    if scope != WalReplayScope::TailOnly {
+        println!(
+            "               merge operands are NOT blindly replayable: subtract the survivors \
+             from Tree::scan_since_seqno_in_range first, and leave out what a survivor at or \
+             below the retention floor stands for",
+        );
+    }
+    // The tail above the watermark W, whatever was lost: an earlier replay
+    // that died before it was acknowledged may have flushed a part of it.
     println!(
-        "               merge operands are NOT blindly replayable: subtract the survivors \
-         from Tree::scan_since_seqno_in_range first, and leave out what a survivor at or \
-         below the retention floor stands for",
+        "               leave out of the tail the merge operands Tree::scan_since_seqno(W + 1) \
+         delivers: an earlier replay cut short may have applied them",
     );
     println!(
         "               after the replay, flush and run a major compaction, both at GC watermark \

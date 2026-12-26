@@ -126,6 +126,48 @@ fn repair_prints_the_files_it_left_out() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// A repair that lost nothing still leaves the tail to replay, and an earlier
+/// replay cut short may have flushed a part of it: its merge operands must not
+/// be applied twice, and the replay ends with the same merge. Guards against
+/// an operator told only "tail only", who would repeat the tail blindly.
+#[test]
+fn repair_prints_how_to_replay_the_tail_when_nothing_was_lost()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    {
+        let tree = Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .open()?;
+        tree.insert("a", "1", 1);
+        tree.flush_active_memtable(0)?;
+    }
+
+    let out = Command::new(SST_DUMP_BIN)
+        .arg(dir.path())
+        .arg("repair")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("wal replay:    tail only"),
+        "self-check: nothing was lost: {stdout}"
+    );
+    for instruction in [
+        "Tree::scan_since_seqno(W + 1)",
+        "run a major compaction, both at GC watermark 0 and without a compaction filter",
+        "docs/external-wal.md, Replay after repair",
+    ] {
+        assert!(
+            stdout.contains(instruction),
+            "{instruction:?} is not printed: {stdout}"
+        );
+    }
+    Ok(())
+}
+
 /// A repair that drops a table regresses persisted state below an external
 /// WAL's trim watermark, so the tail replay that watermark implies is no
 /// longer sufficient. The CLI is the operator's whole view of the repair:
