@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798232036053,
+  "lastUpdate": 1798243686640,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -107518,6 +107518,102 @@ window.BENCHMARK_DATA = {
             "value": 404367.5283849224,
             "unit": "ops/sec",
             "extra": "P50: 2.2us | P99: 7.3us | P99.9: 41.5us\nthreads: 1 | elapsed: 0.49s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "255865126+sw-release-bot[bot]@users.noreply.github.com",
+            "name": "sw-release-bot[bot]",
+            "username": "sw-release-bot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0b303747016b1badcb77813294db8e4fa989813b",
+          "message": "chore: release v8.2.0 (#1173)\n\n## 🤖 New release\n\n* `coordinode-lsm-tree`: 8.1.3 -> 8.2.0\n\n<details><summary><i><b>Changelog</b></i></summary><p>\n\n<blockquote>\n\n##\n[8.2.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.3...v8.2.0)\n- 2026-12-25\n\n### Added\n\n- *(tree)* tell whether a key range changed within a seqno window\n([#1177](https://github.com/structured-world/coordinode-lsm-tree/pull/1177))\n\n### Documentation\n\n- fix module doc links and db_bench lints for Rust 1.101\n([#1179](https://github.com/structured-world/coordinode-lsm-tree/pull/1179))\n\n### Fixed\n\n- *(ingest)* remove the files of an ingestion that was not installed\n([#1172](https://github.com/structured-world/coordinode-lsm-tree/pull/1172))\n</blockquote>\n\n\n</p></details>\n\n---\nThis PR was generated with\n[release-plz](https://github.com/release-plz/release-plz/).\n\nCo-authored-by: sw-release-bot[bot] <255865126+sw-release-bot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-26T00:20:10+02:00",
+          "tree_id": "aef91c0076d9a309fd8d49b3e51a17fcc571bb9d",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/0b303747016b1badcb77813294db8e4fa989813b"
+        },
+        "date": 1798243685314,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 148959.23845184356,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.8us | P99.9: 28.8us\nthreads: 1 | elapsed: 3.59s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3160792.5681042937,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 962971.8034007744,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 10.1us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 457829.62355401006,
+            "unit": "ops/sec",
+            "extra": "P50: 2.0us | P99: 6.8us | P99.9: 30.4us\nthreads: 1 | elapsed: 0.44s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3737827.57760216,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.2us\nthreads: 1 | elapsed: 0.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 337156.61403821624,
+            "unit": "ops/sec",
+            "extra": "P50: 2.5us | P99: 7.0us | P99.9: 18.9us\nthreads: 1 | elapsed: 0.59s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 208286.78882981904,
+            "unit": "ops/sec",
+            "extra": "P50: 4.1us | P99: 9.1us | P99.9: 24.7us\nthreads: 1 | elapsed: 0.96s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 620890.5158234847,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.9us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.32s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 494665.80590859114,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 2.3us | P99.9: 12.7us\nthreads: 1 | elapsed: 0.40s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 963929.9857359086,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 10.7us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1080386.9937568542,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.4us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 368338.5392737035,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.6us | P99.9: 47.7us\nthreads: 1 | elapsed: 0.54s | num: 200000 | iterations: 3"
           }
         ]
       }
