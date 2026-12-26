@@ -451,6 +451,21 @@ fn discard_unreferenced(
     Ok(())
 }
 
+/// Removes the copy at `path`, which this run wrote and no manifest names,
+/// after a failure the caller is about to return: a retry writes another
+/// beside it. A removal that fails too is only logged, so the first failure is
+/// the one the caller sees.
+#[cfg(feature = "std")]
+fn discard_failed_copy(config: &Config, fs: &dyn crate::fs::Fs, path: &std::path::Path) {
+    if let Err(e) = discard_unreferenced(fs, path, config.sync_mode) {
+        log::error!(
+            "repair: the copy {} could not be removed after a failure ({e}); \
+             it stays until the next orphan sweep",
+            path.display(),
+        );
+    }
+}
+
 pub(crate) use crate::file::{REPAIR_TMP_SUFFIX, table_id_from_repair_tmp_name};
 
 /// `{id}` -> `{id}.repair-tmp`, the path a repair builds a replacement at.
@@ -487,7 +502,9 @@ fn repair_tmp_path(table_path: &std::path::Path) -> PathBuf {
 /// sidecar already at the destination and no temp sidecar — a state that is
 /// byte-identical to "unrestricted replacement beside the source's stale
 /// sidecar". Only the manifest can tell them apart, and it is the authority
-/// for the bound anyway.
+/// for the bound anyway. A replacement the manifest does not restrict takes
+/// neither file's sidecar along: one kept whole may still carry the bound it
+/// was built under, which stays on the disk until the commit.
 pub(crate) fn commit_repair_tmp(
     fs: &dyn crate::fs::Fs,
     tmp_path: &std::path::Path,
@@ -497,25 +514,29 @@ pub(crate) fn commit_repair_tmp(
 ) -> crate::Result<()> {
     let tmp_sidecar = crate::restrict_bound::sidecar_path(tmp_path);
     let dest_sidecar = crate::restrict_bound::sidecar_path(table_path);
-    if fs.exists(&tmp_sidecar)? {
-        fs.rename(&tmp_sidecar, &dest_sidecar)?;
-    } else if manifest_restricted {
-        // The manifest restricts this id, so a sidecar already at the
-        // destination is NOT the source's stale metadata — it is the
-        // replacement's own sidecar, moved by an interrupted earlier attempt.
+    if manifest_restricted {
+        // No temp sidecar means an interrupted earlier attempt moved it: the
+        // one at the destination is NOT the source's stale metadata.
         // Deleting it would adopt a restricted replacement unrestricted on the
         // next scan (the fresh copy is unpunched, so no geometry re-derives
         // the bound) and resurrect the straddling block's sub-bound rows.
         // Keep it; a missing or disagreeing sidecar is republished from the
         // manifest by the next open.
-    } else if fs.exists(&dest_sidecar)? {
-        // The replacement is unrestricted, so the source's bound describes bytes
-        // that are about to stop existing. Left in place it would reopen the
-        // replacement restricted at an unrelated bound and hide its prefix.
-        match fs.remove_file(&dest_sidecar) {
-            Ok(()) => {}
-            Err(e) if e.kind() == crate::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if fs.exists(&tmp_sidecar)? {
+            fs.rename(&tmp_sidecar, &dest_sidecar)?;
+        }
+    } else {
+        // The replacement is unrestricted. Left in place, either bound would
+        // reopen it restricted and hide its prefix.
+        for sidecar in [&tmp_sidecar, &dest_sidecar] {
+            if !fs.exists(sidecar)? {
+                continue;
+            }
+            match fs.remove_file(sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == crate::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     fs.rename(tmp_path, table_path)?;
@@ -1874,9 +1895,10 @@ fn try_salvage_table(
             report.dropped.len(),
         );
     }
-    if reject_punched_without_bound
-        && dropped_data_extent_is_zeroed(&**fs, source, &report.dropped)?
-    {
+    let is_punched = reject_punched_without_bound
+        && dropped_data_extent_is_zeroed(&**fs, source, &report.dropped)
+            .inspect_err(|_| discard_failed_copy(config, &**fs, table_path))?;
+    if is_punched {
         // The source was punched but its bound is unrecoverable: the salvaged
         // replacement re-emits every intact block — including consumed,
         // superseded blocks a partial punch left inside the reclaimed prefix —
@@ -1893,29 +1915,20 @@ fn try_salvage_table(
     // manifest like any cleanly-recovered table. A clean manifest record's
     // ingest offset applies to the copy unchanged (the salvage preserves
     // local seqnos), so it is reused here just like on the whole-recover path.
-    let checksum = crate::Checksum::from_raw(compute_table_checksum(&**fs, table_path)?);
-    let table = match Table::recover(held_recover_params(
-        config,
-        table_path.to_path_buf(),
-        checksum,
-        table_id,
-        Arc::clone(fs),
-        recovered_position,
-    )) {
+    let reopened = compute_table_checksum(&**fs, table_path).and_then(|digest| {
+        Table::recover(held_recover_params(
+            config,
+            table_path.to_path_buf(),
+            crate::Checksum::from_raw(digest),
+            table_id,
+            Arc::clone(fs),
+            recovered_position,
+        ))
+    });
+    let table = match reopened {
         Ok(table) => table,
         Err(e) => {
-            // Same rule as the rejection below: the copy is this pass's own
-            // byproduct and no manifest will ever name it, so leaving it makes
-            // an orphan the next open must delete — and a retry writes another
-            // one beside it. Remove it; the reopen failure is what the caller
-            // sees.
-            if let Err(rm) = discard_unreferenced(&**fs, table_path, config.sync_mode) {
-                log::error!(
-                    "salvaged copy {} could not be removed after its reopen failed ({rm}); \
-                     it stays until the next orphan sweep",
-                    table_path.display(),
-                );
-            }
+            discard_failed_copy(config, &**fs, table_path);
             return Err(e);
         }
     };
@@ -5081,6 +5094,31 @@ fn open_whole(
     Ok(None)
 }
 
+/// Whether every blob file `table` refers to is on the disk. A list of them
+/// that does not read answers no.
+///
+/// # Errors
+///
+/// Propagates an environmental failure.
+#[cfg(feature = "std")]
+fn refers_only_to_present_blob_files(config: &Config, table: &Table) -> crate::Result<bool> {
+    let files = match table.list_blob_file_references() {
+        Ok(files) => files,
+        Err(e) if is_environmental(&e) => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let blobs = config.path.join(crate::file::BLOBS_FOLDER);
+    for file in files.into_iter().flatten() {
+        if !config
+            .fs
+            .exists(&blobs.join(file.blob_file_id.to_string()))?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The replacement an earlier repair left at `replacement`, opened to keep, if
 /// it yields more rows than its `source` does now; `None` when the source is
 /// the one to keep, or the replacement yields nothing.
@@ -5117,15 +5155,13 @@ fn fuller_replacement(
             bound = trustworthy_restriction_bound(config, &**fs, path, id, restriction)?;
         }
     }
-    // The bound a salvaged copy is given: resurrection shows it whole.
+    // The bound a salvaged copy is given, and a replacement is one:
+    // resurrection shows it whole.
     let imposed = bound.clone().filter(|_| !allow_resurrection);
-    let rows_of_salvaged = |table: &Table| match &imposed {
-        Some(bound) => visible_rows(&table.with_restriction(bound.clone())),
-        None => visible_rows(table),
-    };
     // What a salvage of `path` gets, written to a name the next open or repair
-    // sweeps; `None` when it gets nothing, or nothing it may keep.
-    let salvaged = |path: &std::path::Path| -> crate::Result<Option<(PathBuf, Table)>> {
+    // sweeps, and the rows it shows; `None` when it gets nothing, or nothing it
+    // may keep.
+    let salvaged = |path: &std::path::Path| -> crate::Result<Option<(PathBuf, Table, u64)>> {
         if !salvage {
             return Ok(None);
         }
@@ -5144,7 +5180,20 @@ fn fuller_replacement(
                 recovered_position: position,
             },
         ) {
-            Ok(SalvageOutcome::Salvaged(table)) => Ok(Some((output, table))),
+            Ok(SalvageOutcome::Salvaged(table)) => {
+                let rows = match &imposed {
+                    Some(bound) => visible_rows(&table.with_restriction(bound.clone())),
+                    None => visible_rows(&table),
+                };
+                match rows {
+                    Ok(rows) => Ok(Some((output, table, rows))),
+                    Err(e) => {
+                        release_held(config, table);
+                        discard_failed_copy(config, &**fs, &output);
+                        Err(e)
+                    }
+                }
+            }
             Err(e) if is_environmental(&e) => Err(e),
             Ok(SalvageOutcome::Unusable | SalvageOutcome::PunchedBoundLost) | Err(_) => Ok(None),
         }
@@ -5165,80 +5214,85 @@ fn fuller_replacement(
             release_held(config, table);
             return Ok(None);
         }
-        if let Some((output, table)) = salvaged(source)? {
-            source_rows = rows_of_salvaged(&table)?;
+        if let Some((output, table, rows)) = salvaged(source)? {
+            source_rows = rows;
             release_held(config, table);
             discard_unreferenced(&**fs, &output, config.sync_mode)?;
         }
     }
 
-    let whole = open_whole(config, fs, replacement, id, position, bound.as_ref())?;
+    let whole = open_whole(config, fs, replacement, id, position, imposed.as_ref())?;
     let (output, table, rows) = match whole {
-        Some(table) => {
-            let rows = visible_rows(&table)?;
-            (None, table, rows)
-        }
-        None => match salvaged(replacement)? {
-            Some((output, table)) => {
-                let rows = rows_of_salvaged(&table)?;
-                (Some(output), table, rows)
+        Some(table) => match visible_rows(&table) {
+            Ok(rows) => (None, table, rows),
+            Err(e) => {
+                release_held(config, table);
+                return Err(e);
             }
+        },
+        None => match salvaged(replacement)? {
+            Some((output, table, rows)) => (Some(output), table, rows),
             None => return Ok(None),
         },
     };
     // The values of a key-value separated tree lie in blob files. One the
     // replacement refers to and that is gone was the earlier repair's own, and
     // the source refers to the files it was rewritten from.
-    let mut holds_its_values = true;
-    if source.is_some() {
-        let blobs = config.path.join(crate::file::BLOBS_FOLDER);
-        match table.list_blob_file_references() {
-            Ok(files) => {
-                for file in files.into_iter().flatten() {
-                    holds_its_values &= config
-                        .fs
-                        .exists(&blobs.join(file.blob_file_id.to_string()))?;
-                }
-            }
-            Err(e) if is_environmental(&e) => return Err(e),
-            Err(_) => holds_its_values = false,
-        }
-    }
-    let is_fuller = holds_its_values && rows > source_rows;
+    let is_fuller = if rows <= source_rows {
+        Ok(false)
+    } else if source.is_none() {
+        Ok(true)
+    } else {
+        refers_only_to_present_blob_files(config, &table)
+    };
     let Some(output) = output else {
-        if is_fuller {
+        if matches!(is_fuller, Ok(true)) {
             return Ok(Some(table));
         }
         release_held(config, table);
-        return Ok(None);
+        return is_fuller.map(|_| None);
     };
     release_held(config, table);
-    if !is_fuller {
-        discard_unreferenced(&**fs, &output, config.sync_mode)?;
-        return Ok(None);
-    }
     // What the damaged replacement still yields takes its name, the one a swap
     // is finished from; the source stays as it is. The bound goes first, under
     // that name, and the rename leaves it there: the replacement may hold the
     // only record of it, and a run cut at any point must not leave a table
-    // that shows the rows below it. Both files take the same bound.
-    if let Some(bound) = &imposed {
-        crate::restrict_bound::write(
+    // that shows the rows below it. Both files take the same bound. One shown
+    // whole keeps it there too, until the manifest says so.
+    let placed = is_fuller.and_then(|is_fuller| {
+        if !is_fuller {
+            return Ok(false);
+        }
+        if let Some(bound) = &bound {
+            crate::restrict_bound::write(
+                &**fs,
+                replacement,
+                config.encryption.as_deref(),
+                id,
+                bound,
+                config.sync_mode,
+            )?;
+        }
+        commit_repair_tmp(
             &**fs,
+            &output,
             replacement,
-            config.encryption.as_deref(),
-            id,
-            bound,
             config.sync_mode,
+            bound.is_some(),
         )?;
+        Ok(true)
+    });
+    match placed {
+        Ok(true) => {}
+        Ok(false) => {
+            discard_unreferenced(&**fs, &output, config.sync_mode)?;
+            return Ok(None);
+        }
+        Err(e) => {
+            discard_failed_copy(config, &**fs, &output);
+            return Err(e);
+        }
     }
-    commit_repair_tmp(
-        &**fs,
-        &output,
-        replacement,
-        config.sync_mode,
-        imposed.is_some(),
-    )?;
     let digest = compute_table_checksum(&**fs, replacement)?;
     let table = Table::recover(held_recover_params(
         config,

@@ -17908,6 +17908,128 @@ fn repair_grades_a_replacement_by_the_rows_above_the_bound() -> crate::Result<()
     Ok(())
 }
 
+/// With resurrection on a table is shown whole whatever its bound, a kept
+/// replacement and a salvaged source alike. Guards against counting an intact
+/// replacement above the bound only, which hands the win to a source that
+/// yields fewer rows, and against its bound outliving the swap.
+#[test]
+fn repair_with_resurrection_grades_a_whole_replacement_by_all_its_rows() -> crate::Result<()> {
+    use crate::fs::{Fs, FsOpenOptions, SyncMode};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    let tmp = super::repair_tmp_path(&sst);
+    let (fs, whole, _) = lone_table(&root, 0)?;
+    let write_source = |damaged: &[u32]| -> crate::Result<()> {
+        let mut bytes = whole.clone();
+        for row in damaged {
+            damage_row(&mut bytes, *row);
+        }
+        let options = FsOpenOptions::new().write(true).create(true).truncate(true);
+        Ok(fs.open(&sst, &options)?.write_all(&bytes)?)
+    };
+
+    // The source lost a block below the bound since the replacement was built.
+    write_source(&[300])?;
+    let shared: Arc<dyn Fs> = Arc::new(fs.clone());
+    crate::salvage::salvage_sst(&sst, tmp.clone(), &shared)?;
+    write_source(&[45, 300])?;
+    for path in [&sst, &tmp] {
+        crate::restrict_bound::write(&fs, path, None, 0, b"k0200", SyncMode::Normal)?;
+    }
+
+    let config = || {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_fs(fs.clone())
+    };
+    let report = config().repair_with_resurrection(true, true)?;
+    let tree = config().open()?;
+    for row in ["k0045", "k0100", "k0399"] {
+        assert!(tree.get(row, u64::MAX)?.is_some(), "{row}: {report:?}");
+    }
+    assert!(tree.get("k0300", u64::MAX)?.is_none(), "{report:?}");
+    drop(tree);
+    for path in [&sst, &tmp] {
+        assert!(
+            !fs.exists(&crate::restrict_bound::sidecar_path(path))?,
+            "a table shown whole keeps no bound: {report:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Grading a replacement writes salvaged copies of it and of its source to
+/// read their rows. Guards against a read that fails leaving such a copy
+/// behind: a retry writes others under new names, so on a full disk each
+/// attempt would take more of it.
+#[test]
+fn a_failed_grading_of_a_replacement_leaves_no_salvaged_copy() -> crate::Result<()> {
+    use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, SyncMode};
+    use crate::{Config, SequenceNumberCounter};
+    use std::io::Write;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    let tmp = super::repair_tmp_path(&sst);
+    for op in [
+        FaultOp::Open,
+        FaultOp::Read,
+        FaultOp::ReadAt,
+        FaultOp::Metadata,
+    ] {
+        let mut whole_run = false;
+        for skip in 0..500 {
+            let (fs, bytes, _) = lone_table(&root, 0)?;
+            // Both are damaged, so both are salvaged to be counted.
+            for (path, row) in [(&sst, 300), (&tmp, 390)] {
+                let mut bytes = bytes.clone();
+                damage_row(&mut bytes, row);
+                fs.open(path, &FsOpenOptions::new().write(true).create_new(true))?
+                    .write_all(&bytes)?;
+                crate::restrict_bound::write(&fs, path, None, 0, b"k0200", SyncMode::Normal)?;
+            }
+            let faulty = FaultFs::new(fs.clone());
+            faulty.injector().arm(
+                FaultRule::new(op, Fault::Error(crate::io::ErrorKind::PermissionDenied))
+                    .on_path("healtmp")
+                    .skip(skip)
+                    .once(),
+            );
+            let result = Config::new(
+                &root,
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .with_fs(faulty)
+            .repair_with_salvage(true);
+            whole_run = result.is_ok();
+            let left: Vec<_> = fs
+                .read_dir(&root.join("tables"))?
+                .into_iter()
+                .map(|entry| entry.file_name)
+                .filter(|name| name.contains("healtmp"))
+                .collect();
+            assert!(
+                left.is_empty(),
+                "{op:?} {skip} left {left:?}: {:?}",
+                result.err()
+            );
+            if whole_run {
+                break;
+            }
+        }
+        assert!(whole_run, "self-check: every {op:?} was failed once");
+    }
+    Ok(())
+}
+
 /// A standard tree with data flushed and its manifest (version snapshots +
 /// edit logs) removed — the manifest-loss fixture the progress / entry-point
 /// tests below repair.

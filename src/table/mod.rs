@@ -9226,9 +9226,10 @@ impl Table {
         // cannot decode), and even before the punch runs their rows'
         // authoritative copies live in the superseding slice output — a
         // compaction reading them here would merge every prefix row twice.
-        // The bound never exceeds the table's last key, so at least one live
-        // block always remains; the straddling block's sub-bound entries are
-        // dropped by the scanner's key filter.
+        // The straddling block's sub-bound entries are dropped by the
+        // scanner's key filter. A copy salvaged to less than its source may
+        // end below the bound: its last block is scanned then, and the filter
+        // drops all of it.
         let mut start_offset = 0u64;
         // A columnar scan streams the data without the index, so the index
         // hands it the entry of every group it will read: a group whose tag or
@@ -9237,6 +9238,7 @@ impl Table {
         let mut groups = Vec::new();
         if self.1.is_some() || self.metadata.columnar {
             let mut started = self.1.is_none();
+            let mut last_below = None;
             // The index walk reads from the file too, a cold index at length:
             // its reads report as the scan's do.
             let walk = self.maintenance_index_walk();
@@ -9255,6 +9257,7 @@ impl Table {
                         // count was derived from, so at most `block_count`
                         // decrements can ever run.
                         block_count -= 1;
+                        last_below = Some(*keyed.as_ref());
                         continue;
                     }
                     start_offset = keyed.offset().0;
@@ -9264,6 +9267,13 @@ impl Table {
                     }
                 }
                 groups.push(*keyed.as_ref());
+            }
+            if !started && let Some(last) = last_below {
+                block_count = 1;
+                start_offset = last.offset().0;
+                if self.metadata.columnar {
+                    groups.push(last);
+                }
             }
         }
         self.scan_groups(block_count, start_offset, groups, pace)
