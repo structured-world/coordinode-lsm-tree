@@ -41,7 +41,7 @@ pub(crate) struct RowGroupBlocks {
 /// key page, then the row's other columns on the one or two row pages its
 /// key's versions lie on), held without an allocation; a scan's many spill
 /// to the heap.
-pub(crate) type PageSlots = smallvec::SmallVec<[PageSlot; 8]>;
+pub(crate) type PageSlots = smallvec::SmallVec<PageSlot, 8>;
 
 /// Where a page a read fetched lies among its row pages.
 #[derive(Clone, Copy, Debug)]
@@ -58,15 +58,15 @@ pub(crate) struct RowPageAt {
 
 /// One item per row page a read selected, in row order: inline for the one
 /// or two row pages of a point read.
-pub(crate) type PerRowPage<T> = smallvec::SmallVec<[T; 2]>;
+pub(crate) type PerRowPage<T> = smallvec::SmallVec<T, 2>;
 
 /// Row page ordinals a read selected one by one: a point read's one or two,
 /// held without an allocation.
-pub(crate) type RowPageOrdinals = smallvec::SmallVec<[u16; 4]>;
+pub(crate) type RowPageOrdinals = smallvec::SmallVec<u16, 4>;
 
 /// The columns of one row page, in write order: inline for a point read's
 /// few.
-pub(crate) type PageColumns<T> = smallvec::SmallVec<[T; 4]>;
+pub(crate) type PageColumns<T> = smallvec::SmallVec<T, 4>;
 
 impl RowGroupBlocks {
     /// Every page of the group, `pages` holding one block per directory entry

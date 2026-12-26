@@ -2210,6 +2210,61 @@ fn untouched_files_renamed_behind_a_lost_barrier_keep_their_bytes() {
     assert_eq!(read(&fs, "/d/b"), b"B");
 }
 
+/// The synced content of a file is known under the name it has now, in both
+/// sync modes, and a file made anew under an old name has none of it.
+#[test]
+fn synced_content_follows_the_file_not_the_name() {
+    for mode in [SyncMode::Normal, SyncMode::Barrier] {
+        let fs = CrashFs::new(MemFs::new());
+        fs.create_dir_all(Path::new("/d")).unwrap();
+        write_synced(&fs, "/d", "/d/a", b"A", mode);
+        fs.rename(Path::new("/d/a"), Path::new("/d/b")).unwrap();
+        assert_eq!(
+            fs.synced_content(Path::new("/d/b")).as_deref(),
+            Some(&b"A"[..]),
+            "{mode:?}"
+        );
+        assert_eq!(fs.synced_content(Path::new("/d/a")), None, "{mode:?}");
+
+        let mut file = fs
+            .open(
+                Path::new("/d/a"),
+                &FsOpenOptions::new().write(true).create(true),
+            )
+            .unwrap();
+        file.write_all(b"new").unwrap();
+        assert_eq!(fs.synced_content(Path::new("/d/a")), None, "{mode:?}");
+        fs.remove_file(Path::new("/d/b")).unwrap();
+        assert_eq!(fs.synced_content(Path::new("/d/b")), None, "{mode:?}");
+    }
+}
+
+/// A sync through one hard link is known under the other in both sync modes,
+/// before a device flush as after it. Guards against a barrier's bytes being
+/// looked up by the name they were synced through alone.
+#[cfg(any(unix, windows))]
+#[test]
+fn synced_content_is_known_under_every_hard_link() {
+    for mode in [SyncMode::Normal, SyncMode::Barrier] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let fs = CrashFs::new(crate::fs::StdFs);
+        let src = dir.path().join("src");
+        let link = dir.path().join("link");
+        write_synced(&fs, folder, src.to_str().unwrap(), b"v1", mode);
+        fs.hard_link(&src, &link).unwrap();
+        write_synced(&fs, folder, link.to_str().unwrap(), b"v2", mode);
+        for name in [&src, &link] {
+            assert_eq!(
+                fs.synced_content(name).as_deref(),
+                Some(&b"v2"[..]),
+                "{mode:?} {}",
+                name.display()
+            );
+        }
+    }
+}
+
 /// A file the simulator never touched, removed behind a barrier sync, keeps
 /// the bytes it had before the run when a power loss loses the removal.
 #[test]

@@ -175,6 +175,54 @@ fn merge_flush_and_compaction() -> lsm_tree::Result<()> {
     Ok(())
 }
 
+/// A flush that collects history folds operands onto what is under them, and a
+/// range deletion between the two ends the chain: the put, or the operands,
+/// below it are deleted and must not come back in the folded value. Written
+/// with the deletion in the memtable of the put, and in one sealed after it.
+#[test]
+fn merge_flush_across_a_range_deletion_folds_only_what_is_above_it() -> lsm_tree::Result<()> {
+    type Below = fn(&lsm_tree::AnyTree);
+    let below: [(&str, Below); 2] = [
+        ("a put", |tree| {
+            tree.insert("counter", 100_i64.to_le_bytes(), 1);
+        }),
+        ("an operand on a delete", |tree| {
+            tree.remove("counter", 0);
+            tree.merge("counter", 100_i64.to_le_bytes(), 1);
+        }),
+    ];
+    for open in [open_tree_with_counter, open_blob_tree_with_counter] {
+        for (what, write) in &below {
+            for seals in [false, true] {
+                let folder = tempfile::tempdir()?;
+                let tree = open(&folder);
+                write(&tree);
+                if seals {
+                    tree.rotate_memtable();
+                }
+                tree.remove_range("a", "z", 2);
+                tree.merge("counter", 10_i64.to_le_bytes(), 3);
+                tree.merge("counter", 20_i64.to_le_bytes(), 4);
+                assert_eq!(Some(30), get_counter(&tree, "counter", 5), "{what}");
+
+                tree.flush_active_memtable(5)?;
+                assert_eq!(
+                    Some(30),
+                    get_counter(&tree, "counter", 5),
+                    "{what}, sealed before the deletion: {seals}, flushed"
+                );
+                tree.major_compact(u64::MAX, 5)?;
+                assert_eq!(
+                    Some(30),
+                    get_counter(&tree, "counter", 5),
+                    "{what}, sealed before the deletion: {seals}, compacted"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn merge_across_memtable_and_tables() -> lsm_tree::Result<()> {
     let folder = tempfile::tempdir()?;

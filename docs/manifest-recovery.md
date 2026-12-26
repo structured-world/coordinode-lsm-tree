@@ -71,18 +71,25 @@ writes before that displaces a source. A replacement is built under a name no
 scan adopts (`{id}.repair-tmp` for a table, a fresh id for a blob file) and only
 swapped onto the name the manifest gives it afterwards. A crash at any earlier
 point therefore leaves the tree byte-for-byte as it was found, plus unpublished
-files a later run discards — so the retry re-derives the same answer from the
-same bytes. This is the copy-on-write discipline, not a journal: the old tree
-stays intact until the rebuilt snapshot's rename installs it.
+files — so the retry re-derives the same answer from the same bytes. This is
+the copy-on-write discipline, not a journal: the old tree stays intact until the
+rebuilt snapshot's rename installs it.
+
+A replacement such a crash leaves is graded as one more damaged copy of its
+table, by the rows it yields. It is dropped unless its source has been damaged
+further since, or is gone, and it yields more rows. It is then kept, and its
+path is in the report's `unknowable_losses`: what the earlier run could not read
+is on no record.
 
 **Durable intermediate state, if it exists at all, records absolute facts —
 never deltas.** A journal replays block *contents* because only absolute
 writes are idempotent under repeated replay; a recorded `old place -> new
 place` mapping is a delta, and re-applying one to already-relocated handles
 destroys live data. Recovery therefore persists no relocation records. It also
-carries **nothing between runs**: a leftover from a crashed attempt cannot be
+carries **no decision between runs**: what a crashed attempt concluded cannot be
 validated against a tree that may have changed underneath it, so each run
-re-derives its whole picture from a fresh scan.
+re-derives its whole picture from a fresh scan of the files, a leftover
+replacement among them.
 
 **In-place mutation is legal only when its result can be re-derived by
 scanning.** When free space allows a copy, a damaged artifact is rebuilt into
@@ -324,27 +331,81 @@ A live tree refuses a snapshot read at or below its *retention floor*
 (`Error::SnapshotBelowRetention`), and the manifest records that boundary with
 the version so the refusal holds across a reopen: a GC compaction raises it to its watermark minus one (capped at the
 compaction's own install seqno), a `clear`, a replacing ingestion, a table
-drop or a compaction whose filter transformed rows to the install's own seqno. The lost manifest
-was the floor's only durable copy, and the tables cannot stand in for it: a
-GC compaction zeroes the seqnos of the rows it settles, so a table's highest
-seqno reads as `0` precisely on the trees where history was collected.
+drop or a compaction whose filter transformed rows to the install's own seqno.
 
-Nor may the rebuilt manifest guess the floor high (say, at the highest
-persisted seqno): the external-WAL reconciliation that follows a repair
-([external-wal.md](external-wal.md), section 4) restores intermediate
-snapshots and reads them back, so a guessed floor would refuse history the
-caller has just made whole. The floor is therefore **supplied by the caller**:
-`Config::repair_retention_floor(floor)` seeds the rebuilt manifest with it,
-and the reopened tree refuses every snapshot at or below `floor` exactly as it
-did before the manifest was lost. Record `AbstractTree::retention_floor()` in
-the deployment's own durable state (it folds in every operation that moved
-the boundary: GC compactions, `clear`, replacing ingestions, table drops,
-filtering compactions raise it, `lower_retention_floor` after a rebuild lowers it) and pass the
-last recorded value; deriving it from GC watermarks
-alone would miss the drops. Left at the default `0`, a repaired tree serves
-every snapshot, which is correct only if history was never collected. No
-resurrection question arises: the floor discards nothing, it only declines to
-answer what cannot be answered honestly.
+A repair seeds the rebuilt manifest with the highest floor the store still holds
+a record of. Which records there are depends on what was damaged:
+
+| Damage | Where the floor comes from |
+|---|---|
+| The manifest loads; tables or blobs are damaged | the manifest, with the floors of the synced flushes it does not name yet, a damaged one included |
+| The snapshot or its edit log is damaged | the snapshot's own section if it reads, then the log's edits up to the first damaged one, and the tables of flushes above the flush watermark those give |
+| No manifest is left | the tables of flushes |
+
+An edit carries the floor as a whole value, not as a change, so the last one that
+reads decides, and it counts even when the snapshot under it does not read. A
+table carries a floor only as the last table of a synced flush that itself
+collected history; it counts whether the repair keeps the table or not, since
+what the flush collected is gone either way. Two kinds of table are left aside:
+
+- Those of flushes the readable part of the manifest already decides. Its floor
+  counts them, along with a later `lower_retention_floor`, which they would undo.
+- Those a `clear` or a replacing ingestion dropped, by its replace mark (below):
+  they describe content the tree no longer holds.
+
+A floor a compaction, a `clear` or a table drop raised is in the manifest alone.
+Lost with it, that floor cannot be derived: a GC compaction zeroes the seqnos of
+the rows it settles, so a table's highest seqno reads as `0` precisely on the
+trees where history was collected. The repair does not guess it high either (say,
+at the highest persisted seqno): the external-WAL reconciliation that follows a
+repair ([external-wal.md](external-wal.md), section 4) restores intermediate
+snapshots and reads them back, so a guessed floor would refuse history the caller
+has just made whole. The report says when a record may be missing:
+`RepairReport::unknowable_losses` is then not empty. It names the manifest when
+none loaded, and a returned flush of which a table is missing. While it is empty,
+the repaired tree's floor is the one the tree had. A lowering whose record is lost
+leaves the higher floor in place, which refuses more and serves nothing wrong.
+
+`Config::repair_retention_floor(floor)` raises the seeded floor for a caller that
+knows a higher one, and never lowers it. It is taken as it is, and a floor above
+the newest write refuses the latest state too. No resurrection question arises:
+the floor discards nothing, it only declines to answer what cannot be answered
+honestly.
+
+## Compaction outputs beside their inputs
+
+A compaction writes its outputs before the edit that installs them and removes
+its inputs after it, so a crash can leave both on the disk. Both must not be
+kept: a merge operand in an input would count again beside the output that folded
+it, and a row a compaction filter removed would come back. Each output records
+the ids of its run's inputs, its place among the run's outputs, whether it is the
+last of them, and whether a filter changed what it holds. From these a repair
+without a manifest decides, run by run:
+
+- **An output whose inputs are all there whole** and that no filter changed is
+  left out: the inputs hold all it does.
+- **An input the surviving outputs hold whole**, by their key ranges in an
+  unbroken row or because every output of the run is there, is left out. So are
+  the inputs that input was itself compacted from.
+- **A run that proves neither, with every input still there**, a damaged one
+  included, gives way to its inputs: it is taken for one cut short before its
+  install. One that was installed and lost an output before its inputs were
+  removed looks the same. While every input is whole, no row is lost by this.
+  The rows a damaged input no longer yields are lost, even where the output held
+  them, and the report names that input in `lost_coverage` or, when its metadata
+  does not read, in `unknowable_losses`. Rows a compaction filter removed can be
+  read again until the next compaction asks the filter; the report's
+  `excluded_files` says so for such an output.
+- **A run that proves neither, with an input gone or emptied**, was installed
+  and has lost an output since. Where keeping the two would count operands twice or bring
+  filtered rows back, the repair fails with `Unrecoverable`.
+
+The record is in the output's own metadata, so it is gone with the output. A
+tree empties the tables a compaction consumed without syncing that, and a power
+loss may keep the emptying of an output a later compaction consumed and undo
+that of its older inputs. Nothing on the disk then tells those inputs from
+live tables, and the repair keeps them. A caller whose log is whole starts over
+instead ([external-wal.md](external-wal.md), section 4).
 
 ## Replacing ingestions
 

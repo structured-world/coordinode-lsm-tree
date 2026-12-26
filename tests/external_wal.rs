@@ -11,6 +11,8 @@
 
 #![cfg(feature = "std")]
 
+#[path = "external_wal/fuzz_recovery.rs"]
+mod fuzz_recovery;
 #[path = "external_wal/reference_wal.rs"]
 mod reference_wal;
 
@@ -552,7 +554,7 @@ fn replaying_from_the_raw_maximum_skips_a_logged_but_unapplied_gap() -> lsm_tree
     let records = ReferenceWal::open(&wal_path)?.records()?;
 
     // Correct replay (> W = 0): re-applies the gap (1) and re-applies b (2,
-    // already persisted, a harmless overwrite). "gap" is recovered.
+    // already persisted, and the same value again). "gap" is recovered.
     let correct = {
         let tree = open_tree(dir.path());
         for record in records.iter().filter(|r| r.seqno > 0) {
@@ -882,31 +884,135 @@ impl LostZone<'_> {
     }
 }
 
-/// The section 4 reconciliation, exactly as specified: tail replay above `w`,
-/// then per lost zone replay retained records at or below the bound — puts
-/// and deletes blindly, merge operands only when the surviving-operand
-/// multiset (from `scan_since_seqno_in_range`) does not already cover them.
+/// Whether `op` is a write of `key` that hides everything older of it: any but
+/// a merge operand.
+fn hides_older_history(op: &WalOp, key: &[u8]) -> bool {
+    match op {
+        WalOp::Insert { key: k, .. } | WalOp::Remove { key: k } | WalOp::RemoveWeak { key: k } => {
+            k == key
+        }
+        WalOp::RemoveRange { start, end } => key >= start.as_slice() && key < end.as_slice(),
+        WalOp::Merge { .. } => false,
+        WalOp::Batch { entries } => entries.iter().any(|entry| match entry {
+            BatchEntry::Insert { key: k, .. }
+            | BatchEntry::Remove { key: k }
+            | BatchEntry::RemoveWeak { key: k } => k == key,
+            BatchEntry::Merge { .. } => false,
+        }),
+    }
+}
+
+/// The section 4 reconciliation, exactly as specified: [`replay_lost`], then
+/// one major compaction of what it wrote and what survived. A read takes a key
+/// from the memtable before it looks at a table, however old the record there,
+/// so until then a replayed record hides a newer survivor.
+fn reconcile_after_repair(
+    tree: &AnyTree,
+    records: &[WalRecord],
+    report: &lsm_tree::RepairReport,
+    w: u64,
+    floor: Option<u64>,
+) -> lsm_tree::Result<()> {
+    replay_lost(tree, records, report, w, floor)?;
+    // At a watermark of 0, so that nothing is collected before the replayed
+    // records and the survivors are in one order.
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(
+        is_merged_whole(tree),
+        "the compaction left tables out: make room for it and run it again",
+    );
+    Ok(())
+}
+
+/// Whether every table is in the last level. A major compaction short of room or
+/// of write budget returns `Ok` too, having merged some of the tables or none.
+fn is_merged_whole(tree: &AnyTree) -> bool {
+    let last_level = (0..)
+        .map_while(|level| tree.level_table_count(level))
+        .last();
+    last_level == Some(tree.table_count())
+}
+
+/// The replay of section 4: the tail above `w` less the merge operands an
+/// earlier run persisted, then per lost zone the retained records at or below
+/// the bound of the loss or the floor, whichever is higher, less the merge
+/// operands that survived (a multiset from `scan_since_seqno_in_range`) and the
+/// records a survivor stands for. An operand tied with a replayed write of its
+/// key is replayed either way.
+/// `floor` is the retention floor of the lost tree, `None` when not known.
 /// An UNSCOPABLE loss (`unknowable_losses`) has no bounds, so the whole
 /// keyspace is reconciled in ONE pass — running the per-range passes on top
 /// of it would subtract the same survivors twice and double-fold merges.
-fn reconcile_after_repair(
+fn replay_lost(
     tree: &AnyTree,
-    wal: &ReferenceWal,
+    records: &[WalRecord],
     report: &lsm_tree::RepairReport,
     w: u64,
+    floor: Option<u64>,
 ) -> lsm_tree::Result<()> {
     use lsm_tree::{ScanSinceEvent, WalReplayScope};
 
-    let records = wal.records().expect("wal records");
+    // No compaction folded, zeroed or collected a record above this seqno. A
+    // floor known to be 0 says that nothing was, seqno 0 included.
+    let folded_through = floor.unwrap_or(u64::MAX);
 
-    // Tail replay (section 3), unchanged.
+    // The logged writes that hide every older entry of their key, by key and
+    // seqno. Replayed, one is the newest entry of its seqno and hides the
+    // operands of that seqno in the tables, so those are replayed with it.
+    let mut point_writes = std::collections::HashSet::new();
+    let mut weak_deletes = std::collections::HashSet::new();
+    for record in records {
+        for write in Write::all_of(&record.op) {
+            match write {
+                Write::Point { key } => {
+                    point_writes.insert((key, record.seqno));
+                }
+                Write::WeakDelete { key } => {
+                    weak_deletes.insert((key, record.seqno));
+                }
+                Write::Operand { .. } | Write::Range { .. } => {}
+            }
+        }
+    }
+
+    // Tail replay (section 3), less the operands an earlier run of this
+    // procedure persisted before it was cut short.
+    let mut persisted = SurvivingOperands::new();
+    if let Some(above_w) = w.checked_add(1) {
+        let everywhere = LostZone::WholeKeyspace.scan_bounds();
+        for event in events_since(tree, above_w, everywhere)? {
+            if let ScanSinceEvent::MergeOperand {
+                key,
+                operand,
+                seqno,
+            } = event
+            {
+                *persisted
+                    .entry((key.to_vec(), seqno, operand.to_vec()))
+                    .or_default() += 1;
+            }
+        }
+    }
     for record in records.iter().filter(|r| r.seqno > w) {
-        apply(tree, record)?;
+        let seqno = record.seqno;
+        apply_where(tree, record, |write| match write {
+            Write::Operand { key, value } => {
+                point_writes.contains(&(key, seqno))
+                    || weak_deletes.contains(&(key, seqno))
+                    || !take_survivor(&mut persisted, key, seqno, value)
+            }
+            Write::Point { .. } | Write::WeakDelete { .. } | Write::Range { .. } => true,
+        })?;
     }
 
     let ceiling = match report.wal_replay_scope() {
         WalReplayScope::TailOnly => return Ok(()),
-        WalReplayScope::LostUpTo(b) => b,
+        // The bound is the highest seqno the lost tables still showed. Up to
+        // the floor a compaction may have zeroed the seqnos they held, or
+        // dropped a delete together with what it hid: replaying the put below
+        // the bound without the delete above it would bring the key back.
+        WalReplayScope::LostUpTo(b) => b.max(folded_through),
         WalReplayScope::FullHistory => u64::MAX,
     };
 
@@ -921,6 +1027,25 @@ fn reconcile_after_repair(
             .iter()
             .map(|(_, lo, hi, _)| (lo.as_ref(), hi.as_ref()))
             .collect();
+        // A range deletion is replayed whole, so it also lands on keys outside
+        // the lost range, zeroed survivors newer than it among them: the zone
+        // grows by the span of each it replays, to be reconciled there too.
+        for (lo, hi) in &mut ranges {
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for record in records {
+                    if let WalOp::RemoveRange { start, end } = &record.op
+                        && LostZone::Range(lo, hi).overlaps_span(start, end)
+                        && (start.as_slice() < *lo || end.as_slice() > *hi)
+                    {
+                        *lo = (*lo).min(start);
+                        *hi = (*hi).max(end);
+                        grew = true;
+                    }
+                }
+            }
+        }
         ranges.sort();
         let mut coalesced: Vec<(&[u8], &[u8])> = Vec::new();
         for (lo, hi) in ranges {
@@ -945,21 +1070,21 @@ fn reconcile_after_repair(
         // Surviving merge applications inside the zone, as a multiset of
         // (key, seqno, operand): the scan delivers one event per application
         // the tree will make, which is exactly the set to subtract.
-        let AnyTree::Standard(standard) = tree else {
-            panic!("this guard drives a standard tree");
-        };
-        let mut survived: std::collections::HashMap<(Vec<u8>, u64, Vec<u8>), usize> =
-            std::collections::HashMap::new();
+        let mut survived = SurvivingOperands::new();
         // A compaction-FOLDED merge chain leaves a plain surviving value at
         // the chain head's seqno and no operand events, so absence from the
         // multiset does not prove an operand was lost. Track the highest
-        // surviving value / point-tombstone seqno per key (and the surviving
-        // range tombstones): an archived operand at or below it is already
-        // incorporated — or superseded — and must not be reapplied.
-        let mut superseded_floor: std::collections::HashMap<Vec<u8>, u64> =
+        // value / point tombstone per key (and the range tombstones) among
+        // the survivors that can stand for older records: those a compaction
+        // may have folded into, at or below `folded_through`. A survivor
+        // above it stands for none, and a snapshot below it reads the lost.
+        let mut stands_for_older: std::collections::HashMap<Vec<u8>, u64> =
             std::collections::HashMap::new();
+        // Values the bottom level zeroed: older than any real seqno, and of
+        // unknown age.
+        let mut zeroed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut surviving_range_tombstones: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
-        for event in standard.scan_since_seqno_in_range::<&[u8], _>(0, zone.scan_bounds())? {
+        for event in events_since(tree, 0, zone.scan_bounds())? {
             match event {
                 ScanSinceEvent::MergeOperand {
                     key,
@@ -970,35 +1095,50 @@ fn reconcile_after_repair(
                         .entry((key.to_vec(), seqno, operand.to_vec()))
                         .or_default() += 1;
                 }
-                // A weak (single-delete) tombstone does NOT floor: it never
-                // incorporates the key's older history — it annihilates
+                // A weak (single-delete) tombstone stands for nothing: it
+                // never incorporates the key's older history — it annihilates
                 // exactly its matching put during compaction and can then
-                // expose an older value. Flooring at its seqno would skip
-                // replaying that put from a lost SST, leaving the weak delete
-                // to consume a different, older value than the source's pair.
-                // Its blind replay stays idempotent (same internal key), so no
-                // presence tracking is needed either.
+                // expose an older value. Skipping the records below it would
+                // leave that put in a lost SST, and the weak delete to
+                // consume a different, older value than the source's pair.
+                // Replayed beside its surviving self it still deletes the
+                // same key at the same seqno, so no presence tracking is
+                // needed either.
                 ScanSinceEvent::WeakTombstone { .. } => {}
                 ScanSinceEvent::Insert { key, seqno, .. }
                 | ScanSinceEvent::InsertCells { key, seqno, .. }
                 | ScanSinceEvent::PointTombstone { key, seqno } => {
-                    let floor = superseded_floor.entry(key.to_vec()).or_default();
-                    // Seqno 0 is a bottommost-ZEROED survivor: per the
-                    // section 4 GC-coordination rule it already incorporates
-                    // the key's whole archived history (deployments that
-                    // reconcile start their WAL seqnos at 1, so a genuine
-                    // write cannot sit at 0), and its floor is unbounded.
-                    *floor = (*floor).max(if seqno == 0 { u64::MAX } else { seqno });
+                    if seqno == 0 && folded_through > 0 {
+                        zeroed.insert(key.to_vec());
+                    } else if seqno > 0 && seqno <= folded_through {
+                        let newest = stands_for_older.entry(key.to_vec()).or_default();
+                        *newest = (*newest).max(seqno);
+                    }
                 }
                 ScanSinceEvent::RangeTombstone {
                     start_key,
                     end_key,
                     seqno,
                 } => {
-                    surviving_range_tombstones.push((start_key.to_vec(), end_key.to_vec(), seqno));
+                    if seqno <= folded_through {
+                        surviving_range_tombstones.push((
+                            start_key.to_vec(),
+                            end_key.to_vec(),
+                            seqno,
+                        ));
+                    }
                 }
             }
         }
+        // A zeroed value may be older than a lost record at or below
+        // `folded_through`, or newer. The log decides: holding a write that
+        // hides older history, it holds everything after it too, so replaying
+        // the key needs nothing of the zeroed value.
+        zeroed.retain(|key| {
+            !records.iter().any(|record| {
+                record.seqno <= folded_through && hides_older_history(&record.op, key)
+            })
+        });
         let rt_covered = |key: &[u8], seqno: u64| {
             // STRICT `<`, matching the engine's suppression rule
             // (`kv_seqno < rt.seqno`): a record TIED with the tombstone's
@@ -1007,119 +1147,154 @@ fn reconcile_after_repair(
                 .iter()
                 .any(|(s, e, rt)| key >= s.as_slice() && key < e.as_slice() && seqno < *rt)
         };
-        // An OPERAND at the floor is part of the folded chain (the fold
-        // incorporated operands at and below the chain head's seqno), so its
-        // floor check is `<=`.
+        // An OPERAND tied with the survivor is part of the folded chain (the
+        // fold incorporated operands at and below the chain head's seqno), so
+        // its check is `<=`. A zeroed value below that survivor is older than
+        // it, so it decides only for a key that has no such survivor.
         let operand_superseded = |key: &[u8], seqno: u64| {
-            superseded_floor.get(key).is_some_and(|&v| seqno <= v) || rt_covered(key, seqno)
+            stands_for_older.get(key).map_or_else(
+                || seqno <= folded_through && zeroed.contains(key),
+                |&survivor| seqno <= survivor,
+            ) || rt_covered(key, seqno)
         };
-        // A POINT record TIED with the floor replays: equal-seqno point
-        // values resolve by SOURCE recency, not by seqno, so the floor
+        // A POINT record TIED with the survivor replays: equal-seqno point
+        // values resolve by SOURCE recency, not by seqno, so the seqno
         // cannot decide the tie — replaying every tied WAL record in WAL
-        // order does (the memtable overwrites the same internal key, so the
-        // last record in WAL order wins, and the memtable is the newest
-        // source). Records STRICTLY below stay skipped, which keeps the
-        // zeroed-survivor protection: that floor is unbounded, and no
-        // genuine record ties with it.
+        // order does (the memtable keeps them all, a read finds the one
+        // applied last, and the memtable is the newest source).
         let point_superseded = |key: &[u8], seqno: u64| {
-            superseded_floor.get(key).is_some_and(|&v| seqno < v) || rt_covered(key, seqno)
+            stands_for_older.get(key).is_some_and(|&v| seqno < v) || rt_covered(key, seqno)
         };
-        // A WEAK delete bypasses the point floor: a newer surviving value
-        // floors the puts below it, but it does not "incorporate" a weak
-        // delete — they coexist physically, and once that value is itself
-        // annihilated, the tree would expose the put the lost weak delete
-        // had consumed at the source. Only the bottommost-ZEROED floor
-        // (`u64::MAX`, embodying the whole folded history — weak deletes
-        // included) suppresses the replay.
-        let weak_superseded = |key: &[u8], seqno: u64| {
-            superseded_floor.get(key).is_some_and(|&v| v == u64::MAX) || rt_covered(key, seqno)
-        };
+        // A WEAK delete replays below a newer surviving value: the value does
+        // not "incorporate" it — they coexist physically, and once that value
+        // is itself annihilated, the tree would expose the put the lost weak
+        // delete had consumed at the source.
+        let weak_superseded = |key: &[u8], seqno: u64| rt_covered(key, seqno);
 
         for record in records
             .iter()
             .filter(|r| r.seqno <= ceiling && r.seqno <= w)
         {
-            match &record.op {
-                WalOp::Merge { key, value } if zone.covers_key(key) => {
-                    let covered = survived
-                        .get_mut(&(key.clone(), record.seqno, value.clone()))
-                        .filter(|count| **count > 0);
-                    match covered {
-                        // The operand survived the repair: replaying it would
-                        // fold it twice.
-                        Some(count) => *count -= 1,
-                        // Folded into (or superseded by) a surviving value or
-                        // tombstone: already accounted for.
-                        None if operand_superseded(key, record.seqno) => {}
-                        None => apply(tree, record)?,
-                    }
+            let seqno = record.seqno;
+            apply_where(tree, record, |write| match write {
+                Write::Operand { key, value } => {
+                    let hidden_by_a_replayed_write = (point_writes.contains(&(key, seqno))
+                        && !point_superseded(key, seqno))
+                        || (weak_deletes.contains(&(key, seqno)) && !weak_superseded(key, seqno));
+                    // Left out if it survived, or is folded into (or hidden
+                    // by) a surviving value or tombstone.
+                    zone.covers_key(key)
+                        && (hidden_by_a_replayed_write
+                            || !(take_survivor(&mut survived, key, seqno, value)
+                                || operand_superseded(key, seqno)))
                 }
-                WalOp::RemoveWeak { key } if zone.covers_key(key) => {
-                    if !weak_superseded(key, record.seqno) {
-                        apply(tree, record)?;
-                    }
-                }
-                WalOp::Insert { key, .. } | WalOp::Remove { key } if zone.covers_key(key) => {
-                    // Blind replay is idempotent against REAL surviving
-                    // versions, but a record STRICTLY below the superseded
-                    // floor is already incorporated (a bottommost-zeroed
-                    // survivor sits at seqno 0 while embodying the whole
-                    // folded history — replaying over it would resurrect a
-                    // pre-fold state) or superseded outright; a record TIED
-                    // with the floor replays (see `point_superseded`).
-                    if !point_superseded(key, record.seqno) {
-                        apply(tree, record)?;
-                    }
-                }
-                // A range deletion is selected by SPAN OVERLAP with the lost
-                // coverage (its half-open `[start, end)` against the
-                // inclusive `[lo, hi]`), and replays blindly like a point
-                // delete: idempotent at its original seqno.
-                WalOp::RemoveRange { start, end }
-                    if zone.overlaps_span(start.as_slice(), end.as_slice()) =>
-                {
-                    apply(tree, record)?;
-                }
-                // A batch is a group of standalone operations sharing one
-                // seqno: each entry the lost zone covers gets the same
-                // treatment its standalone form gets — merge entries
-                // subtract the survivors, the rest replay blindly. Entries
-                // outside the zone were never lost and are skipped.
-                WalOp::Batch { entries } => {
-                    for entry in entries {
-                        match entry {
-                            BatchEntry::Insert { key, value }
-                                if zone.covers_key(key) && !point_superseded(key, record.seqno) =>
-                            {
-                                tree.insert(key.as_slice(), value.as_slice(), record.seqno);
-                            }
-                            BatchEntry::Remove { key }
-                                if zone.covers_key(key) && !point_superseded(key, record.seqno) =>
-                            {
-                                tree.remove(key.as_slice(), record.seqno);
-                            }
-                            BatchEntry::RemoveWeak { key }
-                                if zone.covers_key(key) && !weak_superseded(key, record.seqno) =>
-                            {
-                                tree.remove_weak(key.as_slice(), record.seqno);
-                            }
-                            BatchEntry::Merge { key, value } if zone.covers_key(key) => {
-                                let covered = survived
-                                    .get_mut(&(key.clone(), record.seqno, value.clone()))
-                                    .filter(|count| **count > 0);
-                                match covered {
-                                    Some(count) => *count -= 1,
-                                    None if operand_superseded(key, record.seqno) => {}
-                                    None => {
-                                        tree.merge(key.as_slice(), value.as_slice(), record.seqno);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
+                Write::WeakDelete { key } => zone.covers_key(key) && !weak_superseded(key, seqno),
+                // A record a survivor stands for is left out; one TIED with
+                // that survivor replays (see `point_superseded`).
+                Write::Point { key } => zone.covers_key(key) && !point_superseded(key, seqno),
+                // Selected by SPAN OVERLAP with the lost coverage (its
+                // half-open `[start, end)` against the inclusive `[lo, hi]`),
+                // and replayed blindly: idempotent at its original seqno.
+                Write::Range { start, end } => zone.overlaps_span(start, end),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Every record of `tree` within `bounds` at or above `seqno`.
+fn events_since(
+    tree: &AnyTree,
+    seqno: u64,
+    bounds: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>),
+) -> lsm_tree::Result<Vec<lsm_tree::ScanSinceEvent>> {
+    Ok(match tree {
+        AnyTree::Standard(tree) => tree
+            .scan_since_seqno_in_range::<&[u8], _>(seqno, bounds)?
+            .collect(),
+        AnyTree::Blob(tree) => tree
+            .scan_since_seqno_in_range::<&[u8], _>(seqno, bounds)?
+            .collect(),
+    })
+}
+
+/// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
+type SurvivingOperands = std::collections::HashMap<(Vec<u8>, u64, Vec<u8>), usize>;
+
+/// Whether the tree holds this operand, which is then taken out of `survived`.
+fn take_survivor(survived: &mut SurvivingOperands, key: &[u8], seqno: u64, value: &[u8]) -> bool {
+    match survived.get_mut(&(key.to_vec(), seqno, value.to_vec())) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One write of a logged record, by what decides whether it is replayed.
+enum Write<'a> {
+    /// A put or a point delete.
+    Point { key: &'a [u8] },
+    /// A weak (single) delete.
+    WeakDelete { key: &'a [u8] },
+    /// A merge operand.
+    Operand { key: &'a [u8], value: &'a [u8] },
+    /// A range deletion of `[start, end)`.
+    Range { start: &'a [u8], end: &'a [u8] },
+}
+
+impl<'a> Write<'a> {
+    fn of_entry(entry: &'a BatchEntry) -> Self {
+        match entry {
+            BatchEntry::Insert { key, .. } | BatchEntry::Remove { key } => Self::Point { key },
+            BatchEntry::RemoveWeak { key } => Self::WeakDelete { key },
+            BatchEntry::Merge { key, value } => Self::Operand { key, value },
+        }
+    }
+
+    /// The writes of `op`: one, or one per entry of a batch.
+    fn all_of(op: &'a WalOp) -> Vec<Self> {
+        match op {
+            WalOp::Insert { key, .. } | WalOp::Remove { key } => vec![Self::Point { key }],
+            WalOp::RemoveWeak { key } => vec![Self::WeakDelete { key }],
+            WalOp::Merge { key, value } => vec![Self::Operand { key, value }],
+            WalOp::RemoveRange { start, end } => vec![Self::Range { start, end }],
+            WalOp::Batch { entries } => entries.iter().map(Self::of_entry).collect(),
+        }
+    }
+}
+
+/// Applies the writes of `record` that `replays` picks, each at the record's
+/// seqno. A batch is a group of standalone writes sharing one seqno, so each of
+/// its entries is picked by itself.
+fn apply_where(
+    tree: &AnyTree,
+    record: &WalRecord,
+    mut replays: impl FnMut(Write<'_>) -> bool,
+) -> lsm_tree::Result<()> {
+    let WalOp::Batch { entries } = &record.op else {
+        if Write::all_of(&record.op).into_iter().all(replays) {
+            apply(tree, record)?;
+        }
+        return Ok(());
+    };
+    for entry in entries {
+        if !replays(Write::of_entry(entry)) {
+            continue;
+        }
+        match entry {
+            BatchEntry::Insert { key, value } => {
+                tree.insert(key.as_slice(), value.as_slice(), record.seqno);
+            }
+            BatchEntry::Remove { key } => {
+                tree.remove(key.as_slice(), record.seqno);
+            }
+            BatchEntry::RemoveWeak { key } => {
+                tree.remove_weak(key.as_slice(), record.seqno);
+            }
+            BatchEntry::Merge { key, value } => {
+                tree.merge(key.as_slice(), value.as_slice(), record.seqno);
             }
         }
     }
@@ -1173,7 +1348,7 @@ fn repair_and_reconciled_replay_recover_identical_state() -> lsm_tree::Result<()
     // W: everything through the last flush (seqno 5) was applied and
     // persisted before the crash; the WAL retained the full history (the
     // archive-retention deployment).
-    reconcile_after_repair(&tree, &wal, &report, 5)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1196,7 +1371,6 @@ fn repair_and_reconciled_replay_recover_identical_state() -> lsm_tree::Result<()
 #[test]
 fn reconciled_replay_coalesces_overlapping_loss_ranges() -> lsm_tree::Result<()> {
     let i64op = |n: i64| n.to_le_bytes().to_vec();
-    // Seqnos start at 1, per the section 4 GC-coordination rule.
     let records = vec![
         WalRecord {
             seqno: 1,
@@ -1304,7 +1478,7 @@ fn reconciled_replay_coalesces_overlapping_loss_ranges() -> lsm_tree::Result<()>
         "both overlapping coverages are reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 4)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 4, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1327,7 +1501,6 @@ fn reconciled_replay_coalesces_overlapping_loss_ranges() -> lsm_tree::Result<()>
 /// the pre-loss one.
 #[test]
 fn reconciled_replay_keeps_records_tied_with_surviving_range_tombstones() -> lsm_tree::Result<()> {
-    // Seqnos start at 1, per the section 4 GC-coordination rule.
     let records = vec![
         WalRecord {
             seqno: 1,
@@ -1434,7 +1607,7 @@ fn reconciled_replay_keeps_records_tied_with_surviving_range_tombstones() -> lsm
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 3)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 3, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1444,17 +1617,15 @@ fn reconciled_replay_keeps_records_tied_with_surviving_range_tombstones() -> lsm
     Ok(())
 }
 
-/// A surviving weak (single-delete) tombstone must NOT raise the superseded
-/// floor: unlike a value or a regular tombstone it does not incorporate the
+/// A surviving weak (single-delete) tombstone must NOT stand for older
+/// records: unlike a value or a regular tombstone it does not incorporate the
 /// key's older history — it annihilates exactly its matching put during
 /// compaction and can then expose an older value. When that matching put sat
-/// in a lost SST, flooring at the weak tombstone's seqno skips its replay,
-/// and the weak delete later consumes a DIFFERENT (older) value than the
-/// source's pair — diverging both the intermediate snapshots and the
-/// compacted end state.
+/// in a lost SST, skipping its replay leaves the weak delete to consume a
+/// DIFFERENT (older) value than the source's pair — diverging both the
+/// intermediate snapshots and the compacted end state.
 #[test]
 fn reconciled_replay_restores_the_put_a_surviving_weak_delete_pairs_with() -> lsm_tree::Result<()> {
-    // Seqnos start at 1, per the section 4 GC-coordination rule.
     let records = vec![
         WalRecord {
             seqno: 1,
@@ -1540,14 +1711,13 @@ fn reconciled_replay_restores_the_put_a_surviving_weak_delete_pairs_with() -> ls
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 3)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 3, None)?;
 
     assert_eq!(
         tree.get(b"w1", 3)?.as_deref(),
         Some(b"mid".as_slice()),
-        "the put the surviving weak delete pairs with must be replayed — a \
-         floor at the weak tombstone's seqno would leave the older value to \
-         be consumed instead",
+        "the put the surviving weak delete pairs with must be replayed: \
+         skipped, it would leave the older value to be consumed instead",
     );
     assert_eq!(
         snapshot(&tree),
@@ -1558,16 +1728,12 @@ fn reconciled_replay_restores_the_put_a_surviving_weak_delete_pairs_with() -> ls
 }
 
 /// A LOST weak (single-delete) tombstone must replay even when a NEWER
-/// surviving point value floors the key: the floor proves that value
-/// incorporated older history, but a weak delete is not "incorporated" by a
-/// newer value — they coexist physically, and once that newer value is
-/// itself annihilated by a later weak delete, the tree exposes the put the
-/// lost weak tombstone had consumed at the source. Only the
-/// bottommost-ZEROED floor (which embodies the whole folded history,
-/// including any weak deletes) may suppress a weak replay.
+/// surviving point value stands for the key's older records: a weak delete is
+/// not "incorporated" by a newer value — they coexist physically, and once
+/// that newer value is itself annihilated by a later weak delete, the tree
+/// exposes the put the lost weak tombstone had consumed at the source.
 #[test]
 fn reconciled_replay_restores_a_weak_delete_under_a_newer_survivor() -> lsm_tree::Result<()> {
-    // Seqnos start at 1, per the section 4 GC-coordination rule.
     let records = vec![
         WalRecord {
             seqno: 1,
@@ -1589,7 +1755,7 @@ fn reconciled_replay_restores_a_weak_delete_under_a_newer_survivor() -> lsm_tree
                 value: b"mid".to_vec(),
             },
         },
-        // --- flush: SST 2 (survives) — the newer value that floors the key
+        // --- flush: SST 2 (survives) holds the newer value
         WalRecord {
             seqno: 4,
             op: WalOp::RemoveWeak { key: b"w".to_vec() },
@@ -1655,12 +1821,12 @@ fn reconciled_replay_restores_a_weak_delete_under_a_newer_survivor() -> lsm_tree
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 4)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 4, None)?;
 
     assert_eq!(
         tree.get(b"w", 3)?,
         None,
-        "the lost weak delete must replay past the newer value's floor — \
+        "the lost weak delete must replay below the newer value — \
          without it a snapshot below that value exposes the put the source's \
          weak delete had consumed (and a later compaction makes that \
          permanent once the newer value is annihilated)",
@@ -1670,14 +1836,13 @@ fn reconciled_replay_restores_a_weak_delete_under_a_newer_survivor() -> lsm_tree
 
 /// A LOST put tied by caller-assigned seqno with a SURVIVING older put must
 /// replay: equal-seqno point values are resolved by source recency, not by
-/// seqno, so flooring the tie away leaves the repaired tree serving whichever
-/// value the fallback table order picked. Replaying every tied WAL record in
-/// WAL order converges the tie authoritatively — the memtable overwrites the
-/// same internal key, so the LAST record in WAL order wins, and the memtable
-/// is the newest source.
+/// seqno, so skipping the tied record leaves the repaired tree serving
+/// whichever value the fallback table order picked. Replaying every tied WAL
+/// record in WAL order converges the tie authoritatively — the memtable keeps
+/// them all, a read finds the LAST one applied, and the memtable is the newest
+/// source.
 #[test]
 fn reconciled_replay_restores_a_put_tied_with_a_surviving_older_put() -> lsm_tree::Result<()> {
-    // Seqnos start at 1, per the section 4 GC-coordination rule.
     let records = vec![
         WalRecord {
             seqno: 7,
@@ -1756,7 +1921,7 @@ fn reconciled_replay_restores_a_put_tied_with_a_surviving_older_put() -> lsm_tre
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 7)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 7, None)?;
 
     assert_eq!(
         tree.get(b"tie", 8)?.as_deref(),
@@ -1780,8 +1945,8 @@ fn reconciled_replay_restores_a_put_tied_with_a_surviving_older_put() -> lsm_tre
 #[test]
 fn reconciled_replay_skips_operands_folded_into_surviving_values() -> lsm_tree::Result<()> {
     let i64op = |n: i64| n.to_le_bytes().to_vec();
-    // Seqnos start at 1, per the section 4 GC-coordination rule: seqno 0 is
-    // reserved as the bottommost-zeroed marker.
+    // The floor is not known, so seqnos start at 1: a survivor at seqno 0 is
+    // then always one the bottom level zeroed.
     let records = vec![
         WalRecord {
             seqno: 1,
@@ -1916,7 +2081,7 @@ fn reconciled_replay_skips_operands_folded_into_surviving_values() -> lsm_tree::
         "the coarse lost range must cover the folded key for this scenario: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 5)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -1985,7 +2150,7 @@ fn reconciled_replay_covers_the_whole_keyspace_for_unknowable_losses() -> lsm_tr
         "no bound can scope the damage",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 5)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -2033,7 +2198,7 @@ fn reconciled_replay_covers_range_deletions_and_batches() -> lsm_tree::Result<()
         "the excluded SST's coverage must be reported: {report:?}",
     );
 
-    reconcile_after_repair(&tree, &wal, &report, 5)?;
+    reconcile_after_repair(&tree, &wal.records()?, &report, 5, None)?;
 
     assert_eq!(
         snapshot(&tree),
@@ -2099,5 +2264,850 @@ fn blindly_replaying_lost_range_merges_double_counts() -> lsm_tree::Result<()> {
         Some(5 + 7 + 11 + 11),
         "without the survivor subtraction the surviving operand folds twice",
     );
+    Ok(())
+}
+
+/// One step of the life of a store that loses a table (see [`LossyStore`]).
+enum Step {
+    /// Apply this write, which the caller has logged.
+    Write(WalRecord),
+    /// Flush at a GC watermark of 0, which collects nothing.
+    Flush,
+    /// Flush into a table the crash damages.
+    FlushLost,
+    /// The crash damages the table written last.
+    LoseNewest,
+    /// Flush at this GC watermark: the memtable's chains fold below it.
+    FlushFolding(u64),
+    /// Major compaction at this GC watermark: chains fold below it, and the
+    /// bottom level zeroes the seqnos of what is left there.
+    Compact(u64),
+    /// As `Compact`, cutting a table after every block. Run over several
+    /// tables it is split by key range, and a split compaction also drops the
+    /// range tombstones it has applied in full.
+    CompactSplit(u64),
+}
+
+impl Step {
+    fn run(&self, tree: &AnyTree) -> lsm_tree::Result<()> {
+        match self {
+            Self::Write(record) => apply(tree, record),
+            Self::LoseNewest => Ok(()),
+            Self::Flush | Self::FlushLost => tree.flush_active_memtable(0),
+            Self::FlushFolding(watermark) => tree.flush_active_memtable(*watermark),
+            Self::Compact(watermark) => tree.major_compact(u64::MAX, *watermark).map(|_| ()),
+            Self::CompactSplit(watermark) => tree.major_compact(1, *watermark).map(|_| ()),
+        }
+    }
+}
+
+fn put(seqno: u64, key: &str, value: &str) -> Step {
+    Step::Write(WalRecord {
+        seqno,
+        op: WalOp::Insert {
+            key: key.into(),
+            value: value.into(),
+        },
+    })
+}
+
+fn set_counter(seqno: u64, value: i64) -> Step {
+    Step::Write(WalRecord {
+        seqno,
+        op: WalOp::Insert {
+            key: b"counter".to_vec(),
+            value: value.to_le_bytes().to_vec(),
+        },
+    })
+}
+
+fn add(seqno: u64, delta: i64) -> Step {
+    Step::Write(WalRecord {
+        seqno,
+        op: WalOp::Merge {
+            key: b"counter".to_vec(),
+            value: delta.to_le_bytes().to_vec(),
+        },
+    })
+}
+
+fn remove_weak(seqno: u64, key: &str) -> Step {
+    Step::Write(WalRecord {
+        seqno,
+        op: WalOp::RemoveWeak { key: key.into() },
+    })
+}
+
+fn remove_range(seqno: u64, start: &str, end: &str) -> Step {
+    Step::Write(WalRecord {
+        seqno,
+        op: WalOp::RemoveRange {
+            start: start.into(),
+            end: end.into(),
+        },
+    })
+}
+
+/// A store that lost one table, with what its caller kept: the log and the
+/// retention floor.
+struct LossyStore {
+    dir: tempfile::TempDir,
+    wal: ReferenceWal,
+    /// The highest flushed seqno: every write of the steps is flushed.
+    w: u64,
+    /// The retention floor when the store went down.
+    floor: u64,
+}
+
+impl LossyStore {
+    /// The floor covers everything the steps fold only while install seqnos
+    /// lie above the writes, so the counter starts past them all.
+    const FIRST_INSTALL_SEQNO: u64 = 1_000;
+
+    fn config(folder: &Path) -> Config {
+        Config::new(
+            folder,
+            SequenceNumberCounter::new(Self::FIRST_INSTALL_SEQNO),
+            SequenceNumberCounter::default(),
+        )
+        .with_merge_operator(Some(Arc::new(CounterMerge)))
+        .compaction_threads(4)
+        .subcompaction_min_bytes(0)
+    }
+
+    /// The table written last: the highest id among the files that hold one
+    /// (the folder keeps empty files for tables to come).
+    fn newest_table(folder: &Path) -> lsm_tree::Result<std::path::PathBuf> {
+        let mut newest = None;
+        for entry in std::fs::read_dir(folder.join("tables"))? {
+            let entry = entry?;
+            // The tree removes what a compaction consumed in the background,
+            // so a file listed here may be gone by now: not the newest one.
+            match entry.metadata() {
+                Ok(metadata) if metadata.len() == 0 => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+            if let Ok(id) = entry.file_name().to_string_lossy().parse::<u64>() {
+                newest = newest.max(Some((id, entry.path())));
+            }
+        }
+        let (_, path) = newest.expect("a step flushed a table");
+        Ok(path)
+    }
+
+    fn new(steps: &[Step]) -> lsm_tree::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let mut wal = ReferenceWal::create(dir.path().join("wal.log"))?;
+        let mut w = 0u64;
+        let mut lost = None;
+        let floor = {
+            let tree = Self::config(dir.path()).open()?;
+            for step in steps {
+                if let Step::Write(record) = step {
+                    wal.append(record)?;
+                    w = w.max(record.seqno);
+                }
+                step.run(&tree)?;
+                if matches!(step, Step::FlushLost | Step::LoseNewest) {
+                    lost = Some(Self::newest_table(dir.path())?);
+                }
+            }
+            tree.retention_floor()
+        };
+
+        let lost = lost.expect("a step loses a table");
+        let mut bytes = std::fs::read(&lost)?;
+        for byte in bytes.get_mut(8..24).expect("a table is longer") {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&lost, bytes)?;
+        Ok(Self { dir, wal, w, floor })
+    }
+
+    /// Loses the manifest too, repairs the store and replays its log over the
+    /// whole keyspace, the floor being known.
+    fn recover(&self) -> lsm_tree::Result<AnyTree> {
+        self.recover_with(Some(self.floor))
+    }
+
+    /// As [`Self::recover`], with this floor, `None` when not known.
+    fn recover_with(&self, floor: Option<u64>) -> lsm_tree::Result<AnyTree> {
+        self.recover_seeding(floor.map(|floor| floor.min(self.w)), floor)
+    }
+
+    /// As [`Self::recover_with`], the repair being given `seed` instead of
+    /// the floor capped at the highest seqno written.
+    fn recover_seeding(&self, seed: Option<u64>, floor: Option<u64>) -> lsm_tree::Result<AnyTree> {
+        for entry in std::fs::read_dir(self.dir.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name
+                .strip_prefix('v')
+                .is_some_and(|rest| rest.parse::<u64>().is_ok())
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        self.repair_and_replay(seed, floor, lsm_tree::WalReplayScope::FullHistory)
+    }
+
+    /// Repairs the store beside its manifest, so the report scopes the loss,
+    /// and replays its log for the lost range alone. The repair is given no
+    /// floor: it takes the one the manifest records, which is the one to
+    /// reconcile by.
+    fn recover_beside_manifest(&self, lost_up_to: u64) -> lsm_tree::Result<AnyTree> {
+        let tree = self.repair_and_replay(
+            None,
+            Some(self.floor),
+            lsm_tree::WalReplayScope::LostUpTo(lost_up_to),
+        )?;
+        assert_eq!(
+            tree.retention_floor(),
+            self.floor,
+            "the repair keeps the recorded floor",
+        );
+        Ok(tree)
+    }
+
+    fn repair_and_replay(
+        &self,
+        seed: Option<u64>,
+        floor: Option<u64>,
+        scope: lsm_tree::WalReplayScope,
+    ) -> lsm_tree::Result<AnyTree> {
+        let mut config = Self::config(self.dir.path());
+        if let Some(seed) = seed {
+            config = config.repair_retention_floor(seed);
+        }
+        let report = config.repair()?;
+        assert_eq!(
+            report.lost_coverage.len(),
+            1,
+            "one table left out: {report:?}"
+        );
+        assert_eq!(report.wal_replay_scope(), scope, "{report:?}");
+        let tree = config.open()?;
+        reconcile_after_repair(&tree, &self.wal.records()?, &report, self.w, floor)?;
+        Ok(tree)
+    }
+}
+
+/// The seqnos the surviving values of `key` have in the store before any
+/// replay, for the premise of a test on what a compaction left there.
+fn value_seqnos(steps: &[Step], key: &[u8]) -> lsm_tree::Result<Vec<u64>> {
+    let dir = tempfile::tempdir()?;
+    let tree = LossyStore::config(dir.path()).open()?;
+    for step in steps {
+        step.run(&tree)?;
+    }
+    let AnyTree::Standard(tree) = &tree else {
+        panic!("a standard tree");
+    };
+    Ok(tree
+        .scan_since_seqno_in_range::<&[u8], _>(0, key..=key)?
+        .filter_map(|event| match event {
+            lsm_tree::ScanSinceEvent::Insert { seqno, .. } => Some(seqno),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The value of `key` a read at snapshot `at` returns, as text.
+fn text_at(tree: &AnyTree, key: &str, at: u64) -> lsm_tree::Result<Option<String>> {
+    Ok(tree
+        .get(key, at)?
+        .map(|value| String::from_utf8_lossy(&value).into_owned()))
+}
+
+/// The value of the counter a read at snapshot `at` returns.
+fn counter_at(tree: &AnyTree, at: u64) -> lsm_tree::Result<Option<i64>> {
+    Ok(tree
+        .get("counter", at)?
+        .map(|value| i64::from_le_bytes(value[..].try_into().expect("8 bytes"))))
+}
+
+/// Nothing was folded, so the newer value that survived does not stand for the
+/// lost older one: a snapshot between the two reads the older one, and it is
+/// above the floor, so it is served.
+#[test]
+fn reconciled_replay_with_a_known_floor_restores_a_lost_record_below_a_newer_survivor()
+-> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "old"),
+        Step::FlushLost,
+        put(5, "k", "new"),
+        Step::Flush,
+    ])?;
+    assert_eq!(store.floor, 0, "premise: nothing was folded");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 3)?.as_deref(), Some("old"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("new"));
+    Ok(())
+}
+
+/// The value of `k` was zeroed before its next version was written and lost.
+/// Collecting another key then raised the floor above that version, which
+/// makes it neither folded nor superseded: it is the key's newest value.
+#[test]
+fn reconciled_replay_restores_a_record_newer_than_a_zeroed_survivor() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "zeroed"),
+        Step::Flush,
+        Step::Compact(3),
+        put(5, "k", "newest"),
+        Step::FlushLost,
+        put(6, "other", "a"),
+        put(7, "other", "b"),
+        Step::FlushFolding(9),
+    ])?;
+    assert_eq!(
+        store.floor, 8,
+        "premise: the floor rose past the lost record"
+    );
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("newest"));
+    Ok(())
+}
+
+/// The floor covers the lost record but not the survivor: a snapshot between
+/// the two is served, and it reads the lost value.
+#[test]
+fn reconciled_replay_restores_a_record_below_the_floor_when_its_survivor_is_above()
+-> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(3, "k", "old"),
+        Step::FlushLost,
+        put(4, "other", "a"),
+        put(5, "other", "b"),
+        Step::FlushFolding(7),
+        put(10, "k", "new"),
+        Step::Flush,
+    ])?;
+    assert_eq!(store.floor, 6, "premise: between the lost and the survivor");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 8)?.as_deref(), Some("old"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("new"));
+    Ok(())
+}
+
+/// A surviving range tombstone above the floor hides the lost record only from
+/// the snapshots above the tombstone.
+#[test]
+fn reconciled_replay_restores_a_record_under_a_range_tombstone_above_the_floor()
+-> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "deleted later"),
+        Step::FlushLost,
+        put(2, "other", "a"),
+        put(3, "other", "b"),
+        Step::FlushFolding(4),
+        remove_range(6, "j", "l"),
+        put(7, "z", "z"),
+        Step::Flush,
+    ])?;
+    assert_eq!(store.floor, 3, "premise: below the range tombstone");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 5)?.as_deref(), Some("deleted later"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// A lost range tombstone above the floor comes back at its own seqno: the
+/// surviving value is hidden from the snapshots above the tombstone, and still
+/// read by those below it.
+#[test]
+fn reconciled_replay_restores_a_lost_range_tombstone_above_the_floor() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(2, "k", "deleted later"),
+        put(3, "other", "a"),
+        put(4, "other", "b"),
+        Step::FlushFolding(5),
+        remove_range(7, "j", "l"),
+        put(8, "z", "z"),
+        Step::FlushLost,
+    ])?;
+    assert_eq!(store.floor, 4, "premise: below the range tombstone");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 7)?.as_deref(), Some("deleted later"));
+    assert_eq!(text_at(&tree, "k", 8)?, None);
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// A deployment that collects everything records a floor far above its seqnos.
+/// Handed to the repair as it is, it refuses the latest state; capped at the
+/// highest seqno the deployment wrote, it refuses only what was collected. The
+/// replay decides by the recorded value either way.
+#[test]
+fn repair_with_a_recorded_floor_above_the_seqnos_serves_the_latest_state_once_capped()
+-> lsm_tree::Result<()> {
+    let collect_all = MAX_SEQNO;
+    let recorded = collect_all - 1;
+    let steps = || {
+        [
+            set_counter(1, 1),
+            add(2, 5),
+            Step::Flush,
+            Step::Compact(collect_all),
+            add(3, 7),
+            Step::FlushLost,
+        ]
+    };
+
+    let store = LossyStore::new(&steps())?;
+    let latest = store.w + 1;
+    let tree = store.recover_seeding(Some(recorded), Some(recorded))?;
+    assert!(
+        matches!(
+            tree.get("counter", latest),
+            Err(lsm_tree::Error::SnapshotBelowRetention { .. })
+        ),
+        "the recorded value refuses the latest state",
+    );
+
+    let store = LossyStore::new(&steps())?;
+    let tree = store.recover_with(Some(recorded))?;
+    assert_eq!(counter_at(&tree, latest)?, Some(1 + 5 + 7));
+    assert!(
+        matches!(
+            tree.get("counter", store.w),
+            Err(lsm_tree::Error::SnapshotBelowRetention { .. })
+        ),
+        "a collected snapshot stays refused",
+    );
+    Ok(())
+}
+
+/// A chain folded at or below the floor whose value kept the seqno of the
+/// chain's head: its operands are in the value, the one above it was lost.
+#[test]
+fn reconciled_replay_counts_a_chain_folded_at_its_head_seqno_once() -> lsm_tree::Result<()> {
+    // The range tombstone covers the key, so the fold may not zero the value.
+    let folded = || {
+        vec![
+            remove_range(1, "c", "d"),
+            set_counter(2, 1),
+            add(3, 5),
+            add(4, 7),
+            Step::FlushFolding(6),
+        ]
+    };
+    assert_eq!(
+        value_seqnos(&folded(), b"counter")?,
+        [4],
+        "premise: folded into one value at the head's seqno",
+    );
+
+    let mut steps = folded();
+    steps.extend([add(8, 11), Step::FlushLost]);
+    let store = LossyStore::new(&steps)?;
+    assert_eq!(store.floor, 5, "premise: the floor covers the whole chain");
+
+    let tree = store.recover()?;
+    assert_eq!(counter_at(&tree, 7)?, Some(1 + 5 + 7));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5 + 7 + 11));
+    Ok(())
+}
+
+/// The steps of a chain folded into a value the bottom level zeroed, with one
+/// more operand above the floor in the table that is lost.
+fn zeroed_chain_steps() -> lsm_tree::Result<Vec<Step>> {
+    let folded = || {
+        vec![
+            set_counter(1, 1),
+            add(2, 5),
+            add(3, 7),
+            Step::Flush,
+            Step::Compact(5),
+        ]
+    };
+    assert_eq!(
+        value_seqnos(&folded(), b"counter")?,
+        [0],
+        "premise: folded into one zeroed value",
+    );
+    let mut steps = folded();
+    steps.extend([add(8, 11), Step::FlushLost]);
+    Ok(steps)
+}
+
+/// A chain folded into a zeroed value, the log still holding its first put:
+/// the chain is replayed whole and hides the zeroed value.
+#[test]
+fn reconciled_replay_counts_a_zeroed_chain_with_its_put_logged_once() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&zeroed_chain_steps()?)?;
+    assert_eq!(store.floor, 4, "premise: the floor covers the folded chain");
+
+    let tree = store.recover()?;
+    assert_eq!(counter_at(&tree, 7)?, Some(1 + 5 + 7));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5 + 7 + 11));
+    Ok(())
+}
+
+/// The same chain with its put trimmed from the log: the zeroed value stands
+/// for the operands up to the floor, and not for the one above it.
+#[test]
+fn reconciled_replay_counts_a_zeroed_chain_with_its_put_trimmed_once() -> lsm_tree::Result<()> {
+    let mut store = LossyStore::new(&zeroed_chain_steps()?)?;
+    store.wal.trim_through(1)?;
+
+    let tree = store.recover()?;
+    assert_eq!(counter_at(&tree, 7)?, Some(1 + 5 + 7));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5 + 7 + 11));
+    Ok(())
+}
+
+/// A value zeroed below the floor does not stand for a record lost above it.
+#[test]
+fn reconciled_replay_restores_a_record_above_the_floor_beside_a_zeroed_survivor()
+-> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "zeroed"),
+        Step::Flush,
+        Step::Compact(3),
+        put(5, "k", "new"),
+        Step::FlushLost,
+    ])?;
+    assert_eq!(store.floor, 2, "premise: below the lost record");
+
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", 4)?.as_deref(), Some("zeroed"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("new"));
+    Ok(())
+}
+
+/// With a floor known to be 0 nothing was zeroed, so seqno 0 is a genuine
+/// write, on the lost side and on the surviving one alike.
+#[test]
+fn reconciled_replay_with_a_floor_known_to_be_zero_replays_every_lost_record()
+-> lsm_tree::Result<()> {
+    let lost_first = LossyStore::new(&[
+        put(0, "k", "first"),
+        put(1, "k", "second"),
+        Step::FlushLost,
+        put(4, "k", "new"),
+        Step::Flush,
+    ])?;
+    assert_eq!(lost_first.floor, 0, "premise: nothing was folded");
+    let tree = lost_first.recover()?;
+    assert_eq!(text_at(&tree, "k", 1)?.as_deref(), Some("first"));
+    assert_eq!(text_at(&tree, "k", 3)?.as_deref(), Some("second"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("new"));
+
+    let mut lost_operand =
+        LossyStore::new(&[set_counter(0, 1), Step::Flush, add(2, 5), Step::FlushLost])?;
+    // Without the put in the log, a zeroed value would stand for the operand.
+    lost_operand.wal.trim_through(0)?;
+    let tree = lost_operand.recover()?;
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// Without a known floor every survivor may stand for older records: the
+/// latest state comes back and a folded operand counts once.
+#[test]
+fn reconciled_replay_without_a_known_floor_restores_the_latest_state() -> lsm_tree::Result<()> {
+    // The whole log, then one that lost the put the chain folded onto.
+    for trimmed_through in [0, 1] {
+        let mut store = LossyStore::new(&[
+            set_counter(1, 1),
+            add(2, 5),
+            add(3, 7),
+            put(4, "k", "old"),
+            Step::Flush,
+            Step::Compact(6),
+            put(7, "k", "lost"),
+            put(8, "only lost", "x"),
+            Step::FlushLost,
+            put(9, "k", "new"),
+            Step::Flush,
+        ])?;
+        store.wal.trim_through(trimmed_through)?;
+
+        let tree = store.recover_with(None)?;
+        assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5 + 7));
+        assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("new"));
+        assert_eq!(
+            text_at(&tree, "only lost", MAX_SEQNO)?.as_deref(),
+            Some("x")
+        );
+    }
+    Ok(())
+}
+
+/// Weakly deletes `k`, which was written once, and collects the delete first in
+/// the memtable, then in the whole tree: it must never read as present again.
+fn assert_weak_delete_holds(tree: &AnyTree) -> lsm_tree::Result<()> {
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?.as_deref(), Some("once"));
+    tree.remove_weak("k", 20);
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?, None);
+    tree.flush_active_memtable(30)?;
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?, None);
+    tree.major_compact(u64::MAX, 30)?;
+    assert_eq!(text_at(tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// The zeroed value of a key and its replayed put are one write: a weak delete
+/// that takes the put must not bring the zeroed copy back.
+#[test]
+fn weak_delete_after_replay_keeps_a_zeroed_survivor_deleted() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "once"),
+        Step::Flush,
+        Step::Compact(3),
+        put(5, "other", "lost"),
+        Step::FlushLost,
+    ])?;
+    assert_weak_delete_holds(&store.recover()?)
+}
+
+/// The same for a put that survived at its own seqno.
+#[test]
+fn weak_delete_after_replay_keeps_a_survivor_of_the_same_seqno_deleted() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "once"),
+        Step::Flush,
+        put(5, "other", "lost"),
+        Step::FlushLost,
+    ])?;
+    assert_eq!(store.floor, 0, "premise: nothing was folded");
+    assert_weak_delete_holds(&store.recover()?)
+}
+
+/// The put survived zeroed and its weak delete was lost: replayed, the delete
+/// has to take the survivor with it, not a second copy of the put alone.
+#[test]
+fn reconciled_replay_pairs_a_lost_weak_delete_with_a_zeroed_put() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "once"),
+        Step::Flush,
+        Step::Compact(3),
+        remove_weak(5, "k"),
+        Step::FlushLost,
+        put(6, "other", "a"),
+        put(7, "other", "b"),
+        Step::FlushFolding(9),
+    ])?;
+    assert_eq!(store.floor, 8, "premise: the floor covers the weak delete");
+    let tree = store.recover()?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    tree.flush_active_memtable(30)?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    tree.major_compact(u64::MAX, 30)?;
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// The base of a chain was lost and its operand survived: the replayed put is
+/// written after the operand, which still has to fold onto it.
+#[test]
+fn reconciled_replay_folds_a_surviving_operand_onto_a_lost_put() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[set_counter(1, 1), Step::FlushLost, add(2, 5), Step::Flush])?;
+    let tree = store.recover()?;
+    assert_eq!(counter_at(&tree, 2)?, Some(1));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// The process dies once the replay is flushed, or once it is merged too, and
+/// before the report is acknowledged: the next start gets the same report and
+/// runs the replay again. What the first run persisted of the tail counts once.
+#[test]
+fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::Result<()> {
+    for merged_before_the_crash in [false, true] {
+        let mut store = LossyStore::new(&[
+            set_counter(1, 1),
+            Step::Flush,
+            put(2, "other", "lost"),
+            Step::FlushLost,
+        ])?;
+        // Logged, and never flushed before the store went down.
+        for step in [
+            add(3, 5),
+            add(3, 5),
+            put(4, "k", "once"),
+            remove_weak(5, "k"),
+        ] {
+            let Step::Write(record) = step else {
+                unreachable!("writes only");
+            };
+            store.wal.append(&record)?;
+        }
+
+        let config = || LossyStore::config(store.dir.path());
+        let report = config().repair()?;
+        {
+            let tree = config().open()?;
+            let records = store.wal.records()?;
+            replay_lost(&tree, &records, &report, store.w, Some(store.floor))?;
+            tree.flush_active_memtable(0)?;
+            if merged_before_the_crash {
+                tree.major_compact(u64::MAX, 0)?;
+            }
+        }
+
+        let tree = config().open()?;
+        let records = store.wal.records()?;
+        reconcile_after_repair(&tree, &records, &report, store.w, Some(store.floor))?;
+        assert_eq!(
+            counter_at(&tree, MAX_SEQNO)?,
+            Some(1 + 5 + 5),
+            "merged before the crash: {merged_before_the_crash}",
+        );
+        assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+        tree.major_compact(u64::MAX, 30)?;
+        assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    }
+    Ok(())
+}
+
+/// The volume has no room for the merge that ends the replay. The call returns
+/// `Ok` all the same, so the place of the tables tells whether it has run.
+#[test]
+fn replay_is_not_done_while_its_merge_is_skipped_for_space() -> lsm_tree::Result<()> {
+    let mem = MemFs::with_capacity(u64::MAX);
+    let dir = tempfile::tempdir()?;
+    let tree = LossyStore::config(dir.path())
+        .with_shared_fs(Arc::new(mem.clone()))
+        .open()?;
+    // The operand survived; the put below it was lost and is replayed.
+    for step in [add(2, 5), Step::Flush, set_counter(1, 1), Step::Flush] {
+        step.run(&tree)?;
+    }
+
+    let used = tree.storage_stats()?.used_bytes;
+    mem.set_capacity(used + 1);
+    let AnyTree::Standard(standard) = &tree else {
+        panic!("a standard tree");
+    };
+    standard.update_runtime_config(|c| c.storage_admission_check = true)?;
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(!is_merged_whole(&tree), "nothing was merged");
+
+    mem.set_capacity(u64::MAX);
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(is_merged_whole(&tree));
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// A put and an operand of one seqno were folded into a value that survived.
+/// The put ties with that value and is replayed on top of it, so the operand
+/// the value had taken in has to come back with the put.
+#[test]
+fn reconciled_replay_keeps_an_operand_folded_onto_a_put_of_its_own_seqno() -> lsm_tree::Result<()> {
+    let steps = || {
+        [
+            // The range tombstone covers the key, so the fold may not zero it.
+            remove_range(1, "c", "d"),
+            set_counter(2, 1),
+            add(2, 5),
+            Step::FlushFolding(4),
+        ]
+    };
+    assert_eq!(
+        value_seqnos(&steps(), b"counter")?,
+        [2],
+        "premise: folded into one value at their seqno",
+    );
+
+    let mut steps = Vec::from(steps());
+    steps.extend([put(5, "a", "lost"), put(6, "z", "lost"), Step::FlushLost]);
+    let store = LossyStore::new(&steps)?;
+    let tree = store.recover()?;
+    assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+    Ok(())
+}
+
+/// Every seqno in the lost table was zeroed, so the bound of the loss is 0,
+/// below all that the table held.
+#[test]
+fn reconciled_replay_restores_a_lost_table_of_zeroed_values() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "a", "x"),
+        put(2, "z", "y"),
+        Step::Flush,
+        Step::Compact(5),
+        Step::LoseNewest,
+    ])?;
+    assert_eq!(store.floor, 4, "premise: the floor covers both");
+    let tree = store.recover_beside_manifest(0)?;
+    assert_eq!(text_at(&tree, "a", MAX_SEQNO)?.as_deref(), Some("x"));
+    assert_eq!(text_at(&tree, "z", MAX_SEQNO)?.as_deref(), Some("y"));
+    Ok(())
+}
+
+/// A delete the bottom level dropped with the put it hid leaves no survivor. It
+/// may lie above the bound of the loss, and the put below it: replaying the put
+/// alone would bring the key back.
+#[test]
+fn reconciled_replay_keeps_a_key_deleted_above_the_bound_of_the_loss() -> lsm_tree::Result<()> {
+    let store = LossyStore::new(&[
+        put(1, "k", "deleted"),
+        Step::Flush,
+        Step::Write(WalRecord {
+            seqno: 6,
+            op: WalOp::Remove { key: b"k".to_vec() },
+        }),
+        Step::Flush,
+        Step::Compact(7),
+        // Concurrent writers apply their lower seqnos late.
+        put(3, "a", "lost"),
+        put(4, "z", "lost"),
+        Step::FlushLost,
+    ])?;
+    let tree = store.recover_beside_manifest(4)?;
+    assert_eq!(text_at(&tree, "a", MAX_SEQNO)?.as_deref(), Some("lost"));
+    assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// A range deletion replayed for the lost range reaches a zeroed value outside
+/// it that is newer than the deletion: the put behind that value is replayed
+/// too, even when it lies above the highest seqno lost.
+#[test]
+fn reconciled_replay_of_a_range_deletion_keeps_a_newer_zeroed_value_outside_the_loss()
+-> lsm_tree::Result<()> {
+    // Past the size of a block, so that every key gets a table of its own.
+    let newer = "newer than the deletion".repeat(1_000);
+    let compacted = || {
+        vec![
+            remove_range(2, "j", "m"),
+            put(3, "a", &newer),
+            put(5, "k", &newer),
+            put(6, "z", &newer),
+            Step::Flush,
+            Step::CompactSplit(7),
+            // Drops the deletion, which kept the value's seqno from zeroing.
+            Step::CompactSplit(7),
+            Step::CompactSplit(7),
+        ]
+    };
+    assert_eq!(
+        value_seqnos(&compacted(), b"k")?,
+        [0],
+        "premise: the deletion is gone and the value zeroed",
+    );
+
+    // A concurrent writer applies its lower seqno late.
+    let mut steps = compacted();
+    steps.extend([put(4, "l", "x"), Step::FlushLost]);
+    let store = LossyStore::new(&steps)?;
+
+    let tree = store.recover_beside_manifest(4)?;
+    assert!(
+        text_at(&tree, "k", MAX_SEQNO)? == Some(newer),
+        "the deletion hides the newer value",
+    );
+    assert_eq!(text_at(&tree, "l", MAX_SEQNO)?.as_deref(), Some("x"));
     Ok(())
 }

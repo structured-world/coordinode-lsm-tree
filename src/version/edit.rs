@@ -568,6 +568,38 @@ pub(crate) fn replay_edits<R: Read>(
     reader: &mut R,
     mode: crate::config::ManifestRecoveryMode,
 ) -> crate::Result<Vec<VersionEdit>> {
+    let mut edits = Vec::new();
+    replay_edits_into(reader, mode, &mut edits)?;
+    Ok(edits)
+}
+
+/// The edits of a log up to the first record that does not read, for a repair
+/// that asks a damaged manifest what it still says. Each is whole and carries
+/// a matching checksum; what followed the damage is unknown.
+///
+/// # Errors
+///
+/// Propagates an environmental failure of `reader`: it says nothing about the
+/// bytes.
+#[cfg(feature = "std")]
+pub(crate) fn readable_edits<R: Read>(reader: &mut R) -> crate::Result<Vec<VersionEdit>> {
+    let mut edits = Vec::new();
+    match replay_edits_into(
+        reader,
+        crate::config::ManifestRecoveryMode::AbsoluteConsistency,
+        &mut edits,
+    ) {
+        Err(e) if e.is_environmental() => Err(e),
+        Ok(()) | Err(_) => Ok(edits),
+    }
+}
+
+/// [`replay_edits`], leaving in `edits` those read before an error.
+fn replay_edits_into<R: Read>(
+    reader: &mut R,
+    mode: crate::config::ManifestRecoveryMode,
+    edits: &mut Vec<VersionEdit>,
+) -> crate::Result<()> {
     use crate::config::ManifestRecoveryMode;
     #[cfg(not(feature = "std"))]
     use crate::io::BufRead;
@@ -581,7 +613,6 @@ pub(crate) fn replay_edits<R: Read>(
     // Buffer the reader so a clean record boundary can be detected (empty fill)
     // without consuming bytes from a genuine trailing record.
     let mut reader = crate::io::BufReader::new(reader);
-    let mut edits = Vec::new();
     let mut scratch = Vec::new();
     loop {
         // No bytes left at a record boundary: the normal end of the log. A crash
@@ -613,7 +644,7 @@ pub(crate) fn replay_edits<R: Read>(
             }
         }
     }
-    Ok(edits)
+    Ok(())
 }
 
 /// A `usize` count that must fit in `u32` for the wire format.

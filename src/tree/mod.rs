@@ -3390,10 +3390,9 @@ impl Tree {
         // delete annihilates one put at compaction: its documented contract
         // pairs it with a key written at most once, byte-identical copies
         // meeting in one compaction stream drain to a single survivor, and a
-        // consumer cannot materialize multiplicity anyway — replaying the
-        // same `remove_weak` twice at one seqno lands on ONE internal key in
-        // its memtable, so a preserved duplicate would replay to the same
-        // physical state the collapsed stream does.
+        // read finds the same through one copy as through two. A consumer
+        // replaying a duplicate would hold it twice (a memtable replaces no
+        // entry) and read no differently.
         runs.sort_by(|a, b| ScanSinceEvent::grouping_order(&a.event, &b.event));
         let mut merged: Vec<(ScanSinceEvent, usize, usize)> = Vec::new();
         let mut iter = runs.into_iter().peekable();
@@ -3687,23 +3686,17 @@ impl Tree {
     ///   the records in it, however high the boundary. The tree opens and
     ///   answers from the rest. After a repair, do not take `Ok(false)` as "no
     ///   change" until what its [`RepairReport`](crate::RepairReport) names as
-    ///   lost is written back from the caller's log
-    ///   ([`wal_replay_scope`](crate::RepairReport::wal_replay_scope)): every
-    ///   record above the boundary that did not survive, also one that a newer
-    ///   surviving record of its key supersedes. A replay that restores only
-    ///   the newest state leaves that one out, and the query then misses it.
-    ///   At or below a boundary above 0 a compaction may have folded the record
-    ///   into the surviving one, and no window there is answered. A boundary
-    ///   of 0 says that nothing was folded, and a window from 0 is answered:
-    ///   there, the lost records of seqno 0 are written back too. Neither
+    ///   lost is written back from the caller's log, with the boundary known,
+    ///   as `docs/external-wal.md` § Replay after repair describes. Neither
     ///   a successful open nor a restart does that; a report not yet
     ///   [acknowledged](crate::AbstractTree::acknowledge_repair_report) is
     ///   handed out again by `Config::open_or_repair`, not by this query.
     /// - A manifest repair ([`Config::repair`](crate::Config::repair),
-    ///   [`Config::open_or_repair`](crate::Config::open_or_repair)) cannot
-    ///   learn the boundary from the tables. It takes the one given in
-    ///   [`Config::repair_retention_floor`](crate::Config::repair_retention_floor),
-    ///   by default 0, as if no history had ever been collected.
+    ///   [`Config::open_or_repair`](crate::Config::open_or_repair)) keeps the
+    ///   highest boundary the store still records. When
+    ///   [`RepairReport::unknowable_losses`](crate::RepairReport::unknowable_losses)
+    ///   is not empty, the record may have been lost and the boundary may be
+    ///   too low: the query then answers for history that was collected.
     /// - A flush or compaction of release 8.1.3 or earlier, given a watermark
     ///   of 1, folded records of seqno 0. Only a query with `from` at 0 can
     ///   miss them.
@@ -7249,6 +7242,12 @@ impl Tree {
                     if !whole {
                         lost.push(seq);
                     }
+                    // The history it collected is gone whether its tables are
+                    // taken in or left to the scan. Its last table names the
+                    // floor; without that one the flush is among the lost.
+                    if let Some(floor) = members.iter().find_map(|member| member.mark.floor) {
+                        recovery.retention_floor = recovery.retention_floor.max(floor);
+                    }
                     kept.extend(members.iter().map(|member| member.table.id));
                 } else {
                     log::warn!(
@@ -7469,6 +7468,7 @@ impl Tree {
             config.manifest_recovery_mode,
             config.encryption.clone(),
         )?;
+        recovery.check_creation_log(tree_path, || holds_table_or_blob_files(config))?;
         // A restore opens the folder with its marker in place, and only a
         // restore does. A flush found there is an interrupted attempt's, of
         // the pinned memtable contents this restore writes again: taken in, it
@@ -8988,19 +8988,8 @@ fn new_entry_holders(fs: &dyn Fs, folder: &Path) -> crate::Result<Vec<crate::pat
 
 /// Returns `true` if any tables folder of the tree (the primary one and every
 /// [`level_routes`](crate::Config::level_routes) one) or its `blobs/` folder
-/// holds a file, or the tree folder holds an edit log holding an edit.
-///
-/// Used by [`Tree::open`], for a directory with no installed snapshot, to
-/// distinguish a fresh directory or a creation that never completed (empty
-/// folders, a snapshot never renamed into place: nothing of value, safe to
-/// `create_new` over) from a lost manifest, a half-written checkpoint or
-/// another interrupted sealing (files already placed: must error rather than
-/// silently overwrite, and leave the files to orphan cleanup).
-///
-/// A missing folder is treated as "no state": `create_new` is what creates
-/// the directories in the first place, so callers may invoke `Tree::open`
-/// against a path that does not exist yet.
-fn has_existing_version_state(config: &Config) -> crate::Result<bool> {
+/// holds a file.
+pub(crate) fn holds_table_or_blob_files(config: &Config) -> crate::Result<bool> {
     let blobs = (
         config.path.join(crate::file::BLOBS_FOLDER),
         Arc::clone(&config.fs),
@@ -9015,6 +9004,27 @@ fn has_existing_version_state(config: &Config) -> crate::Result<bool> {
             Err(e) if e.kind() == crate::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+    }
+    Ok(false)
+}
+
+/// Returns `true` if a tables or blob folder of the tree holds a file (see
+/// [`holds_table_or_blob_files`]), or the tree folder holds an edit log
+/// holding an edit.
+///
+/// Used by [`Tree::open`], for a directory with no installed snapshot, to
+/// distinguish a fresh directory or a creation that never completed (empty
+/// folders, a snapshot never renamed into place: nothing of value, safe to
+/// `create_new` over) from a lost manifest, a half-written checkpoint or
+/// another interrupted sealing (files already placed: must error rather than
+/// silently overwrite, and leave the files to orphan cleanup).
+///
+/// A missing folder is treated as "no state": `create_new` is what creates
+/// the directories in the first place, so callers may invoke `Tree::open`
+/// against a path that does not exist yet.
+fn has_existing_version_state(config: &Config) -> crate::Result<bool> {
+    if holds_table_or_blob_files(config)? {
+        return Ok(true);
     }
     // A tree's history (a clear, the retention floor it raised) outlives its
     // tables, and a lost snapshot leaves its log behind: an edit in any log,

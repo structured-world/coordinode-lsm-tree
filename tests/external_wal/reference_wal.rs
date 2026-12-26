@@ -89,6 +89,13 @@ impl ReferenceWal {
     /// Appends one record and fsyncs. On return the record is durable, so it is
     /// safe to apply the matching engine write (log-before-apply).
     pub(crate) fn append(&mut self, record: &WalRecord) -> io::Result<()> {
+        self.write(record)?;
+        self.file.sync_all()
+    }
+
+    /// Appends one record without the fsync: a killed process leaves it in
+    /// the system's hands, only a power loss would take it.
+    pub(crate) fn write(&mut self, record: &WalRecord) -> io::Result<()> {
         let mut buf = Vec::new();
         encode_record(record, &mut buf);
         // Frame: [u32 payload length][payload]. The length prefix lets the
@@ -96,9 +103,7 @@ impl ReferenceWal {
         let len = u32::try_from(buf.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL record too large"))?;
         self.file.write_all(&len.to_le_bytes())?;
-        self.file.write_all(&buf)?;
-        self.file.sync_all()?;
-        Ok(())
+        self.file.write_all(&buf)
     }
 
     /// Reads every surviving record back in append order.

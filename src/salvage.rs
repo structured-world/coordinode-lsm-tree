@@ -726,7 +726,7 @@ fn arbitrate_mirrors(
 /// open to sweep. A foreign artifact is never reclaimed (it may belong to a
 /// concurrent salvage); termination holds because every probe advances the
 /// counter and the on-disk artifacts are finite.
-fn next_arb_temp(
+pub(crate) fn next_arb_temp(
     fs: &alloc::sync::Arc<dyn crate::fs::Fs>,
     dest: &std::path::Path,
 ) -> crate::Result<std::path::PathBuf> {

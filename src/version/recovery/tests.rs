@@ -23,6 +23,7 @@ fn recovery_with(version_id: u64, table_ids: Vec<Vec<Vec<RecoveredTable>>>) -> R
         flush_watermark: 0,
         routes: Vec::new(),
         closed_cleanly: false,
+        creation_log_missing: false,
     }
 }
 

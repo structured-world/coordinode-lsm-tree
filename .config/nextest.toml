@@ -82,6 +82,12 @@ threads-required = "num-cpus"
 filter = "test(fuzz_heal_bitrot)"
 slow-timeout = { period = "90s", terminate-after = 2 }
 
+# The crash recovery fuzzer has the same budget, but goes on past it, for 240s
+# at most, until every kind of case it is for has come up.
+[[profile.default.overrides]]
+filter = "test(fuzz_recovery_crash_and_bitrot)"
+slow-timeout = { period = "100s", terminate-after = 3 }
+
 # CI profile: retries for flaky tests, JUnit XML output, longer timeouts.
 [profile.ci]
 retries = 2
@@ -113,3 +119,8 @@ threads-required = "num-cpus"
 [[profile.ci.overrides]]
 filter = "test(fuzz_heal_bitrot)"
 slow-timeout = { period = "90s", terminate-after = 2 }
+
+# See the default-profile override of the same filter.
+[[profile.ci.overrides]]
+filter = "test(fuzz_recovery_crash_and_bitrot)"
+slow-timeout = { period = "100s", terminate-after = 3 }

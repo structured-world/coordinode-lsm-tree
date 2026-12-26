@@ -543,6 +543,12 @@ fn print_report(report: &lsm_tree::RepairReport, db_dir: &std::path::Path) {
     for (path, reason) in &report.unreadable_files {
         println!("  skipped {} — {reason}", path.display());
     }
+    // No loss, but the reason can matter: rows a compaction filter removed may
+    // be readable again.
+    println!("left out:      {}", report.excluded_files.len());
+    for (path, reason) in &report.excluded_files {
+        println!("  left out {}: {reason}", path.display());
+    }
     if !report.blob_files_salvaged.is_empty() {
         println!("blob salvage:  {}", report.blob_files_salvaged.len());
         for (path, note) in &report.blob_files_salvaged {
@@ -574,7 +580,9 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
         WalReplayScope::LostUpTo(bound) => {
             println!(
                 "wal replay:    REQUIRED — besides the usual tail, reconcile every retained \
-                 record with seqno <= {bound} whose key falls in a range below",
+                 record whose key falls in a range below and whose seqno is at or below {bound} \
+                 or the retention floor, whichever is higher (all of them if the floor is not \
+                 known)",
             );
         }
         // An unscopable loss has NEITHER a seqno bound NOR a key range: its
@@ -585,7 +593,8 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
             println!(
                 "wal replay:    REQUIRED — a loss could not be localized at all: reconcile \
                  every retained record across the ENTIRE KEYSPACE, in ONE pass (iterating \
-                 the ranges below on top of it would subtract the same survivors twice)",
+                 the ranges below on top of it would subtract the same survivors twice), \
+                 with the retention floor not known",
             );
         }
         WalReplayScope::FullHistory => {
@@ -595,14 +604,20 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
             );
         }
     }
-    // "Reconcile", not "replay": a put or a delete may be re-applied blindly,
-    // but a merge OPERAND that survived the repair and is applied again is
-    // FOLDED TWICE and silently changes the value. The surviving operands must
-    // be subtracted first, and folded chains leave a superseded-record floor
-    // that absence from that subtraction does not disprove.
+    // "Reconcile", not "replay": a merge OPERAND that survived the repair and
+    // is applied again is FOLDED TWICE and silently changes the value. The
+    // surviving operands must be subtracted first, and a folded chain leaves
+    // none to subtract: there a survivor at or below the retention floor
+    // stands for the older records.
     println!(
         "               merge operands are NOT blindly replayable: subtract the survivors \
-         from Tree::scan_since_seqno_in_range and honour the folded-record floor first",
+         from Tree::scan_since_seqno_in_range first, and leave out what a survivor at or \
+         below the retention floor stands for",
+    );
+    println!(
+        "               after the replay, flush and run a major compaction, both at GC watermark \
+         0 and without a compaction filter, before the first read; it is done once every \
+         table is in the last level",
     );
     println!("               full procedure: docs/external-wal.md, Replay after repair");
     for (path, lo, hi, bound) in &report.lost_coverage {

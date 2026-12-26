@@ -87,6 +87,45 @@ fn repair_rebuilds_manifest_and_db_reopens() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// A file the repair read and left out is no loss, but why it was left out can
+/// matter: rows a compaction filter removed may be readable again. The report
+/// is gone once the command returns. Guards against an operator who is told of
+/// no such file.
+#[test]
+fn repair_prints_the_files_it_left_out() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    {
+        let tree = Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .open()?;
+        tree.insert("a", "1", 1);
+        tree.flush_active_memtable(0)?;
+    }
+    nuke_manifest(dir.path())?;
+    // An empty file above every table: no table was written into it.
+    let left_out = dir.path().join("tables").join("1000");
+    std::fs::write(&left_out, b"")?;
+
+    let out = Command::new(SST_DUMP_BIN)
+        .arg(dir.path())
+        .arg("repair")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|line| line.contains(&*left_out.to_string_lossy()))
+        .ok_or_else(|| format!("the file left out is not named: {stdout}"))?;
+    assert!(
+        line.contains("left out") && line.contains("no table was written into"),
+        "the reason is given beside the file: {line}"
+    );
+    Ok(())
+}
+
 /// A repair that drops a table regresses persisted state below an external
 /// WAL's trim watermark, so the tail replay that watermark implies is no
 /// longer sufficient. The CLI is the operator's whole view of the repair:

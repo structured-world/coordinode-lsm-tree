@@ -319,10 +319,9 @@ impl fmt::Display for Error {
     }
 }
 
-// `core::error::Error` (stable since 1.81, MSRV here is 1.92) so this error
-// is usable as a trait-object source under both `std` and `no_std`. Under
-// `std`, `std::error::Error` re-exports `core::error::Error`, so this is the
-// same impl std callers have always seen.
+// `core::error::Error` so this error is usable as a trait-object source under
+// both `std` and `no_std`. Under `std`, `std::error::Error` re-exports
+// `core::error::Error`, so this is the same impl std callers have always seen.
 impl core::error::Error for Error {}
 
 /// Bridge from `std::io::Error`. Maps the std `ErrorKind` to

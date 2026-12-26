@@ -1178,10 +1178,76 @@ fn blob_tree_repair_seeds_the_configured_boundary() -> lsm_tree::Result<()> {
     assert_repair_seeds_the_configured_boundary(true)
 }
 
-/// Without a configured floor a repair serves every snapshot: the rebuilt
-/// manifest has no evidence of collected history, and the external-WAL
-/// reconciliation that follows a repair reads intermediate snapshots back,
-/// so the engine must not guess a boundary the caller did not state.
+/// A repair beside a manifest that still reads keeps the boundary recorded
+/// there: with nothing configured the repaired tree refuses what the source
+/// refused, instead of answering a collected snapshot from what is left. A
+/// configured floor raises that boundary and never lowers it.
+#[cfg(feature = "std")]
+fn assert_repair_keeps_the_boundary_of_a_readable_manifest(
+    kv_separated: bool,
+) -> lsm_tree::Result<()> {
+    // What the caller configures, given the recorded floor.
+    let choices: [fn(SeqNo) -> Option<SeqNo>; 3] =
+        [|_| None, |_| Some(0), |recorded| Some(recorded + 1)];
+    for configure in choices {
+        let PrunedTree {
+            tree,
+            first,
+            watermark,
+            seqno,
+            folder,
+            ..
+        } = pruned_tree(kv_separated)?;
+        let recorded = tree.oldest_retained_seqno();
+        assert_eq!(recorded, watermark - 1, "premise: the source collected");
+        drop(tree);
+
+        let next = seqno.get();
+        let mut config = Config::new(
+            folder.path(),
+            SequenceNumberCounter::new(next),
+            SequenceNumberCounter::default(),
+        );
+        let configured = configure(recorded);
+        let expected = recorded.max(configured.unwrap_or(0));
+        if let Some(floor) = configured {
+            config = config.repair_retention_floor(floor);
+        }
+        if kv_separated {
+            config = config.with_kv_separation(Some(Default::default()));
+        }
+        config.repair()?;
+
+        let tree = reopen(folder.path(), kv_separated, next)?;
+        let oldest = tree.oldest_retained_seqno();
+        assert_eq!(oldest, expected, "configured: {configured:?}");
+        let below = first + 1;
+        assert_below_retention(tree.get("k", below).unwrap_err(), below, oldest);
+        assert_eq!(
+            tree.get("k", oldest + 1)?.as_deref(),
+            Some(b"v2".as_slice()),
+            "the first snapshot above the boundary is served"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn repair_beside_a_readable_manifest_keeps_its_boundary() -> lsm_tree::Result<()> {
+    assert_repair_keeps_the_boundary_of_a_readable_manifest(false)
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn blob_tree_repair_beside_a_readable_manifest_keeps_its_boundary() -> lsm_tree::Result<()> {
+    assert_repair_keeps_the_boundary_of_a_readable_manifest(true)
+}
+
+/// A floor a compaction raised is in the manifest alone. Lost with it, and with
+/// none configured, the repair serves every snapshot: the external-WAL
+/// reconciliation that follows reads intermediate snapshots back, so the engine
+/// must not guess a boundary the store does not record.
 #[cfg(feature = "std")]
 #[test]
 fn repair_without_a_configured_boundary_serves_every_snapshot() -> lsm_tree::Result<()> {

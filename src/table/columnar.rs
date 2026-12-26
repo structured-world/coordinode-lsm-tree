@@ -2318,7 +2318,7 @@ pub(crate) struct PointPage<'a> {
 pub(crate) struct ValueColumns<'a> {
     /// The sub-columns, each id checked against the ones before it. Held
     /// inline for the usual one or two.
-    columns: smallvec::SmallVec<[ValueColumn<'a>; 2]>,
+    columns: smallvec::SmallVec<ValueColumn<'a>, 2>,
     /// Whether any of them carries nulls.
     nullable: bool,
     /// Whether they are the cells of a split row; known once finished.
@@ -3024,7 +3024,7 @@ pub(crate) fn point_version(
         ));
     }
     // Each page's first position, checked through the last row of its run.
-    let mut starts: smallvec::SmallVec<[u32; 2]> = smallvec::SmallVec::new();
+    let mut starts: smallvec::SmallVec<u32, 2> = smallvec::SmallVec::new();
     if let Some((_, start)) = deletes {
         let mut at = start;
         let mut before = 0u32;

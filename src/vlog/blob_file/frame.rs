@@ -559,7 +559,7 @@ impl DecodedFrame {
 /// The rows of a head's table: in place for a value of up to eight chunks
 /// (2 MiB at the default chunk size), which is most chunked values, and on
 /// the heap past that.
-pub(crate) type ChunkSpecs = smallvec::SmallVec<[ChunkSpec; 8]>;
+pub(crate) type ChunkSpecs = smallvec::SmallVec<ChunkSpec, 8>;
 
 /// One chunk of a chunked value as its head's table lists it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1218,12 +1218,18 @@ fn decompress(
 
         #[cfg(feature = "lz4")]
         CompressionType::Lz4 => {
-            // Straight into the payload's allocation, unzeroed: zeroing bytes
-            // about to be written buys nothing. SAFETY: the slice goes to this
-            // one decoder and no open trait, and it refuses a match reaching
-            // before the output, so it never reads an unwritten position
-            // whatever the stream holds; the length check below rejects a
-            // short fill.
+            // Straight into the payload's allocation, unzeroed.
+            // SAFETY: a known exception, not a proof. A `&mut [u8]` must cover
+            // initialized bytes, and this one does not until the decoder has
+            // filled it; the decoder takes no `MaybeUninit` output that would
+            // avoid it. Accepted because zeroing the buffer first makes scans
+            // of 16 KiB blobs about 9% slower and random reads of them 4%.
+            // It rests on what this one decoder does, so check it again when
+            // the decoder changes: it copies a short match in blocks of a fixed
+            // size, which may take in unwritten bytes past the match, but only
+            // through `copy_within`, an untyped copy, and what follows writes
+            // over them. Every other read is of bytes already written, whatever
+            // the stream holds, and the length check below rejects a short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
             let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
             let written = lz4_flex::block::decompress_into(stored, &mut builder)
@@ -1237,8 +1243,12 @@ fn decompress(
 
         #[cfg(zstd_any)]
         CompressionType::Zstd(_) => {
-            // SAFETY: as for lz4 above; the decoder resolves matches in a
-            // window of its own and refuses an offset past what it wrote.
+            // Unzeroed: zeroing bytes about to be written buys nothing.
+            // SAFETY: the slice goes to this one decoder and no open trait. It
+            // writes the slice front to back, refuses an offset past what it
+            // wrote, and copies a match in steps no longer than its distance,
+            // so it never reads an unwritten position whatever the frame
+            // holds; the length check below rejects a short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
             let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
             let written = crate::compression::ZstdBackend::decompress_into(stored, &mut builder)
