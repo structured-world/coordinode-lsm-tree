@@ -1625,6 +1625,101 @@ fn live_tables(image: &Image, shape: &Shape, caller: &Caller) -> Vec<PathBuf> {
     )
 }
 
+/// Leaves the store in `image` as a compaction of all its tables does that is
+/// cut short after some of its outputs, with its manifest lost since and one of
+/// its inputs damaged. Returns that input, or `None`, and the image as it was,
+/// where the store does not open or has nothing to merge into several outputs.
+fn strand_outputs(
+    image: &mut Image,
+    shape: &Shape,
+    caller: &Caller,
+    policy: Policy,
+    rng: &mut Rng,
+    coverage: &Coverage,
+) -> Option<(String, PathBuf)> {
+    let is_table = |path: &Path| path.starts_with("tables");
+    let disk = Disk::simulated(image);
+    disk.injector.hold_removals_of_other_threads();
+    let tree = shape
+        .config(disk.fs.clone(), caller.next_seqno)
+        .open()
+        .ok()?;
+    let inputs: Vec<PathBuf> = tree
+        .current_version()
+        .iter_tables()
+        .map(|table| Path::new("tables").join(table.id().to_string()))
+        .collect();
+    if inputs.len() < 2 {
+        return None;
+    }
+    let mut before = Image::of(&*disk.fs, &disk.root);
+    let watermark = Run::watermark(caller.w + 1, rng);
+    let target = *rng.pick(&[1, 4_000, 12_000]);
+    tree.major_compact(target, watermark).ok()?;
+    let after = Image::of(&*disk.fs, &disk.root);
+    let mut outputs: Vec<PathBuf> = tree
+        .current_version()
+        .iter_tables()
+        .map(|table| Path::new("tables").join(table.id().to_string()))
+        .filter(|path| !inputs.contains(path))
+        .collect();
+    drop(tree);
+    // A run writes its outputs in key order, and so by rising ids.
+    outputs.sort_by_key(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.and_then(|name| name.parse::<u64>().ok())
+    });
+    if outputs.len() < 2 {
+        return None;
+    }
+    outputs.truncate(1 + rng.below(outputs.len() - 1));
+    for (path, bytes) in after.files {
+        let is_new_blob =
+            !is_table(&path) && path.starts_with("blobs") && !before.files.contains_key(&path);
+        if outputs.contains(&path) || is_new_blob {
+            before.files.insert(path, bytes);
+        }
+    }
+    before
+        .files
+        .retain(|path, _| !["v#", "edits-#"].contains(&kind_of(path).as_str()));
+
+    // The oldest input as often as any other: with a newer one unread, the
+    // caller begins with a clear, and what the repair kept is not read.
+    let oldest = inputs.iter().min_by_key(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.and_then(|name| name.parse::<u64>().ok())
+    });
+    let input = if rng.one_in(2) {
+        oldest?.clone()
+    } else {
+        rng.pick(&inputs).clone()
+    };
+    let bytes = before.files.get_mut(&input).filter(|b| !b.is_empty())?;
+    let from = rng.below(bytes.len());
+    let len = (1 + rng.below(64)).min(bytes.len() - from);
+    for byte in &mut bytes[from..from + len] {
+        *byte = !*byte;
+    }
+
+    let report = shape
+        .config(Arc::new(before.disk()), caller.next_seqno)
+        .repair_with_resurrection(policy.salvage, policy.allow_resurrection);
+    if let Ok(report) = report {
+        let left_out = report
+            .excluded_files
+            .iter()
+            .any(|(path, _)| outputs.iter().any(|output| path.ends_with(output)));
+        coverage.hit(if left_out {
+            "run cut short left out"
+        } else {
+            "run cut short kept beside a damaged input"
+        });
+    }
+    *image = before;
+    Some(("input of a run cut short".into(), input))
+}
+
 /// Runs case `seed`. `scene` is left holding what the recovery last began
 /// from.
 fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), String> {
@@ -1648,10 +1743,17 @@ fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), Str
     let live = live_tables(&image, &shape, &caller);
     let undamaged = image.clone();
     let mut damage = Vec::new();
-    for _ in 0..*rng.pick(&[0, 1, 1, 2]) {
-        if let Some((what, path)) = image.damage(&mut rng) {
-            coverage.hit(&what);
-            damage.push((what, path));
+    if rng.one_in(4) {
+        damage.extend(strand_outputs(
+            &mut image, &shape, &caller, policy, &mut rng, coverage,
+        ));
+    }
+    if damage.is_empty() {
+        for _ in 0..*rng.pick(&[0, 1, 1, 2]) {
+            if let Some((what, path)) = image.damage(&mut rng) {
+                coverage.hit(&what);
+                damage.push((what, path));
+            }
         }
     }
     let harm = Harm {
@@ -2061,6 +2163,8 @@ fn fuzz_recovery_crash_and_bitrot() {
         "loss scoped",
         "table salvaged",
         "blob file salvaged",
+        "run cut short left out",
+        "run cut short kept beside a damaged input",
     ]
     .map(String::from)
     .to_vec();

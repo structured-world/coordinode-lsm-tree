@@ -6996,16 +6996,13 @@ fn plan_cuts(
             plan.cuts.push((index, InputCut::Whole(last_slice)));
             continue;
         }
-        // The least key above the last one consumed. Only byte order has one,
-        // and a key of the greatest length has none to store; such an input
-        // stays beside the slices, and the overlap is judged as any.
-        if !comparator.is_lexicographic() || last.len() >= usize::from(u16::MAX) {
+        // Without such a key the input stays beside the slices, and the
+        // overlap is judged as any.
+        let Some(bound) = least_key_above(&last, comparator) else {
             plan.settles_every_input = false;
             continue;
-        }
-        let mut bound = last.to_vec();
-        bound.push(0);
-        plan.cuts.push((index, InputCut::Below(bound.into())));
+        };
+        plan.cuts.push((index, InputCut::Below(bound)));
     }
     Ok(plan)
 }
@@ -7040,6 +7037,158 @@ fn hold_every_key(
         }
     }
     Ok(true)
+}
+
+/// The first outputs of a run cut short that stay beside its damaged inputs.
+#[cfg(feature = "std")]
+struct FirstOutputs {
+    kept: crate::HashSet<TableId>,
+    /// The last key they hold: all the inputs held up to it is theirs.
+    last: UserKey,
+    /// What each input that reaches below `last` gives up to them.
+    cuts: Vec<(usize, InputCut)>,
+}
+
+/// Finds the outputs of a run cut short that hold rows a damaged input lost.
+///
+/// A run writes its outputs in key order and names in each the one before it.
+/// The unbroken chain from its first output so holds all the run kept of its
+/// inputs up to the chain's last key, whatever became of the inputs since. Each
+/// input gives up that much, and no row is read from both.
+///
+/// `None` where no input is damaged, whose rows are then all in the inputs, or
+/// where the chain cannot be shown to start the run, or where a table outside
+/// the run may hold the same rows: an older table an input was compacted from,
+/// or a later output of one of its tables.
+///
+/// # Errors
+///
+/// Propagates a failure to read a table.
+#[cfg(feature = "std")]
+fn first_outputs_beside_damaged_inputs(
+    config: &Config,
+    recovered_tables: &[RecoveredTable],
+    scanned_table_ids: &crate::HashSet<TableId>,
+    excluded: &crate::HashSet<TableId>,
+    lineage_by_id: &crate::HashMap<TableId, Vec<TableId>>,
+    inputs: &[TableId],
+    outputs: &[TableId],
+) -> crate::Result<Option<FirstOutputs>> {
+    let comparator = config.comparator.as_ref();
+    let by_id: crate::HashMap<TableId, (&Table, bool)> = recovered_tables
+        .iter()
+        .map(|(t, fidelity, ..)| (t.id(), (t, fidelity.is_complete())))
+        .collect();
+    let is_whole = |id: &TableId| by_id.get(id).is_some_and(|(_, complete)| *complete);
+    if inputs.iter().any(|id| excluded.contains(id))
+        || inputs
+            .iter()
+            .all(|id| is_whole(id) || !scanned_table_ids.contains(id))
+    {
+        return Ok(None);
+    }
+
+    let after = |prev: Option<TableId>| {
+        outputs
+            .iter()
+            .filter_map(|id| by_id.get(id))
+            .filter(move |(table, _)| table.metadata.lineage_prev == prev)
+    };
+    // Each part of a run split by key ranges has a first output of its own.
+    let mut firsts = after(None);
+    let (Some((head, true)), None) = (firsts.next(), firsts.next()) else {
+        return Ok(None);
+    };
+    let mut tail = *head;
+    let mut kept = crate::HashSet::default();
+    kept.insert(head.id());
+    while let Some((next, true)) = after(Some(tail.id())).next() {
+        if !kept.insert(next.id()) {
+            return Ok(None);
+        }
+        tail = next;
+    }
+    // The last ROW, not the end of the range: a clipped range tombstone
+    // carries that past the last key consumed.
+    let Some(row) = tail.iter().next_back() else {
+        return Ok(None);
+    };
+    let last = row?.key.user_key;
+
+    // The tables the inputs were compacted from hold rows the chain holds too.
+    // Those of an unreadable table are not known by name, only as older.
+    let mut unknown: Vec<TableId> = Vec::new();
+    let mut seen: crate::HashSet<TableId> = inputs.iter().copied().collect();
+    let mut worklist: Vec<TableId> = Vec::new();
+    for id in inputs {
+        if let Some(from) = lineage_by_id.get(id) {
+            worklist.extend(from.iter().filter(|from| *from != id));
+        } else if !by_id.contains_key(id) && scanned_table_ids.contains(id) {
+            unknown.push(*id);
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        if by_id.contains_key(&id) || inputs.contains(&id) || excluded.contains(&id) {
+            return Ok(None);
+        }
+        if seen.insert(id) && scanned_table_ids.contains(&id) {
+            unknown.push(id);
+        }
+    }
+
+    let lowest = lowest_served(head, comparator);
+    let mut cuts = Vec::new();
+    for (index, (table, ..)) in recovered_tables.iter().enumerate() {
+        let id = table.id();
+        let from = lowest_served(table, comparator);
+        let max = table.metadata.key_range.max();
+        if !inputs.contains(&id) {
+            let lineage = table.metadata.lineage.as_deref();
+            if outputs.contains(&id) || lineage == Some(inputs) {
+                continue;
+            }
+            let of_the_run = |id: &TableId| inputs.contains(id) || outputs.contains(id);
+            let may_be_read_twice = unknown.iter().any(|input| id < *input)
+                && comparator.compare(from, &last) != core::cmp::Ordering::Greater
+                && comparator.compare(lowest, max) != core::cmp::Ordering::Greater;
+            if may_be_read_twice || lineage.is_some_and(|from| from.iter().any(of_the_run)) {
+                return Ok(None);
+            }
+            continue;
+        }
+        if comparator.compare(from, lowest) == core::cmp::Ordering::Less {
+            // An output before the head is gone, or the run dropped what the
+            // input starts with; only the first would lose rows.
+            return Ok(None);
+        }
+        if comparator.compare(from, &last) == core::cmp::Ordering::Greater {
+            continue;
+        }
+        if comparator.compare(max, &last) != core::cmp::Ordering::Greater {
+            cuts.push((index, InputCut::Whole(head.id())));
+            continue;
+        }
+        let Some(bound) = least_key_above(&last, comparator) else {
+            return Ok(None);
+        };
+        cuts.push((index, InputCut::Below(bound)));
+    }
+    Ok(Some(FirstOutputs { kept, last, cuts }))
+}
+
+/// The least key above `key`. Only byte order has one, and a key of the
+/// greatest length has none to store.
+#[cfg(feature = "std")]
+fn least_key_above(
+    key: &UserKey,
+    comparator: &dyn crate::comparator::UserComparator,
+) -> Option<UserKey> {
+    if !comparator.is_lexicographic() || key.len() >= usize::from(u16::MAX) {
+        return None;
+    }
+    let mut above = key.to_vec();
+    above.push(0);
+    Some(above.into())
 }
 
 /// Phase 2 of [`repair_tree`]: build a manifest from what the scan recovered,
@@ -7832,12 +7981,14 @@ fn rebuild_from_scan(
     // Failing the repair over that would leave a store no run can open, and
     // keeping the outputs instead would drop rows of the output that is gone;
     // the report names the consequence.
-    // An input found damaged counts as there: the scan reports its loss either
-    // way. An emptied one does not: a tree empties an input only once the run
+    // An input found damaged counts as there, but the outputs may hold what it
+    // lost: the first of them, up to the first one gone, then stay in place of
+    // what the inputs held that far, and only the rest gives way. An emptied
+    // input does not count: a tree empties an input only once the run
     // is installed, and the outputs hold the only copy of its rows. Nor does an
     // installed slice of a tight-space pass give way, for the same reason; the
     // slices after it do, and an input that is gone was consumed by it.
-    let gave_way: crate::HashSet<TableId> = {
+    let cut_short: Vec<(Vec<TableId>, Vec<TableId>)> = {
         let mut runs: crate::HashMap<&[TableId], Vec<&Table>> = crate::HashMap::default();
         let mut installed_runs: crate::HashSet<&[TableId]> = crate::HashSet::default();
         for (table, ..) in &recovered_tables {
@@ -7882,9 +8033,63 @@ fn rebuild_from_scan(
                             && !is_output(input)
                     })
             })
-            .flat_map(|(_, outputs)| outputs.into_iter().map(Table::id))
+            .map(|(inputs, outputs)| {
+                (
+                    inputs.to_vec(),
+                    outputs.into_iter().map(Table::id).collect(),
+                )
+            })
             .collect()
     };
+    let mut gave_way: crate::HashSet<TableId> = crate::HashSet::default();
+    // Inputs that no longer reach what the kept outputs of their run hold.
+    let mut settled_inputs: crate::HashSet<TableId> = crate::HashSet::default();
+    // Damaged inputs left out for the outputs that hold their rows up to a key.
+    let mut superseded_damaged: Vec<(PathBuf, UserKey)> = Vec::new();
+    for (inputs, outputs) in cut_short {
+        let Some(FirstOutputs { kept, last, cuts }) = first_outputs_beside_damaged_inputs(
+            config,
+            &recovered_tables,
+            &scanned_table_ids,
+            &redundant_excluded_ids,
+            &lineage_by_id,
+            &inputs,
+            &outputs,
+        )?
+        else {
+            gave_way.extend(outputs);
+            continue;
+        };
+        log::info!(
+            "repair: a compaction of {inputs:?} was cut short and an input of it is damaged; \
+             its outputs {kept:?} stay for all the inputs held up to {last:?}",
+        );
+        for (index, cut) in cuts {
+            let Some((table, fidelity, path, _)) = recovered_tables.get_mut(index) else {
+                continue;
+            };
+            match cut {
+                InputCut::Whole(output) => {
+                    incorporated.push((table.id(), output));
+                    if !fidelity.is_complete() {
+                        superseded_damaged.push((path.clone(), last.clone()));
+                    }
+                }
+                InputCut::Below(bound) => {
+                    *table = table.reopen_restricted_with(bound, held_descriptors(config))?;
+                }
+            }
+        }
+        let kept_paths: Vec<&PathBuf> = recovered_tables
+            .iter()
+            .filter(|(table, ..)| kept.contains(&table.id()))
+            .map(|(_, _, path, _)| path)
+            .collect();
+        lineage_partial
+            .retain(|(input, output, ..)| !inputs.contains(input) || !kept_paths.contains(&output));
+        gave_way.extend(outputs.into_iter().filter(|id| !kept.contains(id)));
+        settled_inputs.extend(inputs);
+    }
     if !gave_way.is_empty() {
         incorporated.retain(|(_, by)| !gave_way.contains(by));
         let candidates = core::mem::take(&mut recovered_tables);
@@ -8036,7 +8241,11 @@ fn rebuild_from_scan(
         let mut visited: crate::HashSet<TableId> = crate::HashSet::default();
         let mut worklist: Vec<TableId> = inputs.clone();
         while let Some(id) = worklist.pop() {
-            if id == table.id() || !visited.insert(id) || inputs_superseded.contains(&id) {
+            if id == table.id()
+                || !visited.insert(id)
+                || inputs_superseded.contains(&id)
+                || settled_inputs.contains(&id)
+            {
                 continue;
             }
             if redundant_excluded_ids.contains(&id) {
@@ -8170,7 +8379,7 @@ fn rebuild_from_scan(
     // (whole-file recovery failed before the coverage was captured) is
     // unscopable and joins `unknowable_losses` instead.
     let mut salvaged_unknowable: Vec<PathBuf> = Vec::new();
-    let salvaged_coverage: Vec<(PathBuf, UserKey, UserKey, Option<SeqNo>)> = recovered_tables
+    let mut salvaged_coverage: Vec<(PathBuf, UserKey, UserKey, Option<SeqNo>)> = recovered_tables
         .iter()
         .filter(|(_, fidelity, ..)| !fidelity.is_complete())
         .filter_map(|(_, _, source_path, _)| {
@@ -8187,6 +8396,27 @@ fn rebuild_from_scan(
             }
         })
         .collect();
+    // What such an input held past the outputs that stand for it is in neither.
+    for (path, last) in superseded_damaged {
+        match coverage_by_path
+            .get(&path)
+            .filter(|_| !earlier_replacements.contains(&path))
+        {
+            Some((_, hi, bound))
+                if config.comparator.compare(hi, &last) == core::cmp::Ordering::Greater =>
+            {
+                salvaged_coverage.push((path, last, hi.clone(), *bound));
+            }
+            Some(_) => {}
+            None => salvaged_unknowable.push(path),
+        }
+    }
+    // A replacement may have been restricted since it was queued.
+    for (_, _, dest, restricted) in &mut swap_after_commit {
+        if let Some((table, ..)) = recovered_tables.iter().find(|(_, _, at, _)| at == dest) {
+            *restricted = table.is_restricted();
+        }
+    }
     // Every table carries its L0 recency key (a table without one is refused
     // as it is read), so the order rebuilt from it is the order the live tree
     // kept and ties in it need no report.
@@ -8797,8 +9027,25 @@ fn publish_repaired_manifest(
     if let Some(descriptors) = &config.descriptor_table {
         descriptors.remove_trees_from(first_tree_id);
     }
+    let mut restrictions: Vec<(Arc<dyn crate::fs::Fs>, PathBuf, TableId, UserKey)> = version
+        .iter_tables()
+        .filter_map(|table| {
+            let bound = table.restrict_lower_bound()?.clone();
+            Some((
+                Arc::clone(&table.fs),
+                (*table.path).clone(),
+                table.id(),
+                bound,
+            ))
+        })
+        .collect();
     if post_commit_error.is_none() {
         for (fs, tmp_path, table_path, restricted) in swap_after_commit {
+            for (_, path, ..) in &mut restrictions {
+                if *path == tmp_path {
+                    path.clone_from(&table_path);
+                }
+            }
             if let Err(e) =
                 commit_repair_tmp(&*fs, &tmp_path, &table_path, config.sync_mode, restricted)
             {
@@ -8810,6 +9057,38 @@ fn publish_repaired_manifest(
                 );
                 post_commit_error = Some(e);
                 break;
+            }
+        }
+    }
+
+    // The sidecar of each restriction, before the files that explain it go: an
+    // input cut at the end of an output is told from a whole one by it alone if
+    // this manifest is lost as well. Never written before the commit: a run cut
+    // short there would leave a bound without the decision it came from. One
+    // that cannot be written is republished by the next open.
+    if post_commit_error.is_none() {
+        for (fs, path, id, bound) in &restrictions {
+            let encryption = config.encryption.as_deref();
+            let written = match crate::restrict_bound::read(&**fs, path, encryption) {
+                Ok(crate::restrict_bound::SidecarRead::Present(of, at))
+                    if of == *id && at.as_slice() == bound.as_ref() =>
+                {
+                    continue;
+                }
+                _ => crate::restrict_bound::write(
+                    &**fs,
+                    path,
+                    encryption,
+                    *id,
+                    bound,
+                    config.sync_mode,
+                ),
+            };
+            if let Err(e) = written {
+                log::warn!(
+                    "repair: cannot record the restriction of table {id} beside it ({e}); \
+                     the next open does",
+                );
             }
         }
     }
@@ -8955,5 +9234,7 @@ fn publish_repaired_manifest(
 #[cfg(feature = "std")]
 mod report_marker;
 
+#[cfg(test)]
+mod cut_short_tests;
 #[cfg(test)]
 mod tests;
