@@ -3740,11 +3740,8 @@ fn run_subcompaction(
         .evict_tombstones(holds_everything)
         .zero_seqnos(false);
     if let Some((tombstones, rt_use)) = &rt_plan {
-        merge_iter = merge_iter.with_range_tombstones(
-            tombstones.clone(),
-            opts.config.comparator.clone(),
-            *rt_use,
-        );
+        merge_iter =
+            merge_iter.with_range_tombstones(tombstones, opts.config.comparator.clone(), *rt_use);
     }
     if let Some(predicate) = &completeness {
         merge_iter = merge_iter.with_input_completeness(predicate);
@@ -5204,11 +5201,8 @@ fn merge_tables(
     // RT-application + zeroing runs on the `no_std` serial path too (see the
     // zeroer wrap below).
     if let Some((tombstones, rt_use)) = &rt_plan {
-        merge_iter = merge_iter.with_range_tombstones(
-            tombstones.clone(),
-            opts.config.comparator.clone(),
-            *rt_use,
-        );
+        merge_iter =
+            merge_iter.with_range_tombstones(tombstones, opts.config.comparator.clone(), *rt_use);
     }
     if let Some(predicate) = &completeness {
         merge_iter = merge_iter.with_input_completeness(predicate);

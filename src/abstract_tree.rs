@@ -2518,7 +2518,7 @@ fn flush_sealed<T: AbstractTree + ?Sized>(
     // newer memtable's newer.
     if tree.tree_config().merge_operator.is_some() && !range_tombstones.is_empty() {
         stream = stream.with_range_tombstones(
-            range_tombstones.clone(),
+            &range_tombstones,
             tree.tree_config().comparator.clone(),
             RangeTombstoneUse::Boundary,
         );
