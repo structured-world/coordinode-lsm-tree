@@ -394,7 +394,14 @@ without a manifest decides, run by run:
   are recorded input by input, and a crash can come between two of them. The
   repair then completes them: an input not yet restricted is cut behind the last
   key of the slices kept, or left out where they hold it whole. It gives up no
-  key they do not hold.
+  key they do not hold, and no row a damaged slice may have lost. Under a
+  comparator other than the byte order there is no key to name for the cut, so
+  only an input held whole gives way there. An input that has to stay overlaps
+  the slices: without a merge operator both are kept and read right, with one
+  the repair fails with `Unrecoverable` and removes nothing.
+  The last slice consumes the rest of every input, and they are removed one by
+  one. One that is gone may therefore have been consumed by a slice whose rows
+  the others seem to hold: such a slice is kept, and the others give way to it.
 - **An input the surviving outputs hold whole**, by their key ranges in an
   unbroken row or because every output of the run is there, is left out. So are
   the inputs that input was itself compacted from, except one restricted past a
@@ -418,9 +425,13 @@ without a manifest decides, run by run:
 The record is in the output's own metadata, so it is gone with the output. A
 tree empties the tables a compaction consumed without syncing that, and a power
 loss may keep the emptying of an output a later compaction consumed and undo
-that of its older inputs. Nothing on the disk then tells those inputs from
-live tables, and the repair keeps them. A caller whose log is whole starts over
-instead ([external-wal.md](external-wal.md), section 4).
+that of its older inputs. It may bring back the file of a table that a range
+drop or an eviction removed, too. Nothing on the disk then tells those files
+from live tables, and the repair keeps them. A snapshot that still reads does
+not help once its edit log is lost: a table it does not name may have been
+installed after it, and leaving that one out would lose live rows. A caller
+whose log is whole starts over instead ([external-wal.md](external-wal.md),
+section 4).
 
 ## Replacing ingestions
 

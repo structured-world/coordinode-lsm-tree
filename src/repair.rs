@@ -1758,10 +1758,15 @@ fn verify_keep_decision(
     )
 }
 
+/// The key ranges a salvage lost blocks from, both ends included. An empty
+/// start is the start of the table.
+type LostKeys = Vec<(UserKey, UserKey)>;
+
 /// Outcome of [`try_salvage_table`].
 enum SalvageOutcome {
-    /// A clean replacement was written and reopened, ready to install.
-    Salvaged(Table),
+    /// A clean replacement was written and reopened, ready to install, with
+    /// the keys it may lack rows of; `None` when they cannot be told.
+    Salvaged(Table, Option<LostKeys>),
     /// Nothing was recoverable, or the replacement was rejected (an
     /// unreconstructible bulk-ingest offset); the caller records the table
     /// unreadable and removes its file once the manifest is durable.
@@ -1955,7 +1960,13 @@ fn try_salvage_table(
         discard_unreferenced(&**fs, table_path, config.sync_mode)?;
         return Ok(SalvageOutcome::Unusable);
     }
-    Ok(SalvageOutcome::Salvaged(table))
+    // A row dropped for its blob record names no range.
+    let lost = if report.entries_dropped_by_rewrite == 0 {
+        report.dropped.into_iter().map(|b| b.key_range).collect()
+    } else {
+        None
+    };
+    Ok(SalvageOutcome::Salvaged(table, lost))
 }
 
 /// Whether any salvage-dropped DATA extent of `source` contains a
@@ -4924,6 +4935,9 @@ struct TableScan {
     /// What that repair could not read is on no record left, so the loss of
     /// each cannot be scoped.
     earlier_replacements: crate::HashSet<PathBuf>,
+    /// The keys a salvaged table may lack rows of, by its source. A damaged
+    /// table without an entry may lack rows of any key.
+    lost_keys: crate::HashMap<PathBuf, LostKeys>,
 }
 
 /// The tables that opened in one folder: each id with the ids below it its
@@ -5180,7 +5194,7 @@ fn fuller_replacement(
                 recovered_position: position,
             },
         ) {
-            Ok(SalvageOutcome::Salvaged(table)) => {
+            Ok(SalvageOutcome::Salvaged(table, _)) => {
                 let rows = match &imposed {
                     Some(bound) => visible_rows(&table.with_restriction(bound.clone())),
                     None => visible_rows(&table),
@@ -5368,6 +5382,7 @@ fn scan_table_folders(
     // survived is preserved, an orphan is removed post-commit.
     let mut live_sidecars: Vec<(TableId, PathBuf, Arc<dyn crate::fs::Fs>)> = Vec::new();
     let mut earlier_replacements: crate::HashSet<PathBuf> = crate::HashSet::default();
+    let mut lost_keys: crate::HashMap<PathBuf, LostKeys> = crate::HashMap::default();
 
     // Empty files under table names no committed manifest names:
     // `(id, folder, path, fs)`, judged against the tables their folder
@@ -6238,7 +6253,10 @@ fn scan_table_folders(
                                     recovered_position: manifest_position,
                                 },
                             ) {
-                                Ok(SalvageOutcome::Salvaged(salvaged)) => {
+                                Ok(SalvageOutcome::Salvaged(salvaged, lost)) => {
+                                    if let Some(lost) = lost {
+                                        lost_keys.insert(table_path.clone(), lost);
+                                    }
                                     // Re-impose the tight-space restriction on the
                                     // salvaged output (fail-closed unless resurrection
                                     // is on), the shared path both salvage arms use.
@@ -6435,7 +6453,10 @@ fn scan_table_folders(
                             recovered_position: manifest_position,
                         },
                     ) {
-                        Ok(SalvageOutcome::Salvaged(salvaged)) => {
+                        Ok(SalvageOutcome::Salvaged(salvaged, lost)) => {
+                            if let Some(lost) = lost {
+                                lost_keys.insert(table_path.clone(), lost);
+                            }
                             // Re-impose the tight-space restriction on the salvaged
                             // output (fail-closed unless resurrection is on), the
                             // shared path both salvage arms use.
@@ -6603,6 +6624,7 @@ fn scan_table_folders(
         replace_bound,
         replace_marks,
         earlier_replacements,
+        lost_keys,
     })
 }
 
@@ -6663,6 +6685,20 @@ impl<I: Iterator<Item = crate::Result<crate::InternalValue>>> RowCursor<I> {
             }
         }
     }
+
+    /// Whether the next row is one of `key` at seqno 0.
+    fn is_at_zeroed(
+        &mut self,
+        key: &[u8],
+        comparator: &dyn crate::comparator::UserComparator,
+    ) -> bool {
+        self.0.peek().is_some_and(|row| {
+            row.as_ref().is_ok_and(|row| {
+                row.key.seqno == 0
+                    && comparator.compare(&row.key.user_key, key) == core::cmp::Ordering::Equal
+            })
+        })
+    }
 }
 
 /// Whether `inputs` still hold every row `output` was compacted into, by the
@@ -6715,9 +6751,9 @@ struct JudgedOutputs {
     /// Slices of a tight-space pass that was installed: their inputs gave up
     /// the rows they hold.
     installed: crate::HashSet<TableId>,
-    /// Outputs an input is restricted past, though each of their rows is still
-    /// in one: a row may fold what the restricted input gave up. Kept where
-    /// the inputs can give up all these outputs hold, derived otherwise.
+    /// Outputs an input is restricted past or gone from, though each of their
+    /// rows is still in one: a row may fold what that input held. Kept where
+    /// the inputs can give up all these outputs hold.
     unproven: crate::HashSet<TableId>,
 }
 
@@ -6838,7 +6874,10 @@ fn judge_outputs(
         };
         if held {
             if all_there || consumed_or_there {
-                if restricted_past && !explained() {
+                // An input that is gone may have been consumed by this slice
+                // as well as by an earlier one, and its rows folded into rows
+                // whose seqnos the other inputs still have.
+                if !all_there || (restricted_past && !explained()) {
                     judged.unproven.insert(output.id());
                 } else {
                     judged.derived.insert(output.id());
@@ -6859,12 +6898,16 @@ fn judge_outputs(
 ///
 /// An input gives up a key only where a slice holds it: a slice drops no key
 /// of what it consumes, so one missing means a slice is gone, and the input
-/// stays as it is. The next open publishes the restriction from the manifest.
+/// stays as it is. So does one with a row a damaged slice may have lost. The
+/// next open publishes the restriction from the manifest.
 ///
 /// An output not proven installed is settled the same way where every input of
 /// its run can give up what it holds: it was compacted from all they had below
 /// its end, so that is right whether it was installed or not. Where one cannot,
-/// the output is judged derived.
+/// the output is judged derived, unless a slice of the run is damaged or an
+/// input gone: the rows lost with it may be the proof, and what the output
+/// folded of them is in no input. It then stays, and the overlap is judged as
+/// any.
 ///
 /// # Errors
 ///
@@ -6874,27 +6917,48 @@ fn finish_installed_slices(
     config: &Config,
     recovered_tables: &mut [RecoveredTable],
     judged: &mut JudgedOutputs,
+    lost_keys: &crate::HashMap<PathBuf, LostKeys>,
 ) -> crate::Result<Vec<(TableId, TableId)>> {
-    let mut runs: alloc::collections::BTreeMap<Vec<TableId>, Vec<Table>> =
+    let mut runs: alloc::collections::BTreeMap<Vec<TableId>, Vec<Slice<'_>>> =
         alloc::collections::BTreeMap::new();
-    for (table, ..) in &*recovered_tables {
+    for (table, fidelity, path, _) in &*recovered_tables {
         if (judged.installed.contains(&table.id()) || judged.unproven.contains(&table.id()))
             && let Some(inputs) = &table.metadata.lineage
         {
-            runs.entry(inputs.clone()).or_default().push(table.clone());
+            let lost = match lost_keys.get(path) {
+                _ if fidelity.is_complete() => SliceLoss::None,
+                Some(ranges) => SliceLoss::Within(ranges),
+                None => SliceLoss::Unknown,
+            };
+            runs.entry(inputs.clone()).or_default().push(Slice {
+                table: table.clone(),
+                lost,
+            });
         }
     }
     let mut consumed = Vec::new();
     for (inputs, mut slices) in runs {
         let mut plan = plan_cuts(config, recovered_tables, judged, &inputs, &slices)?;
-        if slices.iter().any(|t| judged.unproven.contains(&t.id())) {
-            if plan.settles_every_input {
-                judged.installed.extend(slices.iter().map(Table::id));
+        if slices
+            .iter()
+            .any(|slice| judged.unproven.contains(&slice.table.id()))
+        {
+            let damaged = slices
+                .iter()
+                .any(|slice| !matches!(slice.lost, SliceLoss::None));
+            let input_gone = inputs
+                .iter()
+                .any(|id| recovered_tables.iter().all(|(table, ..)| table.id() != *id));
+            if plan.settles_every_input || damaged || input_gone {
+                judged
+                    .installed
+                    .extend(slices.iter().map(|slice| slice.table.id()));
             } else {
                 slices.retain(|slice| {
-                    let proven = !judged.unproven.contains(&slice.id());
+                    let id = slice.table.id();
+                    let proven = !judged.unproven.contains(&id);
                     if !proven {
-                        judged.derived.insert(slice.id());
+                        judged.derived.insert(id);
                     }
                     proven
                 });
@@ -6919,6 +6983,38 @@ fn finish_installed_slices(
         }
     }
     Ok(consumed)
+}
+
+/// An output kept for its run, and the keys damage may have cost it rows of.
+#[cfg(feature = "std")]
+struct Slice<'a> {
+    table: Table,
+    lost: SliceLoss<'a>,
+}
+
+#[cfg(feature = "std")]
+enum SliceLoss<'a> {
+    /// The slice is whole.
+    None,
+    /// Rows of the keys in these ranges.
+    Within(&'a LostKeys),
+    /// Rows of any key.
+    Unknown,
+}
+
+#[cfg(feature = "std")]
+impl SliceLoss<'_> {
+    /// Whether rows of `key` may be gone from the slice, though it holds others.
+    fn may_cover(&self, key: &[u8], comparator: &dyn crate::comparator::UserComparator) -> bool {
+        match self {
+            Self::None => false,
+            Self::Within(ranges) => ranges.iter().any(|(first, last)| {
+                (first.is_empty() || comparator.compare(first, key) != core::cmp::Ordering::Greater)
+                    && comparator.compare(key, last) != core::cmp::Ordering::Greater
+            }),
+            Self::Unknown => true,
+        }
+    }
 }
 
 /// What an input gives up to the slices of its run.
@@ -6951,7 +7047,7 @@ fn plan_cuts(
     recovered_tables: &[RecoveredTable],
     judged: &JudgedOutputs,
     inputs: &[TableId],
-    slices: &[Table],
+    slices: &[Slice<'_>],
 ) -> crate::Result<CutPlan> {
     let comparator = config.comparator.as_ref();
     let mut plan = CutPlan {
@@ -6961,7 +7057,7 @@ fn plan_cuts(
     // The last ROW, not the end of the range: a clipped range tombstone
     // carries that past the last key the slice consumed.
     let mut last: Option<(UserKey, TableId)> = None;
-    for slice in slices {
+    for Slice { table: slice, .. } in slices {
         if let Some(row) = slice.iter().next_back() {
             let key = row?.key.user_key;
             if last.as_ref().is_none_or(|(last, _)| {
@@ -6986,7 +7082,7 @@ fn plan_cuts(
         // judged by its own inputs, which this run does not name.
         if !fidelity.is_complete()
             || judged.derived.contains(&table.id())
-            || !hold_every_key(slices, table, &last, comparator)?
+            || !stand_for(slices, table, &last, comparator)?
         {
             plan.settles_every_input = false;
             continue;
@@ -7010,30 +7106,45 @@ fn plan_cuts(
     Ok(plan)
 }
 
-/// Whether `slices` hold every key of `input` up to `last`.
+/// Whether `slices` stand for every row of `input` up to `last`.
+///
+/// A key they hold is enough where no slice lost rows of it: a row of it that
+/// they lack was folded or shadowed. Where one may have, a lacking row may be
+/// a lost one, so each has to be there by its seqno, or a row of the key at
+/// seqno 0, which a compaction leaves only where it kept nothing older.
 ///
 /// # Errors
 ///
 /// Propagates a failure to read a table.
 #[cfg(feature = "std")]
-fn hold_every_key(
-    slices: &[Table],
+fn stand_for(
+    slices: &[Slice<'_>],
     input: &Table,
     last: &UserKey,
     comparator: &dyn crate::comparator::UserComparator,
 ) -> crate::Result<bool> {
     let mut cursors: Vec<_> = slices
         .iter()
-        .map(|slice| RowCursor(slice.iter().peekable()))
+        .map(|slice| RowCursor(slice.table.iter().peekable()))
         .collect();
     for row in input.iter() {
-        let key = row?.key.user_key;
+        let crate::key::InternalKey {
+            user_key: key,
+            seqno,
+            ..
+        } = row?.key;
         if comparator.compare(&key, last) == core::cmp::Ordering::Greater {
             break;
         }
+        let seqno = slices
+            .iter()
+            .any(|slice| slice.lost.may_cover(&key, comparator))
+            .then_some(seqno);
         let mut held = false;
         for cursor in &mut cursors {
-            held = held || cursor.holds(&key, None, comparator)?;
+            held = held
+                || cursor.holds(&key, seqno, comparator)?
+                || (seqno.is_some() && cursor.is_at_zeroed(&key, comparator));
         }
         if !held {
             return Ok(false);
@@ -7079,6 +7190,7 @@ fn rebuild_from_scan(
         replace_bound,
         replace_marks,
         earlier_replacements,
+        mut lost_keys,
     } = scan;
 
     // Collect the best copy per id, carrying each candidate's completeness so
@@ -7458,6 +7570,7 @@ fn rebuild_from_scan(
             } else {
                 Some(table)
             };
+            let was_complete = fidelity.is_complete();
             let fidelity = if needs_rewrite {
                 Fidelity::Salvaged
             } else {
@@ -7477,7 +7590,21 @@ fn rebuild_from_scan(
                     recovered_position: Some(source_position),
                 },
             ) {
-                Ok(SalvageOutcome::Salvaged(rewritten)) => {
+                Ok(SalvageOutcome::Salvaged(rewritten, lost)) => {
+                    // On top of what the source had already lost.
+                    match lost {
+                        Some(lost) if was_complete => {
+                            lost_keys.insert(source_path.clone(), lost);
+                        }
+                        Some(lost) => {
+                            if let Some(earlier) = lost_keys.get_mut(&source_path) {
+                                earlier.extend(lost);
+                            }
+                        }
+                        None => {
+                            lost_keys.remove(&source_path);
+                        }
+                    }
                     if let Some(table) = kept_as_is {
                         release_held(config, table);
                     }
@@ -7603,7 +7730,8 @@ fn rebuild_from_scan(
         &scanned_table_ids,
         config.comparator.as_ref(),
     )?;
-    let consumed_by_slices = finish_installed_slices(config, &mut recovered_tables, &mut judged)?;
+    let consumed_by_slices =
+        finish_installed_slices(config, &mut recovered_tables, &mut judged, &lost_keys)?;
     // Per-candidate geometry and ancestry, captured over EVERY candidate
     // before any exclusion: the union pass and the transitive-supersession
     // closure below must reason about tables the first pass already dropped

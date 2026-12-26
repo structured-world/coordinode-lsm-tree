@@ -233,6 +233,8 @@ fn merging_tree(fs: &Arc<dyn Fs>) -> lsm_tree::Result<AnyTree> {
 enum Removed {
     /// It had not started when the process was killed.
     Nothing,
+    /// It had one file left to remove when the process was killed.
+    AllButTheLast,
     /// It had done all it was asked for when the process was killed.
     AskedBefore,
     /// The process was not killed: the disk refused every change to it from
@@ -243,6 +245,11 @@ enum Removed {
 #[test]
 fn repair_applies_each_operand_once_after_a_pass_killed_before_removals() -> lsm_tree::Result<()> {
     repair_after_a_pass_stopped_at_each_change(Removed::Nothing)
+}
+
+#[test]
+fn repair_applies_each_operand_once_after_a_pass_killed_amid_removals() -> lsm_tree::Result<()> {
+    repair_after_a_pass_stopped_at_each_change(Removed::AllButTheLast)
 }
 
 #[test]
@@ -282,12 +289,14 @@ fn repair_after_a_pass_stopped_at_each_change(removed: Removed) -> lsm_tree::Res
         injector.hold_removals_of_other_threads();
         let fs: Arc<dyn Fs> = Arc::new(faulty);
         let tree = merging_tree(&fs)?;
-        let asked_before = Arc::new(Mutex::new(Vec::new()));
+        // `None` until the stop: a pass past its last change is killed at its
+        // end, with every removal asked for.
+        let asked_before = Arc::new(Mutex::new(None));
         injector.stop_in_change(made, 0, {
             let (injector, asked_before) = (injector.clone(), asked_before.clone());
             move || {
                 if let Ok(mut paths) = asked_before.lock() {
-                    *paths = injector.take_held_removals();
+                    *paths = Some(injector.take_held_removals());
                 }
             }
         });
@@ -297,7 +306,11 @@ fn repair_after_a_pass_stopped_at_each_change(removed: Removed) -> lsm_tree::Res
         drop(tree);
         let mut gone = Vec::new();
         if removed != Removed::Nothing {
-            gone.append(&mut asked_before.lock().expect("no test thread panicked"));
+            let asked = asked_before.lock().expect("no test thread panicked").take();
+            gone = asked.unwrap_or_else(|| injector.take_held_removals());
+        }
+        if removed == Removed::AllButTheLast {
+            gone.pop();
         }
         if removed == Removed::AskedAfterToo {
             gone.extend(injector.take_held_removals());

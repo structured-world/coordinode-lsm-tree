@@ -12006,6 +12006,44 @@ fn repair_keeps_the_inputs_of_a_slice_a_later_compaction_consumed() -> crate::Re
     Ok(())
 }
 
+/// The last slice of a tight-space pass consumes the rest of every input, and
+/// they are removed one by one. With one of them gone, the slice may hold the
+/// only copy of its rows, though the seqno of each fold is still in the other:
+/// the slice stays and the other input goes. That is right too where an earlier
+/// slice had consumed the missing input and this one was cut short.
+#[test]
+fn repair_keeps_the_last_slice_with_one_of_its_inputs_removed() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    let (reads, left_out) = repair_reads_after(
+        &[
+            // The first input, the base values, is gone.
+            (
+                1,
+                &[],
+                Some("m"),
+                &[
+                    ("a", "2", 5, MergeOperand),
+                    ("m", "2", 7, MergeOperand),
+                    ("z", "2", 8, MergeOperand),
+                ],
+            ),
+            (2, &[0, 1], None, &[("a", "12", 5, Value)]),
+            (
+                3,
+                &[0, 1],
+                None,
+                &[("m", "12", 7, Value), ("z", "12", 8, Value)],
+            ),
+        ],
+        None,
+        &["a", "m", "z"],
+    )?;
+    assert_eq!(reads, ["12", "12", "12"]);
+    assert_eq!(left_out, [1]);
+    Ok(())
+}
+
 /// Of a tight-space pass, the slice its inputs gave their rows up to stays,
 /// and the one cut short after it gives way to them, a damaged input among
 /// them.
@@ -12045,6 +12083,267 @@ fn repair_drops_only_the_slice_cut_short_beside_a_damaged_input() -> crate::Resu
         assert_eq!(reads, ["12", "12", "12"], "damaged {damaged:?}");
         assert_eq!(left_out, [3], "damaged {damaged:?}");
     }
+    Ok(())
+}
+
+/// Repairs, without a manifest, a tree a tight-space pass left with the first
+/// of its inputs restricted at `m` and the `second` still whole. Each row of
+/// the slice has a block of its own, and the one with the value `lost` is
+/// damaged.
+fn repair_beside_a_damaged_slice(
+    second: &[(&str, &str, u64, crate::ValueType)],
+    slice_rows: &[(&str, &str, u64, crate::ValueType)],
+    lost: &str,
+    merges: bool,
+) -> crate::Result<(tempfile::TempDir, crate::Result<super::RepairReport>)> {
+    use crate::ValueType::Value;
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{Config, InternalValue, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("tables");
+    std::fs::create_dir_all(&folder)?;
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let write = |mut writer: Writer, rows: &[(&str, &str, u64, crate::ValueType)]| {
+        for (key, value, seqno, kind) in rows {
+            writer.write(InternalValue::from_components(
+                key.as_bytes(),
+                value.as_bytes(),
+                *seqno,
+                *kind,
+            ))?;
+        }
+        assert!(writer.finish()?.is_some(), "a table with rows");
+        crate::Result::Ok(())
+    };
+    write(
+        Writer::new(folder.join("0"), 0, 0, Arc::clone(&fs))?,
+        &[
+            ("a", "first", 1, Value),
+            ("b", "first", 2, Value),
+            ("m", "first", 3, Value),
+        ],
+    )?;
+    write(
+        Writer::new(folder.join("1"), 1, 0, Arc::clone(&fs))?,
+        second,
+    )?;
+    let slice = folder.join("2");
+    write(
+        Writer::new(slice.clone(), 2, 0, Arc::clone(&fs))?
+            .use_data_block_size(1)
+            .use_recency(1)
+            .use_lineage(Some(vec![0, 1])),
+        slice_rows,
+    )?;
+    let mut bytes = std::fs::read(&slice)?;
+    let Some(at) = bytes
+        .windows(lost.len())
+        .position(|window| window == lost.as_bytes())
+    else {
+        panic!("the slice does not hold {lost}");
+    };
+    for byte in bytes.iter_mut().skip(at).take(lost.len()) {
+        *byte ^= 0xff;
+    }
+    std::fs::write(&slice, bytes)?;
+    crate::restrict_bound::write(
+        &*fs,
+        &folder.join("0"),
+        None,
+        0,
+        b"m",
+        crate::fs::SyncMode::Normal,
+    )?;
+
+    let report = Config::new(
+        dir.path(),
+        SequenceNumberCounter::new(100),
+        SequenceNumberCounter::new(100),
+    )
+    .with_merge_operator(merges.then(|| Arc::new(JoinOperands) as Arc<dyn crate::MergeOperator>))
+    .repair_with_salvage(true);
+    Ok((dir, report))
+}
+
+/// A slice that lost an older version of a key to damage still holds the key.
+/// An input that has the lost version must not give it up: a snapshot reads it.
+#[test]
+fn repair_keeps_an_input_with_a_version_its_damaged_slice_lost() -> crate::Result<()> {
+    use crate::ValueType::Value;
+    use crate::{AbstractTree, Config, MAX_SEQNO, SequenceNumberCounter};
+
+    let versions = [("a", "-newest", 6, Value), ("a", "-second", 5, Value)];
+    let [newest, second] = versions;
+    let (dir, report) = repair_beside_a_damaged_slice(
+        &[newest, second, ("m", "-second", 7, Value)],
+        &versions,
+        "-second",
+        false,
+    )?;
+    let report = report?;
+    let tree = Config::new(
+        dir.path(),
+        SequenceNumberCounter::new(100),
+        SequenceNumberCounter::new(100),
+    )
+    .open()?;
+    for (key, seqno, expected) in [
+        ("a", MAX_SEQNO, "-newest"),
+        ("a", 6, "-second"),
+        ("m", MAX_SEQNO, "-second"),
+    ] {
+        assert_eq!(
+            tree.get(key, seqno)?.as_deref(),
+            Some(expected.as_bytes()),
+            "{key} at {seqno}: {report:?}",
+        );
+    }
+    Ok(())
+}
+
+/// A lost block of rows the restricted input gave up says nothing against the
+/// other input: the slice holds all that one has, so it still gives it up, and
+/// each operand is applied once.
+#[test]
+fn repair_finishes_a_slice_damaged_only_in_rows_of_its_restricted_input() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+    use crate::{AbstractTree, Config, MAX_SEQNO, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    let (dir, report) = repair_beside_a_damaged_slice(
+        &[
+            ("a", "-second", 5, MergeOperand),
+            ("m", "-second", 7, MergeOperand),
+        ],
+        &[("a", "first-second", 5, Value), ("b", "-lost-", 2, Value)],
+        "-lost-",
+        true,
+    )?;
+    let report = report?;
+    let tree = Config::new(
+        dir.path(),
+        SequenceNumberCounter::new(100),
+        SequenceNumberCounter::new(100),
+    )
+    .with_merge_operator(Some(Arc::new(JoinOperands)))
+    .open()?;
+    for key in ["a", "m"] {
+        assert_eq!(
+            tree.get(key, MAX_SEQNO)?.as_deref(),
+            Some(b"first-second".as_slice()),
+            "{key}: {report:?}",
+        );
+    }
+    assert!(
+        report
+            .lost_coverage
+            .iter()
+            .any(|(path, ..)| path.ends_with("2")),
+        "the lost row is not reported: {report:?}",
+    );
+    Ok(())
+}
+
+/// An input gives up only what lies up to the last row the damaged slice still
+/// has: a key lost from its end is read from the input.
+#[test]
+fn repair_reads_a_key_lost_from_the_end_of_a_slice_from_its_input() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+    use crate::{AbstractTree, Config, MAX_SEQNO, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    let (dir, report) = repair_beside_a_damaged_slice(
+        &[
+            ("a", "-second", 5, MergeOperand),
+            ("b", "-lost-", 6, Value),
+            ("m", "-second", 7, MergeOperand),
+        ],
+        &[("a", "first-second", 5, Value), ("b", "-lost-", 6, Value)],
+        "-lost-",
+        true,
+    )?;
+    let report = report?;
+    let tree = Config::new(
+        dir.path(),
+        SequenceNumberCounter::new(100),
+        SequenceNumberCounter::new(100),
+    )
+    .with_merge_operator(Some(Arc::new(JoinOperands)))
+    .open()?;
+    for (key, expected) in [
+        ("a", "first-second"),
+        ("b", "-lost-"),
+        ("m", "first-second"),
+    ] {
+        assert_eq!(
+            tree.get(key, MAX_SEQNO)?.as_deref(),
+            Some(expected.as_bytes()),
+            "{key}: {report:?}",
+        );
+    }
+    Ok(())
+}
+
+/// A damaged slice each of whose remaining rows an input still has may fold
+/// what the restricted input gave up. With a key of the other input lost from
+/// it, leaving it out would read that operand without its base, unreported.
+#[test]
+fn repair_does_not_leave_out_a_damaged_slice_for_an_input_it_cannot_cut() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    let (dir, report) = repair_beside_a_damaged_slice(
+        &[
+            ("a", "-second", 5, MergeOperand),
+            ("b", "-lost-", 6, Value),
+            ("c", "-second", 4, Value),
+            ("m", "-second", 7, MergeOperand),
+        ],
+        &[
+            ("a", "first-second", 5, Value),
+            ("b", "-lost-", 6, Value),
+            ("c", "-second", 4, Value),
+        ],
+        "-lost-",
+        true,
+    )?;
+    assert!(
+        matches!(report, Err(crate::Error::Unrecoverable)),
+        "{report:?}"
+    );
+    assert!(dir.path().join("tables").join("2").exists());
+    Ok(())
+}
+
+/// Under a merge operator the slice and the input cannot both stay, and with a
+/// version lost neither replaces the other. The repair refuses and leaves the
+/// only copy of the lost version where it is.
+#[test]
+fn repair_refuses_to_drop_an_operand_base_its_damaged_slice_lost() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    let versions = [
+        ("a", "-newest", 6, MergeOperand),
+        ("a", "-second", 5, Value),
+    ];
+    let [newest, second] = versions;
+    let (dir, report) = repair_beside_a_damaged_slice(
+        &[newest, second, ("m", "-second", 7, MergeOperand)],
+        &versions,
+        "-second",
+        true,
+    )?;
+    assert!(
+        matches!(report, Err(crate::Error::Unrecoverable)),
+        "{report:?}"
+    );
+    let input = std::fs::read(dir.path().join("tables").join("1"))?;
+    assert!(
+        input.windows(7).any(|window| window == b"-second"),
+        "the only copy of the base value is gone",
+    );
     Ok(())
 }
 
