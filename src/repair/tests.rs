@@ -17571,6 +17571,175 @@ fn repair_keeps_the_fuller_copy_of_a_cut_repair_and_reports_its_loss() -> crate:
     Ok(())
 }
 
+/// The bytes of the one table of a tree at `root` of 400 rows whose oldest
+/// key has two versions, flushed at the watermark `gc`; the retention floor
+/// the flush left; and a filesystem of the tree without its manifest and
+/// without that table. Rows are stored as they are, so [`damage_row`] finds
+/// them.
+fn lone_table(
+    root: &std::path::Path,
+    gc: crate::SeqNo,
+) -> crate::Result<(crate::fs::MemFs, Vec<u8>, crate::SeqNo)> {
+    use crate::fs::{Fs, FsOpenOptions, MemFs};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::Read;
+
+    let fs = MemFs::new();
+    let tree = Config::new(
+        root,
+        // Above every row, as a flush raises no floor past the counter.
+        SequenceNumberCounter::new(1_000),
+        SequenceNumberCounter::default(),
+    )
+    .data_block_compression_policy(crate::config::CompressionPolicy::all(
+        crate::CompressionType::None,
+    ))
+    .with_fs(fs.clone())
+    .open()?;
+    tree.insert("k0000", "older", 1);
+    for i in 0..400u32 {
+        tree.insert(
+            format!("k{i:04}"),
+            format!("row-{i:04}-{}", "v".repeat(64)),
+            u64::from(i) + 2,
+        );
+    }
+    tree.flush_active_memtable(gc)?;
+    tree.persist_flushes()?;
+    let floor = tree.retention_floor();
+    drop(tree);
+
+    let sst = root.join("tables").join("0");
+    let mut bytes = Vec::new();
+    fs.open(&sst, &FsOpenOptions::new().read(true))?
+        .read_to_end(&mut bytes)?;
+    fs.remove_file(&sst)?;
+    for entry in fs.read_dir(root)? {
+        if entry.file_name.starts_with('v') || entry.file_name.starts_with("edits-") {
+            fs.remove_file(&entry.path)?;
+        }
+    }
+    Ok((fs, bytes, floor))
+}
+
+/// Flips a byte of row `row` in the table `bytes` of [`lone_table`], which
+/// loses the block that holds it.
+#[expect(clippy::expect_used, reason = "a fixture without the row is a bug")]
+fn damage_row(bytes: &mut [u8], row: u32) {
+    let value = format!("row-{row:04}");
+    let byte = bytes
+        .windows(value.len())
+        .position(|window| window == value.as_bytes())
+        .and_then(|at| bytes.get_mut(at))
+        .expect("the row is in the table");
+    *byte ^= 0xFF;
+}
+
+/// A replacement an earlier repair left may hold the only record of the bound
+/// below which its rows are gone from the tree. When the replacement is
+/// damaged too, the repair writes what it still yields over it, and the bound
+/// has to be on the disk throughout. Guards against a run cut anywhere in that
+/// handing the next one a table that shows the rows below the bound.
+#[test]
+fn repair_cut_while_rebuilding_a_replacement_keeps_its_bound() -> crate::Result<()> {
+    use crate::fs::{FaultFs, Fs, FsOpenOptions, MemFs, SyncMode};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::Write;
+
+    let root = std::path::absolute("/db")?;
+    let tmp = super::repair_tmp_path(&root.join("tables").join("0"));
+    let config = || {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+    };
+    let mut whole_run = false;
+    for changes in 0.. {
+        let (fs, mut bytes, _): (MemFs, _, _) = lone_table(&root, 0)?;
+        damage_row(&mut bytes, 300);
+        fs.open(&tmp, &FsOpenOptions::new().write(true).create_new(true))?
+            .write_all(&bytes)?;
+        crate::restrict_bound::write(&fs, &tmp, None, 0, b"k0200", SyncMode::Normal)?;
+
+        let cut = FaultFs::new(fs.clone());
+        cut.injector().stop_after_changes(changes);
+        let first = config().with_fs(cut).repair_with_salvage(true);
+        whole_run = first.is_ok();
+        if !whole_run {
+            config().with_fs(fs.clone()).repair_with_salvage(true)?;
+        }
+
+        let tree = config().with_fs(fs).open()?;
+        for i in 0..200u32 {
+            assert!(
+                tree.get(format!("k{i:04}"), u64::MAX)?.is_none(),
+                "k{i:04} is back after a run cut at change {changes}: {first:?}",
+            );
+        }
+        for i in [200u32, 399] {
+            assert!(
+                tree.get(format!("k{i:04}"), u64::MAX)?.is_some(),
+                "k{i:04} is lost after a run cut at change {changes}: {first:?}",
+            );
+        }
+        if whole_run {
+            assert!(changes > 0, "self-check: the repair changes the disk");
+            break;
+        }
+    }
+    assert!(whole_run, "self-check: every cut was tried");
+    Ok(())
+}
+
+/// The replacement an earlier repair built does not carry the flush mark of
+/// its source, and the floor that flush raised is recorded there alone once
+/// the manifest is gone. Guards against a rebuilt tree that keeps the
+/// replacement answering snapshots its source says were collected.
+#[test]
+fn repair_keeping_a_replacement_keeps_the_floor_its_source_records() -> crate::Result<()> {
+    use crate::fs::{Fs, FsOpenOptions};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    let (fs, mut bytes, floor) = lone_table(&root, 1_000)?;
+    assert!(floor > 0, "self-check: the flush collected history");
+    let write_source = |bytes: &[u8]| -> crate::Result<()> {
+        let options = FsOpenOptions::new().write(true).create(true).truncate(true);
+        Ok(fs.open(&sst, &options)?.write_all(bytes)?)
+    };
+
+    // The earlier repair salvaged the source, which was damaged further since.
+    damage_row(&mut bytes, 10);
+    write_source(&bytes)?;
+    let shared: Arc<dyn Fs> = Arc::new(fs.clone());
+    crate::salvage::salvage_sst(&sst, super::repair_tmp_path(&sst), &shared)?;
+    damage_row(&mut bytes, 200);
+    write_source(&bytes)?;
+
+    let config = || {
+        Config::new(
+            &root,
+            SequenceNumberCounter::new(1_000),
+            SequenceNumberCounter::default(),
+        )
+        .with_fs(fs.clone())
+    };
+    let report = config().repair_with_salvage(true)?;
+    assert!(
+        report.unknowable_losses.contains(&sst),
+        "self-check: the replacement is the copy kept: {report:?}"
+    );
+    let tree = config().open()?;
+    assert!(tree.get("k0200", u64::MAX)?.is_some(), "{report:?}");
+    assert_eq!(tree.retention_floor(), floor, "{report:?}");
+    Ok(())
+}
+
 /// A standard tree with data flushed and its manifest (version snapshots +
 /// edit logs) removed — the manifest-loss fixture the progress / entry-point
 /// tests below repair.

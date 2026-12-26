@@ -5184,8 +5184,28 @@ fn fuller_replacement(
         return Ok(None);
     }
     // What the damaged replacement still yields takes its name, the one a swap
-    // is finished from; the source stays as it is.
-    commit_repair_tmp(&**fs, &output, replacement, config.sync_mode, false)?;
+    // is finished from; the source stays as it is. The bound goes first, under
+    // that name, and the rename leaves it there: the replacement may hold the
+    // only record of it, and a run cut at any point must not leave a table
+    // that shows the rows below it. Both files take the same bound.
+    let bound = bound.filter(|_| !allow_resurrection);
+    if let Some(bound) = &bound {
+        crate::restrict_bound::write(
+            &**fs,
+            replacement,
+            config.encryption.as_deref(),
+            id,
+            bound,
+            config.sync_mode,
+        )?;
+    }
+    commit_repair_tmp(
+        &**fs,
+        &output,
+        replacement,
+        config.sync_mode,
+        bound.is_some(),
+    )?;
     let digest = compute_table_checksum(&**fs, replacement)?;
     let table = Table::recover(held_recover_params(
         config,
@@ -5195,7 +5215,13 @@ fn fuller_replacement(
         Arc::clone(fs),
         position,
     ))?;
-    restrict_salvaged_output(&**fs, config, replacement, table, bound, allow_resurrection).map(Some)
+    // A failure here removes nothing: with the source gone, this is the last
+    // copy, and its bound is on the disk beside it.
+    match bound {
+        Some(bound) => table.reopen_restricted_with(bound, held_descriptors(config)),
+        None => Ok(table),
+    }
+    .map(Some)
 }
 
 /// Phase 1 of [`repair_tree`]: classify every entry of every table folder and
@@ -5550,8 +5576,42 @@ fn scan_table_folders(
             }
 
             // The replacement of an earlier repair is kept in its place, and
-            // the swap that publishes it replaces this file.
+            // the swap that publishes it replaces this file. The flush that
+            // wrote this one is on record here alone: a salvage's copy does
+            // not carry its mark.
             if earlier_replacements.contains(&table_path) {
+                let position = manifest_position_of(
+                    config,
+                    manifest_referenced,
+                    &replace_runs,
+                    &folder_fs,
+                    &table_path,
+                    table_id,
+                )?;
+                match Table::recover(repair_recover_params(
+                    config,
+                    table_path,
+                    crate::Checksum::from_raw(0),
+                    table_id,
+                    folder_fs.clone(),
+                    position,
+                )) {
+                    Ok(source) => {
+                        note_opened(&mut opened_tables, &table_base_folder, &source);
+                        note_flush(
+                            &mut highest_flush,
+                            &mut retention_floor,
+                            recorded_floor.flush_watermark,
+                            replace_bound,
+                            &source,
+                        );
+                    }
+                    Err(e) if is_environmental(&e) => return Err(e),
+                    Err(e) => log::warn!(
+                        "repair: the source of the replacement kept for table {table_id} does \
+                         not open ({e}); what it says of its flush is lost",
+                    ),
+                }
                 continue;
             }
 

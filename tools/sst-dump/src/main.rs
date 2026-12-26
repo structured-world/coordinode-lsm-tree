@@ -543,6 +543,12 @@ fn print_report(report: &lsm_tree::RepairReport, db_dir: &std::path::Path) {
     for (path, reason) in &report.unreadable_files {
         println!("  skipped {} — {reason}", path.display());
     }
+    // No loss, but the reason can matter: rows a compaction filter removed may
+    // be readable again.
+    println!("left out:      {}", report.excluded_files.len());
+    for (path, reason) in &report.excluded_files {
+        println!("  left out {}: {reason}", path.display());
+    }
     if !report.blob_files_salvaged.is_empty() {
         println!("blob salvage:  {}", report.blob_files_salvaged.len());
         for (path, note) in &report.blob_files_salvaged {

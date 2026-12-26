@@ -390,9 +390,12 @@ without a manifest decides, run by run:
 - **A run that proves neither, with every input still there**, a damaged one
   included, gives way to its inputs: it is taken for one cut short before its
   install. One that was installed and lost an output before its inputs were
-  removed looks the same. No row is lost by this, but rows a compaction filter
-  removed can be read again until the next compaction asks the filter; the
-  report's `excluded_files` says so for such an output.
+  removed looks the same. While every input is whole, no row is lost by this.
+  The rows a damaged input no longer yields are lost, even where the output held
+  them, and the report names that input in `lost_coverage` or, when its metadata
+  does not read, in `unknowable_losses`. Rows a compaction filter removed can be
+  read again until the next compaction asks the filter; the report's
+  `excluded_files` says so for such an output.
 - **A run that proves neither, with an input gone or emptied**, was installed
   and has lost an output since. Where keeping the two would count operands twice or bring
   filtered rows back, the repair fails with `Unrecoverable`.
