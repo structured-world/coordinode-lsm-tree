@@ -76,7 +76,8 @@ the copy-on-write discipline, not a journal: the old tree stays intact until the
 rebuilt snapshot's rename installs it.
 
 A replacement such a crash leaves is graded as one more damaged copy of its
-table, by the rows it yields. It is dropped unless its source has been damaged
+table, by the rows it yields; those below a restriction bound, which no read
+reaches, do not count. It is dropped unless its source has been damaged
 further since, or is gone, and it yields more rows. It is then kept, and its
 path is in the report's `unknowable_losses`: what the earlier run could not read
 is on no record.

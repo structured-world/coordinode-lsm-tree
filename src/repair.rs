@@ -1038,19 +1038,21 @@ struct TableCandidate {
 /// routed folders salvage independently, and one can recover far more of it
 /// than the other; keeping the first-seen would discard rows the other salvage
 /// did recover, which is avoidable loss. The fuller one wins, measured by the
-/// entries its metadata records — the salvage writes exactly what it recovered,
-/// so that count IS its completeness. Equal counts keep the first-seen, so the
-/// choice stays deterministic across runs over the same directory.
+/// rows it shows (see [`visible_rows`]). Equal counts keep the first-seen, so
+/// the choice stays deterministic across runs over the same directory.
 ///
 /// Returns the DISPLACED loser (the rejected new candidate, or the superseded old
 /// one) so the caller can record its file for removal; `None` when `id` was
 /// previously unseen (nothing displaced).
-#[must_use = "the displaced duplicate's file must be removed from tables/"]
+///
+/// # Errors
+///
+/// Propagates a failure to read a restricted copy.
 fn keep_best_candidate(
     map: &mut crate::HashMap<TableId, TableCandidate>,
     id: TableId,
     candidate: TableCandidate,
-) -> Option<TableCandidate> {
+) -> crate::Result<Option<TableCandidate>> {
     let keeps_existing = match map.get(&id) {
         // Two completes: only the manifest can say which generation this id
         // is, so a copy that reproduces its digest displaces one that does
@@ -1064,14 +1066,33 @@ fn keep_best_candidate(
         // A COMPLETE newcomer displaces a lossy incumbent.
         Some(_) if candidate.fidelity.is_complete() => false,
         // Both lossy: the one that recovered more of the table wins.
-        Some(existing) => candidate.table.metadata.item_count <= existing.table.metadata.item_count,
+        Some(existing) => visible_rows(&candidate.table)? <= visible_rows(&existing.table)?,
         None => false,
     };
     if keeps_existing {
-        return Some(candidate);
+        return Ok(Some(candidate));
     }
     // The new candidate supersedes: `insert` returns the displaced old copy.
-    map.insert(id, candidate)
+    Ok(map.insert(id, candidate))
+}
+
+/// The rows a read of `table` can reach, by which two damaged copies of one
+/// table are compared. Its metadata counts those below a restriction bound too,
+/// which say nothing for a copy, so a restricted table is read to count.
+///
+/// # Errors
+///
+/// Propagates a failure to read a restricted table.
+fn visible_rows(table: &Table) -> crate::Result<u64> {
+    if !table.is_restricted() {
+        return Ok(table.metadata.item_count);
+    }
+    let mut rows = 0;
+    for row in table.scan()? {
+        row?;
+        rows += 1;
+    }
+    Ok(rows)
 }
 
 /// Removes a blob-salvage temp on a path where the repair goes on to COMMIT a
@@ -1272,7 +1293,7 @@ fn record_best(
         path: path.to_path_buf(),
         matches_manifest,
     };
-    if let Some(loser) = keep_best_candidate(map, id, candidate) {
+    if let Some(loser) = keep_best_candidate(map, id, candidate)? {
         // If the displaced copy physically ALIASES the kept one (same directory
         // entry via a symlink / junction / case-insensitive path), it is the SAME
         // file — removing it would destroy the kept copy and orphan the manifest
@@ -5065,9 +5086,10 @@ fn open_whole(
 /// the one to keep, or the replacement yields nothing.
 ///
 /// A replacement holds what its source yielded when it was built, so an intact
-/// source always wins, and an equal one does. Rows are counted by reading: a
-/// damaged file, of the two, counts for what a salvage gets out of it, so with
-/// salvage off it counts for nothing. The source is only read here.
+/// source always wins, and an equal one does. Rows are counted by reading, and
+/// only those the bound leaves visible: a damaged file, of the two, counts for
+/// what a salvage gets out of it, so with salvage off it counts for nothing. The
+/// source is only read here.
 ///
 /// # Errors
 ///
@@ -5095,6 +5117,12 @@ fn fuller_replacement(
             bound = trustworthy_restriction_bound(config, &**fs, path, id, restriction)?;
         }
     }
+    // The bound a salvaged copy is given: resurrection shows it whole.
+    let imposed = bound.clone().filter(|_| !allow_resurrection);
+    let rows_of_salvaged = |table: &Table| match &imposed {
+        Some(bound) => visible_rows(&table.with_restriction(bound.clone())),
+        None => visible_rows(table),
+    };
     // What a salvage of `path` gets, written to a name the next open or repair
     // sweeps; `None` when it gets nothing, or nothing it may keep.
     let salvaged = |path: &std::path::Path| -> crate::Result<Option<(PathBuf, Table)>> {
@@ -5138,17 +5166,23 @@ fn fuller_replacement(
             return Ok(None);
         }
         if let Some((output, table)) = salvaged(source)? {
-            source_rows = table.metadata.item_count;
+            source_rows = rows_of_salvaged(&table)?;
             release_held(config, table);
             discard_unreferenced(&**fs, &output, config.sync_mode)?;
         }
     }
 
     let whole = open_whole(config, fs, replacement, id, position, bound.as_ref())?;
-    let (output, table) = match whole {
-        Some(table) => (None, table),
+    let (output, table, rows) = match whole {
+        Some(table) => {
+            let rows = visible_rows(&table)?;
+            (None, table, rows)
+        }
         None => match salvaged(replacement)? {
-            Some((output, table)) => (Some(output), table),
+            Some((output, table)) => {
+                let rows = rows_of_salvaged(&table)?;
+                (Some(output), table, rows)
+            }
             None => return Ok(None),
         },
     };
@@ -5170,7 +5204,7 @@ fn fuller_replacement(
             Err(_) => holds_its_values = false,
         }
     }
-    let is_fuller = holds_its_values && table.metadata.item_count > source_rows;
+    let is_fuller = holds_its_values && rows > source_rows;
     let Some(output) = output else {
         if is_fuller {
             return Ok(Some(table));
@@ -5188,8 +5222,7 @@ fn fuller_replacement(
     // that name, and the rename leaves it there: the replacement may hold the
     // only record of it, and a run cut at any point must not leave a table
     // that shows the rows below it. Both files take the same bound.
-    let bound = bound.filter(|_| !allow_resurrection);
-    if let Some(bound) = &bound {
+    if let Some(bound) = &imposed {
         crate::restrict_bound::write(
             &**fs,
             replacement,
@@ -5204,7 +5237,7 @@ fn fuller_replacement(
         &output,
         replacement,
         config.sync_mode,
-        bound.is_some(),
+        imposed.is_some(),
     )?;
     let digest = compute_table_checksum(&**fs, replacement)?;
     let table = Table::recover(held_recover_params(
@@ -5217,7 +5250,7 @@ fn fuller_replacement(
     ))?;
     // A failure here removes nothing: with the source gone, this is the last
     // copy, and its bound is on the disk beside it.
-    match bound {
+    match imposed {
         Some(bound) => table.reopen_restricted_with(bound, held_descriptors(config)),
         None => Ok(table),
     }

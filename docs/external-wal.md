@@ -251,6 +251,13 @@ changes no read. Note the result: a repeat of the steps begins at it, not at
 what the first run persisted, and at a lower one only if a further repair lost
 more.
 
+**`P` counts only if you apply gap-free**, as in step 1 of section 3. A logged
+record that was never applied may lie below it, and no report names that record:
+the repair lost no table that held it. If applies can be reordered or skipped,
+leave `P` out: `W` is your noted `W` capped at `F`, or the noted `W` if `F` is not
+known. The replay then repeats records that survived above `W`, which steps 2, 3
+and 6 provide for.
+
 For this to hold, give no compaction a GC watermark above `W + 1`. Step 5 leaves
 operands up to `F` out beside a zeroed value, and with `F` above `W` that would
 take in operands only the log holds.
@@ -492,6 +499,8 @@ test rather than silently diverge from the prose:
   `reconciled_replay_*` tests cover each rule of step 5 with the floor known,
   known to be 0 and not known, and with the `weak_delete_after_replay_*` tests
   what step 6 is for.
+  `replay_after_repair_from_the_persisted_maximum_skips_a_gap` shows what `P`
+  loses a caller whose applies leave gaps,
   `reconciled_replay_repeated_after_a_crash_counts_the_tail_once` cuts the
   procedure short and runs it again, and
   `replay_is_not_done_while_its_merge_is_skipped_for_space` checks the test of

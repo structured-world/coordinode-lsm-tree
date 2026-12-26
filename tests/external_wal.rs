@@ -2970,6 +2970,62 @@ fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::
     Ok(())
 }
 
+/// A record logged and never applied lies below one that was flushed, and the
+/// repair, which lost no table, has nothing to say of it. Guards against a
+/// caller whose applies leave gaps beginning the replay at the persisted
+/// maximum: only its own gap-free prefix covers the record. What survived above
+/// that prefix is replayed again and counts once.
+#[test]
+fn replay_after_repair_from_the_persisted_maximum_skips_a_gap() -> lsm_tree::Result<()> {
+    let replayed = |from_the_maximum: bool| -> lsm_tree::Result<_> {
+        let dir = tempfile::tempdir()?;
+        let config = || LossyStore::config(dir.path());
+        let mut records = Vec::new();
+        {
+            let tree = config().open()?;
+            for (step, is_applied) in [
+                (set_counter(1, 1), true),
+                (put(2, "gap", "logged"), false),
+                (add(3, 5), true),
+                (put(4, "k", "flushed"), true),
+            ] {
+                let Step::Write(record) = step else {
+                    unreachable!("writes only");
+                };
+                if is_applied {
+                    apply(&tree, &record)?;
+                }
+                records.push(record);
+            }
+            tree.flush_active_memtable(0)?;
+        }
+
+        let report = config().repair()?;
+        assert_eq!(
+            report.wal_replay_scope(),
+            lsm_tree::WalReplayScope::TailOnly,
+            "premise: nothing was lost",
+        );
+        let tree = config().open()?;
+        let floor = tree.retention_floor();
+        let persisted = tree.get_highest_persisted_seqno().expect("flushed");
+        assert_eq!(persisted, 4, "premise: the maximum is above the gap");
+        // The caller noted 1: nothing past the gap at 2 is a gap-free prefix.
+        let w = if from_the_maximum {
+            persisted
+        } else {
+            floor.min(1)
+        };
+        reconcile_after_repair(&tree, &records, &report, w, Some(floor))?;
+        assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
+        assert_eq!(text_at(&tree, "k", MAX_SEQNO)?.as_deref(), Some("flushed"));
+        text_at(&tree, "gap", MAX_SEQNO)
+    };
+    assert_eq!(replayed(false)?.as_deref(), Some("logged"));
+    assert_eq!(replayed(true)?, None, "the maximum loses the record");
+    Ok(())
+}
+
 /// The volume has no room for the merge that ends the replay. The call returns
 /// `Ok` all the same, so the place of the tables tells whether it has run.
 #[test]

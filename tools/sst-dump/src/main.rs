@@ -623,6 +623,10 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
          delivers: an earlier replay cut short may have applied them",
     );
     println!(
+        "               replay an operand all the same if a put or delete of its key and seqno, \
+         a weak delete included, is replayed: that write hides the operand that survived",
+    );
+    println!(
         "               after the replay, flush and run a major compaction, both at GC watermark \
          0 and without a compaction filter, before the first read; it is done once every \
          table is in the last level",

@@ -12753,7 +12753,7 @@ fn the_most_complete_lossy_duplicate_is_kept() -> crate::Result<()> {
             path: thin_path.clone(),
             matches_manifest: false,
         },
-    );
+    )?;
     assert!(
         displaced.is_none(),
         "nothing to displace on the first sighting"
@@ -12768,7 +12768,8 @@ fn the_most_complete_lossy_duplicate_is_kept() -> crate::Result<()> {
             path: full_path.clone(),
             matches_manifest: false,
         },
-    ) else {
+    )?
+    else {
         panic!("the second sighting displaces one of the two");
     };
     assert_eq!(
@@ -12781,6 +12782,61 @@ fn the_most_complete_lossy_duplicate_is_kept() -> crate::Result<()> {
         Some(full_path),
         "the fuller salvage is what the rebuilt manifest keeps",
     );
+    Ok(())
+}
+
+/// Rows below a table's restriction bound are hidden from every read, so they
+/// say nothing for a copy. Guards against a lossy copy winning by hidden rows
+/// over one that shows more, whose rows would then be lost.
+#[test]
+fn a_lossy_duplicate_with_more_hidden_rows_does_not_displace_one_showing_more() -> crate::Result<()>
+{
+    use crate::fs::{Fs, MemFs};
+    use crate::{InternalValue, ValueType};
+    use std::sync::Arc;
+
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let dir = std::path::absolute("/dup")?;
+    fs.create_dir_all(&dir)?;
+    let candidate = |name: &str, rows: std::ops::Range<u32>| -> crate::Result<_> {
+        let path = dir.join(name);
+        let mut w = crate::table::Writer::new(path.clone(), 0, 0, Arc::clone(&fs))?;
+        for i in rows {
+            w.write(InternalValue::from_components(
+                format!("k{i:05}").into_bytes(),
+                b"v".to_vec(),
+                u64::from(i) + 1,
+                ValueType::Value,
+            ))?;
+        }
+        assert!(w.finish()?.is_some(), "the table is non-empty");
+        Ok(super::TableCandidate {
+            table: recover_sst(path.clone(), &fs)?.with_restriction(b"k00035".into()),
+            fidelity: super::Fidelity::Salvaged,
+            fs: Arc::clone(&fs),
+            path,
+            matches_manifest: false,
+        })
+    };
+
+    // 39 rows of which 4 show, against 15 of which 10 do; in either order.
+    for hidden_first in [true, false] {
+        let hidden = candidate("hidden", 0..39)?;
+        let shown = candidate("shown", 30..45)?;
+        let (first, second) = if hidden_first {
+            (hidden, shown)
+        } else {
+            (shown, hidden)
+        };
+        let mut map = crate::HashMap::default();
+        assert!(super::keep_best_candidate(&mut map, 0, first)?.is_none());
+        let displaced = super::keep_best_candidate(&mut map, 0, second)?;
+        assert_eq!(displaced.map(|c| c.path), Some(dir.join("hidden")));
+        assert_eq!(map.get(&0).map(|c| &c.path), Some(&dir.join("shown")));
+        drop(map);
+        fs.remove_file(&dir.join("hidden"))?;
+        fs.remove_file(&dir.join("shown"))?;
+    }
     Ok(())
 }
 
@@ -17796,6 +17852,59 @@ fn repair_keeping_a_replacement_keeps_the_floor_its_source_records() -> crate::R
     let tree = config().open()?;
     assert!(tree.get("k0200", u64::MAX)?.is_some(), "{report:?}");
     assert_eq!(tree.retention_floor(), floor, "{report:?}");
+    Ok(())
+}
+
+/// A replacement of a restricted table may still hold rows below the bound that
+/// its source lost since. No read reaches them. Guards against the replacement
+/// winning by those rows over a source that yields more above the bound, whose
+/// rows the swap would then destroy.
+#[test]
+fn repair_grades_a_replacement_by_the_rows_above_the_bound() -> crate::Result<()> {
+    use crate::fs::{Fs, FsOpenOptions, SyncMode};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    let tmp = super::repair_tmp_path(&sst);
+    let (fs, whole, _) = lone_table(&root, 0)?;
+    let write_source = |damaged: &[u32]| -> crate::Result<()> {
+        let mut bytes = whole.clone();
+        for row in damaged {
+            damage_row(&mut bytes, *row);
+        }
+        let options = FsOpenOptions::new().write(true).create(true).truncate(true);
+        Ok(fs.open(&sst, &options)?.write_all(&bytes)?)
+    };
+
+    // The replacement lacks two blocks above the bound and none below it. The
+    // source lacks one above it and most of those below.
+    write_source(&[300, 390])?;
+    let shared: Arc<dyn Fs> = Arc::new(fs.clone());
+    crate::salvage::salvage_sst(&sst, tmp.clone(), &shared)?;
+    write_source(&[5, 45, 85, 125, 165, 300])?;
+    for path in [&sst, &tmp] {
+        crate::restrict_bound::write(&fs, path, None, 0, b"k0200", SyncMode::Normal)?;
+    }
+
+    let config = || {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_fs(fs.clone())
+    };
+    let report = config().repair_with_salvage(true)?;
+    let tree = config().open()?;
+    assert!(
+        tree.get("k0390", u64::MAX)?.is_some(),
+        "a row only the source still has is lost: {report:?}"
+    );
+    assert!(tree.get("k0300", u64::MAX)?.is_none(), "{report:?}");
+    assert!(tree.get("k0100", u64::MAX)?.is_none(), "{report:?}");
     Ok(())
 }
 

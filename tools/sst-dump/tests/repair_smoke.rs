@@ -157,6 +157,9 @@ fn repair_prints_how_to_replay_the_tail_when_nothing_was_lost()
     );
     for instruction in [
         "Tree::scan_since_seqno(W + 1)",
+        // Without this, `put 1, +5` of one seqno comes back as 1: the replayed
+        // put hides the operand that survived.
+        "replay an operand all the same if a put or delete of its key and seqno",
         "run a major compaction, both at GC watermark 0 and without a compaction filter",
         "docs/external-wal.md, Replay after repair",
     ] {
