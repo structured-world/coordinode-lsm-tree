@@ -3416,12 +3416,11 @@ fn run_tight_space_compaction(
             // leave that input UNPUNCHED meanwhile, so a manifest-loss repair that
             // runs before that open sees no-sidecar + unpunched and keeps the whole
             // input rather than deriving a conservative bound and dropping up to one
-            // live block. Keeping it whole is itself only tolerable transiently: the
-            // repair would publish both the input and the slice output as L0 runs,
-            // and while point reads are shadowed by the output, merge operands are
-            // deliberately never deduplicated across sources, so an operand in the
-            // consumed prefix WOULD be applied twice. Hence the republish on open —
-            // never punch without the sidecar, and never leave it missing for good.
+            // live block. The repair settles the overlap from the rows themselves,
+            // but not where a consumed input is gone and no other carries a
+            // restriction: that reads as a run that lost an output, and it refuses
+            // the store. Hence the republish on open — never punch without the
+            // sidecar, and never leave it missing for good.
             //
             // The slice's sidecars are published together: each written and
             // synced, then renamed, then their folder synced once rather than
@@ -3466,11 +3465,9 @@ fn run_tight_space_compaction(
                     // the PREVIOUS slice's sidecar in place — valid but
                     // stale (a lower bound). Deliberately left there: a
                     // manifest-loss repair before the next open then
-                    // restricts to that lower bound and republishes only the
-                    // newly consumed interval beside the slice output — the
-                    // same already-tolerated duplication class as a FIRST
-                    // slice's failure (whole unpunched input republished),
-                    // and strictly less of it. REMOVING the stale sidecar
+                    // restricts to that lower bound and settles the newly
+                    // consumed interval as it does the whole prefix after a
+                    // FIRST slice's failure. REMOVING the stale sidecar
                     // gains nothing and can lose data: the punch geometry
                     // re-derives the SAME lower bound (the holes end where
                     // that slice punched), while a backend that cannot

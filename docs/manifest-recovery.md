@@ -262,17 +262,19 @@ no rollback that must retract one. Only two on-disk states remain, both safe: a
 sidecar present means the restriction is committed, so honoring its bound drops
 only prefix the installed output already covers; and a slice that committed but
 crashed before writing its sidecar leaves an unpunched input with no sidecar,
-which recovers unrestricted while the committed output shadows the redundant
-prefix by sequence number. That shadowing is total because a tight-space slice
-output is a **superset** of its consumed inputs — the slice merge applies no
-removal semantics at all: no bottommost GC (no tombstone drop, no seqno
-zeroing) and no user compaction filter (its verdicts are deferred to the next
-normal compaction), so the output retains every record, including a tombstone
-whose deleted key also lived in this survivor's prefix but whose
-tombstone-bearing sibling was fully consumed. Ordinary last-level
-GC would have dropped that tombstone and re-exposed the key; retaining it keeps
-the unrestricted survivor's prefix fully shadowed, so nothing resurrects. Space is
-reclaimed by the hole punch, and a later normal compaction does the deferred GC.
+which still holds all the slice took from it. What a repair makes of the two
+side by side is under [Compaction outputs beside their
+inputs](#compaction-outputs-beside-their-inputs).
+
+A tight-space slice output is a **superset** of its consumed inputs: the slice
+merge applies no removal semantics at all, no bottommost GC (no tombstone drop,
+no seqno zeroing) and no user compaction filter (its verdicts are deferred to
+the next normal compaction). Merge operands it may fold into one record, at the
+sequence number of the newest. So the output holds every key it consumed,
+including a tombstone whose deleted key also lived in a surviving input's prefix
+but whose tombstone-bearing sibling was fully consumed; an input can give up its
+prefix to it without a deleted key coming back. Space is reclaimed by the hole
+punch, and a later normal compaction does the deferred GC.
 
 ## Blob frontier resolution
 
@@ -385,9 +387,18 @@ without a manifest decides, run by run:
 
 - **An output whose inputs are all there whole** and that no filter changed is
   left out: the inputs hold all it does.
+- **A slice of a tight-space pass whose inputs are restricted past it** is kept
+  beside them: it holds the only copy of what they gave up. An earlier pass may
+  have restricted them instead, so a restriction alone does not tell; a record
+  of the slice that no input holds any more does. The restrictions of one slice
+  are recorded input by input, and a crash can come between two of them. The
+  repair then completes them: an input not yet restricted is cut behind the last
+  key of the slices kept, or left out where they hold it whole. It gives up no
+  key they do not hold.
 - **An input the surviving outputs hold whole**, by their key ranges in an
   unbroken row or because every output of the run is there, is left out. So are
-  the inputs that input was itself compacted from.
+  the inputs that input was itself compacted from, except one restricted past a
+  slice, which still holds the rest of its rows.
 - **A run that proves neither, with every input still there**, a damaged one
   included, gives way to its inputs: it is taken for one cut short before its
   install. One that was installed and lost an output before its inputs were
@@ -399,7 +410,10 @@ without a manifest decides, run by run:
   `excluded_files` says so for such an output.
 - **A run that proves neither, with an input gone or emptied**, was installed
   and has lost an output since. Where keeping the two would count operands twice or bring
-  filtered rows back, the repair fails with `Unrecoverable`.
+  filtered rows back, the repair fails with `Unrecoverable`. A tight-space slice
+  reads the same when none of its restrictions could be written, the process ran
+  on and removed an input the slice had consumed whole, and the manifest was lost
+  before the next open, which writes them again.
 
 The record is in the output's own metadata, so it is gone with the output. A
 tree empties the tables a compaction consumed without syncing that, and a power

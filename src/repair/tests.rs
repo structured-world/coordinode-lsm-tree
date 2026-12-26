@@ -11765,6 +11765,289 @@ fn repair_drops_the_output_of_a_run_cut_short_beside_all_its_inputs() -> crate::
     Ok(())
 }
 
+/// Joins operands onto the base value in the order they were written, so a
+/// read shows one left out as well as one applied twice.
+struct JoinOperands;
+impl crate::MergeOperator for JoinOperands {
+    fn merge(
+        &self,
+        _key: &[u8],
+        base_value: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> crate::Result<crate::UserValue> {
+        let mut out = base_value.unwrap_or_default().to_vec();
+        for operand in operands {
+            out.extend_from_slice(operand);
+        }
+        Ok(out.into())
+    }
+}
+
+/// A table of a tree a tight-space pass left, as [`repair_reads_after`] writes
+/// it: `(id, compacted from, restricted at, rows)`.
+type PassTable<'a> = (
+    u64,
+    &'a [u64],
+    Option<&'a str>,
+    &'a [(&'a str, &'a str, u64, crate::ValueType)],
+);
+
+/// Repairs a tree of `tables` without a manifest, `damaged` one of them that
+/// takes a salvage, and returns what each of `keys` then reads and which
+/// tables the repair left out.
+fn repair_reads_after(
+    tables: &[PassTable<'_>],
+    damaged: Option<u64>,
+    keys: &[&str],
+) -> crate::Result<(Vec<String>, Vec<u64>)> {
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("tables");
+    std::fs::create_dir_all(&folder)?;
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    for (id, lineage, bound, rows) in tables {
+        let path = folder.join(id.to_string());
+        let mut writer = Writer::new(path.clone(), *id, 0, Arc::clone(&fs))?;
+        if let Some(newest) = lineage.iter().max() {
+            writer = writer
+                .use_recency(*newest)
+                .use_lineage(Some(lineage.to_vec()));
+        }
+        for (key, value, seqno, kind) in *rows {
+            writer.write(InternalValue::from_components(
+                key.as_bytes(),
+                value.as_bytes(),
+                *seqno,
+                *kind,
+            ))?;
+        }
+        assert!(writer.finish()?.is_some(), "a table with rows");
+        if damaged == Some(*id) {
+            forge_unrecognized_ecc_descriptor(&path)?;
+        }
+        if let Some(bound) = bound {
+            crate::restrict_bound::write(
+                &*fs,
+                &path,
+                None,
+                *id,
+                bound.as_bytes(),
+                crate::fs::SyncMode::Normal,
+            )?;
+        }
+    }
+
+    let config = || {
+        Config::new(
+            dir.path(),
+            SequenceNumberCounter::new(100),
+            SequenceNumberCounter::new(100),
+        )
+        .with_merge_operator(Some(Arc::new(JoinOperands)))
+    };
+    let report = config().repair_with_salvage(damaged.is_some())?;
+    let left_out = report
+        .excluded_files
+        .iter()
+        .filter_map(|(path, _)| path.file_name()?.to_str()?.parse().ok())
+        .collect();
+    let tree = config().open()?;
+    let reads = keys
+        .iter()
+        .map(|key| {
+            Ok(tree
+                .get(key, MAX_SEQNO)?
+                .map_or_default(|value| String::from_utf8_lossy(&value).into_owned()))
+        })
+        .collect::<crate::Result<_>>()?;
+    Ok((reads, left_out))
+}
+
+/// A slice of a tight-space pass is installed first, and then its inputs'
+/// restrictions are published one by one and the inputs it consumed whole
+/// removed. The manifest lost with that half done, one restriction is enough
+/// to prove the slice installed: it is kept, the rest of its inputs give up
+/// what it consumed, and every operand is applied once.
+#[test]
+fn repair_finishes_a_slice_restricted_on_some_of_its_inputs() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    for (first, second) in [
+        (None, None),
+        (Some("m"), None),
+        (None, Some("m")),
+        (Some("m"), Some("m")),
+    ] {
+        let (reads, _) = repair_reads_after(
+            &[
+                (
+                    0,
+                    &[],
+                    first,
+                    &[
+                        ("a", "1", 1, Value),
+                        ("b", "1", 2, Value),
+                        ("m", "1", 3, Value),
+                        ("z", "1", 4, Value),
+                    ],
+                ),
+                (
+                    1,
+                    &[],
+                    second,
+                    &[
+                        ("a", "2", 5, MergeOperand),
+                        ("b", "2", 6, MergeOperand),
+                        ("m", "2", 7, MergeOperand),
+                        ("z", "2", 8, MergeOperand),
+                    ],
+                ),
+                // Consumed whole, its removal not reached.
+                (2, &[], None, &[("b", "3", 9, MergeOperand)]),
+                (
+                    3,
+                    &[0, 1, 2],
+                    None,
+                    &[("a", "12", 5, Value), ("b", "123", 9, Value)],
+                ),
+            ],
+            None,
+            &["a", "b", "m", "z"],
+        )?;
+        assert_eq!(
+            reads,
+            ["12", "123", "12", "12"],
+            "restricted at {first:?} and {second:?}",
+        );
+    }
+    Ok(())
+}
+
+/// A restriction proves the pass that made it installed, not a later
+/// compaction of the restricted tables: one cut short beside all its inputs,
+/// the slice of the earlier pass among them, still gives way to them.
+#[test]
+fn repair_drops_a_run_cut_short_over_inputs_an_earlier_pass_restricted() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    let (reads, left_out) = repair_reads_after(
+        &[
+            (
+                0,
+                &[],
+                Some("m"),
+                &[
+                    ("a", "1", 1, Value),
+                    ("b", "1", 2, Value),
+                    ("m", "1", 3, Value),
+                ],
+            ),
+            (
+                1,
+                &[],
+                Some("m"),
+                &[
+                    ("a", "2", 5, MergeOperand),
+                    ("b", "2", 6, MergeOperand),
+                    ("m", "2", 7, MergeOperand),
+                ],
+            ),
+            (
+                2,
+                &[0, 1],
+                None,
+                &[("a", "12", 5, Value), ("b", "12", 6, Value)],
+            ),
+            // It would have gone on to `b` and `m` in a second output.
+            (3, &[0, 1, 2], None, &[("a", "12", 5, Value)]),
+        ],
+        None,
+        &["a", "b", "m"],
+    )?;
+    assert_eq!(reads, ["12", "12", "12"]);
+    assert_eq!(left_out, [3]);
+    Ok(())
+}
+
+/// A slice holds only the start of its inputs. Merged on into another table,
+/// and its file not yet removed, it goes, and the inputs stay: they still hold
+/// the rest of their rows.
+#[test]
+fn repair_keeps_the_inputs_of_a_slice_a_later_compaction_consumed() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    let (reads, left_out) = repair_reads_after(
+        &[
+            (
+                0,
+                &[],
+                Some("m"),
+                &[("a", "1", 1, Value), ("m", "1", 3, Value)],
+            ),
+            (
+                1,
+                &[],
+                Some("m"),
+                &[("a", "2", 5, MergeOperand), ("m", "2", 7, MergeOperand)],
+            ),
+            (2, &[0, 1], None, &[("a", "12", 5, Value)]),
+            // Compacted from the slice and from a table that is gone.
+            (4, &[2, 3], None, &[("a", "123", 9, Value)]),
+        ],
+        None,
+        &["a", "m"],
+    )?;
+    assert_eq!(reads, ["123", "12"]);
+    assert_eq!(left_out, [2]);
+    Ok(())
+}
+
+/// Of a tight-space pass, the slice its inputs gave their rows up to stays,
+/// and the one cut short after it gives way to them, a damaged input among
+/// them.
+#[test]
+fn repair_drops_only_the_slice_cut_short_beside_a_damaged_input() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    for damaged in [None, Some(1)] {
+        let (reads, left_out) = repair_reads_after(
+            &[
+                (
+                    0,
+                    &[],
+                    Some("m"),
+                    &[
+                        ("a", "1", 1, Value),
+                        ("m", "1", 3, Value),
+                        ("z", "1", 4, Value),
+                    ],
+                ),
+                (
+                    1,
+                    &[],
+                    Some("m"),
+                    &[
+                        ("a", "2", 5, MergeOperand),
+                        ("m", "2", 7, MergeOperand),
+                        ("z", "2", 8, MergeOperand),
+                    ],
+                ),
+                (2, &[0, 1], None, &[("a", "12", 5, Value)]),
+                (3, &[0, 1], None, &[("m", "12", 7, Value)]),
+            ],
+            damaged,
+            &["a", "m", "z"],
+        )?;
+        assert_eq!(reads, ["12", "12", "12"], "damaged {damaged:?}");
+        assert_eq!(left_out, [3], "damaged {damaged:?}");
+    }
+    Ok(())
+}
+
 /// A tree empties the tables a compaction consumed only once it is installed,
 /// so an empty input proves the run committed. With another output of the run
 /// lost the one left holds the only copy of that input's rows in its window:
