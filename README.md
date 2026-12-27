@@ -5,11 +5,10 @@
 [![Benchmarks](https://img.shields.io/badge/benchmarks-dashboard-orange)](https://structured-world.github.io/coordinode-lsm-tree/dev/bench/)
 [![Crates.io](https://img.shields.io/crates/v/coordinode-lsm-tree?color=blue)](https://crates.io/crates/coordinode-lsm-tree)
 [![docs.rs](https://img.shields.io/docsrs/coordinode-lsm-tree?color=green)](https://docs.rs/coordinode-lsm-tree)
-![MSRV](https://img.shields.io/badge/MSRV-1.99-blue)
 [![dependency status](https://deps.rs/repo/github/structured-world/coordinode-lsm-tree/status.svg)](https://deps.rs/repo/github/structured-world/coordinode-lsm-tree)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
-Embedded LSM-tree storage engine in **pure Rust**: no C or C++ dependency, no build toolchain beyond cargo, and `no_std`-capable down to bare metal. Point reads, prefix and range scans, MVCC snapshots, compaction and a block cache, plus what its peers leave to you: encryption at rest, per-block ECC that repairs bit-rot on read, columnar blocks, change-data-capture that survives compaction, and compaction that still completes on a near-full disk (opt-in, Linux).
+Embedded LSM-tree storage engine in **pure stable Rust**: no C or C++ dependency, no build toolchain beyond cargo, and `no_std`-capable down to bare metal. Point reads, prefix and range scans, MVCC snapshots, compaction and a block cache, plus what its peers leave to you: encryption at rest, per-block ECC that repairs bit-rot on read, columnar blocks, change-data-capture that survives compaction, and compaction that still completes on a near-full disk (opt-in, Linux).
 
 No write-ahead log: durability is the caller's responsibility. Built for [CoordiNode](https://github.com/structured-world/coordinode); usable standalone.
 
@@ -108,7 +107,7 @@ tree.flush_active_memtable(0)?;
 
 ### Internals
 
-- 100% stable Rust, built and tested on the latest stable release; MSRV 1.99.
+- 100% stable Rust: the supported compiler is the current stable release.
 - `no_std` + `alloc` support: the core engine (read / write / compaction / recovery over the injected `Fs`) compiles without `std`; std-only conveniences (threaded fan-out, system clock, the std filesystem backend) stay behind the `std` feature.
 - No C or C++ dependency: zstd via [`structured-zstd`](https://github.com/structured-world/structured-zstd) (pure-Rust), LZ4 via `lz4_flex`, AES via `aes-gcm`. Nothing to build with `cc`, nothing to bind with `bindgen`.
 - Pluggable `Fs` trait: back the engine on the standard filesystem, on `io_uring`, on an in-memory `MemFs`, or on a custom implementation. A backend that can take reads while others are in flight provides a `ReadQueue`, as `io_uring` does; every other backend gets one that batches through its batched read. A queue that wakes a `ReadWake` as its reads come back lets a level spread over several backends move on with whichever answers first.
@@ -199,14 +198,12 @@ that found nothing to delete may be missing without that error: it changed
 nothing, and a compaction drops it whatever the watermark. So may records of
 seqno 0 in a tree that release 8.1.3 or earlier flushed or compacted with a
 watermark of 1: there, a query from seqno 0 may miss a change.
-A manifest repair cannot learn from the tables what was collected: give it the
-last known boundary with `Config::repair_retention_floor`, or the repaired tree
-answers as if it held its whole history. Nor does the query know of the records a
-repair had to leave out: write back what the `RepairReport` names as lost
-([Replay after repair](docs/external-wal.md#4-replay-after-repair)), including
-the records above that boundary which a newer surviving one supersedes (with a
-boundary of 0, those of seqno 0 as well), before taking "no change" for an
-answer.
+A manifest repair keeps the boundary the store records. If the record itself may
+be lost, as it is with the whole manifest, `RepairReport::unknowable_losses` is
+not empty, and the repaired tree may answer for history that was collected. Nor
+does the query know of the records a repair had to leave out: write back what the
+`RepairReport` names as lost before taking "no change" for an answer.
+[Replay after repair](docs/external-wal.md#4-replay-after-repair) covers both.
 
 | Engine | CDC granularity | Survives compaction | Embeddable | Block-skip |
 |--------|-----------------|---------------------|------------|------------|

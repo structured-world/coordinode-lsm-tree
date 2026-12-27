@@ -3390,10 +3390,9 @@ impl Tree {
         // delete annihilates one put at compaction: its documented contract
         // pairs it with a key written at most once, byte-identical copies
         // meeting in one compaction stream drain to a single survivor, and a
-        // consumer cannot materialize multiplicity anyway — replaying the
-        // same `remove_weak` twice at one seqno lands on ONE internal key in
-        // its memtable, so a preserved duplicate would replay to the same
-        // physical state the collapsed stream does.
+        // read finds the same through one copy as through two. A consumer
+        // replaying a duplicate would hold it twice (a memtable replaces no
+        // entry) and read no differently.
         runs.sort_by(|a, b| ScanSinceEvent::grouping_order(&a.event, &b.event));
         let mut merged: Vec<(ScanSinceEvent, usize, usize)> = Vec::new();
         let mut iter = runs.into_iter().peekable();
@@ -3687,23 +3686,17 @@ impl Tree {
     ///   the records in it, however high the boundary. The tree opens and
     ///   answers from the rest. After a repair, do not take `Ok(false)` as "no
     ///   change" until what its [`RepairReport`](crate::RepairReport) names as
-    ///   lost is written back from the caller's log
-    ///   ([`wal_replay_scope`](crate::RepairReport::wal_replay_scope)): every
-    ///   record above the boundary that did not survive, also one that a newer
-    ///   surviving record of its key supersedes. A replay that restores only
-    ///   the newest state leaves that one out, and the query then misses it.
-    ///   At or below a boundary above 0 a compaction may have folded the record
-    ///   into the surviving one, and no window there is answered. A boundary
-    ///   of 0 says that nothing was folded, and a window from 0 is answered:
-    ///   there, the lost records of seqno 0 are written back too. Neither
+    ///   lost is written back from the caller's log, with the boundary known,
+    ///   as `docs/external-wal.md` § Replay after repair describes. Neither
     ///   a successful open nor a restart does that; a report not yet
     ///   [acknowledged](crate::AbstractTree::acknowledge_repair_report) is
     ///   handed out again by `Config::open_or_repair`, not by this query.
     /// - A manifest repair ([`Config::repair`](crate::Config::repair),
-    ///   [`Config::open_or_repair`](crate::Config::open_or_repair)) cannot
-    ///   learn the boundary from the tables. It takes the one given in
-    ///   [`Config::repair_retention_floor`](crate::Config::repair_retention_floor),
-    ///   by default 0, as if no history had ever been collected.
+    ///   [`Config::open_or_repair`](crate::Config::open_or_repair)) keeps the
+    ///   highest boundary the store still records. When
+    ///   [`RepairReport::unknowable_losses`](crate::RepairReport::unknowable_losses)
+    ///   is not empty, the record may have been lost and the boundary may be
+    ///   too low: the query then answers for history that was collected.
     /// - A flush or compaction of release 8.1.3 or earlier, given a watermark
     ///   of 1, folded records of seqno 0. Only a query with `from` at 0 can
     ///   miss them.
@@ -7249,6 +7242,12 @@ impl Tree {
                     if !whole {
                         lost.push(seq);
                     }
+                    // The history it collected is gone whether its tables are
+                    // taken in or left to the scan. Its last table names the
+                    // floor; without that one the flush is among the lost.
+                    if let Some(floor) = members.iter().find_map(|member| member.mark.floor) {
+                        recovery.retention_floor = recovery.retention_floor.max(floor);
+                    }
                     kept.extend(members.iter().map(|member| member.table.id));
                 } else {
                     log::warn!(
@@ -7469,6 +7468,7 @@ impl Tree {
             config.manifest_recovery_mode,
             config.encryption.clone(),
         )?;
+        recovery.check_creation_log(tree_path, || holds_table_or_blob_files(config))?;
         // A restore opens the folder with its marker in place, and only a
         // restore does. A flush found there is an interrupted attempt's, of
         // the pinned memtable contents this restore writes again: taken in, it
@@ -7646,6 +7646,75 @@ impl Tree {
             .map(|(id, _)| id)
             .collect();
 
+        // A repair's replacements still at their temp names. The manifest is
+        // the authority on what each is, but it names the id in BOTH crash
+        // cases (before the commit its entry still describes the SOURCE beside
+        // the temp), so the entry's checksum decides: only a committed repair
+        // recorded the temp's digest, and it died before the swap. That file is
+        // what the manifest describes, so the swap is finished here, before any
+        // table is adopted. Any other temp is an abandoned build (possibly
+        // truncated mid-write), and swapping it in would destroy the source the
+        // manifest names: the scan below removes it. An open resolves this
+        // exactly as a re-run of the repair would, from the durable manifest
+        // alone.
+        #[cfg(feature = "std")]
+        let swapped_temps: Vec<crate::repair::PublishedSwap> = {
+            let mut swaps = Vec::new();
+            for (table_base_folder, folder_fs, dirents) in &folder_scans {
+                for dirent in dirents.iter().filter(|dirent| !dirent.is_dir) {
+                    let crate::file::TableDirEntry::RepairTmp(tmp_id) =
+                        crate::file::TableDirEntry::classify(&dirent.file_name)
+                    else {
+                        continue;
+                    };
+                    let Some(&(_, manifest_checksum, _, _)) = table_map.get(&tmp_id) else {
+                        continue;
+                    };
+                    match crate::repair::repair_tmp_is_published(
+                        config,
+                        folder_fs,
+                        &dirent.path,
+                        tmp_id,
+                        manifest_checksum,
+                        recovery.restrictions.get(&tmp_id),
+                    ) {
+                        Ok(true) => swaps.push(crate::repair::PublishedSwap {
+                            fs: Arc::clone(folder_fs),
+                            tmp_path: dirent.path.clone(),
+                            table_path: table_base_folder.join(tmp_id.to_string()),
+                            id: tmp_id,
+                        }),
+                        Ok(false) => {}
+                        // A refused mount / missing key says nothing about
+                        // which copy the manifest names: surface it.
+                        Err(e) if e.is_environmental() => return Err(e),
+                        // Neither this temp nor the damaged original beside it
+                        // can prove it is the manifest's copy. Another routed
+                        // folder may still hold that copy, and deciding here
+                        // would end the open on a leftover a failed post-commit
+                        // sweep left behind. Defer: leave the temp untouched,
+                        // keep the ambiguity, and let the end of the scan
+                        // decide (see `deferred_temps`).
+                        Err(e) => {
+                            log::warn!(
+                                "repair replacement {} is ambiguous ({e}); \
+                                 deferring until every routed folder is scanned",
+                                dirent.path.display(),
+                            );
+                            deferred_temps.push((
+                                tmp_id,
+                                dirent.path.clone(),
+                                Arc::clone(folder_fs),
+                                e,
+                            ));
+                        }
+                    }
+                }
+            }
+            crate::repair::finish_published_swaps(config, &recovery.restrictions, &swaps)?;
+            swaps
+        };
+
         // The empty table files no version names, per folder: the pool each
         // folder kept, adopted by the tree.
         let mut pooled: PooledFiles = Vec::new();
@@ -7745,78 +7814,21 @@ impl Tree {
                         });
                         continue;
                     }
-                    // A repair's replacement still at its temp name. The manifest
-                    // is the authority on what it is — but it names the id in
-                    // BOTH crash cases (before the commit its entry still
-                    // describes the SOURCE beside the temp), so the entry's
-                    // checksum decides: only a committed repair recorded the
-                    // temp's digest, and it died before the swap — this file is
-                    // what the manifest describes, so the swap is finished.
-                    // Any other temp is an abandoned build (possibly truncated
-                    // mid-write), and swapping it in would destroy the source
-                    // the manifest names: it is garbage. An open resolves this
-                    // exactly as a re-run of the repair would, from the durable
-                    // manifest alone.
+                    // A repair's replacement, settled before this scan: one
+                    // that is neither swapped into place nor left to the end is
+                    // an abandoned build.
                     crate::file::TableDirEntry::RepairTmp(tmp_id) => {
                         #[cfg(feature = "std")]
                         {
-                            let published = match table_map.get(&tmp_id) {
-                                Some(&(_, manifest_checksum, _, _)) => {
-                                    match crate::repair::repair_tmp_is_published(
-                                        config,
-                                        folder_fs,
-                                        &table_file_path,
-                                        tmp_id,
-                                        manifest_checksum,
-                                        recovery.restrictions.get(&tmp_id),
-                                    ) {
-                                        Ok(published) => published,
-                                        // A refused mount / missing key says
-                                        // nothing about which copy the manifest
-                                        // names: surface it.
-                                        Err(e) if e.is_environmental() => return Err(e),
-                                        // Neither this temp nor the damaged
-                                        // original beside it can prove it is the
-                                        // manifest's copy. A LATER routed folder
-                                        // may still hold that copy, and deciding
-                                        // here would end the open on a leftover a
-                                        // failed post-commit sweep left behind.
-                                        // Defer: leave the temp untouched, keep
-                                        // the ambiguity, and let the end of the
-                                        // scan decide (see `deferred_temps`).
-                                        Err(e) => {
-                                            log::warn!(
-                                                "repair replacement {} is ambiguous ({e}); \
-                                                 deferring until every routed folder is scanned",
-                                                table_file_path.display(),
-                                            );
-                                            deferred_temps.push((
-                                                tmp_id,
-                                                table_file_path,
-                                                Arc::clone(folder_fs),
-                                                e,
-                                            ));
-                                            continue;
-                                        }
-                                    }
-                                }
-                                None => false,
-                            };
-                            if published {
+                            let settled = swapped_temps
+                                .iter()
+                                .any(|swap| swap.tmp_path == table_file_path)
+                                || deferred_temps
+                                    .iter()
+                                    .any(|(_, path, ..)| *path == table_file_path);
+                            if !settled {
                                 log::warn!(
-                                    "Finishing a repair's pending swap of table {tmp_id}: {}",
-                                    table_file_path.display()
-                                );
-                                crate::repair::commit_repair_tmp(
-                                    folder_fs.as_ref(),
-                                    &table_file_path,
-                                    &table_base_folder.join(tmp_id.to_string()),
-                                    config.sync_mode,
-                                    recovery.restrictions.contains_key(&tmp_id),
-                                )?;
-                            } else {
-                                log::warn!(
-                                    "Removing abandoned repair replacement: {}",
+                                    "Removing abandoned repair replacement of table {tmp_id}: {}",
                                     table_file_path.display()
                                 );
                                 // A RESTRICTED salvage also wrote
@@ -8988,19 +9000,8 @@ fn new_entry_holders(fs: &dyn Fs, folder: &Path) -> crate::Result<Vec<crate::pat
 
 /// Returns `true` if any tables folder of the tree (the primary one and every
 /// [`level_routes`](crate::Config::level_routes) one) or its `blobs/` folder
-/// holds a file, or the tree folder holds an edit log holding an edit.
-///
-/// Used by [`Tree::open`], for a directory with no installed snapshot, to
-/// distinguish a fresh directory or a creation that never completed (empty
-/// folders, a snapshot never renamed into place: nothing of value, safe to
-/// `create_new` over) from a lost manifest, a half-written checkpoint or
-/// another interrupted sealing (files already placed: must error rather than
-/// silently overwrite, and leave the files to orphan cleanup).
-///
-/// A missing folder is treated as "no state": `create_new` is what creates
-/// the directories in the first place, so callers may invoke `Tree::open`
-/// against a path that does not exist yet.
-fn has_existing_version_state(config: &Config) -> crate::Result<bool> {
+/// holds a file.
+pub(crate) fn holds_table_or_blob_files(config: &Config) -> crate::Result<bool> {
     let blobs = (
         config.path.join(crate::file::BLOBS_FOLDER),
         Arc::clone(&config.fs),
@@ -9015,6 +9016,27 @@ fn has_existing_version_state(config: &Config) -> crate::Result<bool> {
             Err(e) if e.kind() == crate::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+    }
+    Ok(false)
+}
+
+/// Returns `true` if a tables or blob folder of the tree holds a file (see
+/// [`holds_table_or_blob_files`]), or the tree folder holds an edit log
+/// holding an edit.
+///
+/// Used by [`Tree::open`], for a directory with no installed snapshot, to
+/// distinguish a fresh directory or a creation that never completed (empty
+/// folders, a snapshot never renamed into place: nothing of value, safe to
+/// `create_new` over) from a lost manifest, a half-written checkpoint or
+/// another interrupted sealing (files already placed: must error rather than
+/// silently overwrite, and leave the files to orphan cleanup).
+///
+/// A missing folder is treated as "no state": `create_new` is what creates
+/// the directories in the first place, so callers may invoke `Tree::open`
+/// against a path that does not exist yet.
+fn has_existing_version_state(config: &Config) -> crate::Result<bool> {
+    if holds_table_or_blob_files(config)? {
+        return Ok(true);
     }
     // A tree's history (a clear, the retention floor it raised) outlives its
     // tables, and a lost snapshot leaves its log behind: an edit in any log,

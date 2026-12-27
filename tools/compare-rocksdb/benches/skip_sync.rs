@@ -218,8 +218,8 @@ impl Fs for SkipSyncFs {
         // Each kept target with its index in `targets`, which a failure names.
         // Inline up to a flush's batch, so a filtered arm allocates no more
         // than the bare backend does.
-        let mut at: SmallVec<[usize; BATCH]> = SmallVec::new();
-        let mut kept: SmallVec<[SyncTarget<'_>; BATCH]> = SmallVec::new();
+        let mut at: SmallVec<usize, BATCH> = SmallVec::new();
+        let mut kept: SmallVec<SyncTarget<'_>, BATCH> = SmallVec::new();
         for (i, target) in targets.iter().enumerate() {
             if !skipped(target) {
                 at.push(i);

@@ -2527,7 +2527,7 @@ impl Table {
 
         /// Each hit page's run of a key's rows. Held inline: a key's
         /// versions seldom cross more than one row page boundary.
-        type Runs = smallvec::SmallVec<[core::ops::Range<u32>; 2]>;
+        type Runs = smallvec::SmallVec<core::ops::Range<u32>, 2>;
 
         /// Where the key pages in hand place a key.
         enum Located {
@@ -7374,14 +7374,19 @@ impl Table {
                 None => {}
             }
         }
-        // Range tombstones mask entries in OLDER tables during reads and
-        // merges, so a key range narrowed below a tombstone's extent routes
-        // reads around this table and resurrects the data it deletes. Reuse the
-        // list loaded up front (for the sentinel derivation) rather than
-        // re-reading the block.
+        // No tombstone starts below the key range, and a table of tombstones
+        // alone takes its range from them. Past the last key of a table with
+        // rows they may reach: a compaction cuts them at the next output's
+        // first key, or just past its last key, and leaves the range at the
+        // rows so that outputs stay disjoint. Reads find a tombstone by its own
+        // span, not by the range. Reuse the list loaded up front (for the
+        // sentinel derivation) rather than re-reading the block.
         if let Some(tombstones) = &tombstones {
+            let alone = seqno_hi.is_none();
             for rt in tombstones {
-                if !(covers(rt.start.as_ref()) && covers(rt.end.as_ref())) {
+                let below = cmp.compare(rt.start.as_ref(), meta.key_range.min().as_ref())
+                    == core::cmp::Ordering::Less;
+                if below || (alone && !covers(rt.end.as_ref())) {
                     return Err(crate::Error::InvalidHeader(
                         "meta key range does not cover a recorded range tombstone",
                     ));
@@ -9221,9 +9226,10 @@ impl Table {
         // cannot decode), and even before the punch runs their rows'
         // authoritative copies live in the superseding slice output — a
         // compaction reading them here would merge every prefix row twice.
-        // The bound never exceeds the table's last key, so at least one live
-        // block always remains; the straddling block's sub-bound entries are
-        // dropped by the scanner's key filter.
+        // The straddling block's sub-bound entries are dropped by the
+        // scanner's key filter. A copy salvaged to less than its source may
+        // end below the bound: its last block is scanned then, and the filter
+        // drops all of it.
         let mut start_offset = 0u64;
         // A columnar scan streams the data without the index, so the index
         // hands it the entry of every group it will read: a group whose tag or
@@ -9232,6 +9238,7 @@ impl Table {
         let mut groups = Vec::new();
         if self.1.is_some() || self.metadata.columnar {
             let mut started = self.1.is_none();
+            let mut last_below = None;
             // The index walk reads from the file too, a cold index at length:
             // its reads report as the scan's do.
             let walk = self.maintenance_index_walk();
@@ -9250,6 +9257,7 @@ impl Table {
                         // count was derived from, so at most `block_count`
                         // decrements can ever run.
                         block_count -= 1;
+                        last_below = Some(*keyed.as_ref());
                         continue;
                     }
                     start_offset = keyed.offset().0;
@@ -9259,6 +9267,13 @@ impl Table {
                     }
                 }
                 groups.push(*keyed.as_ref());
+            }
+            if !started && let Some(last) = last_below {
+                block_count = 1;
+                start_offset = last.offset().0;
+                if self.metadata.columnar {
+                    groups.push(last);
+                }
             }
         }
         self.scan_groups(block_count, start_offset, groups, pace)

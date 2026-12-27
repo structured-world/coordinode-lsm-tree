@@ -8235,6 +8235,45 @@ fn delete_bitmap_masks_rows_in_columnar_scan() -> crate::Result<()> {
     Ok(())
 }
 
+/// A table salvaged to less than its source may end below the bound its source
+/// was restricted at: every row of it is hidden. Guards against the scan
+/// reading a block all the same, which a columnar table refuses as one its
+/// index does not name.
+#[test]
+fn a_scan_of_a_table_that_ends_below_its_bound_yields_nothing() -> crate::Result<()> {
+    let layouts = if cfg!(feature = "columnar") {
+        &[false, true][..]
+    } else {
+        &[false][..]
+    };
+    for &columnar in layouts {
+        let dir = tempdir()?;
+        let file = dir.path().join("table");
+        let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?.use_data_block_size(256);
+        if columnar {
+            writer = writer.use_columnar(true).use_row_group_size(256);
+        }
+        for i in 0..64u32 {
+            writer.write(crate::InternalValue::from_components(
+                format!("k{i:04}").into_bytes(),
+                b"v",
+                1,
+                crate::ValueType::Value,
+            ))?;
+        }
+        let (_, checksum) = writer.finish()?.expect("table written");
+        let table = recover_test_table(&file, checksum)?;
+
+        let rows = |bound: &[u8]| -> crate::Result<usize> {
+            let restricted = table.with_restriction(crate::UserKey::from(bound));
+            Ok(restricted.scan()?.collect::<crate::Result<Vec<_>>>()?.len())
+        };
+        assert_eq!(rows(b"k0063")?, 1, "columnar {columnar}");
+        assert_eq!(rows(b"k0064")?, 0, "columnar {columnar}");
+    }
+    Ok(())
+}
+
 /// A tight-space-restricted columnar SST has its consumed prefix hole-punched
 /// (those data blocks read as zeros). The columnar scan must skip the punched
 /// blocks instead of decoding them, mask the straddling block's sub-bound rows,
