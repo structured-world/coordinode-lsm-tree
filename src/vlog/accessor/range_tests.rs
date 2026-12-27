@@ -218,15 +218,21 @@ fn cached_chunks_read_cold_are_asked_of_the_device_at_once() -> crate::Result<()
 }
 
 /// A value the page cache holds is read in order with nothing asked for ahead;
-/// where the reader comes to a part it does not hold, asking starts there.
+/// where the reader comes to a part it does not hold, asking starts there. One
+/// it holds nothing of is asked for ahead but for its first reads, though each
+/// read brings in the page its last chunk shares with the next.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
+fn a_value_is_read_ahead_where_the_page_cache_does_not_hold_it() -> crate::Result<()> {
     use crate::fs::FsFile as _;
     use std::io::Read as _;
 
     for step in [4_096, CHUNK, 3 * CHUNK] {
-        for (fill, whole) in FILLS.into_iter().flat_map(|f| [(f, true), (f, false)]) {
+        let held_of = [u64::MAX, LEN as u64 / 2, 0];
+        for (fill, held) in FILLS
+            .into_iter()
+            .flat_map(|fill| held_of.map(|held| (fill, held)))
+        {
             let folder = crate::table::tests::build_disk_folder()?;
             let (tree, value, injector) =
                 tree_of_chunks(folder.path(), fill, CompressionType::None)?;
@@ -241,9 +247,11 @@ fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
             }
             // Read ahead by the kernel, half of so small a file would be all.
             file.hint(crate::fs::FileHint::Random)?;
-            let held = if whole { u64::MAX } else { LEN as u64 / 2 };
             (&file).take(held).read_to_end(&mut Vec::new())?;
-            assert_eq!(crate::file::is_cold(&file, LEN as u64 / 2 + 4_096), !whole);
+            assert_eq!(
+                crate::file::is_cold(&file, LEN as u64 / 2 + 4_096),
+                held != u64::MAX
+            );
 
             injector.lending_descriptors(|| -> crate::Result<()> {
                 for from in (0..LEN).step_by(step) {
@@ -253,7 +261,13 @@ fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
                 Ok(())
             })?;
             let asked = injector.prefetches_for("blobs");
-            assert_eq!(asked.is_empty(), whole, "step {step} {fill:?}: {asked:?}");
+            let bytes: u64 = asked.iter().map(|&(_, len)| len).sum();
+            let least = match held {
+                u64::MAX => 0,
+                held => LEN as u64 - held - 2 * step.max(CHUNK) as u64,
+            };
+            assert!(bytes >= least, "step {step} {fill:?} {held}: {asked:?}");
+            assert_eq!(asked.is_empty(), held == u64::MAX, "step {step} {fill:?}");
             assert!(
                 asked.iter().all(|&(at, _)| at >= held),
                 "step {step} {fill:?}: {asked:?}"
