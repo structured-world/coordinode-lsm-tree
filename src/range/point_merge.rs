@@ -34,17 +34,21 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-/// A table to look at.
+/// A table to look at. A read holds one for every table that may matter to its
+/// key, so the level and the run are kept as narrow as a version stores them.
 #[derive(Clone, Copy)]
 struct TableSource<'v> {
     highest_seqno: SeqNo,
+    table: &'v Table,
+    /// Its position in the run.
+    pos: usize,
+    /// Its run in the level.
+    run: u32,
     /// Its place in the point read's order, memtables newest first, then the
     /// levels top down. Two sources holding the key at one seqno are ordered
     /// by it, which the highest seqno, taken over every key, cannot stand for.
-    rank: usize,
-    table: &'v Table,
-    /// Its place in the version: level, run in the level, position in the run.
-    at: (usize, usize, usize),
+    rank: u32,
+    level: u8,
     /// Whether the key lies in its key range. Outside of it the table can only
     /// hold a range tombstone over the key: one reaching past that range.
     may_hold_key: bool,
@@ -62,14 +66,14 @@ pub(crate) struct MergeWalk<'v> {
     /// The next table to look at.
     next: usize,
     /// Each version with the rank of the source it was read from.
-    entries: Vec<(usize, InternalValue)>,
+    entries: Vec<(u32, InternalValue)>,
     /// The seqno of the newest range tombstone over the key the read sees.
     hiding: Option<SeqNo>,
     /// The seqno of the newest base found: what is below it is hidden.
     floor: Option<SeqNo>,
     /// The table handed out and not taken back: where its versions start, and
     /// its rank.
-    pending: Option<(usize, usize)>,
+    pending: Option<(usize, u32)>,
 }
 
 /// A table [`MergeWalk::next_table`] hands out, and its place in the version:
@@ -118,7 +122,7 @@ impl<'v> MergeWalk<'v> {
 
     /// Takes the versions of the key `memtable` holds, and its range
     /// tombstones over it.
-    fn take_memtable(&mut self, memtable: &Memtable, rank: usize) {
+    fn take_memtable(&mut self, memtable: &Memtable, rank: u32) {
         let seqno = self.seqno;
         let entries_before = self.entries.len();
         let mut hiding = self.hiding;
@@ -148,11 +152,12 @@ impl<'v> MergeWalk<'v> {
     }
 
     /// Finds the tables to look at for `key`, ranked from `rank` on.
-    fn find_tables(&mut self, key: &[u8], mut rank: usize) {
+    fn find_tables(&mut self, key: &[u8], mut rank: u32) {
         let comparator = self.super_version.active_memtable.comparator.as_ref();
         let bounds = (Bound::Included(key), Bound::Included(key));
-        for (level_idx, level) in self.super_version.version.iter_levels().enumerate() {
-            for (run_idx, run) in level.iter().enumerate() {
+        // A version stores a level as a u8 and a run as a u32, so they fit.
+        for (level_idx, level) in (0_u8..).zip(self.super_version.version.iter_levels()) {
+            for (run_idx, run) in (0_u32..).zip(level.iter()) {
                 let (lo, holding) = run
                     .range_overlap_indexes_cmp::<&[u8], _, _>(&bounds, comparator)
                     .and_then(|(lo, hi)| Some((lo, run.get(lo..=hi)?)))
@@ -164,9 +169,11 @@ impl<'v> MergeWalk<'v> {
                     {
                         self.tables.push(TableSource {
                             highest_seqno,
-                            rank,
                             table,
-                            at: (level_idx, run_idx, pos),
+                            pos,
+                            run: run_idx,
+                            rank,
+                            level: level_idx,
                             may_hold_key: true,
                         });
                         rank += 1;
@@ -185,9 +192,11 @@ impl<'v> MergeWalk<'v> {
                     {
                         self.tables.push(TableSource {
                             highest_seqno,
-                            rank,
                             table,
-                            at: (level_idx, run_idx, pos),
+                            pos,
+                            run: run_idx,
+                            rank,
+                            level: level_idx,
                             may_hold_key: false,
                         });
                         rank += 1;
@@ -229,7 +238,7 @@ impl<'v> MergeWalk<'v> {
                 self.pending = Some((self.entries.len(), source.rank));
                 return Some(MergeTable {
                     table: source.table,
-                    at: source.at,
+                    at: (usize::from(source.level), source.run as usize, source.pos),
                 });
             }
         }
@@ -298,7 +307,7 @@ impl<'v> MergeWalk<'v> {
 /// The versions and tombstones a [`MergeWalk`] read of one key, holding no
 /// borrow of the version it read them from.
 pub(crate) struct MergeRead {
-    entries: Vec<(usize, InternalValue)>,
+    entries: Vec<(u32, InternalValue)>,
     hiding: Option<SeqNo>,
 }
 
@@ -472,8 +481,8 @@ pub(crate) fn resolve_point_merge_cells(
 /// source's recency `rank`.
 fn take_versions<E>(
     versions: impl Iterator<Item = Result<InternalValue, E>>,
-    rank: usize,
-    entries: &mut Vec<(usize, InternalValue)>,
+    rank: u32,
+    entries: &mut Vec<(u32, InternalValue)>,
 ) -> Result<(), E> {
     for version in versions {
         let version = version?;
