@@ -268,8 +268,9 @@ fn a_value_is_read_ahead_where_the_page_cache_does_not_hold_it() -> crate::Resul
             };
             assert!(bytes >= least, "step {step} {fill:?} {held}: {asked:?}");
             assert_eq!(asked.is_empty(), held == u64::MAX, "step {step} {fill:?}");
+            // A read across the edge of the held part is asked for as a whole.
             assert!(
-                asked.iter().all(|&(at, _)| at >= held),
+                asked.iter().all(|&(at, len)| at + len > held),
                 "step {step} {fill:?}: {asked:?}"
             );
         }
