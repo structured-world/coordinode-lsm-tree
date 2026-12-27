@@ -180,7 +180,7 @@ impl<'v> MergeWalk<'v> {
                 for (pos, table) in run.iter().enumerate() {
                     let highest_seqno = table.get_highest_seqno();
                     if !self.is_below_floor(highest_seqno)
-                        && tombstones_reach(table, key, comparator)
+                        && table.tombstones().may_hold(key, comparator)
                         && !table.check_key_range_overlap_cmp(&bounds, comparator)
                     {
                         self.tables.push(TableSource {
@@ -218,13 +218,12 @@ impl<'v> MergeWalk<'v> {
                 break;
             }
             self.next += 1;
-            self.hiding = self.hiding.max(newest_tombstone(
-                source.table,
-                &self.key,
-                self.seqno,
-                self.floor,
-                comparator,
-            ));
+            self.hiding = self.hiding.max(
+                source
+                    .table
+                    .tombstones()
+                    .newest_over(&self.key, self.floor, self.seqno, comparator),
+            );
             self.floor = self.floor.max(self.hiding);
             if source.may_hold_key {
                 self.pending = Some((self.entries.len(), source.rank));
@@ -466,56 +465,6 @@ pub(crate) fn resolve_point_merge_cells(
             version: &super_version.version,
         }),
     )
-}
-
-/// Whether `key` lies in the stretch the range tombstones of `table` can
-/// cover: they are sorted by start, and the greatest end is kept.
-pub(crate) fn tombstones_reach(
-    table: &Table,
-    key: &[u8],
-    comparator: &dyn crate::comparator::UserComparator,
-) -> bool {
-    use core::cmp::Ordering;
-
-    let (Some(first), Some(end)) = (
-        table.range_tombstones().first(),
-        table.range_tombstones_end(),
-    ) else {
-        return false;
-    };
-    comparator.compare(&first.start, key) != Ordering::Greater
-        && comparator.compare(key, end) == Ordering::Less
-}
-
-/// The seqno of the newest range tombstone of `table` over `key` that a read at
-/// `seqno` sees, if it is above `floor`.
-fn newest_tombstone(
-    table: &Table,
-    key: &[u8],
-    seqno: SeqNo,
-    floor: Option<SeqNo>,
-    comparator: &dyn crate::comparator::UserComparator,
-) -> Option<SeqNo> {
-    use core::cmp::Ordering;
-
-    if !tombstones_reach(table, key, comparator) {
-        return None;
-    }
-    let tombstones = table.range_tombstones();
-    let starting =
-        tombstones.partition_point(|rt| comparator.compare(&rt.start, key) != Ordering::Greater);
-    let mut newest = None;
-    for rt in tombstones.iter().take(starting) {
-        // The start is at or below the key by the search; the seqnos are
-        // cheaper to compare than the end, so they go first.
-        if Some(rt.seqno) > newest.max(floor)
-            && rt.visible_at(seqno)
-            && comparator.compare(key, &rt.end) == Ordering::Less
-        {
-            newest = Some(rt.seqno);
-        }
-    }
-    newest
 }
 
 /// Takes one source's versions of the key, newest first, down to its first

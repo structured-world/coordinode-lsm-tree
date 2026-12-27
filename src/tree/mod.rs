@@ -4504,12 +4504,9 @@ impl Tree {
 
         // Check SST table range tombstones.
         //
-        // Per-table RT lists are sorted by start key (using comparator) on load,
-        // so binary search narrows candidates to RTs with start <= key. A
-        // table's key range does not bound its tombstones (a compaction cuts
+        // A table's key range does not bound its tombstones (a compaction cuts
         // them at the next output's first key without widening the range up
-        // to it), so the stretch they cover rejects a table instead: from the
-        // first one's start to the greatest end, two compares.
+        // to it), so the tables are not picked by it.
         for table in super_version
             .version
             .iter_levels()
@@ -4519,28 +4516,12 @@ impl Tree {
         {
             // The highest seqno of a table counts its tombstones: one not above
             // the entry holds none that hides it.
-            if table.get_highest_seqno() <= key_seqno
-                || !crate::range::tombstones_reach(table, key, comparator)
+            if table.get_highest_seqno() > key_seqno
+                && table
+                    .tombstones()
+                    .hides(key, key_seqno, read_seqno, comparator)
             {
-                continue;
-            }
-            let rts = table.range_tombstones();
-
-            // Binary search: find the first RT whose start is > key (in comparator order).
-            // All RTs before that index have start <= key and are candidates.
-            let candidate_end = rts.partition_point(|rt| {
-                comparator.compare(&rt.start, key) != core::cmp::Ordering::Greater
-            });
-
-            for rt in rts.iter().take(candidate_end) {
-                // start <= key holds by the search; the seqno checks are
-                // cheaper than the key compare, so they go first.
-                if key_seqno < rt.seqno
-                    && rt.visible_at(read_seqno)
-                    && comparator.compare(key, &rt.end) == core::cmp::Ordering::Less
-                {
-                    return true;
-                }
+                return true;
             }
         }
 

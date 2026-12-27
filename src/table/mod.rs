@@ -94,7 +94,7 @@ use crate::{
     descriptor_table::DescriptorTable,
     file_accessor::FileAccessor,
     fs::{Fs, FsFile, FsOpenOptions},
-    range_tombstone::RangeTombstone,
+    range_tombstone::{RangeTombstone, TableTombstones},
     table::{
         block::{BlockType, ParsedItem},
         block_index::{BlockIndex, FullBlockIndex, TwoLevelBlockIndex, VolatileBlockIndex},
@@ -10919,25 +10919,13 @@ impl Table {
                 )));
             }
 
-            let mut rts = Self::decode_range_tombstones(&block, comparator.as_ref())?;
-            // Sort range tombstones by (start asc, seqno desc) using the
-            // user comparator so the order matches the tree's key ordering.
-            // The seqno-desc tiebreaker ensures higher-seqno RTs are checked
-            // first when multiple share the same start key.
-            let cmp = &comparator;
-            rts.sort_unstable_by(|a, b| {
-                cmp.compare(&a.start, &b.start)
-                    .then_with(|| b.seqno.cmp(&a.seqno))
-            });
-            rts
+            TableTombstones::new(
+                Self::decode_range_tombstones(&block, comparator.as_ref())?,
+                comparator.as_ref(),
+            )
         } else {
-            Vec::new()
+            TableTombstones::default()
         };
-        let range_tombstones_end = range_tombstones
-            .iter()
-            .map(|rt| &rt.end)
-            .max_by(|a, b| comparator.compare(a, b))
-            .cloned();
 
         // Load the optional inner-block layout section (present only when the
         // table has data blocks that split into >= 2 inner zstd blocks). Mirrors
@@ -11394,7 +11382,6 @@ impl Table {
                 access_seen: AtomicU64::new(0),
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
-                range_tombstones_end,
                 block_layout,
                 seqno_bounds,
                 zone_map,
@@ -12330,14 +12317,12 @@ impl Table {
     /// Returns the range tombstones stored in this table.
     #[must_use]
     pub(crate) fn range_tombstones(&self) -> &[RangeTombstone] {
-        &self.0.range_tombstones
+        self.0.range_tombstones.as_slice()
     }
 
-    /// The greatest end of this table's range tombstones, in the tree's key
-    /// order: with the first one's start, the stretch they can cover, which
-    /// may reach past the table's key range. `None` without tombstones.
-    pub(crate) fn range_tombstones_end(&self) -> Option<&UserKey> {
-        self.0.range_tombstones_end.as_ref()
+    /// The range tombstones stored in this table, to look up a key in.
+    pub(crate) fn tombstones(&self) -> &TableTombstones {
+        &self.0.range_tombstones
     }
 
     /// The range tombstones as visible through THIS view: a tight-space
@@ -12355,7 +12340,7 @@ impl Table {
     ) -> impl Iterator<Item = alloc::borrow::Cow<'_, RangeTombstone>> + '_ {
         use alloc::borrow::Cow;
 
-        self.0.range_tombstones.iter().filter_map(move |rt| {
+        self.range_tombstones().iter().filter_map(move |rt| {
             let Some(bound) = self.1.as_ref() else {
                 return Some(Cow::Borrowed(rt));
             };

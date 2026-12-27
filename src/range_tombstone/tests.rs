@@ -175,6 +175,93 @@ fn covering_rt_no_cover_seqno_too_low() {
     assert!(!crt.covers_table(b"b", b"y", 100));
 }
 
+/// Lookups in a table's tombstones answer as a look at every one of them does,
+/// for tombstones apart, nested, overlapping, sharing a start or an end, at
+/// every key, floor and snapshot. Guards against a walk that stops before a
+/// tombstone that still reaches the key.
+#[test]
+fn table_tombstones_lookup_over_any_layout_matches_a_look_at_every_one() {
+    let comparator = crate::comparator::DefaultUserComparator;
+    // Every layout of three tombstones over five positions, each order of
+    // seqnos.
+    let spans: Vec<(u8, u8)> = (0..5)
+        .flat_map(|start| (start + 1..=5).map(move |end| (start, end)))
+        .collect();
+    for a in &spans {
+        for b in &spans {
+            for c in &spans {
+                for seqnos in [[1, 2, 3], [3, 2, 1], [2, 3, 1], [2, 1, 2]] {
+                    let all: Vec<_> = [a, b, c]
+                        .into_iter()
+                        .zip(seqnos)
+                        .map(|(&(start, end), seqno)| rt(&[start], &[end], seqno))
+                        .collect();
+                    let table = TableTombstones::new(all.clone(), &comparator);
+                    for key in 0..=5 {
+                        for read_seqno in 1..=4 {
+                            for floor in 0..=3 {
+                                let expected = all
+                                    .iter()
+                                    .filter(|rt| rt.should_suppress(&[key], floor, read_seqno))
+                                    .map(|rt| rt.seqno)
+                                    .max();
+                                let case = || format!("{all:?} key {key} {floor}..{read_seqno}");
+                                assert_eq!(
+                                    table.newest_over(&[key], Some(floor), read_seqno, &comparator),
+                                    expected,
+                                    "{}",
+                                    case()
+                                );
+                                assert_eq!(
+                                    table.hides(&[key], floor, read_seqno, &comparator),
+                                    expected.is_some(),
+                                    "{}",
+                                    case()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compares bytes and counts the comparisons.
+#[derive(Default)]
+struct Counting(core::sync::atomic::AtomicUsize);
+
+impl UserComparator for Counting {
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+
+    fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        a.cmp(b)
+    }
+}
+
+/// A key no tombstone holds is answered by a search, not by a look at every
+/// tombstone that starts before it, also under a wide one that ended before
+/// the key. Guards a point read against a table of many deletions.
+#[test]
+fn table_tombstones_lookup_of_a_key_in_a_gap_does_not_walk_the_list() {
+    let mut all: Vec<_> = (0_u32..4_096)
+        .map(|i| rt(&(i * 4).to_be_bytes(), &(i * 4 + 1).to_be_bytes(), 9))
+        .collect();
+    all.push(rt(&1_u32.to_be_bytes(), &8_000_u32.to_be_bytes(), 9));
+    let comparator = Counting::default();
+    let table = TableTombstones::new(all, &comparator);
+
+    let key = (4_000_u32 * 4 + 2).to_be_bytes();
+    comparator.0.store(0, core::sync::atomic::Ordering::Relaxed);
+    assert!(!table.hides(&key, 1, 10, &comparator));
+    assert_eq!(table.newest_over(&key, None, 10, &comparator), None);
+    let compared = comparator.0.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(compared < 64, "{compared} comparisons over 4097 tombstones");
+}
+
 #[test]
 fn upper_bound_exclusive_appends_zero() {
     let key = b"hello";
