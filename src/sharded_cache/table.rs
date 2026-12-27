@@ -636,7 +636,6 @@ impl<K, V, P> Write<'_, K, V, P> {
         }
     }
 
-    #[cfg(feature = "zstd")]
     pub(super) fn value(&self, link: u32) -> &V {
         // SAFETY: as for the key.
         #[expect(unsafe_code, reason = "see safety")]
