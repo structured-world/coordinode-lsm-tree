@@ -6,7 +6,7 @@
 //! Values of 32 MiB, stored as they are, read in order by ranges of 4 KiB,
 //! 128 KiB and 1 MiB, and at random by ranges of 4 KiB and 512 KiB; cold, the
 //! page cache holding none of the value files, and warm. Under each blob cache
-//! policy. Prints the bandwidth of each arm and the median, p99 and p999 of a
+//! policy. Prints the bandwidth of each arm and the mean, median, p99 and p999 of a
 //! read, per round. The page cache is dropped by advice, which only Linux
 //! takes: elsewhere every arm is warm.
 //!
@@ -134,13 +134,17 @@ fn main() -> Outcome<()> {
                     }
                     let took = started.elapsed();
                     wall.sort_unstable();
-                    #[expect(clippy::cast_precision_loss, reason = "a bench-sized count of bytes")]
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "bench-sized counts of bytes and reads"
+                    )]
                     let mib = (reads.len() as u64 * len) as f64 / f64::from(1 << 20);
                     println!(
                         "range round={round} fill={fill:?} order={order} kib={} pages={pages} \
-                         mib_s={:.0} p50={:?} p99={:?} p999={:?}",
+                         mib_s={:.0} mean={:?} p50={:?} p99={:?} p999={:?}",
                         len >> 10,
                         mib / took.as_secs_f64(),
+                        wall.iter().sum::<Duration>().div_f64(wall.len() as f64),
                         quantile(&wall, 500),
                         quantile(&wall, 990),
                         quantile(&wall, 999),
