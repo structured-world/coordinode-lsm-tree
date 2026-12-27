@@ -845,7 +845,6 @@ impl MultiWriter {
     /// last row does not tell it.
     #[cfg(feature = "std")]
     pub(crate) fn answer_below(&mut self, end: UserKey) {
-        self.slice_end = Some(end.clone());
         let cmp = self.comparator.as_ref();
         if let Some(outside) = &mut self.outside
             && outside
@@ -853,8 +852,9 @@ impl MultiWriter {
                 .as_ref()
                 .is_none_or(|upper| cmp.compare(&end, upper) == core::cmp::Ordering::Less)
         {
-            outside.upper = Some(end);
+            outside.upper = Some(end.clone());
         }
+        self.slice_end = Some(end);
     }
 
     /// Sets range tombstones to be distributed across output tables.
