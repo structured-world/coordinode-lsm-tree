@@ -1603,22 +1603,26 @@ impl Cache {
             .insert(blob_frame_key(vlog_id, at), Item::BlobFrame(frame));
     }
 
-    /// Takes `frames` of a blob file out of the cache: the chunks of a value
-    /// about to be cached whole, which would otherwise be held twice.
-    pub(crate) fn evict_blob_frames(
+    /// Takes `chunks`, the frames of the chunks of the value at `at`, out of
+    /// the cache where it holds the value whole, which would otherwise be held
+    /// twice. A value the cache had no room for leaves them: they are all there
+    /// is of it.
+    pub(crate) fn evict_chunks_of_whole(
         &self,
         vlog_id: crate::TreeId,
-        blob_file_id: crate::vlog::BlobFileId,
-        frames: core::ops::Range<u32>,
+        at: BlobFrameAt,
+        chunks: core::ops::Range<u32>,
     ) {
-        for frame in frames {
-            let key = blob_frame_key(
-                vlog_id,
-                BlobFrameAt {
-                    blob_file_id,
-                    frame,
-                },
-            );
+        use crate::vlog::blob_file::frame::FrameKind;
+        let whole = self.take(&blob_frame_key(vlog_id, at), false, |item| match item {
+            Item::BlobFrame(frame) => Some(frame.header.kind != FrameKind::Head),
+            _ => None,
+        });
+        if whole != Some(true) {
+            return;
+        }
+        for frame in chunks {
+            let key = blob_frame_key(vlog_id, BlobFrameAt { frame, ..at });
             // Rarely there, and a removal takes the shard's lock.
             if self.data.contains(&key) {
                 self.data.remove(&key);

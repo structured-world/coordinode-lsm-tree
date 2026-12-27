@@ -762,18 +762,12 @@ impl BlobSource {
         {
             reader::check_key(&frame, read.vhandle.index, key)?;
             let at = read.vhandle.frame_at();
-            let whole = accessor.whole_read(
-                self.tree_id,
-                read.blob_file,
-                frame,
-                at,
-                bytes,
-                head_len,
-                &self.cache,
-            )?;
+            let (whole, chunks) =
+                accessor.whole_read(read.blob_file, frame, at, bytes, head_len)?;
             let value = whole.payload.clone();
             self.cache
                 .insert_blob_frame(self.tree_id, at, Arc::new(whole));
+            self.cache.evict_chunks_of_whole(self.tree_id, at, chunks);
             return Ok((Some(value), None));
         }
         // Shared only with the cache: the batch's other values in the frame

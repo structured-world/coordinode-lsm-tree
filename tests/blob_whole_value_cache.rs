@@ -190,6 +190,53 @@ fn a_whole_read_after_ranges_reads_the_other_chunks_and_holds_the_value_once()
     Ok(())
 }
 
+/// A whole read whose value finds no room among values read time and again
+/// leaves the chunks ranges have cached: the next range is still served from
+/// them. Told over sets that leave more and less room.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_whole_value_the_cache_refuses_leaves_its_chunks_cached() -> lsm_tree::Result<()> {
+    for hot in 5..=9_u64 {
+        let folder = get_tmp_folder();
+        let cache = cache_of(16 << 20);
+        let tree = open(folder.path(), CompressionType::None, &cache)?;
+        let value = random(100, 6 * CHUNK);
+        tree.insert("large", &*value, 0);
+        for i in 0..hot {
+            tree.insert(i.to_be_bytes(), random(i + 1, 6 * CHUNK), 0);
+        }
+        tree.flush_active_memtable(0)?;
+        for _ in 0..8 {
+            for i in 0..hot {
+                tree.get(i.to_be_bytes(), SeqNo::MAX)?.expect("present");
+            }
+        }
+        let range = 10..CHUNK as u64 + 10;
+        let m = tree.metrics();
+        let cached = |tree: &BlobTree| -> lsm_tree::Result<bool> {
+            let before = m.blob_bytes_read();
+            let part = tree.get_range("large", range.clone(), SeqNo::MAX)?;
+            assert_eq!(part.as_deref(), Some(&value[10..CHUNK + 10]));
+            // The value's head may be read again, a hundred bytes.
+            Ok(m.blob_bytes_read() - before < CHUNK as u64)
+        };
+        // Refused at first in a full cache, chunks missed again are kept.
+        let mut held = false;
+        for _ in 0..4 {
+            held = held || cached(&tree)?;
+        }
+        if !held {
+            continue;
+        }
+        assert_eq!(tree.get("large", SeqNo::MAX)?.as_deref(), Some(&*value));
+        assert!(
+            cached(&tree)?,
+            "{hot} values: chunks were given up for a value that was not kept"
+        );
+    }
+    Ok(())
+}
+
 /// Ranges that cached every chunk of a value leave a whole read nothing to
 /// ask the filesystem for.
 #[cfg(feature = "metrics")]
