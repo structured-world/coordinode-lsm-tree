@@ -1729,15 +1729,12 @@ fn read_cached(fd: i32, read: &mut QueuedRead, refused: &core::sync::atomic::Ato
     // read ending past it with `EINVAL`, which would read as a refusal of
     // reads that must not wait and turn the fast path off.
     let rest = read.buf.capacity() - read.buf.filled();
-    let Some(offset) = resume_offset(read)
-        .filter(|&at| {
-            u64::try_from(rest)
-                .ok()
-                .and_then(|rest| at.checked_add(rest))
-                .is_some_and(|end| libc::c_long::try_from(end).is_ok())
-        })
-        .and_then(|offset| libc::c_long::try_from(offset).ok())
-    else {
+    let Some(offset) = resume_offset(read).filter(|&at| {
+        u64::try_from(rest)
+            .ok()
+            .and_then(|rest| at.checked_add(rest))
+            .is_some_and(|end| i64::try_from(end).is_ok())
+    }) else {
         return false;
     };
     // A file read past the page cache would wait for the device here: the
@@ -1752,35 +1749,21 @@ fn read_cached(fd: i32, read: &mut QueuedRead, refused: &core::sync::atomic::Ato
     // are counted filled below.
     #[expect(unsafe_code, reason = "see safety")]
     let (dst, len) = unsafe { read.buf.unfilled_ptr() };
-    let iov = libc::iovec {
-        iov_base: dst.cast(),
-        iov_len: len,
-    };
-    // The system call, not glibc's `preadv2` wrapper: the wrapper only exists
-    // from glibc 2.26, and the ring itself needs nothing of the C library. On
-    // the 64-bit targets this backend builds for, the kernel takes the whole
-    // offset from `pos_l` and ignores `pos_h` (`pos_from_hilo`, fs/read_write.c).
-    // SAFETY: `iov` names `len` writable bytes of the buffer, alive for the
+    // SAFETY: `dst` names `len` writable bytes of the buffer, alive for the
     // call.
     #[expect(unsafe_code, reason = "see safety")]
-    let n = unsafe {
-        libc::syscall(
-            libc::SYS_preadv2,
-            libc::c_long::from(fd),
-            &raw const iov,
-            libc::c_long::from(1u8),
-            offset,
-            libc::c_long::from(0u8),
-            libc::c_long::from(libc::RWF_NOWAIT),
-        )
-    };
-    let Ok(n) = usize::try_from(n) else {
-        let errno = io::Error::last_os_error().raw_os_error();
-        if matches!(errno, Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)) {
-            refused.store(true, Ordering::Relaxed);
+    let n = match unsafe { super::std_fs::read_nowait(fd, dst.cast(), len, offset) } {
+        Ok(n) => n,
+        Err(error) => {
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
+            ) {
+                refused.store(true, Ordering::Relaxed);
+            }
+            // Not cached (EAGAIN), or a failure the ring reports as it would.
+            return false;
         }
-        // Not cached (EAGAIN), or a failure the ring reports as it would.
-        return false;
     };
     // SAFETY: the kernel wrote the `n` bytes it reports.
     #[expect(unsafe_code, reason = "see safety")]

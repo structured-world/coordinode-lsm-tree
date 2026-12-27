@@ -222,7 +222,6 @@ fn cached_chunks_read_cold_are_asked_of_the_device_at_once() -> crate::Result<()
 #[cfg(target_os = "linux")]
 #[test]
 fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
-    use crate::fs::FsFile as _;
     use std::io::Read as _;
 
     for step in [4_096, CHUNK, 3 * CHUNK] {

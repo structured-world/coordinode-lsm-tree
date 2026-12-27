@@ -89,10 +89,10 @@ pub use queued_buf::QueuedBuf;
 pub use read_buf::{ReadBuf, ReadResult};
 #[cfg(feature = "std")]
 pub use std_fs::StdFs;
-#[cfg(all(feature = "std", target_os = "linux"))]
-pub(crate) use std_fs::is_cached;
 #[cfg(feature = "std")]
 pub(crate) use std_fs::is_cross_device;
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) use std_fs::{is_cached, read_cached};
 
 #[cfg(io_uring_fs)]
 pub use io_uring_fs::{IoUringFs, is_io_uring_available};

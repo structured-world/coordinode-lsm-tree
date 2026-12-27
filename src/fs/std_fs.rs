@@ -976,23 +976,60 @@ pub(crate) fn is_cached(fd: i32, offset: u64) -> Option<bool> {
 /// fails: the plain read that follows reports it.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_cached(fd: i32, buf: &mut super::ReadBuf<'_>, offset: u64) {
-    let Ok(offset) = libc::off_t::try_from(offset) else {
-        return;
-    };
     // SAFETY: the kernel writes the memory alone, within its length, and
     // returns how many bytes from its start it wrote.
     #[expect(unsafe_code, reason = "see safety")]
     let read = unsafe {
         buf.fill_with(|memory| {
-            let to = libc::iovec {
-                iov_base: memory.as_mut_ptr().cast(),
-                iov_len: memory.len(),
-            };
-            let got = libc::preadv2(fd, &raw const to, 1, offset, libc::RWF_NOWAIT);
-            Ok(usize::try_from(got).unwrap_or(0))
+            let got = read_nowait(fd, memory.as_mut_ptr().cast(), memory.len(), offset);
+            Ok(got.unwrap_or(0))
         })
     };
     debug_assert!(read.is_ok(), "the closure returns no error");
+}
+
+/// `preadv2(2)` with `RWF_NOWAIT`: reads up to `len` bytes of `fd` at
+/// `offset` that need no wait for the device, and returns how many from the
+/// start of `dst` it wrote.
+///
+/// The system call, not glibc's wrapper, which only exists from glibc 2.26.
+///
+/// # Safety
+///
+/// `dst` names `len` writable bytes, alive for the call.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn read_nowait(
+    fd: i32,
+    dst: *mut u8,
+    len: usize,
+    offset: u64,
+) -> std::io::Result<usize> {
+    let to = libc::iovec {
+        iov_base: dst.cast(),
+        iov_len: len,
+    };
+    // Both halves of the offset, each a `long`: a 64-bit kernel takes the whole
+    // from the low one and shifts the high one out (`pos_from_hilo`,
+    // fs/read_write.c).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the offset is split into its low and high 32 bits on a 32-bit target"
+    )]
+    let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
+    // SAFETY: the caller promises the memory; the kernel writes nothing else.
+    #[expect(unsafe_code, reason = "see safety")]
+    let got = unsafe {
+        libc::syscall(
+            libc::SYS_preadv2,
+            libc::c_long::from(fd),
+            &raw const to,
+            libc::c_long::from(1u8),
+            low,
+            high,
+            libc::c_long::from(libc::RWF_NOWAIT),
+        )
+    };
+    usize::try_from(got).map_err(|_| std::io::Error::last_os_error())
 }
 
 // ---------------------------------------------------------------------------
