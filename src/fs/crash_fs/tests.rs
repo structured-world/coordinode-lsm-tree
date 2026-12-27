@@ -1663,6 +1663,30 @@ fn crash_panics_when_restore_write_fails() {
     fs.crash();
 }
 
+/// A name a lost removal brings back is a link again or the crash fails: a
+/// link the backend refuses must not pass for a restored one.
+#[cfg(any(unix, windows))]
+#[test]
+#[should_panic(expected = "crash(): linking")]
+fn crash_panics_when_linking_a_restored_name_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let fault = FaultFs::new(crate::fs::StdFs);
+    let inj = fault.injector();
+    let fs = CrashFs::new(fault);
+    let [a, b, x] = ["a", "b", "x"].map(|name| dir.path().join(name));
+    write_synced(&fs, folder, a.to_str().unwrap(), b"A", SyncMode::Normal);
+    fs.hard_link(&a, &b).unwrap();
+    fs.sync_directory(dir.path()).unwrap();
+    write_synced(&fs, folder, x.to_str().unwrap(), b"X", SyncMode::Barrier);
+    fs.remove_file(&b).unwrap();
+    inj.arm(FaultRule::new(
+        FaultOp::HardLink,
+        Fault::Error(ErrorKind::Other),
+    ));
+    fs.crash();
+}
+
 #[test]
 fn baseline_read_failure_surfaces_from_open() {
     // A failed baseline read must NOT be swallowed into "no durable image" (which
@@ -2424,6 +2448,54 @@ fn a_lost_removal_brings_the_file_back_without_the_link_lost_with_it() {
     fs.crash_keeping(0);
     assert_eq!(read(&fs, a.to_str().unwrap()), b"A");
     assert!(!fs.exists(&c).unwrap());
+}
+
+/// A file with a link, renamed onto a name whose removal is still queued,
+/// keeps that name when a power loss loses the removal: such a rename is not
+/// queued. Guards against the name going back to the file it was removed from.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_lost_removal_does_not_take_the_name_from_a_linked_file_renamed_onto_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let fs = CrashFs::new(crate::fs::StdFs);
+    let [name, name_link, moved, moved_link, other] =
+        ["name", "name-link", "moved", "moved-link", "other"].map(|name| dir.path().join(name));
+    write_synced(&fs, folder, name.to_str().unwrap(), b"A", SyncMode::Normal);
+    write_synced(&fs, folder, moved.to_str().unwrap(), b"C", SyncMode::Normal);
+    fs.hard_link(&name, &name_link).unwrap();
+    fs.hard_link(&moved, &moved_link).unwrap();
+    fs.sync_directory(dir.path()).unwrap();
+    write_synced(
+        &fs,
+        folder,
+        other.to_str().unwrap(),
+        b"X",
+        SyncMode::Barrier,
+    );
+    let kept = fs.ordered_steps();
+    fs.remove_file(&name).unwrap();
+    assert_eq!(fs.ordered_steps(), kept + 1, "the removal is queued");
+    fs.rename(&moved, &name).unwrap();
+    assert_eq!(fs.ordered_steps(), kept + 1, "the rename is not");
+
+    fs.crash_keeping(0);
+    assert_eq!(read(&fs, name.to_str().unwrap()), b"C");
+    assert_eq!(read(&fs, name_link.to_str().unwrap()), b"A");
+    assert_eq!(read(&fs, moved_link.to_str().unwrap()), b"C");
+    assert!(!fs.exists(&moved).unwrap());
+}
+
+/// A power loss asked to keep more steps than were issued keeps them all.
+#[test]
+fn a_crash_keeping_more_steps_than_issued_keeps_every_one() {
+    let fs = CrashFs::new(MemFs::new());
+    fs.create_dir_all(Path::new("/d")).unwrap();
+    write_synced(&fs, "/d", "/d/a", b"A", SyncMode::Barrier);
+
+    fs.crash_keeping(fs.ordered_steps() + 1);
+    assert_eq!(read(&fs, "/d/a"), b"A");
+    assert_eq!(fs.ordered_steps(), 0);
 }
 
 /// A file the simulator never touched, removed behind a barrier sync, keeps

@@ -1819,10 +1819,12 @@ fn a_change_past_the_limit_is_refused_whatever_its_kind() -> io::Result<()> {
     assert!(fs.rename(f, g).is_err());
     assert!(fs.hard_link(f, g).is_err());
     assert!(fs.remove_file(f).is_err());
+    assert!(fs.symlink(f, g, false).is_err());
     assert!(fs.remove_dir_all(Path::new("/d")).is_err());
+    assert!(fs.remove_dir(Path::new("/d")).is_err());
     assert!(fs.create_dir_all(Path::new("/e")).is_err());
     assert!(fs.sync_directory(Path::new("/d")).is_err());
-    assert_eq!(fs.injector().change_count(), made + 1 + 12);
+    assert_eq!(fs.injector().change_count(), made + 1 + 14);
 
     let mut read = String::new();
     fs.open(f, &FsOpenOptions::new().read(true))?
@@ -1833,7 +1835,35 @@ fn a_change_past_the_limit_is_refused_whatever_its_kind() -> io::Result<()> {
     fs.injector().clear();
     assert_eq!(fs.injector().change_count(), 0);
     fs.rename(f, g)?;
+    fs.remove_file(g)?;
+    fs.remove_dir(Path::new("/d"))?;
+    assert!(!fs.exists(Path::new("/d"))?);
+    assert_eq!(fs.injector().change_count(), 3);
     Ok(())
+}
+
+/// The call made where the changes stop may lift that stop or set the next
+/// one, which then holds as if set at any other time. Guards against the end
+/// of the call being recorded on the limit that replaced its own.
+#[test]
+fn a_stop_replaced_from_its_own_call_leaves_the_new_one_in_force() {
+    // `None` lifts the stop, `Some(n)` lets `n` more changes through.
+    for next in [None, Some(1)] {
+        let fs = FaultFs::new(MemFs::new());
+        let injector = fs.injector();
+        injector.stop_in_change(0, 0, {
+            let injector = Arc::clone(&injector);
+            move || match next {
+                None => injector.clear(),
+                Some(changes) => injector.stop_after_changes(changes),
+            }
+        });
+        let made = |name: &str| fs.create_dir_all(Path::new(name)).is_ok();
+        assert!(!made("/a"), "{next:?}: the change the call is made in");
+        assert!(made("/b"), "{next:?}");
+        assert_eq!(made("/c"), next.is_none(), "{next:?}");
+        assert_eq!(made("/d"), next.is_none(), "{next:?}");
+    }
 }
 
 /// The write the changes stop in leaves its first bytes and has the call made

@@ -470,9 +470,9 @@ impl Drop for Change<'_> {
     fn drop(&mut self) {
         let thread = std::thread::current().id();
         let mut passage = self.0.passage.lock();
-        if let Some(at) = passage.changing.iter().position(|id| *id == thread) {
-            passage.changing.swap_remove(at);
-        }
+        let noted = passage.changing.iter().position(|id| *id == thread);
+        let over = noted.map(|at| passage.changing.swap_remove(at));
+        debug_assert!(over.is_some(), "a change is noted until it is over");
         drop(passage);
         self.0.passed.notify_all();
     }
@@ -1023,6 +1023,7 @@ impl FaultInjector {
     /// [`Self::admit_change`] for a change of `op` at `path`, which a rule may
     /// fail.
     fn begin_change(&self, op: FaultOp, path: &Path) -> io::Result<Change<'_>> {
+        debug_assert!(op.changes_the_disk(), "{op:?} is counted as a change");
         let change = self
             .admit_change(|_| Ok(()))
             .map_err(|_| fault_error(io::ErrorKind::Other, op))?;

@@ -770,12 +770,13 @@ impl CrashFs {
     /// with none left, the file its durable image makes. Without an image the
     /// file is gone, and so is `path`.
     fn relink(&self, state: &mut CrashState, path: PathBuf, group: u64) {
+        // A name of the group on disk has a durable image: the rollback removed
+        // those without one.
         let source = state
             .link_group
             .iter()
-            .filter(|&(_, &other)| other == group)
-            .map(|(name, _)| name.clone())
-            .find(|name| matches!(self.inner.exists(name), Ok(true)));
+            .filter(|&(name, &other)| other == group && matches!(self.inner.exists(name), Ok(true)))
+            .find_map(|(name, _)| Some((name.clone(), state.durable.get(name)?.clone())));
         match self.inner.remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -784,7 +785,7 @@ impl CrashFs {
                 path.display()
             ),
         }
-        if let Some(source) = source {
+        if let Some((source, bytes)) = source {
             self.inner.hard_link(&source, &path).unwrap_or_else(|e| {
                 panic!(
                     "crash(): linking {} back to {} failed: {e}",
@@ -792,9 +793,7 @@ impl CrashFs {
                     source.display()
                 )
             });
-            if let Some(bytes) = state.durable.get(&source).cloned() {
-                state.durable.insert(path.clone(), bytes);
-            }
+            state.durable.insert(path.clone(), bytes);
         } else if let Some(bytes) = state.durable.get(&path) {
             self.restore_durable(&path, bytes);
         } else {
