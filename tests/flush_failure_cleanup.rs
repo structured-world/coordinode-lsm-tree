@@ -75,28 +75,67 @@ struct Fixture {
     tree: AnyTree,
     injector: Arc<FaultInjector>,
     dir: tempfile::TempDir,
+    configure: fn(Config) -> Config,
 }
 
-fn open(configure: impl FnOnce(Config) -> Config) -> lsm_tree::Result<Fixture> {
-    let dir = tempfile::tempdir()?;
-    let fs = FaultFs::new(StdFs);
-    let injector = fs.injector();
-    let tree = configure(
+fn config(root: &Path, configure: fn(Config) -> Config) -> Config {
+    configure(
         Config::new(
-            dir.path(),
+            root,
             SequenceNumberCounter::default(),
             SequenceNumberCounter::default(),
         )
         .data_block_size_policy(BlockSizePolicy::all(512))
-        .table_target_size(TABLE_TARGET)
-        .with_fs(fs),
+        .table_target_size(TABLE_TARGET),
     )
-    .open()?;
+}
+
+fn open(configure: fn(Config) -> Config) -> lsm_tree::Result<Fixture> {
+    let dir = tempfile::tempdir()?;
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let tree = config(dir.path(), configure).with_fs(fs).open()?;
     Ok(Fixture {
         tree,
         injector,
         dir,
+        configure,
     })
+}
+
+/// How the memtables a failed flush left sealed, and the newer one sealed
+/// after it, are flushed again.
+#[derive(Clone, Copy, Debug)]
+enum Retry {
+    /// The older memtable alone, then the newer one: two runs in level 0.
+    OneByOne,
+    /// Both in one flush, as an ordinary flush takes them.
+    Together,
+}
+
+/// Reads every key one by one and in one batch: the latest snapshot returns
+/// the newer version, the snapshot taken between the two the older one.
+fn assert_both_versions_read(tree: &AnyTree, when: &str) -> lsm_tree::Result<()> {
+    // The older versions lie at 0..KEYS, the newer at KEYS..2 * KEYS, and a
+    // snapshot sees what lies below it.
+    for (snapshot, version, which) in [(MAX_SEQNO, KEYS, "newer"), (KEYS, 0, "older")] {
+        let batch = tree.multi_get((0..KEYS).map(key), snapshot)?;
+        assert_eq!(batch.len(), (0..KEYS).count());
+        for (i, batched) in (0..KEYS).zip(&batch) {
+            let expected = value(version + i);
+            assert_eq!(
+                tree.get(key(i), snapshot)?.as_deref(),
+                Some(expected.as_slice()),
+                "key {i} reads its {which} version {when}",
+            );
+            assert_eq!(
+                batched.as_deref(),
+                Some(expected.as_slice()),
+                "key {i} reads its {which} version in a batch {when}",
+            );
+        }
+    }
+    Ok(())
 }
 
 fn blob_tree(c: Config) -> Config {
@@ -117,12 +156,18 @@ fn full_after(folder: &str, skip: u64) -> FaultRule {
 
 /// Writes every key, arms `rules`, runs a flush that must fail, and checks
 /// that no table or blob file appeared and every key still reads, all
-/// without reopening the tree. Then a retry with the faults cleared flushes
-/// the same memtables and leaves on disk exactly the files the tree names.
+/// without reopening the tree. Then every key is overwritten, and a retry with
+/// the faults cleared flushes the memtables as `retry` says and leaves on disk
+/// exactly the files the tree names.
+///
+/// The retry writes the older versions with a later level-0 number than the
+/// failed attempt took. Guards against that number, or the file order it
+/// gives, deciding which version a read returns, before or after a reopen.
 fn assert_flush_fails_cleanly(
-    f: &Fixture,
+    f: Fixture,
     rules: impl IntoIterator<Item = FaultRule>,
     failed: impl Fn(&lsm_tree::Error) -> bool,
+    retry: Retry,
 ) -> lsm_tree::Result<()> {
     for i in 0..KEYS {
         f.tree.insert(key(i), value(i), i);
@@ -161,10 +206,32 @@ fn assert_flush_fails_cleanly(
         );
     }
 
+    let Some(failed_memtable) = f.tree.seal_active_memtable(u64::MAX) else {
+        panic!("the failed flush's memtable is sealed");
+    };
+    for i in 0..KEYS {
+        f.tree.insert(key(i), value(KEYS + i), KEYS + i);
+    }
+    f.tree.rotate_memtable();
     let lock = f.tree.get_flush_lock();
+    let runs = match retry {
+        Retry::OneByOne => {
+            f.tree
+                .flush_oldest_within(&lock, 0, u64::MAX, failed_memtable)?;
+            assert_eq!(
+                f.tree.sealed_memtable_count(),
+                1,
+                "the retry flushed the older memtable alone"
+            );
+            assert_both_versions_read(&f.tree, "with the newer one still sealed")?;
+            2
+        }
+        Retry::Together => 1,
+    };
     f.tree.flush(&lock, 0)?;
     drop(lock);
     assert_eq!(f.tree.sealed_memtable_count(), 0, "the retry flushed it");
+    assert_eq!(f.tree.l0_run_count(), runs, "one run per flush");
     let tables = files(&f.dir.path().join("tables"))?;
     assert_eq!(
         tables.len(),
@@ -177,14 +244,18 @@ fn assert_flush_fails_cleanly(
         f.tree.blob_file_count(),
         "only the blob files the retry installed are on disk: {blobs:?}",
     );
-    for i in 0..KEYS {
-        assert_eq!(
-            f.tree.get(key(i), MAX_SEQNO)?.as_deref(),
-            Some(value(i).as_slice()),
-            "key {i} after the retry",
-        );
-    }
-    Ok(())
+    assert_both_versions_read(&f.tree, "after the retry")?;
+
+    let Fixture {
+        tree,
+        dir,
+        configure,
+        ..
+    } = f;
+    drop(tree);
+    let tree = config(dir.path(), configure).open()?;
+    assert_eq!(tree.l0_run_count(), runs, "the reopen finds the same runs");
+    assert_both_versions_read(&tree, "after the reopen")
 }
 
 fn storage_full(e: &lsm_tree::Error) -> bool {
@@ -195,16 +266,22 @@ fn storage_full(e: &lsm_tree::Error) -> bool {
 /// neither stays.
 #[test]
 fn a_flush_the_volume_fills_under_leaves_none_of_its_tables() -> lsm_tree::Result<()> {
-    let f = open(|c| c)?;
-    assert_flush_fails_cleanly(&f, [full_after("tables", 8)], storage_full)
+    for retry in [Retry::OneByOne, Retry::Together] {
+        let f = open(|c| c)?;
+        assert_flush_fails_cleanly(f, [full_after("tables", 8)], storage_full, retry)?;
+    }
+    Ok(())
 }
 
 /// A blob tree's flush that fills the volume part-way through its blob files
 /// leaves neither its blob files nor its tables.
 #[test]
 fn a_blob_flush_the_volume_fills_under_leaves_none_of_its_files() -> lsm_tree::Result<()> {
-    let f = open(blob_tree)?;
-    assert_flush_fails_cleanly(&f, [full_after("blobs", 4)], storage_full)
+    for retry in [Retry::OneByOne, Retry::Together] {
+        let f = open(blob_tree)?;
+        assert_flush_fails_cleanly(f, [full_after("blobs", 4)], storage_full, retry)?;
+    }
+    Ok(())
 }
 
 /// A blob tree's flush whose tables fill the volume after its blob files are
@@ -212,7 +289,7 @@ fn a_blob_flush_the_volume_fills_under_leaves_none_of_its_files() -> lsm_tree::R
 #[test]
 fn a_blob_flush_failing_on_its_tables_leaves_its_blob_files_neither() -> lsm_tree::Result<()> {
     let f = open(blob_tree)?;
-    assert_flush_fails_cleanly(&f, [full_after("tables", 2)], storage_full)
+    assert_flush_fails_cleanly(f, [full_after("tables", 2)], storage_full, Retry::OneByOne)
 }
 
 /// Every table is written and finished, and syncing them fails before the
@@ -221,7 +298,7 @@ fn a_blob_flush_failing_on_its_tables_leaves_its_blob_files_neither() -> lsm_tre
 fn a_flush_whose_table_sync_fails_leaves_none_of_its_tables() -> lsm_tree::Result<()> {
     let f = open(|c| c)?;
     assert_flush_fails_cleanly(
-        &f,
+        f,
         [FaultRule::new(FaultOp::SyncData, Fault::Error(ErrorKind::Other)).on_path("tables")],
         // The armed table sync, and no earlier failure: an injected fault is
         // the only one, and only a sync of a table is armed.
@@ -229,6 +306,7 @@ fn a_flush_whose_table_sync_fails_leaves_none_of_its_tables() -> lsm_tree::Resul
             matches!(e, lsm_tree::Error::Io(io)
                 if io.kind() == ErrorKind::Other && io.to_string().contains("injected fault"))
         },
+        Retry::OneByOne,
     )
 }
 
@@ -438,14 +516,14 @@ fn a_relocating_compaction_of_unknown_install_outcome_keeps_its_blob_files_until
 #[test]
 fn a_flush_failing_to_load_its_tables_leaves_none_of_them() -> lsm_tree::Result<()> {
     let f = open(|c| c)?;
-    assert_flush_fails_cleanly(&f, [read_error("tables")], |_| true)
+    assert_flush_fails_cleanly(f, [read_error("tables")], |_| true, Retry::OneByOne)
 }
 
 /// The same for a blob tree's flush, its blob files with its tables.
 #[test]
 fn a_blob_flush_failing_to_load_its_tables_leaves_none_of_its_files() -> lsm_tree::Result<()> {
     let f = open(blob_tree)?;
-    assert_flush_fails_cleanly(&f, [read_error("tables")], |_| true)
+    assert_flush_fails_cleanly(f, [read_error("tables")], |_| true, Retry::OneByOne)
 }
 
 /// A blob tree with a single-level index and no filter whose flush fills the
@@ -482,14 +560,15 @@ fn a_blob_flush_without_filters_leaves_none_of_its_files() -> lsm_tree::Result<(
         u64::try_from(blob_writes * 3 / 4).unwrap_or(u64::MAX),
     );
     let probe = Arc::clone(&f.injector);
-    assert_flush_fails_cleanly(&f, [full], |e| {
+    let failed = |e: &lsm_tree::Error| {
         // A table reaches the volume only once it is finished.
         assert!(
             !probe.writes_for("tables").is_empty(),
             "a table is finished before the volume fills"
         );
         storage_full(e)
-    })
+    };
+    assert_flush_fails_cleanly(f, [full], failed, Retry::OneByOne)
 }
 
 /// A blob tree's flush that fills the volume while it moves the heavy cells

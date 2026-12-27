@@ -878,19 +878,40 @@ fn window_from_zero_is_never_answered_from_folded_records() -> lsm_tree::Result<
 }
 
 /// A repair leaves out the table of the window's write, and a newer value of
-/// the key survives. Above the retention floor no compaction folded anything,
-/// so the newer value does not stand for the lost one: written back from the
+/// the key survives. That value lies above the retention floor, so nothing was
+/// folded into it and it does not stand for the lost one: written back from the
 /// caller's log it is met again, and reads are those of the tree before.
 #[test]
 fn lost_record_below_a_surviving_newer_one_is_met_once_written_back() -> lsm_tree::Result<()> {
     lost_record_is_met_once_written_back(3, 5, (4, 7))
 }
 
-/// A floor of 0 refuses no window, one from seqno 0 included, so the lost
-/// record of seqno 0 is written back though it does not lie above the floor.
+/// A floor of 0 refuses no window, one from seqno 0 included, and nothing was
+/// folded: the lost record of seqno 0 is written back like any other.
 #[test]
 fn lost_record_of_seqno_zero_is_met_once_written_back_with_floor_zero() -> lsm_tree::Result<()> {
     lost_record_is_met_once_written_back(0, 0, (0, 1))
+}
+
+/// Damages the table flushed first, so that it no longer verifies, and removes
+/// the manifest: the next open repairs without that table.
+fn lose_first_table_and_manifest(folder: &std::path::Path) -> lsm_tree::Result<()> {
+    let table = folder.join("tables").join("0");
+    let mut bytes = std::fs::read(&table)?;
+    for byte in bytes.get_mut(8..24).expect("a table is longer") {
+        *byte ^= 0xFF;
+    }
+    std::fs::write(&table, bytes)?;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let version = name.to_string_lossy();
+        let version = version.strip_prefix('v').map(str::parse::<u64>);
+        if matches!(version, Some(Ok(_))) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn lost_record_is_met_once_written_back(
@@ -910,22 +931,7 @@ fn lost_record_is_met_once_written_back(
         assert!(tree.has_changed_in_range("a"..="z", from, end, always_changed)?);
     }
 
-    // The first table no longer verifies, and the manifest is gone.
-    let table = folder.path().join("tables").join("0");
-    let mut bytes = std::fs::read(&table)?;
-    for byte in bytes.get_mut(8..24).expect("a table is longer") {
-        *byte ^= 0xFF;
-    }
-    std::fs::write(&table, bytes)?;
-    for entry in std::fs::read_dir(folder.path())? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let version = name.to_string_lossy();
-        let version = version.strip_prefix('v').map(str::parse::<u64>);
-        if matches!(version, Some(Ok(_))) {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
+    lose_first_table_and_manifest(folder.path())?;
 
     let (tree, report) = Config::new(
         folder.path(),
@@ -951,10 +957,7 @@ fn lost_record_is_met_once_written_back(
         "premise: the write is lost",
     );
 
-    for (seqno, value) in log
-        .into_iter()
-        .filter(|&(seqno, _)| seqno > floor || floor == 0)
-    {
+    for (seqno, value) in log {
         tree.insert("k", value, seqno);
     }
     assert!(tree.has_changed_in_range("a"..="z", from, end, always_changed)?);
@@ -963,6 +966,67 @@ fn lost_record_is_met_once_written_back(
         tree.get("k", SeqNo::MAX)?.as_deref(),
         Some(&b"past the window"[..])
     );
+    Ok(())
+}
+
+/// Two values of one key share a seqno and the table of the first is lost. An
+/// insert replaces no entry, so once both are written back in their order the
+/// query meets the first again and a read returns the second, wherever the two
+/// lie.
+#[test]
+fn lost_record_tied_with_a_later_one_is_met_once_both_are_written_back() -> lsm_tree::Result<()> {
+    let log = ["first", "second"];
+    let folder = get_tmp_folder();
+    {
+        let tree = open_tree(folder.path())?;
+        for value in log {
+            tree.insert("k", value, 5);
+            tree.flush_active_memtable(0)?;
+        }
+    }
+    lose_first_table_and_manifest(folder.path())?;
+
+    let (tree, report) = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .open_or_repair(lsm_tree::RepairPolicy::default())?;
+    let AnyTree::Standard(tree) = tree else {
+        panic!("expected Standard tree");
+    };
+    assert_eq!(report.expect("a repair ran").lost_coverage.len(), 1);
+
+    let meets_first = || {
+        tree.has_changed_in_range("a"..="z", 5, 6, |rec| {
+            let first =
+                matches!(rec, ChangeRecord::Point { value: Some(value), .. } if *value == b"first");
+            Ok(if first {
+                ChangeVerdict::Changed
+            } else {
+                ChangeVerdict::Skip
+            })
+        })
+    };
+    assert!(!meets_first()?, "premise: the first value is lost");
+
+    for value in log {
+        tree.insert("k", value, 5);
+    }
+    let check = |place: &str| -> lsm_tree::Result<()> {
+        assert!(meets_first()?, "{place}");
+        assert_eq!(
+            tree.get("k", 6)?.as_deref(),
+            Some(&b"second"[..]),
+            "{place}"
+        );
+        Ok(())
+    };
+    check("in the memtable")?;
+    tree.flush_active_memtable(0)?;
+    check("after a flush")?;
+    tree.major_compact(u64::MAX, 0)?;
+    check("after a compaction")?;
     Ok(())
 }
 

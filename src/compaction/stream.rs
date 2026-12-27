@@ -440,7 +440,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
     #[must_use]
     pub(crate) fn with_range_tombstone_application(
         self,
-        tombstones: Vec<RangeTombstone>,
+        tombstones: &[RangeTombstone],
         comparator: SharedComparator,
     ) -> Self {
         self.with_range_tombstones(tombstones, comparator, RangeTombstoneUse::Delete)
@@ -467,27 +467,29 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
     #[must_use]
     pub(crate) fn with_range_tombstone_barriers(
         self,
-        tombstones: Vec<RangeTombstone>,
+        tombstones: &[RangeTombstone],
         comparator: SharedComparator,
     ) -> Self {
         self.with_range_tombstones(tombstones, comparator, RangeTombstoneUse::Boundary)
     }
 
     /// Installs the tombstones for the use a caller has already decided on.
+    /// Only those below the watermark are copied, so at watermark 0 none is.
     #[must_use]
     pub(crate) fn with_range_tombstones(
         mut self,
-        tombstones: Vec<RangeTombstone>,
+        tombstones: &[RangeTombstone],
         comparator: SharedComparator,
         use_: RangeTombstoneUse,
     ) -> Self {
         self.rt_apply = tombstones
-            .into_iter()
+            .iter()
             // Strict visibility (`seqno < threshold`), matching the read path and
             // the point-key GC: a tombstone exactly at the watermark is still
             // invisible to the oldest live snapshot (which reads at the
             // watermark), so it must NOT physically drop covered keys yet.
             .filter(|rt| rt.visible_at(self.gc_watermark))
+            .cloned()
             .collect();
         self.rt_active = Some(ActiveTombstoneSet::new_with_comparator(comparator.clone()));
         self.rt_comparator = Some(comparator);

@@ -7,6 +7,7 @@ use test_log::test;
 fn empty_scan(metrics: alloc::sync::Arc<crate::Metrics>) -> ColumnarScan {
     ColumnarScan {
         groups: alloc::collections::VecDeque::new(),
+        deletions: ScanDeletions::default(),
         current: None,
         projection: Vec::new(),
         fields: Vec::new(),
@@ -163,17 +164,18 @@ fn a_row_after_a_held_batch_is_written_after_it() -> crate::Result<()> {
 }
 
 /// The sweep finds a row covered exactly when some tombstone over it is
-/// newer than the row, whatever the tombstones' overlap and order: checked
-/// against every tombstone in turn, over keys that ascend and repeat.
+/// newer than the row, whatever the tombstones' overlap and the order of
+/// their seqnos: checked against every tombstone in turn, over keys that
+/// ascend and repeat.
 #[test]
 fn a_tombstone_sweep_covers_what_a_check_of_every_tombstone_covers() {
     let cmp = crate::comparator::default_comparator();
     let cmp = cmp.as_ref();
     let key = |i: u8| alloc::vec![b'k', i];
     let rts: Vec<(UserKey, UserKey, SeqNo)> = [
-        (5u8, 20u8, 9u64),
-        (0, 4, 3),
+        (0u8, 4u8, 3u64),
         (2, 30, 1),
+        (5, 20, 9),
         (10, 12, 15),
         (11, 25, 6),
         (18, 19, 20),

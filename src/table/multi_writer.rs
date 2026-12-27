@@ -266,6 +266,12 @@ pub(crate) struct MultiWriter {
     /// live only in a LOST sibling slice.
     owns_whole_run: bool,
 
+    /// The key a tight-space slice ends before, recorded on its last output
+    /// when that output's window dropped keys (see
+    /// [`Writer::mark_lineage_end`]).
+    #[cfg(feature = "std")]
+    slice_end: Option<UserKey>,
+
     /// The synced flush this writer writes the run of, whose tables describe
     /// themselves as its (see [`Writer::use_flush_mark`]); `None` for every
     /// other writer.
@@ -616,6 +622,8 @@ impl MultiWriter {
             transforms_at_output_start: 0,
             transforms_after_last_write: 0,
             owns_whole_run: false,
+            #[cfg(feature = "std")]
+            slice_end: None,
             flush_seq: None,
             flush_returned: 0,
             flush_index: 0,
@@ -833,7 +841,8 @@ impl MultiWriter {
 
     /// Ends the keys this writer answers for before `end`, known only once
     /// the rows were written: the pieces of the kept tombstones past the last
-    /// output reach no further.
+    /// output reach no further, and the last output records `end` where its
+    /// last row does not tell it.
     #[cfg(feature = "std")]
     pub(crate) fn answer_below(&mut self, end: UserKey) {
         let cmp = self.comparator.as_ref();
@@ -843,8 +852,9 @@ impl MultiWriter {
                 .as_ref()
                 .is_none_or(|upper| cmp.compare(&end, upper) == core::cmp::Ordering::Less)
         {
-            outside.upper = Some(end);
+            outside.upper = Some(end.clone());
         }
+        self.slice_end = Some(end);
     }
 
     /// Sets range tombstones to be distributed across output tables.
@@ -2922,6 +2932,10 @@ impl MultiWriter {
             && marker.load(core::sync::atomic::Ordering::Relaxed) > self.transforms_at_output_start
         {
             self.writer.mark_lineage_transformed();
+            #[cfg(feature = "std")]
+            if let Some(end) = self.slice_end.take() {
+                self.writer.mark_lineage_end(end);
+            }
         }
         // This output closes the run: together with the run's first output
         // (no `lineage_prev`) and an unbroken adjacency chain, the marker
@@ -3049,6 +3063,13 @@ impl BoundProbe {
             writer,
             meta_without_keys,
         })
+    }
+
+    /// Bytes a slice's last output takes to record the key the slice ended
+    /// before, one of up to `key_len` bytes, at the most.
+    #[cfg(feature = "std")]
+    pub(crate) fn slice_end_bound(&self, key_len: u64) -> u64 {
+        self.writer.writer.lineage_end_bound(key_len)
     }
 
     /// Hashes one entry of `key` registers in an output's filter, at the most.

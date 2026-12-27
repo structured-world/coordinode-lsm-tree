@@ -23,6 +23,7 @@ fn recovery_with(version_id: u64, table_ids: Vec<Vec<Vec<RecoveredTable>>>) -> R
         flush_watermark: 0,
         routes: Vec::new(),
         closed_cleanly: false,
+        creation_log_missing: false,
     }
 }
 
@@ -1895,6 +1896,118 @@ fn a_retention_floor_only_the_edit_log_records_is_recovered() -> crate::Result<(
             floor,
             "under {edit_floors:?}"
         );
+    }
+    Ok(())
+}
+
+/// The folder of a manifest whose snapshot records the floor 3 and the flush
+/// watermark 4, under a log of one edit per item of `edits`, each carrying
+/// that floor and that watermark.
+fn write_recorded_floors(
+    fs: &MemFs,
+    edits: &[(Option<u64>, Option<u64>)],
+) -> crate::Result<&'static Path> {
+    let folder = Path::new("/recorded-floor");
+    fs.create_dir_all(folder)?;
+    let mut w = open_fixture_writer(folder, 1, fs)?;
+    w.start("format_version")?;
+    w.write_u8(crate::FormatVersion::V6.into())?;
+    w.start("retention_floor")?;
+    w.write_u64::<LittleEndian>(3)?;
+    w.start("flush_watermark")?;
+    w.write_u64::<LittleEndian>(4)?;
+    w.finish()?;
+    install_fixture(folder, 1, fs)?;
+
+    let log = crate::version::edit_log::log_path(folder, 1);
+    for (new_version_id, &(retention_floor, flush_watermark)) in (2..).zip(edits) {
+        crate::version::edit_log::append_edit(
+            fs,
+            &log,
+            &VersionEdit {
+                new_version_id,
+                retention_floor,
+                // An edit with a watermark names its dictionaries too.
+                dicts: flush_watermark.map(|_| Vec::new()),
+                flush_watermark,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+            crate::fs::SyncMode::Normal,
+        )?;
+    }
+    Ok(folder)
+}
+
+/// Of a manifest that does not load, the floor and the watermark each come
+/// from the last part that carries them. Guards against an edit without one
+/// resetting it, which would let a repair serve history that is gone.
+#[test]
+fn an_edit_replaces_only_the_recorded_values_it_carries() -> crate::Result<()> {
+    for (edits, floor, flush_watermark) in [
+        (&[][..], 3, 4),
+        (&[(None, None)], 3, 4),
+        (&[(Some(5), None)], 5, 4),
+        (&[(Some(5), Some(9))], 5, 9),
+        (&[(Some(5), Some(9)), (None, None)], 5, 9),
+        (&[(Some(5), Some(9)), (Some(6), None)], 6, 9),
+    ] {
+        let fs = MemFs::new();
+        let folder = write_recorded_floors(&fs, edits)?;
+        assert_eq!(
+            recorded_floor(folder, &fs, None)?,
+            RecordedFloor {
+                floor,
+                flush_watermark
+            },
+            "under {edits:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A read of the floor or the watermark the host refuses is an error, not a
+/// value that is not there: the bytes are whole, and a repair over a floor
+/// taken for zero would serve history that is gone. Damage there is the
+/// other case, and reads as nothing recorded.
+#[test]
+fn a_recorded_floor_the_host_refuses_to_read_is_an_error() -> crate::Result<()> {
+    use crate::fs::{Fault, FaultFs, FaultOp, FaultRule};
+    use crate::io::ErrorKind;
+
+    for (section, damaged) in [
+        ("retention_floor", RecordedFloor::default()),
+        (
+            "flush_watermark",
+            RecordedFloor {
+                floor: 3,
+                flush_watermark: 0,
+            },
+        ),
+    ] {
+        let mem = MemFs::new();
+        let folder = write_recorded_floors(&mem, &[])?;
+        let offset = open_snapshot(folder, 1, &mem, None)?
+            .section(section)
+            .ok_or(crate::Error::Unrecoverable)?
+            .block_offset;
+        let fs = FaultFs::new(mem);
+        let read_with = |kind| {
+            fs.injector().clear();
+            // The read of the whole file fails first, so that each section is
+            // read by a request of its own, which the second rule fails.
+            for (at, kind) in [(0, ErrorKind::Other), (offset, kind)] {
+                fs.injector()
+                    .arm(FaultRule::new(FaultOp::ReadAt, Fault::Error(kind)).at_offset(at));
+            }
+            recorded_floor(folder, &fs, None)
+        };
+        let refused = read_with(ErrorKind::PermissionDenied);
+        assert!(
+            matches!(&refused, Err(crate::Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
+            "{section}: {refused:?}"
+        );
+        assert_eq!(read_with(ErrorKind::Other)?, damaged, "{section}");
     }
     Ok(())
 }

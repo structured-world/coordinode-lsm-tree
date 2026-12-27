@@ -19,6 +19,12 @@
 //! and P999 where there are enough samples to tell them from the maximum, and
 //! after them what a whole forward scan allocates: how many times, and its peak
 //! in bytes above where it began.
+//!
+//! With the `columnar` feature, a columnar scan of the same rows as well, in
+//! one table or cut into disjoint ones, each a group the scan reads on its
+//! own, under tombstones that each lie in one group or reach from the first to
+//! the last. Their keys are too long to be stored inline, as real ones are.
+//! `RT_MERGE_ONLY=columnar` runs these alone.
 
 use lsm_tree::{
     AbstractTree, AnyTree, Config, Guard, MergeOperator, SeqNo, SequenceNumberCounter, UserValue,
@@ -159,6 +165,91 @@ fn timed(
     Ok(percentiles(samples))
 }
 
+/// Columnar scans to their first batch and whole, over `tables` disjoint
+/// tables under `tombstones` tombstones older than every row. `reaching` ones
+/// span all the tables; the others are narrow, spread between the keys.
+#[cfg(feature = "columnar")]
+fn columnar_scans(
+    passes: usize,
+    tables: u32,
+    tombstones: u32,
+    reaching: bool,
+) -> lsm_tree::Result<()> {
+    use lsm_tree::table::columnar::COL_USER_KEY;
+
+    /// Key `at` behind a prefix that keeps it out of the inline form.
+    fn long_key(at: u32) -> Vec<u8> {
+        [
+            b"a prefix of 28 bytes, shared".as_slice(),
+            &at.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    let folder = tempfile::tempdir()?;
+    let tree = Config::new(
+        &folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .open()?;
+    let AnyTree::Standard(tree) = tree else {
+        panic!("a standard tree");
+    };
+    tree.update_runtime_config(|config| config.columnar = true)?;
+
+    let mut seqno = 1;
+    for i in 0..tombstones {
+        let (start, end) = if reaching {
+            (i, KEYS * 2 + i)
+        } else {
+            let at = (u64::from(i) * u64::from(KEYS) / u64::from(tombstones)) as u32 * 2 + 1;
+            (at, at + 1)
+        };
+        tree.remove_range(long_key(start), long_key(end), seqno);
+        seqno += 1;
+    }
+    for i in 0..KEYS {
+        tree.insert(long_key(i * 2), [0_u8; 8], seqno);
+        seqno += 1;
+        if (i + 1) % (KEYS / tables) == 0 {
+            tree.flush_active_memtable(0)?;
+        }
+    }
+
+    let first_batch = timed(passes, 1, || {
+        let batch = tree
+            .columnar_scan(&[COL_USER_KEY][..], None, seqno, ..)?
+            .next();
+        assert!(batch.is_some());
+        Ok(())
+    })?;
+    let whole = || -> lsm_tree::Result<()> {
+        let mut rows = 0;
+        for batch in tree.columnar_scan(&[COL_USER_KEY][..], None, seqno, ..)? {
+            rows += batch?.row_count;
+        }
+        assert_eq!(rows, KEYS);
+        Ok(())
+    };
+    let scan = timed(passes, KEYS, whole)?;
+
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let allocations_before = ALLOCATIONS.load(Relaxed);
+    whole()?;
+    let allocations = ALLOCATIONS.load(Relaxed) - allocations_before;
+    let peak = PEAK.load(Relaxed) - before;
+
+    let reach = if reaching { "reaching" } else { "narrow" };
+    println!(
+        "columnar tables {tables} tombstones {tombstones} {reach}: \
+         first_batch {first_batch} ns, scan {scan} ns/row, \
+         {allocations} allocations, peak {peak} bytes",
+    );
+    Ok(())
+}
+
 fn main() -> lsm_tree::Result<()> {
     #[cfg(feature = "mimalloc")]
     eprintln!(
@@ -168,6 +259,18 @@ fn main() -> lsm_tree::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_SAMPLES);
+
+    #[cfg(feature = "columnar")]
+    for tables in [1, 32] {
+        for tombstones in [0, 64, 1_000, 10_000] {
+            for reaching in [false, true] {
+                columnar_scans(passes, tables, tombstones, reaching)?;
+            }
+        }
+    }
+    if std::env::var("RT_MERGE_ONLY").is_ok_and(|only| only == "columnar") {
+        return Ok(());
+    }
 
     for (tombstones, operands, newer) in [0, 1, 4, 16, 64, 256, 1_000, 10_000]
         .into_iter()

@@ -4108,6 +4108,7 @@ fn tight_slice_on_a_shared_volume_counts_both_demands_against_its_room() -> crat
             tombstones: crate::table::writer::RewriteLoad::default(),
             cut_keys: &[],
             domains: None,
+            end_bytes: 0,
         },
         Some(&relocated),
         &tree.index.config.comparator,
@@ -6992,6 +6993,7 @@ fn tight_slices_cover_the_tables_each_key_domain_opens() -> crate::Result<()> {
             tombstones: crate::table::writer::RewriteLoad::default(),
             cut_keys: &[],
             domains: tree.config.key_domains.as_deref(),
+            end_bytes: 0,
         },
         None,
         &tree.config.comparator,
@@ -7109,6 +7111,7 @@ fn assert_tight_slice_covers_relocation(
             tombstones: crate::table::writer::RewriteLoad::default(),
             cut_keys: &[],
             domains: tree.index.config.key_domains.as_deref(),
+            end_bytes: 0,
         },
         Some(&relocated),
         &tree.index.config.comparator,
@@ -7193,6 +7196,7 @@ fn a_tight_slice_charges_only_the_dictionaries_it_relocates_out_of() -> crate::R
             tombstones: crate::table::writer::RewriteLoad::default(),
             cut_keys: &[],
             domains: None,
+            end_bytes: 0,
         },
         Some(&relocated),
         &tree.index.config.comparator,
@@ -8753,6 +8757,68 @@ fn a_tight_space_pass_rewrites_the_whole_table() -> crate::Result<()> {
     Ok(())
 }
 
+/// A slice whose weak deletes met their puts holds less than it consumed, so
+/// its last output records the key the slice ended before: the one every input
+/// is restricted at. Guards against a repair taking the last row kept for the
+/// end, and reading a put again whose weak delete is gone.
+#[test]
+fn a_tight_space_slice_that_dropped_keys_records_where_it_ended() -> crate::Result<()> {
+    use core::sync::atomic::Ordering;
+
+    const KEYS: u64 = 20_000;
+
+    let dir = tempfile::tempdir()?;
+    let mem = crate::fs::MemFs::with_capacity(u64::MAX);
+    let config = Config::new(
+        dir.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::new(mem.clone()));
+    let failpoint = config.fail_tight_after_first_slice.clone();
+    let crate::AnyTree::Standard(tree) = config.open()? else {
+        panic!("expected Standard tree");
+    };
+    let key = |i: u64| format!("key{i:08}");
+    for i in 0..KEYS {
+        tree.insert(key(i).as_bytes(), [0xCD; 100], i);
+    }
+    tree.flush_active_memtable(0)?;
+    // Every other key, so that what is left takes more than one slice.
+    for i in (1..KEYS).step_by(2) {
+        tree.remove_weak(key(i).as_bytes(), KEYS + i);
+    }
+    tree.flush_active_memtable(0)?;
+    let used = tree.storage_stats()?.used_bytes;
+    mem.set_capacity(used + used / 4);
+    tree.update_runtime_config(|c| {
+        c.storage_admission_check = true;
+        c.tight_space_compaction = true;
+    })?;
+    failpoint.store(true, Ordering::SeqCst);
+    let pass = tree.major_compact(64 * 1024 * 1024, crate::SeqNo::MAX);
+    assert!(pass.is_err(), "the pass ends after a slice: {pass:?}");
+    assert!(!failpoint.load(Ordering::SeqCst), "a slice was installed");
+
+    let version = tree.current_version();
+    let Some(end) = version
+        .iter_tables()
+        .find_map(|t| t.metadata.lineage_end.clone())
+    else {
+        panic!("the slice's last output does not record its end");
+    };
+    let bounds: Vec<_> = version
+        .iter_tables()
+        .filter_map(|t| t.restrict_lower_bound().cloned())
+        .collect();
+    assert!(!bounds.is_empty(), "the inputs outlive the first slice");
+    assert!(
+        bounds.iter().all(|bound| *bound == end),
+        "the inputs are cut at {bounds:?}, the slice records {end:?}",
+    );
+    Ok(())
+}
+
 /// A tight-space pass over a key whose retained versions outgrow what a slice
 /// holds of one key, with room for the key in a slice, rewrites every version
 /// of it: the slice that meets it first measures it and is run again.
@@ -8987,6 +9053,7 @@ fn a_slice_holds_a_bounded_part_of_a_key_of_many_versions() -> crate::Result<()>
         tombstones: crate::table::writer::RewriteLoad::default(),
         cut_keys: &[],
         domains: None,
+        end_bytes: 0,
     };
     let caps = super::SliceCaps {
         tables: u64::MAX,

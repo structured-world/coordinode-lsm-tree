@@ -7,10 +7,10 @@
 fn the_mimalloc_feature_makes_mimalloc_the_global_allocator() {
     for len in [64usize, 4 << 20] {
         let buf = alloc::vec![0u8; len];
-        // SAFETY: mi_is_in_heap_region only compares the address with the
+        // SAFETY: mi_any_heap_contains only compares the address with the
         // regions mimalloc manages; it does not read through the pointer.
         #[expect(unsafe_code, reason = "see safety")]
-        let ours = unsafe { libmimalloc_sys::mi_is_in_heap_region(buf.as_ptr().cast()) };
+        let ours = unsafe { libmimalloc_sys::mi_any_heap_contains(buf.as_ptr().cast()) };
         assert!(ours, "a {len}-byte allocation comes from mimalloc");
     }
 }
