@@ -16,12 +16,12 @@ mod fuzz_recovery;
 #[path = "external_wal/reference_wal.rs"]
 mod reference_wal;
 
-// `Guard` (the re-exported `IterGuard` trait) is required for `into_inner()` on
-// scan results.
 use lsm_tree::compaction::filter::{
     CompactionFilter, Context as FilterContext, Factory, ItemAccessor, Verdict,
 };
 use lsm_tree::fs::{CrashFs, Fs, MemFs};
+// `Guard` (the re-exported `IterGuard` trait) is required for `into_inner()` on
+// scan results.
 use lsm_tree::{
     AbstractTree, AnyTree, Config, Guard, MAX_SEQNO, MergeOperator, SequenceNumberCounter,
     UserValue, WriteBatch,
