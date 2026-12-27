@@ -65,26 +65,30 @@ fn compressions() -> Vec<CompressionType> {
     ]
 }
 
-/// A range over many chunks asks the file once for them all: read one chunk
-/// at a time, each waited for the device in its turn.
+/// A range over many chunks reads each once: in one request for them all where
+/// none is kept, and where they are cached each by its own, into the memory it
+/// is kept in.
 #[test]
-fn a_range_across_chunks_is_read_in_one_request() -> crate::Result<()> {
+fn a_range_across_chunks_reads_each_once() -> crate::Result<()> {
     for compression in compressions() {
         for fill in FILLS {
             let folder = tempfile::tempdir()?;
             let (tree, value, injector) = tree_of_chunks(folder.path(), fill, compression)?;
             let (from, to) = (CHUNK + 5, 9 * CHUNK + 7);
             assert_eq!(*part(&tree, from, to)?, value[from..to]);
-            // The head is read again only where nothing is cached.
-            let head = usize::from(fill == BlobCacheFill::Never);
-            assert_eq!(injector.read_count(), head + 1, "{fill:?} {compression:?}");
+            let requests = match fill {
+                // The head is read again where nothing is cached.
+                BlobCacheFill::Never => 2,
+                BlobCacheFill::Always => 9,
+            };
+            assert_eq!(injector.read_count(), requests, "{fill:?} {compression:?}");
         }
     }
     Ok(())
 }
 
-/// Chunks the cache holds are not read again: what is missing on each side of
-/// them is one request, and the chunks cached out of a request keep none of it.
+/// Chunks the cache holds are not read again, those it lacks on each side of
+/// them are read once each, and none is kept inside what the reader got.
 #[test]
 fn a_range_reads_only_the_chunks_the_cache_lacks() -> crate::Result<()> {
     for compression in compressions() {
@@ -95,7 +99,7 @@ fn a_range_reads_only_the_chunks_the_cache_lacks() -> crate::Result<()> {
         injector.clear();
         let read = part(&tree, 0, 12 * CHUNK)?;
         assert_eq!(*read, value[..12 * CHUNK]);
-        assert_eq!(injector.read_count(), 2, "{compression:?}");
+        assert_eq!(injector.read_count(), 11, "{compression:?}");
 
         injector.clear();
         let held = read.as_ptr_range();
@@ -171,6 +175,48 @@ fn a_value_read_out_of_order_is_not_read_ahead() -> crate::Result<()> {
     Ok(())
 }
 
+/// Chunks that are cached and out of the page cache are asked of the device as
+/// a whole before the first is read, so they do not wait for it one after
+/// another; chunks the page cache holds are asked for by their reads alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_chunks_read_cold_are_asked_of_the_device_at_once() -> crate::Result<()> {
+    use crate::fs::FsFile as _;
+
+    let folder = crate::table::tests::build_disk_folder()?;
+    let (tree, value, injector) =
+        tree_of_chunks(folder.path(), BlobCacheFill::Always, CompressionType::None)?;
+    let path = std::fs::read_dir(folder.path().join("blobs"))?
+        .next()
+        .expect("the flush wrote a blob file")?
+        .path();
+    let file = std::fs::File::open(&path)?;
+    file.sync_all()?;
+    if !crate::table::tests::evicts(&file)? {
+        return Ok(());
+    }
+    let read = |chunk: usize| -> crate::Result<Vec<(u64, u64)>> {
+        injector.clear();
+        let (from, to) = (chunk * CHUNK, (chunk + 3) * CHUNK);
+        let got = injector.lending_descriptors(|| part(&tree, from, to))?;
+        assert_eq!(*got, value[from..to]);
+        assert_eq!(injector.read_count(), 3, "each chunk once");
+        Ok(injector.prefetches_for("blobs"))
+    };
+
+    file.hint(crate::fs::FileHint::WriteOnce)?;
+    let asked = read(20)?;
+    assert_eq!(asked.len(), 1, "at once: {asked:?}");
+    assert!(
+        asked.iter().all(|&(_, len)| len >= 3 * CHUNK as u64),
+        "all of them: {asked:?}"
+    );
+
+    std::fs::read(&path)?;
+    assert_eq!(read(8)?, [] as [(u64, u64); 0], "held by the page cache");
+    Ok(())
+}
+
 /// A backend that refuses to read ahead fails no read.
 #[test]
 fn a_refused_read_ahead_fails_no_read() -> crate::Result<()> {
@@ -188,54 +234,68 @@ fn a_refused_read_ahead_fails_no_read() -> crate::Result<()> {
     Ok(())
 }
 
-/// A failed read of a run of chunks is the reader's error, caches nothing and
-/// leaves no load registered; the next read of them succeeds.
+/// A read of chunks that fails at any of them is the reader's error and leaves
+/// no load registered; the next read asks for the failed chunk and those after
+/// it alone, as the ones read before it are whole and cached.
 #[test]
-fn a_failed_read_of_chunks_is_reported_and_leaves_nothing_behind() -> crate::Result<()> {
-    let folder = tempfile::tempdir()?;
-    let (tree, value, injector) =
-        tree_of_chunks(folder.path(), BlobCacheFill::Always, CompressionType::None)?;
-    injector.arm(
-        FaultRule::new(
-            FaultOp::ReadAt,
-            Fault::Error(crate::io::ErrorKind::PermissionDenied),
-        )
-        .on_path("blobs"),
-    );
-    assert!(
-        tree.get_range("k", 0..4 * CHUNK as u64, SeqNo::MAX)
-            .is_err()
-    );
-    assert_eq!(tree.index.config.cache.loads_in_flight(), 0);
-    injector.clear();
-    assert_eq!(*part(&tree, 0, 4 * CHUNK)?, value[..4 * CHUNK]);
-    assert_eq!(injector.read_count(), 1);
+fn a_failed_read_of_chunks_is_reported_and_leaves_no_load_behind() -> crate::Result<()> {
+    for read_before in 0..4 {
+        let folder = tempfile::tempdir()?;
+        let (tree, value, injector) =
+            tree_of_chunks(folder.path(), BlobCacheFill::Always, CompressionType::None)?;
+        injector.arm(
+            FaultRule::new(
+                FaultOp::ReadAt,
+                Fault::Error(crate::io::ErrorKind::PermissionDenied),
+            )
+            .on_path("blobs")
+            .skip(read_before),
+        );
+        assert!(
+            tree.get_range("k", 0..4 * CHUNK as u64, SeqNo::MAX)
+                .is_err(),
+            "after {read_before}"
+        );
+        assert_eq!(tree.index.config.cache.loads_in_flight(), 0);
+        injector.clear();
+        assert_eq!(*part(&tree, 0, 4 * CHUNK)?, value[..4 * CHUNK]);
+        assert_eq!(injector.read_count() as u64, 4 - read_before);
+    }
     Ok(())
 }
 
 /// A range over chunks one request read, stored as they are, is a view of what
-/// was read: nothing is copied but what the cache keeps. A range of little of
-/// what was read is gathered, so it does not hold the rest.
+/// was read, and nothing is copied. Over chunks that are cached it is gathered
+/// out of them, each byte of it copied once and none beside it. A range of
+/// little of what was read is gathered too, so it does not hold the rest.
 #[cfg(feature = "metrics")]
 #[test]
-fn a_range_read_in_one_request_is_not_gathered() -> crate::Result<()> {
+fn a_range_copies_no_byte_twice() -> crate::Result<()> {
     for fill in FILLS {
         let folder = tempfile::tempdir()?;
         let (tree, value, _) = tree_of_chunks(folder.path(), fill, CompressionType::None)?;
-        let kept = |chunks: usize| match fill {
+        let gathered = |bytes: usize| match fill {
             BlobCacheFill::Never => 0,
-            BlobCacheFill::Always => chunks * CHUNK,
+            BlobCacheFill::Always => bytes as u64,
         };
         let copied = |from: usize, to: usize| -> crate::Result<u64> {
             let before = tree.metrics().bytes_copied();
             assert_eq!(*part(&tree, from, to)?, value[from..to]);
             Ok(tree.metrics().bytes_copied() - before)
         };
-        assert_eq!(copied(5, 4 * CHUNK - 7)?, kept(4) as u64, "{fill:?}");
+        assert_eq!(
+            copied(5, 4 * CHUNK - 7)?,
+            gathered(4 * CHUNK - 12),
+            "{fill:?}"
+        );
         // The value's last chunks, up to its end.
-        assert_eq!(copied(LEN - 2 * CHUNK, LEN)?, kept(2) as u64, "{fill:?}");
+        assert_eq!(
+            copied(LEN - 2 * CHUNK, LEN)?,
+            gathered(2 * CHUNK),
+            "{fill:?}"
+        );
         let (from, to) = (7 * CHUNK - 10, 7 * CHUNK + 10);
-        assert_eq!(copied(from, to)?, kept(2) as u64 + 20, "{fill:?}");
+        assert_eq!(copied(from, to)?, 20, "{fill:?}");
     }
     Ok(())
 }
