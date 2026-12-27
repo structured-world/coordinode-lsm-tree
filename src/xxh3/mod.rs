@@ -79,15 +79,18 @@ const DEFAULT_SECRET: [u8; SECRET_LEN] = [
     0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
 ];
 
-/// A secret a long input's stripes read, on cache lines of its own.
+/// A secret a long input's stripes read, on cache lines of its own and within
+/// one page.
 ///
 /// A stripe's 32-byte reads of the secret start every 8 bytes, so where the
-/// secret lies decides how many of them straddle two cache lines. Left at
-/// whatever address the build gave a byte array, a change elsewhere in the
-/// crate moved it and a warm read of a 1 MiB value, its checksum the most of
-/// its cycles, went from 0.76 to 1.00 of `RocksDB`'s time on a Broadwell
-/// host, the same instructions at half the rate.
-#[repr(C, align(64))]
+/// secret lies decides how many of them straddle two cache lines, or two
+/// pages, which costs far more. Left at whatever address the build gave a byte
+/// array, a change elsewhere in the crate moved it and a warm read of a 1 MiB
+/// value, its checksum the most of its cycles, went from 0.76 to 1.00 of
+/// `RocksDB`'s time on a Broadwell host, the same instructions at half the
+/// rate. Aligned to the power of two above its 192 bytes, it lies within a
+/// page at every address.
+#[repr(C, align(256))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Secret([u8; SECRET_LEN]);
 
@@ -163,8 +166,8 @@ fn wide64(input: &[u8], seed: u64) -> u64 {
     let secret = if seed == 0 {
         &ALIGNED_SECRET.0
     } else {
-        derived = secret_for(seed);
-        &derived
+        derived = Secret(secret_for(seed));
+        &derived.0
     };
     merge64(&wide_acc(input, secret), secret, input.len() as u64)
 }
@@ -177,8 +180,8 @@ fn wide128(input: &[u8], seed: u64) -> u128 {
     let secret = if seed == 0 {
         &ALIGNED_SECRET.0
     } else {
-        derived = secret_for(seed);
-        &derived
+        derived = Secret(secret_for(seed));
+        &derived.0
     };
     merge128(&wide_acc(input, secret), secret, input.len() as u64)
 }
@@ -186,10 +189,10 @@ fn wide128(input: &[u8], seed: u64) -> u128 {
 /// The secret `seed` derives from the default one: the default itself for
 /// seed zero.
 ///
-/// A plain array, not a [`Secret`]: a cache-line aligned value on the stack
-/// has every long path realign its frame, 4 instructions a call and 7 to 14%
-/// of a 300-byte xxh3-128's cycles, whatever the seed, and no caller derives
-/// a secret outside the tests.
+/// A plain array, not a [`Secret`]: an aligned value on the stack has a long
+/// path realign its frame, 4 instructions a call and 7 to 14% of a 300-byte
+/// xxh3-128's cycles, whatever the seed. The wide path, whose input is long
+/// enough not to notice, makes it one.
 fn secret_for(seed: u64) -> [u8; SECRET_LEN] {
     if seed == 0 {
         return DEFAULT_SECRET;
