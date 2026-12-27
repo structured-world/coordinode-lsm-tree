@@ -2760,7 +2760,7 @@ impl Writer {
     /// the same id.
     #[cfg(feature = "std")]
     #[must_use]
-    fn use_copied_writing_below(mut self, below: Vec<TableId>) -> Self {
+    pub(crate) fn use_copied_writing_below(mut self, below: Vec<TableId>) -> Self {
         self.assert_not_started("use_copied_writing_below");
         self.copied_writing_below = below;
         self

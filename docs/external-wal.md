@@ -231,7 +231,12 @@ and lists the earlier id in `RepairReport::includes`.
 **With the whole log and no manifest, start over.** If `unknowable_losses` lists
 `manifest` and the log holds every record since the store was created or last
 cleared, do not reconcile: call `clear()`, replay the log from its beginning,
-flush, and acknowledge the report. The log must then cover everything that
+flush, make the flush durable with `persist_flushes()`, call
+`lower_retention_floor(0)`, and only then acknowledge the report and publish your
+visible watermark. The `clear` raised the retention floor over every seqno
+written before it, and the replay writes at those same seqnos: until the floor is
+lowered the tree refuses each snapshot of the rebuilt history, the watermark you
+publish included. The log must then cover everything that
 changed what the store holds, not only the writes: a `drop_range`, an ingestion
 or a `clear` it has no record of is not repeated by the replay, so dropped keys
 come back and ingested ones are gone. With such a gap, go on with the steps below
@@ -412,6 +417,18 @@ take in operands only the log holds.
    read, and raise the retention floor over snapshots the replay restored. Open
    the repaired tree with `Config::with_compaction_filter_factory(None)`, and
    with the filter again once the report is acknowledged.
+
+   **A filter's verdicts are undone where the log was replayed.** The log holds
+   what was written, not what a filter made of it. A put the filter removed is
+   back, and one it rewrote is replayed over its rewritten survivor, which has
+   the same seqno. The repair may also have brought such rows back by itself
+   ([manifest-recovery.md](manifest-recovery.md#compaction-outputs-beside-their-inputs)).
+   If readers must not see what the filter takes out, as with redacted or
+   expired data, run one `major_compact` with the filter after the
+   acknowledgement and before publishing your visible watermark. Note that it is
+   due before you acknowledge: afterwards the report no longer reminds you. As
+   any compaction with a filter that removes or rewrites, it raises the retention
+   floor.
 
 **Retention is what makes this recoverable.** Records at or below `W` were
 trimmable under section 2, and a trimmed record inside a lost range is gone

@@ -18,6 +18,9 @@ mod reference_wal;
 
 // `Guard` (the re-exported `IterGuard` trait) is required for `into_inner()` on
 // scan results.
+use lsm_tree::compaction::filter::{
+    CompactionFilter, Context as FilterContext, Factory, ItemAccessor, Verdict,
+};
 use lsm_tree::fs::{CrashFs, Fs, MemFs};
 use lsm_tree::{
     AbstractTree, AnyTree, Config, Guard, MAX_SEQNO, MergeOperator, SequenceNumberCounter,
@@ -2395,12 +2398,19 @@ impl LossyStore {
     }
 
     fn new(steps: &[Step]) -> lsm_tree::Result<Self> {
+        Self::new_filtered_by(steps, None)
+    }
+
+    /// As [`Self::new`], the compactions of the steps running under `filter`.
+    fn new_filtered_by(steps: &[Step], filter: Option<Arc<dyn Factory>>) -> lsm_tree::Result<Self> {
         let dir = tempfile::tempdir()?;
         let mut wal = ReferenceWal::create(dir.path().join("wal.log"))?;
         let mut w = 0u64;
         let mut lost = None;
         let floor = {
-            let tree = Self::config(dir.path()).open()?;
+            let tree = Self::config(dir.path())
+                .with_compaction_filter_factory(filter)
+                .open()?;
             for step in steps {
                 if let Step::Write(record) = step {
                     wal.append(record)?;
@@ -2524,6 +2534,85 @@ fn counter_at(tree: &AnyTree, at: u64) -> lsm_tree::Result<Option<i64>> {
     Ok(tree
         .get("counter", at)?
         .map(|value| i64::from_le_bytes(value[..].try_into().expect("8 bytes"))))
+}
+
+/// Replaces the value of every key starting with `secret`.
+struct Redact;
+
+impl CompactionFilter for Redact {
+    fn filter_item(
+        &mut self,
+        item: ItemAccessor<'_>,
+        _ctx: &FilterContext,
+    ) -> lsm_tree::Result<Verdict> {
+        Ok(if item.key().starts_with(b"secret") {
+            Verdict::ReplaceValue(b"redacted".into())
+        } else {
+            Verdict::Keep
+        })
+    }
+}
+
+struct RedactFactory;
+
+impl Factory for RedactFactory {
+    fn name(&self) -> &str {
+        "redact"
+    }
+
+    fn make_filter(&self, _ctx: &FilterContext) -> Box<dyn CompactionFilter> {
+        Box::new(Redact)
+    }
+}
+
+/// The log holds what was written, not what a filter made of it: a put is
+/// replayed over its own rewritten survivor, and only a compaction with the
+/// filter gives the verdict back. It has to run before readers are let in, or
+/// they read the bytes the filter took out.
+#[test]
+fn reconciled_replay_over_a_filtered_survivor_needs_the_filter_again() -> lsm_tree::Result<()> {
+    let store = LossyStore::new_filtered_by(
+        &[
+            put(5, "secret", "written"),
+            Step::Flush,
+            Step::Compact(0),
+            put(6, "a", "1"),
+            put(7, "z", "1"),
+            Step::FlushLost,
+        ],
+        Some(Arc::new(RedactFactory)),
+    )?;
+    assert!(
+        store.floor > store.w,
+        "premise: the filter raised the floor over the log"
+    );
+
+    {
+        let tree = store.recover_beside_manifest(store.floor)?;
+        assert_eq!(
+            text_at(&tree, "secret", MAX_SEQNO)?.as_deref(),
+            Some("written"),
+            "the replayed put is the newest of its seqno",
+        );
+    }
+
+    let tree = LossyStore::config(store.dir.path())
+        .with_compaction_filter_factory(Some(Arc::new(RedactFactory)))
+        .open()?;
+    tree.major_compact(u64::MAX, 0)?;
+    assert_eq!(
+        text_at(&tree, "secret", MAX_SEQNO)?.as_deref(),
+        Some("redacted"),
+        "the filter is asked again, though every table was in the last level",
+    );
+    for key in ["a", "z"] {
+        assert_eq!(
+            text_at(&tree, key, MAX_SEQNO)?.as_deref(),
+            Some("1"),
+            "the lost {key} is replayed",
+        );
+    }
+    Ok(())
 }
 
 /// Nothing was folded, so the newer value that survived does not stand for the

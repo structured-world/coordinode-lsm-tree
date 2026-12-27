@@ -9135,7 +9135,7 @@ mod scan_since_freeze_tests;
 
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic, reason = "test code")]
-mod scan_since_scope_tests;
+mod tombstone_reach_tests;
 
 #[cfg(all(test, feature = "metrics"))]
 mod cache_stats_tests;

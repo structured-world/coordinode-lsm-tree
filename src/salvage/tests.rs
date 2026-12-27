@@ -8591,6 +8591,33 @@ fn divergent_non_derivable_metadata_is_never_arbitrated() -> crate::Result<()> {
     Ok(())
 }
 
+/// The files a folder was still writing below a table are recorded in the table
+/// alone, and a repair reads them to tell a file a power loss cut short from a
+/// table that lost its bytes. Guards against taking the list of the mirror that
+/// happens to recover more blocks where the two disagree on it.
+#[test]
+fn mirrors_disagreeing_on_the_files_being_written_are_never_arbitrated() -> crate::Result<()> {
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let dest = dir.path().join("salvaged");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+
+    let mut writer = Writer::new(source.clone(), 9, 0, Arc::clone(&fs))?
+        .use_copied_writing_below(alloc::vec![7]);
+    for i in 0u32..32 {
+        writer.write(iv(i))?;
+    }
+    assert!(writer.finish()?.is_some(), "the source SST is non-empty");
+    crate::test_forge::forge_tail_meta_value(&source, b"writing_below", &8u64.to_le_bytes())?;
+
+    let result = salvage_sst(&source, dest, &fs);
+    assert!(
+        matches!(result, Err(crate::Error::Unrecoverable)),
+        "nothing tells which list is the written one: {result:?}",
+    );
+    Ok(())
+}
+
 /// The PREPASS twin: the physical tiling walk that discovers blocks must
 /// propagate an environmental read too. A break in that chain drops the
 /// candidate — and, past an untrusted index, the whole unanchored tail — as

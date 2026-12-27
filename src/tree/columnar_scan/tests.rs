@@ -7,6 +7,7 @@ use test_log::test;
 fn empty_scan(metrics: alloc::sync::Arc<crate::Metrics>) -> ColumnarScan {
     ColumnarScan {
         groups: alloc::collections::VecDeque::new(),
+        deletions: ScanDeletions::default(),
         current: None,
         projection: Vec::new(),
         fields: Vec::new(),

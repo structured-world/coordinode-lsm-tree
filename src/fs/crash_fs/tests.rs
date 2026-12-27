@@ -954,6 +954,34 @@ fn a_dot_dot_spelling_names_the_file_it_resolves_to() {
     assert_eq!(read(&fs, d.join("link").to_str().unwrap()), b"v2");
 }
 
+/// What a sync covered is told through a symlink as through the file it points
+/// to. Guards against looking the content up under the link's own name, which
+/// no sync is recorded under.
+#[cfg(unix)]
+#[test]
+fn synced_content_through_a_symlink_is_that_of_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = CrashFs::new(crate::fs::StdFs);
+    let target = dir.path().join("target");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink("target", &link).unwrap();
+
+    let mut f = fs
+        .open(&link, &FsOpenOptions::new().write(true).create(true))
+        .unwrap();
+    f.write_all(b"data").unwrap();
+    f.sync_all().unwrap();
+
+    for name in [&target, &link] {
+        assert_eq!(
+            fs.synced_content(name).as_deref(),
+            Some(&b"data"[..]),
+            "{}",
+            name.display()
+        );
+    }
+}
+
 /// A sync through a handle opened only for reading is as durable as any:
 /// opened through a symlink, it makes the file the link points to durable,
 /// and removing the link afterwards keeps that.

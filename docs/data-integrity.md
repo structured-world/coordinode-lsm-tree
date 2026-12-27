@@ -260,11 +260,14 @@ generation before is removed once the install is durable, but on a best-effort
 basis: where that removal failed, or a power loss undid it, a log lost later with
 edits in it reads the same, and the tree opens as of the snapshot.
 
-A log whose *end* was cut off by later damage is not told from a torn append: cut
-inside a record it reads as torn, cut between two records it reads as the whole
-log it once was, and the tree opens as of the last record left. A caller
-with a journal of its own sees that in `get_highest_persisted_seqno`, which is
-then below what it noted, or not at all if the lost edits added no newer seqno.
+A log whose *end* was cut off by later damage is not told from a torn append. Cut
+inside a record it reads as torn, and the mode decides as in the table:
+`AbsoluteConsistency` fails the open, `TolerateCorruptedTailRecords` opens the
+tree as of the last complete record. Cut between two records it reads as the
+whole log it once was, and the tree opens as of the last record left in both
+modes. A caller with a journal of its own sees that in
+`get_highest_persisted_seqno`, which is then below what it noted, or not at all
+if the lost edits added no newer seqno.
 
 No mode opens past a damaged committed record. On open the engine deletes every
 table and blob file the recovered manifest does not name, so a mode that dropped

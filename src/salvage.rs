@@ -884,10 +884,10 @@ enum MirrorDivergence {
     /// entries it re-emits, so recovering more blocks settles it: run both
     /// attempts and publish the more complete one.
     Derivable,
-    /// They disagree in a field NOTHING derives or authenticates —
-    /// `bulk_ingested`, `recency`, or the compaction lineage. The writer
-    /// copies these from whichever mirror is selected, so choosing is
-    /// choosing which forgery to believe.
+    /// They disagree in a field NOTHING derives or authenticates:
+    /// `bulk_ingested`, `replacing`, `recency`, the compaction lineage, or
+    /// `writing_below`. The writer copies these from whichever mirror is
+    /// selected, so choosing is choosing which forgery to believe.
     NonDerivable,
 }
 
@@ -969,7 +969,8 @@ fn meta_mirrors_diverge(
                 || t.lineage_prev != m.lineage_prev
                 || t.lineage_transformed != m.lineage_transformed
                 || t.lineage_last != m.lineage_last
-                || t.lineage_end != m.lineage_end;
+                || t.lineage_end != m.lineage_end
+                || t.writing_below != m.writing_below;
             Ok(if non_derivable_disagree {
                 MirrorDivergence::NonDerivable
             } else {

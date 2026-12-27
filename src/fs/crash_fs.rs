@@ -607,7 +607,10 @@ impl CrashFs {
     /// ```
     #[must_use]
     pub fn synced_content(&self, path: &Path) -> Option<Vec<u8>> {
-        let name = self.name_after(path);
+        // Images are kept under the file's own entry, not a symlink's.
+        let name = self
+            .entry_of(path)
+            .unwrap_or_else(|_| self.name_after(path));
         let state = self.state.lock();
         // The names the file had at each step, walking back: an image is of the
         // file, whichever of them it was synced through, and an entry step
