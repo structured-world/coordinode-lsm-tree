@@ -225,7 +225,7 @@ impl ScanDeletions {
             .filter(|run| run.holds_range_tombstones())
             .flat_map(|run| run.iter())
         {
-            for rt in table.visible_range_tombstones().filter(|rt| in_range(rt)) {
+            for rt in table.visible_range_tombstones_over(bounds) {
                 let effective =
                     rt.seqno
                         .checked_add(table.global_seqno())

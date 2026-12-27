@@ -12338,26 +12338,50 @@ impl Table {
     pub(crate) fn visible_range_tombstones(
         &self,
     ) -> impl Iterator<Item = alloc::borrow::Cow<'_, RangeTombstone>> + '_ {
+        self.range_tombstones()
+            .iter()
+            .filter_map(|rt| self.clamped_to_view(rt))
+    }
+
+    /// Those of [`Self::visible_range_tombstones`] that hold a key of
+    /// `bounds`, without looking at every one of the table.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn visible_range_tombstones_over<'t>(
+        &'t self,
+        bounds: &'t (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
+    ) -> impl Iterator<Item = alloc::borrow::Cow<'t, RangeTombstone>> + 't {
+        let comparator = self.comparator.as_ref();
+        self.tombstones()
+            .near(bounds, comparator)
+            .iter()
+            .filter_map(|rt| self.clamped_to_view(rt))
+            .filter(move |rt| crate::range::range_tombstone_overlaps_bounds(rt, bounds, comparator))
+    }
+
+    /// `rt` as this view shows it, `None` when it lies wholly below the
+    /// view's restriction.
+    fn clamped_to_view<'t>(
+        &'t self,
+        rt: &'t RangeTombstone,
+    ) -> Option<alloc::borrow::Cow<'t, RangeTombstone>> {
         use alloc::borrow::Cow;
 
-        self.range_tombstones().iter().filter_map(move |rt| {
-            let Some(bound) = self.1.as_ref() else {
-                return Some(Cow::Borrowed(rt));
-            };
-            // Live keys are `>= bound`; a tombstone covers `[start, end)`.
-            if self.comparator.compare(&rt.end, bound) != core::cmp::Ordering::Greater {
-                // Wholly below the restriction: every covered key is punched.
-                return None;
-            }
-            if self.comparator.compare(&rt.start, bound) == core::cmp::Ordering::Less {
-                return Some(Cow::Owned(RangeTombstone::new(
-                    bound.clone(),
-                    rt.end.clone(),
-                    rt.seqno,
-                )));
-            }
-            Some(Cow::Borrowed(rt))
-        })
+        let Some(bound) = self.1.as_ref() else {
+            return Some(Cow::Borrowed(rt));
+        };
+        // Live keys are `>= bound`; a tombstone covers `[start, end)`.
+        if self.comparator.compare(&rt.end, bound) != core::cmp::Ordering::Greater {
+            // Wholly below the restriction: every covered key is punched.
+            return None;
+        }
+        if self.comparator.compare(&rt.start, bound) == core::cmp::Ordering::Less {
+            return Some(Cow::Owned(RangeTombstone::new(
+                bound.clone(),
+                rt.end.clone(),
+                rt.seqno,
+            )));
+        }
+        Some(Cow::Borrowed(rt))
     }
 
     pub(crate) fn mark_as_deleted(&self) {

@@ -162,45 +162,35 @@ impl<'v> MergeWalk<'v> {
                     .range_overlap_indexes_cmp::<&[u8], _, _>(&bounds, comparator)
                     .and_then(|(lo, hi)| Some((lo, run.get(lo..=hi)?)))
                     .unwrap_or_default();
-                for (pos, table) in (lo..).zip(holding) {
-                    let highest_seqno = table.get_highest_seqno();
-                    if !self.is_below_floor(highest_seqno)
-                        && table.check_key_range_overlap_cmp(&bounds, comparator)
-                    {
-                        self.tables.push(TableSource {
-                            highest_seqno,
-                            table,
-                            pos,
-                            run: run_idx,
-                            rank,
-                            level: level_idx,
-                            may_hold_key: true,
-                        });
-                        rank += 1;
-                    }
-                }
+                let holding_at = lo..lo + holding.len();
                 // A tombstone can reach past the key range of its table, so
-                // the other tables are found by what their tombstones span.
-                if !run.holds_range_tombstones() {
-                    continue;
-                }
-                for (pos, table) in run.iter().enumerate() {
+                // the other tables of the run are found by what their
+                // tombstones span.
+                let (first, tables) = if run.holds_range_tombstones() {
+                    (0, run.get(..).unwrap_or_default())
+                } else {
+                    (lo, holding)
+                };
+                for (pos, table) in (first..).zip(tables) {
                     let highest_seqno = table.get_highest_seqno();
-                    if !self.is_below_floor(highest_seqno)
-                        && table.tombstones().may_hold(key, comparator)
-                        && !table.check_key_range_overlap_cmp(&bounds, comparator)
-                    {
-                        self.tables.push(TableSource {
-                            highest_seqno,
-                            table,
-                            pos,
-                            run: run_idx,
-                            rank,
-                            level: level_idx,
-                            may_hold_key: false,
-                        });
-                        rank += 1;
+                    if self.is_below_floor(highest_seqno) {
+                        continue;
                     }
+                    let may_hold_key = holding_at.contains(&pos)
+                        && table.check_key_range_overlap_cmp(&bounds, comparator);
+                    if !may_hold_key && !table.tombstones().may_hold(key, comparator) {
+                        continue;
+                    }
+                    self.tables.push(TableSource {
+                        highest_seqno,
+                        table,
+                        pos,
+                        run: run_idx,
+                        rank,
+                        level: level_idx,
+                        may_hold_key,
+                    });
+                    rank += 1;
                 }
             }
         }

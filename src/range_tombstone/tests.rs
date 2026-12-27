@@ -282,6 +282,88 @@ fn table_tombstones_lookup_over_few_compares_each_bound_once() {
     assert_eq!(compared_by(gap, 3, false), 4);
 }
 
+/// The tombstones near a range are all of those over it, for every layout of
+/// three and every kind of bound. Guards against a search that leaves out one
+/// reaching into the range from before it, which would bring its rows back.
+#[cfg(feature = "columnar")]
+#[test]
+fn table_tombstones_near_any_range_leaves_out_none_over_it() {
+    use core::ops::Bound;
+
+    let comparator = crate::comparator::DefaultUserComparator;
+    let spans: Vec<(u8, u8)> = (0..5)
+        .flat_map(|start| (start + 1..=5).map(move |end| (start, end)))
+        .collect();
+    let kinds = |at: u8| {
+        let key = UserKey::from([at]);
+        [Bound::Included(key.clone()), Bound::Excluded(key)]
+    };
+    let mut ranges = Vec::new();
+    for lo in (0..=5).flat_map(kinds).chain([Bound::Unbounded]) {
+        for hi in (0..=5).flat_map(kinds).chain([Bound::Unbounded]) {
+            ranges.push((lo.clone(), hi));
+        }
+    }
+    for a in &spans {
+        for b in &spans {
+            for c in &spans {
+                let table = TableTombstones::new(
+                    [a, b, c]
+                        .into_iter()
+                        .map(|&(start, end)| rt(&[start], &[end], 1))
+                        .collect(),
+                    &comparator,
+                );
+                for range in &ranges {
+                    let over = |all: &[RangeTombstone]| -> Vec<RangeTombstone> {
+                        all.iter()
+                            .filter(|rt| {
+                                crate::range::range_tombstone_overlaps_bounds(
+                                    rt,
+                                    range,
+                                    &comparator,
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    assert_eq!(
+                        over(table.near(range, &comparator)),
+                        over(table.as_slice()),
+                        "{:?} over {range:?}",
+                        table.as_slice()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A scan of a narrow range finds its tombstones by a search. It asks every
+/// table with tombstones, also those far from the range, so a look at each one
+/// would make a short scan pay for every deletion in the tree.
+#[cfg(feature = "columnar")]
+#[test]
+fn table_tombstones_near_a_narrow_range_does_not_walk_the_list() {
+    use core::ops::Bound;
+
+    let all: Vec<_> = (0_u32..4_096)
+        .map(|i| rt(&(i * 4).to_be_bytes(), &(i * 4 + 1).to_be_bytes(), 9))
+        .collect();
+    let comparator = Counting::default();
+    let table = TableTombstones::new(all, &comparator);
+
+    let at = |key: u32| UserKey::from(key.to_be_bytes());
+    comparator.0.store(0, core::sync::atomic::Ordering::Relaxed);
+    let near = table.near(
+        &(Bound::Included(at(8_000)), Bound::Excluded(at(8_008))),
+        &comparator,
+    );
+    assert_eq!(near.len(), 2);
+    let compared = comparator.0.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(compared < 32, "{compared} comparisons over 4096 tombstones");
+}
+
 #[test]
 fn upper_bound_exclusive_appends_zero() {
     let key = b"hello";
