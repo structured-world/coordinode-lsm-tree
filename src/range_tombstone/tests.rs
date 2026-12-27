@@ -262,6 +262,26 @@ fn table_tombstones_lookup_of_a_key_in_a_gap_does_not_walk_the_list() {
     assert!(compared < 64, "{compared} comparisons over 4097 tombstones");
 }
 
+/// No bound is compared with the key twice in one lookup. A point read asks
+/// every table that holds tombstones, so with few of them in each a repeated
+/// comparison is a noticeable part of the read.
+#[test]
+fn table_tombstones_lookup_over_few_compares_each_bound_once() {
+    let comparator = Counting::default();
+    let compared_by = |all: Vec<RangeTombstone>, key: u8, expected: bool| {
+        let table = TableTombstones::new(all, &comparator);
+        comparator.0.store(0, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(table.hides(&[key], 1, 10, &comparator), expected);
+        comparator.0.load(core::sync::atomic::Ordering::Relaxed)
+    };
+
+    // Its start and its end.
+    assert_eq!(compared_by(vec![rt(&[1], &[5], 9)], 3, true), 2);
+    // In the gap between two: both starts and both ends.
+    let gap = vec![rt(&[1], &[2], 9), rt(&[5], &[6], 9)];
+    assert_eq!(compared_by(gap, 3, false), 4);
+}
+
 #[test]
 fn upper_bound_exclusive_appends_zero() {
     let key = b"hello";

@@ -317,19 +317,21 @@ impl TableTombstones {
         if !self.may_hold(key, comparator) {
             return None;
         }
-        let starting = self
-            .sorted
-            .partition_point(|rt| comparator.compare(&rt.start, key) != Ordering::Greater);
+        // The first one starts at or below the key, as just compared.
+        let starting = 1 + self.sorted.get(1..).map_or(0, |later| {
+            later.partition_point(|rt| comparator.compare(&rt.start, key) != Ordering::Greater)
+        });
         let mut found = None;
-        // The furthest one known to reach past the key.
-        let mut reaching = None;
+        // The furthest one known to reach past the key: at first the one with
+        // the greatest end, compared above too.
+        let mut reaching = self.furthest.last().map(|&at| at as usize);
         for (index, rt) in self.sorted.iter().enumerate().take(starting).rev() {
             // The start is at or below the key by the search; the seqnos are
             // cheaper to compare than the end, so they go first.
             if Some(rt.seqno) <= floor || !rt.visible_at(read_seqno) {
                 continue;
             }
-            if comparator.compare(key, &rt.end) == Ordering::Less {
+            if reaching == Some(index) || comparator.compare(key, &rt.end) == Ordering::Less {
                 found = Some(rt.seqno);
                 if !NEWEST {
                     break;
