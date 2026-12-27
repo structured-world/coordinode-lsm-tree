@@ -196,6 +196,7 @@ fn a_whole_read_after_ranges_reads_the_other_chunks_and_holds_the_value_once()
 #[cfg(feature = "metrics")]
 #[test]
 fn a_whole_value_the_cache_refuses_leaves_its_chunks_cached() -> lsm_tree::Result<()> {
+    let mut told = 0;
     for hot in 5..=9_u64 {
         let folder = get_tmp_folder();
         let cache = cache_of(16 << 20);
@@ -228,12 +229,14 @@ fn a_whole_value_the_cache_refuses_leaves_its_chunks_cached() -> lsm_tree::Resul
         if !held {
             continue;
         }
+        told += 1;
         assert_eq!(tree.get("large", SeqNo::MAX)?.as_deref(), Some(&*value));
         assert!(
             cached(&tree)?,
             "{hot} values: chunks were given up for a value that was not kept"
         );
     }
+    assert!(told > 0, "no set left the range's chunks cached to tell by");
     Ok(())
 }
 
@@ -285,6 +288,56 @@ fn a_value_too_heavy_for_one_entry_is_served_from_its_chunks() -> lsm_tree::Resu
             assert!(cache.size() <= cache.capacity());
         }
     }
+    Ok(())
+}
+
+/// A value its codec shrank below the most an entry may weigh, and which
+/// decodes to more, is read from the file once: the read that finds it too
+/// heavy caches the chunks it holds already, and the next one is served them.
+#[cfg(all(feature = "metrics", any(feature = "lz4", feature = "zstd")))]
+#[test]
+fn a_value_found_too_heavy_once_read_is_not_read_again() -> lsm_tree::Result<()> {
+    for compression in codecs() {
+        if compression == CompressionType::None {
+            continue;
+        }
+        let value = compressible(10 * CHUNK);
+        let folder = get_tmp_folder();
+        // Half of it, the most an entry may weigh, is under the value.
+        let cache = cache_of(4 << 20);
+        let tree = tree_with(folder.path(), compression, &cache, &value)?;
+        let m = tree.metrics();
+        assert_eq!(tree.get("large", SeqNo::MAX)?.as_deref(), Some(&*value));
+        assert_eq!(m.blob_read_count(), 1, "{compression:?}");
+        let decoded = m.bytes_decoded();
+        assert_eq!(tree.get("large", SeqNo::MAX)?.as_deref(), Some(&*value));
+        // Not all of them: their shards may not have room for every chunk.
+        assert!(
+            m.bytes_decoded() - decoded < value.len() as u64,
+            "{compression:?}: no chunk was served from the cache"
+        );
+    }
+    Ok(())
+}
+
+/// A value that fits an entry, though not together with its head as stored,
+/// is cached whole by its first read.
+#[test]
+fn a_value_that_just_fits_an_entry_is_cached_whole_at_once() -> lsm_tree::Result<()> {
+    // The most an entry may weigh is half of the cache: the value and its key
+    // are under it, the value and its table of chunks past it.
+    let value = random(9, 8 * CHUNK - 100);
+    let folder = get_tmp_folder();
+    let tree = tree_with(
+        folder.path(),
+        CompressionType::None,
+        &cache_of(16 * CHUNK as u64),
+        &value,
+    )?;
+    let first = tree.get("large", SeqNo::MAX)?.expect("present");
+    assert_eq!(&*first, &*value);
+    let again = tree.get("large", SeqNo::MAX)?.expect("present");
+    assert_eq!(again.as_ptr(), first.as_ptr());
     Ok(())
 }
 

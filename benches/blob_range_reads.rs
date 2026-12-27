@@ -7,8 +7,14 @@
 //! 128 KiB and 1 MiB, and at random by ranges of 4 KiB and 512 KiB; cold, the
 //! page cache holding none of the value files, and warm. Under each blob cache
 //! policy. Prints the bandwidth of each arm and the mean, median, p99 and p999 of a
-//! read, per round. The page cache is dropped by advice, which only Linux
-//! takes: elsewhere every arm is warm.
+//! read, per round. Timed read by read, not by Criterion: its warm-up would
+//! read the files a cold arm finds dropped, and it reports no percentile of the
+//! single reads of one pass.
+//!
+//! The page cache is dropped by advice, which only Linux takes, and only of
+//! files on a disk: the values lie under the build's folder, not in a `/tmp`
+//! that may be memory. An arm the device was then asked nothing for, or where
+//! that cannot be told, is printed as `dropped`, not `cold`.
 //!
 //! `RANGE_ARMS` names the arms to run, as `Never/ordered/128,Always/random/4`,
 //! and `RANGE_ROUNDS` how many rounds of them: all, and three, by default.
@@ -63,13 +69,20 @@ fn drop_pages(path: &Path) -> Outcome<()> {
     Ok(())
 }
 
+/// Bytes this process had the device read so far, where the kernel tells.
+fn device_bytes() -> Option<u64> {
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    let line = io.lines().find_map(|l| l.strip_prefix("read_bytes: "))?;
+    line.parse().ok()
+}
+
 fn quantile(sorted: &[Duration], per_mille: usize) -> Duration {
     let rank = (sorted.len() * per_mille).div_ceil(1_000).max(1) - 1;
     sorted.get(rank).copied().unwrap_or_default()
 }
 
 fn main() -> Outcome<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     let mut next = move || {
         state ^= state << 13;
@@ -118,12 +131,13 @@ fn main() -> Outcome<()> {
                         .map(|_| (next() % VALUES, next() % (VALUE_LEN - len)))
                         .collect()
                 };
-                for pages in ["cold", "warm"] {
+                for drops in [true, false] {
                     // A tree of its own, so the block cache starts empty.
                     let tree = open(dir.path(), fill)?;
-                    if pages == "cold" {
+                    if drops {
                         drop_pages(dir.path())?;
                     }
+                    let device = device_bytes();
                     let mut wall = Vec::with_capacity(reads.len());
                     let started = Instant::now();
                     for &(value, at) in &reads {
@@ -133,6 +147,11 @@ fn main() -> Outcome<()> {
                         assert_eq!(part.map(|part| part.len() as u64), Some(len));
                     }
                     let took = started.elapsed();
+                    let pages = match (drops, device) {
+                        (false, _) => "warm",
+                        (true, Some(before)) if device_bytes() > Some(before) => "cold",
+                        (true, _) => "dropped",
+                    };
                     wall.sort_unstable();
                     #[expect(
                         clippy::cast_precision_loss,

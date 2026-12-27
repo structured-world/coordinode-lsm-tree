@@ -227,6 +227,32 @@ fn a_range_covers_only_its_chunks() -> crate::Result<()> {
     Ok(())
 }
 
+/// A range is handed out of the read of its chunks only where it is at least
+/// half of that read, which it keeps in memory: a byte less is gathered, of a
+/// read of an odd length too.
+#[test]
+fn a_range_under_half_of_its_read_is_not_a_view_of_it() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let value: Vec<u8> = (0..599_u32).map(|i| (i % 251) as u8).collect();
+    let (blob_file, handles) = write(&folder, CompressionType::None, &[(b"big", &value)])?;
+    let file = File::open(&blob_file.0.path)?;
+    let reader = Reader::new(&blob_file, &file);
+    let head = reader.read_frame(handles[0].frame, &mut 0)?;
+    let first = handles[0].frame + 1;
+    let mut read = reader.read_frame_bytes(first)?.to_vec();
+    read.extend_from_slice(&reader.read_frame_bytes(first + 1)?);
+    let read = Slice::from(read);
+    let chunks = [
+        read_chunk(&reader, &blob_file, &head, first, 0)?,
+        read_chunk(&reader, &blob_file, &head, first, 1)?,
+    ];
+    let view =
+        |range: Range<u64>| view_of_read(&head, &chunks, &range, &read, CompressionType::None);
+    assert_eq!(view(299..599)?.as_deref(), Some(&value[299..599]));
+    assert_eq!(view(299..598)?, None, "299 bytes would keep 599");
+    Ok(())
+}
+
 /// Chunk `at` of the value `head`, whose chunks start at frame `first`,
 /// read and decoded by its row in the head's table.
 fn read_chunk(

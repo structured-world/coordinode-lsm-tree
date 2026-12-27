@@ -256,6 +256,41 @@ fn a_cached_frame_serves_a_value_only_to_the_key_it_lists() {
     );
 }
 
+/// A chunked value's head and the value held whole share a place in the cache.
+/// The whole value takes the head's, and a head cached after it, by a read
+/// that looked before the value came, leaves it: put in its place it would
+/// have the value read again.
+#[test]
+fn a_head_cached_after_its_whole_value_leaves_the_value() {
+    use crate::vlog::blob_file::frame::{DecodedFrame, FrameHeader, FrameKind, decoded_frame};
+    use std::sync::Arc;
+
+    let at = super::BlobFrameAt {
+        blob_file_id: 7,
+        frame: 40,
+    };
+    // An entry of one shard, and one that takes bytes of them all.
+    for len in [100, 3 << 20] {
+        let cache = Cache::with_capacity_bytes(64 << 20);
+        let whole = decoded_frame(&[(b"k", &vec![1; len])]);
+        let head = DecodedFrame {
+            header: FrameHeader {
+                kind: FrameKind::Head,
+                ..whole.header
+            },
+            payload: crate::Slice::from(&[0_u8; 21][..]),
+            ..whole.clone()
+        };
+        let kind = || cache.get_blob_frame(0, at).map(|frame| frame.header.kind);
+        cache.insert_blob_frame(0, at, Arc::new(head.clone()));
+        assert_eq!(kind(), Some(FrameKind::Head));
+        cache.insert_blob_frame(0, at, Arc::new(whole));
+        assert_eq!(kind(), Some(FrameKind::Single), "{len} bytes");
+        cache.insert_blob_frame(0, at, Arc::new(head));
+        assert_eq!(kind(), Some(FrameKind::Single), "{len} bytes");
+    }
+}
+
 /// A thread that leads a batched read's load waits on no other load: with
 /// another thread leading a block it needs, it is told to read the block
 /// alone at once instead of blocking. Two batched reads each waiting on a

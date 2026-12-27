@@ -425,7 +425,8 @@ pub(crate) fn view_of_read<C: core::borrow::Borrow<DecodedFrame>>(
     let total = head.list.first().map_or(0, |e| u64::from(e.value_len));
     let (covered, skip) = covering_chunks(size, range);
     let len = range.end - range.start;
-    if read.len() as u64 / 2 > len {
+    // No overflow: a range lies within a value, whose length is 32 bits.
+    if read.len() as u64 > 2 * len {
         return Ok(None);
     }
     for at in covered.clone() {

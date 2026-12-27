@@ -21,9 +21,10 @@
 //! is an object the cache had room to keep and a next read wanted. Separated
 //! values are cached for this bench, which is not the default.
 //!
-//! `cargo test` runs a small data set and a few reads, `cargo bench` all of it;
-//! `cargo bench --bench cache_census -- blobs` only the workloads whose name
-//! contains an argument.
+//! `cargo test` runs a small data set and a few reads, `cargo bench` all of it.
+//! `CENSUS_WORKLOADS`, as `blobs,columnar`, runs only the workloads whose name
+//! contains one of those; an argument may be the value of a test runner's
+//! option, so none is taken for a name.
 
 use lsm_tree::{
     AbstractTree, AdmissionCensus, AnyTree, Cache, CompressionType, Config, KvSeparationOptions,
@@ -198,12 +199,12 @@ fn main() -> lsm_tree::Result<()> {
     } else {
         (DATA_BYTES / 64, 50)
     };
-    let named: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
+    let named = std::env::var("CENSUS_WORKLOADS").ok();
     for workload in &WORKLOADS {
-        if !named.is_empty() && !named.iter().any(|n| workload.name.contains(n.as_str())) {
+        if named
+            .as_ref()
+            .is_some_and(|named| !named.split(',').any(|n| workload.name.contains(n)))
+        {
             continue;
         }
         let keys = data_bytes / workload.value_len as u64;

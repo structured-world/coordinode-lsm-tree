@@ -32,7 +32,8 @@ const MOST_CHUNKS: u32 = 128;
 /// page cache held the chunks read of itself.
 const HELD: u32 = 0xFF;
 
-/// The most bytes asked for ahead of a reader.
+/// The most bytes asked for ahead of a reader, but never less than one chunk:
+/// a value cut into larger ones is read ahead of by one.
 const MOST_BYTES: u32 = 1 << 20;
 
 /// The least bytes asked for at once, but at a value's end: about what a device

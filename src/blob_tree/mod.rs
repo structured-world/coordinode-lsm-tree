@@ -1085,6 +1085,12 @@ impl BlobTree {
     /// chunks the range covers are read and decompressed. `None` when the key
     /// has no value.
     ///
+    /// Ranges of one value read in order are read ahead of: the filesystem is
+    /// asked to bring in the chunks that follow, up to 1 MiB of them or one
+    /// chunk where that is more, and the call does not wait for them. A range
+    /// that does not go on from the one before it asks for nothing beyond its
+    /// own chunks.
+    ///
     /// What a reader of part of an object wants (a file system reading one
     /// extent of a file, a client resuming a download): a whole-value read of
     /// a value split into chunks reads every chunk.

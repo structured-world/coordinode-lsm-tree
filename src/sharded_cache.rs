@@ -1844,6 +1844,40 @@ where
         self.count(weight, kept)
     }
 
+    /// Inserts `key` as [`Self::insert`] does, unless `stays` says of the value
+    /// it holds now that it is to stay: asked and replaced under one hold of the
+    /// shard's lock, so a concurrent writer of the key cannot slip between the
+    /// two. Only a large entry, which takes the locks of other shards, is asked
+    /// about before them.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "`release_insert` takes the shard's lock and drops it, which the lint does not follow"
+    )]
+    pub(crate) fn insert_unless(&self, key: K, value: V, stays: impl FnOnce(&V) -> bool) {
+        let weight = self.weighter.weight(&key, &value);
+        if weight > self.max_entry_weight() || self.is_large(weight) {
+            if !self
+                .peek_held(&key)
+                .is_some_and(|held| stays(held.0.value()))
+            {
+                self.insert(key, value);
+            }
+            return;
+        }
+        let (h, shard) = self.locate(&key);
+        let mut evicted = Evicted::new();
+        let mut write = self.lock(shard);
+        if write.find(h, &key).is_some_and(|at| stays(write.value(at))) {
+            // Released as a write is: a take-back may have passed over the
+            // shard while it was held here.
+            self.release(shard, write, evicted);
+            return;
+        }
+        let node = write.insert_entry::<C>(h, key, value, weight, Priority::Normal, &mut evicted);
+        let kept = self.release_insert(shard, write, evicted, node);
+        self.count(weight, kept);
+    }
+
     /// Inserts `key` as [`Self::insert_with_priority`] does, only when its
     /// shard's lock is free now: a caller that must not wait drops the entry.
     /// A large entry is dropped as well when a lock it needs is taken. An

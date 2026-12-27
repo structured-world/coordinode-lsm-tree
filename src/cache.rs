@@ -466,12 +466,11 @@ impl BlobLead<'_> {
         if !fill && !self.0.has_waiters() {
             return;
         }
-        let item = Item::BlobFrame(alloc::sync::Arc::clone(frame));
         if fill {
-            cache.data.insert(blob_frame_key(vlog_id, at), item.clone());
+            cache.insert_blob_frame(vlog_id, at, alloc::sync::Arc::clone(frame));
         }
         let Self(lead, _batch) = self;
-        lead.publish(item);
+        lead.publish(Item::BlobFrame(alloc::sync::Arc::clone(frame)));
     }
 
     /// Whether a read waits on this one.
@@ -1612,15 +1611,25 @@ impl Cache {
     }
 
     /// Caches a blob file frame, checked and decoded, under its file and
-    /// frame number.
+    /// frame number. A head never takes the place of its value held whole,
+    /// cached by a read that ran beside the head's.
     pub(crate) fn insert_blob_frame(
         &self,
         vlog_id: crate::TreeId,
         at: BlobFrameAt,
         frame: alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>,
     ) {
-        self.data
-            .insert(blob_frame_key(vlog_id, at), Item::BlobFrame(frame));
+        use crate::vlog::blob_file::frame::FrameKind;
+        let key = blob_frame_key(vlog_id, at);
+        if frame.header.kind != FrameKind::Head {
+            self.data.insert(key, Item::BlobFrame(frame));
+            return;
+        }
+        self.data.insert_unless(
+            key,
+            Item::BlobFrame(frame),
+            |held| matches!(held, Item::BlobFrame(held) if held.header.kind != FrameKind::Head),
+        );
     }
 
     /// Takes `chunks`, the frames of the chunks of the value at `at`, out of
