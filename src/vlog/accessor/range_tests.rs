@@ -222,6 +222,7 @@ fn cached_chunks_read_cold_are_asked_of_the_device_at_once() -> crate::Result<()
 #[cfg(target_os = "linux")]
 #[test]
 fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
+    use crate::fs::FsFile as _;
     use std::io::Read as _;
 
     for step in [4_096, CHUNK, 3 * CHUNK] {
@@ -238,8 +239,11 @@ fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
             if !crate::table::tests::evicts(&file)? {
                 return Ok(());
             }
+            // Read ahead by the kernel, half of so small a file would be all.
+            file.hint(crate::fs::FileHint::Random)?;
             let held = if whole { u64::MAX } else { LEN as u64 / 2 };
-            file.take(held).read_to_end(&mut Vec::new())?;
+            (&file).take(held).read_to_end(&mut Vec::new())?;
+            assert_eq!(crate::file::is_cold(&file, LEN as u64 / 2 + 4_096), !whole);
 
             injector.lending_descriptors(|| -> crate::Result<()> {
                 for from in (0..LEN).step_by(step) {
