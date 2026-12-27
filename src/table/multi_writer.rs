@@ -2932,6 +2932,9 @@ impl MultiWriter {
             && marker.load(core::sync::atomic::Ordering::Relaxed) > self.transforms_at_output_start
         {
             self.writer.mark_lineage_transformed();
+            // Outputs of range tombstones alone may still follow this one and
+            // do not carry the end: a reader takes it from the whole run, not
+            // from the run's last output.
             #[cfg(feature = "std")]
             if let Some(end) = self.slice_end.take() {
                 self.writer.mark_lineage_end(end);
