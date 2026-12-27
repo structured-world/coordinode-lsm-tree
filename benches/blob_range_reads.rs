@@ -9,6 +9,9 @@
 //! policy. Prints the bandwidth of each arm and the median, p99 and p999 of a
 //! read, per round. The page cache is dropped by advice, which only Linux
 //! takes: elsewhere every arm is warm.
+//!
+//! `RANGE_ARMS` names the arms to run, as `Never/ordered/128,Always/random/4`,
+//! and `RANGE_ROUNDS` how many rounds of them: all, and three, by default.
 
 use lsm_tree::config::BlobCacheFill;
 use lsm_tree::fs::{FileHint, Fs, FsOpenOptions, StdFs};
@@ -85,7 +88,12 @@ fn main() -> Outcome<()> {
         tree.flush_active_memtable(0)?;
     }
 
-    for round in 1..=ROUNDS {
+    let arms = std::env::var("RANGE_ARMS").ok();
+    let rounds = match std::env::var("RANGE_ROUNDS") {
+        Ok(rounds) => rounds.parse()?,
+        Err(_) => ROUNDS,
+    };
+    for round in 1..=rounds {
         for fill in [BlobCacheFill::Never, BlobCacheFill::Always] {
             for (order, len) in [
                 ("ordered", 4_u64 << 10),
@@ -94,6 +102,13 @@ fn main() -> Outcome<()> {
                 ("random", 4 << 10),
                 ("random", 512 << 10),
             ] {
+                let arm = format!("{fill:?}/{order}/{}", len >> 10);
+                if arms
+                    .as_ref()
+                    .is_some_and(|arms| arms.split(',').all(|named| named != arm))
+                {
+                    continue;
+                }
                 let reads: Vec<(u64, u64)> = if order == "ordered" {
                     (0..VALUES)
                         .flat_map(|i| (0..VALUE_LEN / len).map(move |at| (i, at * len)))
