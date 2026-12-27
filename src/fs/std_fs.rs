@@ -1011,9 +1011,12 @@ pub(super) unsafe fn read_nowait(
     // Both halves of the offset, each a `long`: a 64-bit kernel takes the whole
     // from the low one and shifts the high one out (`pos_from_hilo`,
     // fs/read_write.c).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the offset is split into its low and high 32 bits on a 32-bit target"
+    #[cfg_attr(
+        target_pointer_width = "32",
+        expect(
+            clippy::cast_possible_truncation,
+            reason = "the offset is split into its low and high 32 bits"
+        )
     )]
     let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
     // SAFETY: the caller promises the memory; the kernel writes nothing else.
