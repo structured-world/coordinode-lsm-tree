@@ -198,13 +198,27 @@ fn a_range_covers_only_its_chunks() -> crate::Result<()> {
     let reader = Reader::new(&blob_file, &file);
     let head = reader.read_frame(handles[0].frame, &mut 0)?;
 
-    assert_eq!(covering_chunks(&head, &(0..700))?, (0..3, 0));
-    assert_eq!(covering_chunks(&head, &(310..320))?, (1..2, 10));
-    assert_eq!(covering_chunks(&head, &(299..301))?, (0..2, 299));
-    assert_eq!(covering_chunks(&head, &(600..700))?, (2..3, 0));
+    let table = head.chunk_table()?;
+    assert_eq!(covering_chunks(table.0, &(0..700)), (0..3, 0));
+    assert_eq!(covering_chunks(table.0, &(310..320)), (1..2, 10));
+    assert_eq!(covering_chunks(table.0, &(299..301)), (0..2, 299));
+    assert_eq!(covering_chunks(table.0, &(600..700)), (2..3, 0));
 
     let chunks = chunk_frames(&head, handles[0].frame, blob_file.frame_count())?;
     let second = read_chunk(&reader, &blob_file, &head, chunks.start, 1)?;
+    let part = part_of_chunk(&second, 1, table, 700, 10, 10)?;
+    assert_eq!(&*part, &value[310..320]);
+    // Past the chunk's end, as the value's shorter last chunk, or as one the
+    // table does not have.
+    for (at, skip, len) in [(1, 290, 11), (1, u64::MAX, 1), (2, 10, 10), (3, 10, 10)] {
+        assert!(
+            matches!(
+                part_of_chunk(&second, at, table, 700, skip, len),
+                Err(crate::Error::InvalidHeader("Blob"))
+            ),
+            "chunk {at}, {len} bytes at {skip}"
+        );
+    }
     let part = assemble(&head, &[Box::new(second)], Some(&(310..320)))?;
     assert_eq!(&*part, &value[310..320]);
     // Chunks past the file's last frame: a damaged head, refused before any

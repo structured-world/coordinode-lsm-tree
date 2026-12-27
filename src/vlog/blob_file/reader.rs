@@ -307,25 +307,18 @@ pub(crate) fn chunk_frames(
     Ok(first..end)
 }
 
-/// The chunks a byte range of a chunked value covers, by their place among
-/// the head's chunks, and where the range starts in the first of them.
-///
-/// # Errors
-///
-/// [`crate::Error::InvalidHeader`] for a malformed head; an empty or
-/// out-of-bounds range is the caller's to refuse.
-pub(crate) fn covering_chunks(
-    head: &DecodedFrame,
-    range: &Range<u64>,
-) -> crate::Result<(Range<u32>, u64)> {
-    let (size, _) = head.chunk_table()?;
+/// The chunks a byte range of a value cut into chunks of `size` bytes, as its
+/// head's table has it, covers, by their place among them, and where the range
+/// starts in the first. An empty or out-of-bounds range is the caller's to
+/// refuse.
+pub(crate) fn covering_chunks(size: u32, range: &Range<u64>) -> (Range<u32>, u64) {
     let size = u64::from(size);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a chunk number fits u32: the head's table holds u32 chunks"
     )]
     let chunks = (range.start / size) as u32..range.end.div_ceil(size) as u32;
-    Ok((chunks, range.start % size))
+    (chunks, range.start % size)
 }
 
 /// The whole value `head` names out of `area`, its chunks as stored back to
@@ -430,7 +423,7 @@ pub(crate) fn view_of_read<C: core::borrow::Borrow<DecodedFrame>>(
 ) -> crate::Result<Option<UserValue>> {
     let (size, count) = head.chunk_table()?;
     let total = head.list.first().map_or(0, |e| u64::from(e.value_len));
-    let (covered, skip) = covering_chunks(head, range)?;
+    let (covered, skip) = covering_chunks(size, range);
     let len = range.end - range.start;
     if read.len() as u64 / 2 > len {
         return Ok(None);
@@ -455,6 +448,33 @@ pub(crate) fn view_of_read<C: core::borrow::Borrow<DecodedFrame>>(
     Ok(Some(read.slice(part)))
 }
 
+/// The `len` bytes at `skip` of `chunk`, number `at` of a value of `total`
+/// bytes cut by `table` (the size and count of its chunks), as a view into it.
+///
+/// # Errors
+///
+/// As [`assemble`], and bytes past the chunk's end.
+pub(crate) fn part_of_chunk(
+    chunk: &DecodedFrame,
+    at: u32,
+    table: (u32, u32),
+    total: u64,
+    skip: u64,
+    len: u64,
+) -> crate::Result<UserValue> {
+    let payload = &chunk.payload;
+    let end = skip.checked_add(len).ok_or_else(invalid_blob)?;
+    if at >= table.1 || !chunk_fits(chunk, at, table, total) || end > payload.len() as u64 {
+        return Err(invalid_blob());
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "within the payload, checked above"
+    )]
+    let part = skip as usize..end as usize;
+    Ok(payload.slice(part))
+}
+
 /// Assembles a chunked value out of its head and `chunks`, the chunks of
 /// `range` (all of them when `None`), each decoded.
 ///
@@ -470,7 +490,7 @@ pub(crate) fn assemble<C: core::borrow::Borrow<DecodedFrame>>(
     let (size, count) = head.chunk_table()?;
     let total = head.list.first().map_or(0, |e| u64::from(e.value_len));
     let range = range.cloned().unwrap_or(0..total);
-    let (covered, skip) = covering_chunks(head, &range)?;
+    let (covered, skip) = covering_chunks(size, &range);
     if chunks.len() != (covered.end - covered.start) as usize || covered.end > count {
         return Err(malformed());
     }
@@ -478,13 +498,15 @@ pub(crate) fn assemble<C: core::borrow::Borrow<DecodedFrame>>(
     // A range within one chunk is a view into that chunk, as a range of a
     // value with one frame is: no buffer, no copy.
     if let [chunk] = chunks {
-        let chunk = chunk.borrow();
-        let from = usize::try_from(skip).map_err(|_| malformed())?;
-        let to = from.checked_add(len).ok_or_else(malformed)?;
-        if !chunk_fits(chunk, covered.start, (size, count), total) || to > chunk.payload.len() {
-            return Err(malformed());
-        }
-        return Ok(chunk.payload.slice(from..to));
+        let table = (size, count);
+        return part_of_chunk(
+            chunk.borrow(),
+            covered.start,
+            table,
+            total,
+            skip,
+            len as u64,
+        );
     }
     // Gathered straight into the value's own allocation: a buffer of its own
     // would be copied into a slice once more.

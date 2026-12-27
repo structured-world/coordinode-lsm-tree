@@ -17,7 +17,7 @@ use crate::{
             packed,
             reader::{
                 Reader, assemble, assemble_stored, check_key, chunk_frames, covering_chunks,
-                value_in, view_of_read,
+                part_of_chunk, value_in, view_of_read,
             },
         },
         read_streams::AskWhen,
@@ -1359,7 +1359,8 @@ impl<'a> Accessor<'a> {
         cache: Option<&Cache>,
         streams: Option<&Cache>,
     ) -> crate::Result<UserValue> {
-        let (covered, _) = covering_chunks(head, &range)?;
+        let table = head.chunk_table()?;
+        let (covered, skip) = covering_chunks(table.0, &range);
         // A range within one chunk is a view into it, with no list to gather.
         if covered.end - covered.start == 1 {
             let place = BlobFrameAt {
@@ -1378,7 +1379,9 @@ impl<'a> Accessor<'a> {
                     streams,
                 )?,
             };
-            return assemble(head, core::slice::from_ref(&chunk), Some(&range));
+            let total = head.list.first().map_or(0, |e| u64::from(e.value_len));
+            let len = range.end - range.start;
+            return part_of_chunk(&chunk, covered.start, table, total, skip, len);
         }
         let (chunks, read) = self.chunks(
             tree_id, blob_file, head, head_frame, &covered, cache, streams,
