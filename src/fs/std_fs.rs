@@ -319,29 +319,20 @@ impl FsFile for File {
 
 /// `posix_fadvise(fd, offset, len, POSIX_FADV_WILLNEED)`: the kernel starts
 /// reading the range into the page cache and returns without waiting.
-///
-/// Not asked for a range cached at both of its ends: the kernel would look up
-/// each of its pages to find nothing to read, tens of microseconds a mebibyte
-/// that the reader waits for. A page missing between them is waited for by the
-/// read that comes to it, as any the advice did not bring in.
 #[cfg(target_os = "linux")]
 pub(crate) fn prefetch_raw(fd: i32, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    let (Ok(from), Ok(bytes)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "prefetched range past the largest file offset",
         ));
     };
-    // Two file offsets, below 2^63 each: their sum is within a `u64`.
-    if is_cached(fd, offset) == Some(true) && is_cached(fd, offset + len - 1) == Some(true) {
-        return Ok(());
-    }
     // SAFETY: `fd` is a descriptor the caller holds open; the advice reads
     // nothing into memory the program sees.
-    let rc = unsafe { libc::posix_fadvise(fd, from, bytes, libc::POSIX_FADV_WILLNEED) };
+    let rc = unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) };
     // `posix_fadvise` returns the error number rather than setting errno.
     if rc == 0 {
         Ok(())
@@ -974,6 +965,34 @@ pub(crate) fn is_cached(fd: i32, offset: u64) -> Option<bool> {
         )
     };
     (rc == 0).then_some(stat.cache > 0)
+}
+
+/// Reads into `buf` what the page cache holds of `fd` from `offset` on, up to
+/// the first byte it would have to wait for (`preadv2(2)`, `RWF_NOWAIT`). For
+/// a range likely held whole: a page it misses is read by a request of its own
+/// (see [`is_cached`]).
+///
+/// Leaves `buf` as it was where the file system does not say or the read
+/// fails: the plain read that follows reports it.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_cached(fd: i32, buf: &mut super::ReadBuf<'_>, offset: u64) {
+    let Ok(offset) = libc::off_t::try_from(offset) else {
+        return;
+    };
+    // SAFETY: the kernel writes the memory alone, within its length, and
+    // returns how many bytes from its start it wrote.
+    #[expect(unsafe_code, reason = "see safety")]
+    let read = unsafe {
+        buf.fill_with(|memory| {
+            let to = libc::iovec {
+                iov_base: memory.as_mut_ptr().cast(),
+                iov_len: memory.len(),
+            };
+            let got = libc::preadv2(fd, &raw const to, 1, offset, libc::RWF_NOWAIT);
+            Ok(usize::try_from(got).unwrap_or(0))
+        })
+    };
+    debug_assert!(read.is_ok(), "the closure returns no error");
 }
 
 // ---------------------------------------------------------------------------

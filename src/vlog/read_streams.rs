@@ -28,6 +28,10 @@ const CHUNK_BITS: u32 = 24;
 /// The most chunks asked for ahead; fits a slot's byte.
 const MOST_CHUNKS: u32 = 128;
 
+/// In a slot's byte, instead of how many chunks are ahead: none is, and the
+/// page cache held the chunks read of itself.
+const HELD: u32 = 0xFF;
+
 /// The most bytes asked for ahead of a reader.
 const MOST_BYTES: u32 = 1 << 20;
 
@@ -67,6 +71,27 @@ impl Stream {
     }
 }
 
+/// Chunks to ask for ahead of a read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ahead {
+    pub(crate) chunks: Range<u32>,
+    pub(crate) when: AskWhen,
+}
+
+/// When to ask for the chunks ahead of a read. Where the page cache holds a
+/// file of itself, asking is work for nothing that the reader waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskWhen {
+    /// Before it: the reads before it were asked for, so whether it waits
+    /// tells nothing of the file.
+    Now,
+    /// If the page cache does not hold it: nothing is known of the file.
+    /// Where it does, that is told to [`ReadStreams::found_held`].
+    UnlessHeld,
+    /// Once it waits: the page cache held the read before it.
+    OnceItWaits,
+}
+
 /// The values read in order of late, by the hash of their place.
 pub(crate) struct ReadStreams {
     slots: [AtomicU64; SLOTS],
@@ -83,14 +108,14 @@ impl ReadStreams {
     /// `chunk_size` bytes of the value hashed to `value` are about to be read
     /// from the file, and returns the chunks to ask for ahead of that read, if
     /// it goes on where the last one ended and there is room for a request of
-    /// them within the bound.
+    /// them within the bound. Those asked for are told to [`Self::asked`].
     pub(crate) fn note(
         &self,
         value: u64,
         read: &Range<u32>,
         count: u32,
         chunk_size: u32,
-    ) -> Option<Range<u32>> {
+    ) -> Option<Ahead> {
         let last = read.end.checked_sub(1)?;
         if read.end >= 1 << CHUNK_BITS {
             return None;
@@ -120,8 +145,12 @@ impl ReadStreams {
             return None;
         }
         let step = last - was.last;
-        // A read past all that was asked for ahead has none of it left.
-        let ahead = was.ahead.saturating_sub(step);
+        let (ahead, when) = match was.ahead {
+            HELD => (0, AskWhen::OnceItWaits),
+            0 => (0, AskWhen::UnlessHeld),
+            // A read past all that was asked for ahead has none of it left.
+            n => (n.saturating_sub(step), AskWhen::Now),
+        };
         let chunk_size = chunk_size.max(1);
         let most = (MOST_BYTES / chunk_size).clamp(1, MOST_CHUNKS);
         let least = (REQUEST_BYTES / chunk_size).clamp(1, most);
@@ -134,17 +163,43 @@ impl ReadStreams {
             .min(read.end + most)
             .min(count)
             .max(from);
-        if to - from < least && to < count {
-            slot.store(Stream { tag, last, ahead }.pack(), Ordering::Relaxed);
-            return None;
-        }
-        let asked = Stream {
+        let read = Stream {
             tag,
             last,
-            ahead: to - read.end,
+            ahead: if was.ahead == HELD { HELD } else { ahead },
         };
-        slot.store(asked.pack(), Ordering::Relaxed);
-        (from < to).then_some(from..to)
+        slot.store(read.pack(), Ordering::Relaxed);
+        if from == to || (to - from < least && to < count) {
+            return None;
+        }
+        Some(Ahead {
+            chunks: from..to,
+            when,
+        })
+    }
+
+    /// Records that the chunks up to `to` are asked for, ahead of the read of
+    /// the value hashed to `value` that ended with chunk `last`.
+    pub(crate) fn asked(&self, value: u64, last: u32, to: u32) {
+        self.set(value, last, to - last - 1);
+    }
+
+    /// Records that the page cache holds chunk `last` of the value hashed to
+    /// `value`, about to be read, which nothing asked for.
+    pub(crate) fn found_held(&self, value: u64, last: u32) {
+        self.set(value, last, HELD);
+    }
+
+    fn set(&self, value: u64, last: u32, ahead: u32) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the low bits pick the slot"
+        )]
+        let Some(slot) = self.slots.get(value as usize % SLOTS) else {
+            return;
+        };
+        let tag = (value >> TAG_SHIFT) as u32 | 1;
+        slot.store(Stream { tag, last, ahead }.pack(), Ordering::Relaxed);
     }
 }
 

@@ -217,6 +217,49 @@ fn cached_chunks_read_cold_are_asked_of_the_device_at_once() -> crate::Result<()
     Ok(())
 }
 
+/// A value the page cache holds is read in order with nothing asked for ahead;
+/// where the reader comes to a part it does not hold, asking starts there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_value_held_by_the_page_cache_is_not_read_ahead() -> crate::Result<()> {
+    use crate::fs::FsFile as _;
+    use std::io::Read as _;
+
+    for step in [4_096, CHUNK, 3 * CHUNK] {
+        for (fill, whole) in FILLS.into_iter().flat_map(|f| [(f, true), (f, false)]) {
+            let folder = crate::table::tests::build_disk_folder()?;
+            let (tree, value, injector) =
+                tree_of_chunks(folder.path(), fill, CompressionType::None)?;
+            let path = std::fs::read_dir(folder.path().join("blobs"))?
+                .next()
+                .expect("the flush wrote a blob file")?
+                .path();
+            let file = std::fs::File::open(&path)?;
+            file.sync_all()?;
+            if !crate::table::tests::evicts(&file)? {
+                return Ok(());
+            }
+            let held = if whole { u64::MAX } else { LEN as u64 / 2 };
+            file.take(held).read_to_end(&mut Vec::new())?;
+
+            injector.lending_descriptors(|| -> crate::Result<()> {
+                for from in (0..LEN).step_by(step) {
+                    let to = (from + step).min(LEN);
+                    assert_eq!(*part(&tree, from, to)?, value[from..to]);
+                }
+                Ok(())
+            })?;
+            let asked = injector.prefetches_for("blobs");
+            assert_eq!(asked.is_empty(), whole, "step {step} {fill:?}: {asked:?}");
+            assert!(
+                asked.iter().all(|&(at, _)| at >= held),
+                "step {step} {fill:?}: {asked:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A backend that refuses to read ahead fails no read.
 #[test]
 fn a_refused_read_ahead_fails_no_read() -> crate::Result<()> {

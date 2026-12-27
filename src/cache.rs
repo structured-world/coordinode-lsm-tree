@@ -306,6 +306,11 @@ pub struct Cache {
     streams: crate::vlog::read_streams::ReadStreams,
 }
 
+/// What the reads of the value whose head lies at `head` are followed by.
+fn stream_of(vlog_id: crate::TreeId, head: BlobFrameAt) -> u64 {
+    core::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, blob_frame_key(vlog_id, head))
+}
+
 /// The registry of cold loads in flight.
 type Loads =
     crate::inflight::InflightLoads<CacheKey, Item, LoadIdentity, rustc_hash::FxBuildHasher>;
@@ -598,12 +603,27 @@ impl Cache {
         read: &core::ops::Range<u32>,
         count: u32,
         chunk_size: u32,
-    ) -> Option<core::ops::Range<u32>> {
-        let value = core::hash::BuildHasher::hash_one(
-            &rustc_hash::FxBuildHasher,
-            blob_frame_key(vlog_id, head),
-        );
-        self.streams.note(value, read, count, chunk_size)
+    ) -> Option<crate::vlog::read_streams::Ahead> {
+        self.streams
+            .note(stream_of(vlog_id, head), read, count, chunk_size)
+    }
+
+    /// Records that the chunks up to `to` of the value whose head lies at
+    /// `head` are asked for, ahead of the read that ended with chunk `last`.
+    pub(crate) fn chunks_asked(
+        &self,
+        vlog_id: crate::TreeId,
+        head: BlobFrameAt,
+        last: u32,
+        to: u32,
+    ) {
+        self.streams.asked(stream_of(vlog_id, head), last, to);
+    }
+
+    /// Records that the page cache holds chunk `last` of the value whose head
+    /// lies at `head`, about to be read, which nothing asked for.
+    pub(crate) fn chunks_found_held(&self, vlog_id: crate::TreeId, head: BlobFrameAt, last: u32) {
+        self.streams.found_held(stream_of(vlog_id, head), last);
     }
 
     /// Claims the cold load of the block at `offset` after a cache miss.

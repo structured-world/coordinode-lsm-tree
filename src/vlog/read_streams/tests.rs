@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use super::{CHUNK_BITS, MOST_BYTES, MOST_CHUNKS, REQUEST_BYTES, ReadStreams};
+use super::{AskWhen, CHUNK_BITS, MOST_BYTES, MOST_CHUNKS, REQUEST_BYTES, ReadStreams};
 use core::ops::Range;
 use test_log::test;
 
 const CHUNK: u32 = 64 * 1_024;
 
+/// The chunks asked for ahead of `read`, which waits, in chunks of `size`.
+fn asked_of(
+    streams: &ReadStreams,
+    value: u64,
+    read: Range<u32>,
+    count: u32,
+    size: u32,
+) -> Option<Range<u32>> {
+    let ahead = streams.note(value, &read, count, size)?;
+    streams.asked(value, read.end - 1, ahead.chunks.end);
+    Some(ahead.chunks)
+}
+
 fn asked(streams: &ReadStreams, value: u64, read: Range<u32>, count: u32) -> Option<Range<u32>> {
-    streams.note(value, &read, count, CHUNK)
+    asked_of(streams, value, read, count, CHUNK)
 }
 
 /// Chunks read in order are asked for ahead of the reader, each once, up to
@@ -47,7 +60,7 @@ fn a_request_ahead_is_little_more_than_the_reader_took() {
         let mut end = 0;
         for read in 0..400 {
             let from = read * step;
-            let ahead = streams.note(7, &(from..from + step), 10_000, chunk);
+            let ahead = asked_of(&streams, 7, from..from + step, 10_000, chunk);
             if let Some(ahead) = ahead {
                 assert!(ahead.len() <= at_once as usize, "{ahead:?} by {step}");
                 end = ahead.end;
@@ -60,6 +73,34 @@ fn a_request_ahead_is_little_more_than_the_reader_took() {
             }
         }
     }
+}
+
+/// Whether the page cache holds the file is looked at until something is known
+/// of it; found held, chunks are asked for only by a read that waits, and once
+/// some were asked for, by the next reads at once, until none is ahead.
+#[test]
+fn a_reader_that_never_waits_is_asked_for_nothing() {
+    let streams = ReadStreams::new();
+    assert_eq!(streams.note(7, &(0..1), 100, CHUNK), None);
+    let when = |at: u32| {
+        streams
+            .note(7, &(at..at + 1), 100, CHUNK)
+            .map(|ahead| ahead.when)
+    };
+    assert_eq!(when(1), Some(AskWhen::UnlessHeld));
+    assert_eq!(
+        when(2),
+        Some(AskWhen::UnlessHeld),
+        "nothing was found of it"
+    );
+    streams.found_held(7, 2);
+    for at in 3..50 {
+        assert_eq!(when(at), Some(AskWhen::OnceItWaits), "{at}");
+    }
+    streams.asked(7, 49, 52);
+    assert_eq!(when(50), Some(AskWhen::Now));
+    assert_eq!(when(51), Some(AskWhen::Now));
+    assert_eq!(when(52), Some(AskWhen::UnlessHeld), "none is left ahead");
 }
 
 /// A read of the chunk read last changes nothing: small ranges of one chunk

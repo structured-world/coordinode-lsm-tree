@@ -20,6 +20,7 @@ use crate::{
                 value_in, view_of_read,
             },
         },
+        read_streams::AskWhen,
     },
 };
 use alloc::sync::Arc;
@@ -54,6 +55,17 @@ impl core::borrow::Borrow<DecodedFrame> for HeldFrame {
 /// The chunks of one value by their place in it, those the cache holds: in
 /// place for a value of up to eight.
 type HeldChunks = smallvec::SmallVec<[Option<Arc<DecodedFrame>>; 8]>;
+
+/// Chunks of a value read in order to ask for once the read before them waits.
+struct AskAhead<'c> {
+    /// What follows the value's reads.
+    streams: &'c Cache,
+    tree_id: TreeId,
+    head: BlobFrameAt,
+    /// The last chunk of that read.
+    last: u32,
+    chunks: Range<u32>,
+}
 
 /// Frames a read fetched ahead for itself, held by that read instead of the
 /// shared cache: what a scan reads ahead when blob values are not cached.
@@ -291,17 +303,28 @@ impl<'a> Accessor<'a> {
     /// `size` bytes of `file` at `offset`, a value with frames of its own:
     /// cold, in parts when this accessor splits cold reads and the value is
     /// large enough; otherwise in one request. Only its own bytes either way.
+    /// What `ahead` names is asked for before it waits.
     fn read_value(
         &self,
+        blob_file: &BlobFile,
         file: &dyn crate::fs::FsFile,
         offset: u64,
         size: usize,
+        ahead: Option<AskAhead<'_>>,
     ) -> crate::io::Result<crate::Slice> {
         #[cfg(feature = "std")]
         if self.may_split(size) && crate::file::is_cold(file, offset) {
+            if let Some(ahead) = ahead {
+                Self::ask_ahead(blob_file, file, &ahead);
+            }
             return crate::file::read_exact_split(file, offset, size);
         }
-        crate::file::read_exact(file, offset, size)
+        match ahead {
+            None => crate::file::read_exact(file, offset, size),
+            Some(ahead) => crate::file::read_exact_or(file, offset, size, || {
+                Self::ask_ahead(blob_file, file, &ahead);
+            }),
+        }
     }
 
     /// Whether a read of `size` bytes is issued in parts at once when cold.
@@ -316,10 +339,22 @@ impl<'a> Accessor<'a> {
     ///
     /// Each is then read into the memory it is kept in, and checked while the
     /// processor still holds it: out of one read of them all each would be
-    /// copied there. Large cold reads go in parts at once instead.
-    fn by_chunk(&self, file: &dyn crate::fs::FsFile, offset: u64, size: usize) -> bool {
+    /// copied there. Large cold reads go in parts at once instead. What
+    /// `ahead` names is asked for too, unless the run is not waited for.
+    fn by_chunk(
+        &self,
+        blob_file: &BlobFile,
+        file: &dyn crate::fs::FsFile,
+        offset: u64,
+        size: usize,
+        ahead: &mut Option<AskAhead<'_>>,
+    ) -> bool {
+        let warm = crate::file::is_warm(file, offset);
+        if warm == Some(true) {
+            return true;
+        }
         #[cfg(feature = "std")]
-        if crate::file::is_cold(file, offset) {
+        if warm == Some(false) {
             if self.may_split(size) {
                 return false;
             }
@@ -328,7 +363,10 @@ impl<'a> Accessor<'a> {
             }
         }
         #[cfg(not(feature = "std"))]
-        let _ = (file, offset, size);
+        let _ = size;
+        if let Some(ahead) = ahead.take() {
+            Self::ask_ahead(blob_file, file, &ahead);
+        }
         true
     }
 
@@ -478,46 +516,73 @@ impl<'a> Accessor<'a> {
         streams: Option<&Cache>,
     ) -> crate::Result<HeldFrame> {
         let frame = chunk_frame(head_frame, at)?;
-        self.read_ahead(tree_id, blob_file, head, head_frame, &(at..at + 1), streams);
-        self.load_from_file(tree_id, blob_file, frame, cache, |bytes, decoded| {
+        let ahead = self.read_ahead(tree_id, blob_file, head, head_frame, &(at..at + 1), streams);
+        self.load_from_file(tree_id, blob_file, frame, cache, ahead, |bytes, decoded| {
             Reader::decode_chunk(blob_file, head, at, bytes, decoded)
         })
     }
 
     /// Asks for the chunks after `read` of the value `head` names, when the
     /// reads of its ranges that `streams` follows go on in order: chunks
-    /// `read` are about to be read from the file. Best effort: a chunk not
-    /// asked for, or not in yet, is waited for by the read that comes to it.
-    fn read_ahead(
+    /// `read` are about to be read from the file. Returned instead where only a
+    /// read that waits is to ask for them. Best effort: a chunk not asked for,
+    /// or not in yet, is waited for by the read that comes to it.
+    fn read_ahead<'c>(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
         head: &DecodedFrame,
         head_frame: u32,
         read: &Range<u32>,
-        streams: Option<&Cache>,
-    ) {
-        let Some(streams) = streams else {
-            return;
-        };
-        let Ok((size, count)) = head.chunk_table() else {
-            return;
-        };
-        let head_at = BlobFrameAt {
+        streams: Option<&'c Cache>,
+    ) -> Option<AskAhead<'c>> {
+        let streams = streams?;
+        let (size, count) = head.chunk_table().ok()?;
+        let head = BlobFrameAt {
             blob_file_id: blob_file.id(),
             frame: head_frame,
         };
-        let Some(ahead) = streams.note_chunks_read(tree_id, head_at, read, count, size) else {
+        let ahead = streams.note_chunks_read(tree_id, head, read, count, size)?;
+        let ask = AskAhead {
+            streams,
+            tree_id,
+            head,
+            // Not empty: such a read is not followed.
+            last: read.end - 1,
+            chunks: ahead.chunks,
+        };
+        if ahead.when == AskWhen::OnceItWaits {
+            return Some(ask);
+        }
+        let file = self.file(tree_id, blob_file).ok()?;
+        if ahead.when == AskWhen::UnlessHeld {
+            let (start, _) = chunks_span(blob_file, head_frame, read).ok()?;
+            if crate::file::is_warm(file.as_ref(), start) == Some(true) {
+                streams.chunks_found_held(tree_id, head, ask.last);
+                return None;
+            }
+        }
+        Self::ask_ahead(blob_file, file.as_ref(), &ask);
+        None
+    }
+
+    /// Asks the device for the chunks `ahead` names. Not for a run the page
+    /// cache holds both ends of: the kernel would look up each of its pages to
+    /// find nothing to read, and the reader has come out of what was cold.
+    fn ask_ahead(blob_file: &BlobFile, file: &dyn crate::fs::FsFile, ahead: &AskAhead<'_>) {
+        let Ok((start, end)) = chunks_span(blob_file, ahead.head.frame, &ahead.chunks) else {
             return;
         };
-        let Ok((start, end)) = chunks_span(blob_file, head_frame, &ahead) else {
+        let warm = |at| crate::file::is_warm(file, at) == Some(true);
+        if start == end || (warm(start) && warm(end - 1)) {
             return;
-        };
-        if let Ok(file) = self.file(tree_id, blob_file)
-            && let Err(e) = file.prefetch(start, end - start)
-        {
+        }
+        if let Err(e) = file.prefetch(start, end - start) {
             log::debug!("blob file {}: read-ahead refused: {e}", blob_file.id());
         }
+        ahead
+            .streams
+            .chunks_asked(ahead.tree_id, ahead.head, ahead.last, ahead.chunks.end);
     }
 
     /// Frame `frame` of `blob_file`, from the cache or read and decoded now
@@ -541,22 +606,23 @@ impl<'a> Accessor<'a> {
                 return Ok(HeldFrame::Shared(cached));
             }
         }
-        self.load_from_file(tree_id, blob_file, frame, cache, decode)
+        self.load_from_file(tree_id, blob_file, frame, cache, None, decode)
     }
 
     /// [`Self::load`] of a frame `cache`, if any, was just asked for and does
-    /// not hold.
+    /// not hold. What `ahead` names is asked for if the read of it waits.
     fn load_from_file(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
         frame: u32,
         cache: Option<&Cache>,
+        ahead: Option<AskAhead<'_>>,
         decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
     ) -> crate::Result<HeldFrame> {
         let Some(cache) = cache else {
             return self
-                .read_frame(tree_id, blob_file, frame, decode)
+                .read_frame(tree_id, blob_file, frame, ahead, decode)
                 .map(HeldFrame::Own);
         };
         let at = BlobFrameAt {
@@ -565,7 +631,7 @@ impl<'a> Accessor<'a> {
         };
         self.load_missed(tree_id, at, LoadIdentity::BlobFrame, cache, || {
             let timer = Cache::time_load();
-            let read = self.read_frame(tree_id, blob_file, frame, decode)?;
+            let read = self.read_frame(tree_id, blob_file, frame, ahead, decode)?;
             cache.record_blob_load(tree_id, at, timer);
             Ok(read)
         })
@@ -665,23 +731,29 @@ impl<'a> Accessor<'a> {
     }
 
     /// Frame `frame` of `blob_file`, read from the file and decoded by
-    /// `decode`, counted as the read it is.
+    /// `decode`, counted as the read it is. What `ahead` names is asked for if
+    /// it waits.
     fn read_frame(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
         frame: u32,
+        ahead: Option<AskAhead<'_>>,
         decode: impl FnOnce(&crate::Slice, &mut usize) -> crate::Result<DecodedFrame>,
     ) -> crate::Result<DecodedFrame> {
         let file = self.file(tree_id, blob_file)?;
-        let reader = Reader::new(blob_file, file.as_ref());
 
         // Charged before the read is issued, as a block read is: a request the
         // filesystem then fails, or whose bytes then fail their checksum or
         // decompression, was still asked of it.
-        let (_, len) = Reader::frame_span(blob_file, frame)?;
+        let (start, len) = Reader::frame_span(blob_file, frame)?;
         self.count_request(len);
-        let bytes = reader.read_frame_bytes(frame)?;
+        let bytes = match ahead {
+            None => crate::file::read_exact(file.as_ref(), start, len)?,
+            Some(ahead) => crate::file::read_exact_or(file.as_ref(), start, len, || {
+                Self::ask_ahead(blob_file, file.as_ref(), &ahead);
+            })?,
+        };
         // Charged before the result is judged, like the read above: a frame
         // refused after decompression was still decompressed.
         let mut decoded = 0;
@@ -1014,7 +1086,7 @@ impl<'a> Accessor<'a> {
         let file = self.file(tree_id, blob_file)?;
         let len = stored as usize;
         self.count_request(len);
-        let bytes = self.read_value(file.as_ref(), offset, len)?;
+        let bytes = self.read_value(blob_file, file.as_ref(), offset, len, None)?;
         let mut decoded = 0;
         let head = Reader::decode(blob_file, &bytes.slice(..head_len), &mut decoded);
         self.count_decoded(decoded);
@@ -1357,6 +1429,7 @@ impl<'a> Accessor<'a> {
         let mut run = covered.start..covered.start;
         let mut leads = Vec::new();
         let mut followed = false;
+        let mut ahead = None;
         for at in covered.clone() {
             let found = match cache {
                 None => None,
@@ -1374,11 +1447,12 @@ impl<'a> Accessor<'a> {
             };
             if !run.is_empty() {
                 if !followed {
-                    self.read_ahead(tree_id, blob_file, head, head_frame, covered, streams);
+                    ahead = self.read_ahead(tree_id, blob_file, head, head_frame, covered, streams);
                     followed = true;
                 }
                 self.read_run(
-                    tree_id, blob_file, head, head_frame, &run, cache, &mut leads, &mut held,
+                    tree_id, blob_file, head, head_frame, &run, cache, &mut ahead, &mut leads,
+                    &mut held,
                 )?;
             }
             held.push(HeldFrame::Shared(found));
@@ -1386,10 +1460,11 @@ impl<'a> Accessor<'a> {
         }
         if !run.is_empty() {
             if !followed {
-                self.read_ahead(tree_id, blob_file, head, head_frame, covered, streams);
+                ahead = self.read_ahead(tree_id, blob_file, head, head_frame, covered, streams);
             }
             let read = self.read_run(
-                tree_id, blob_file, head, head_frame, &run, cache, &mut leads, &mut held,
+                tree_id, blob_file, head, head_frame, &run, cache, &mut ahead, &mut leads,
+                &mut held,
             )?;
             if run == *covered {
                 return Ok((held, read));
@@ -1433,8 +1508,9 @@ impl<'a> Accessor<'a> {
 
     /// Reads chunks `run`, not empty, each cached as this read caches what it
     /// reads and handed to the reads waiting on the leads of it, and adds them
-    /// to `held`. `leads`, of chunks of the run alone, are all taken. Returns
-    /// the bytes read, where one request read them all.
+    /// to `held`. `leads`, of chunks of the run alone, are all taken. What
+    /// `ahead` names is asked for if the run waits. Returns the bytes read,
+    /// where one request read them all.
     #[expect(
         clippy::too_many_arguments,
         reason = "one request: its value's place and head, its chunks, and who takes them"
@@ -1447,6 +1523,7 @@ impl<'a> Accessor<'a> {
         head_frame: u32,
         run: &Range<u32>,
         cache: Option<&Cache>,
+        ahead: &mut Option<AskAhead<'_>>,
         leads: &mut Vec<(u32, crate::cache::BlobLead<'_>)>,
         held: &mut Vec<HeldFrame>,
     ) -> crate::Result<Option<crate::Slice>> {
@@ -1456,11 +1533,13 @@ impl<'a> Accessor<'a> {
         let len = usize::try_from(end - start).map_err(|_| malformed())?;
         let file = self.file(tree_id, blob_file)?;
         let alone = run.end - run.start == 1;
-        let bytes = if !alone && cache.is_some() && self.by_chunk(file.as_ref(), start, len) {
+        let by_chunk =
+            !alone && cache.is_some() && self.by_chunk(blob_file, file.as_ref(), start, len, ahead);
+        let bytes = if by_chunk {
             None
         } else {
             self.count_request(len);
-            Some(self.read_value(file.as_ref(), start, len)?)
+            Some(self.read_value(blob_file, file.as_ref(), start, len, ahead.take())?)
         };
         let mut leads = leads.drain(..).peekable();
         for at in run.clone() {

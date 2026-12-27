@@ -412,17 +412,62 @@ const SPLIT_PARTS: usize = 4;
 
 /// Whether the page cache holds nothing of `file` at `offset`, where the
 /// backend can tell: a read of it waits for the device.
-#[cfg(all(feature = "std", target_os = "linux"))]
+#[cfg(feature = "std")]
 pub(crate) fn is_cold(file: &dyn FsFile, offset: u64) -> bool {
-    file.backing_fd()
-        .and_then(|fd| crate::fs::is_cached(fd, offset))
-        == Some(false)
+    is_warm(file, offset) == Some(false)
 }
 
-/// Elsewhere nothing tells, and no read is taken for a cold one.
-#[cfg(all(feature = "std", not(target_os = "linux")))]
-pub(crate) fn is_cold(_file: &dyn FsFile, _offset: u64) -> bool {
-    false
+/// Whether the page cache holds the byte of `file` at `offset`; `None` where
+/// the backend cannot tell.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) fn is_warm(file: &dyn FsFile, offset: u64) -> Option<bool> {
+    file.backing_fd()
+        .and_then(|fd| crate::fs::is_cached(fd, offset))
+}
+
+/// Elsewhere nothing tells.
+#[cfg(not(all(feature = "std", target_os = "linux")))]
+pub(crate) fn is_warm(_file: &dyn FsFile, _offset: u64) -> Option<bool> {
+    None
+}
+
+/// [`read_exact`] that calls `waits` before it waits for the device, or may:
+/// not at all where the page cache holds every byte and the backend can tell,
+/// which costs that read no call beyond its own. For a range likely held: one
+/// that is not costs the device a small request more.
+///
+/// # Errors
+///
+/// As [`read_exact`].
+pub(crate) fn read_exact_or(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    waits: impl FnOnce(),
+) -> crate::io::Result<Slice> {
+    let mut slice = UnfilledSlice::new(size);
+    let mut target = slice.target();
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    if let Some(fd) = file.backing_fd() {
+        crate::fs::read_cached(fd, &mut target, offset);
+    }
+    let held = target.filled();
+    if held != size {
+        waits();
+        let mut rest = target.portion(held, size - held);
+        // No overflow: bytes were read up to there.
+        file.read_at_buf(&mut rest, offset + held as u64)?;
+        let got = rest.filled();
+        target.extend_from_portion(got);
+        if held + got != size {
+            return Err(short_read(file, offset, size, held + got));
+        }
+    }
+
+    // SAFETY: `ReadBuf` counts every byte filled, which safe code can only
+    // claim of bytes it was given initialized.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
 }
 
 /// [`read_exact`], issued as [`SPLIT_PARTS`] requests at once, each but the
