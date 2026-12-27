@@ -2614,6 +2614,27 @@ fn reconciled_replay_over_a_filtered_survivor_needs_the_filter_again() -> lsm_tr
             "the lost {key} is replayed",
         );
     }
+
+    // The pass raised the floor over the log, so the highest seqno written is
+    // no watermark to publish: one above the floor is the least that is served.
+    let floor = tree.retention_floor();
+    assert!(floor > store.w, "the pass raised the floor over the log");
+    for refused in [store.w + 1, floor] {
+        assert!(
+            matches!(
+                tree.get("secret", refused),
+                Err(lsm_tree::Error::SnapshotBelowRetention { .. })
+            ),
+            "a watermark of {refused} is refused",
+        );
+    }
+    assert_eq!(
+        text_at(&tree, "secret", floor + 1)?.as_deref(),
+        Some("redacted")
+    );
+    for key in ["a", "z"] {
+        assert_eq!(text_at(&tree, key, floor + 1)?.as_deref(), Some("1"));
+    }
     Ok(())
 }
 

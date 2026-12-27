@@ -221,10 +221,11 @@ you from the call that repaired, or from `Error::RepairedButUnopened` when a
 step after the commit failed, and the rebuilt tree keeps it: every later
 `open_or_repair` hands it out again, under the same `RepairReport::id`, until
 you call `AbstractTree::acknowledge_repair_report(id)`. Acknowledge only after
-all six steps below are done and durable, so a process that dies in between gets
-the report again. Then run them all again from the same `W`: the report does not
-tell how far the first run came, and step 3 leaves out what it persisted. Record
-the ids you finished to skip a repeat. A repair over a
+all six steps below are done and durable, with
+[what outlasts the report](#when-the-floor-counts-as-known) noted, so a process
+that dies in between gets the report again. Then run them all again from the same
+`W`: the report does not tell how far the first run came, and step 3 leaves out
+what it persisted. Record the ids you finished to skip a repeat. A repair over a
 tree that still owes a report carries the earlier repair's losses in its own,
 and lists the earlier id in `RepairReport::includes`.
 
@@ -236,7 +237,10 @@ flush, make the flush durable with `persist_flushes()`, call
 visible watermark. The `clear` raised the retention floor over every seqno
 written before it, and the replay writes at those same seqnos: until the floor is
 lowered the tree refuses each snapshot of the rebuilt history, the watermark you
-publish included. The log must then cover everything that
+publish included. The log holds what a compaction filter took out as well, so
+where readers must not see that, the pass with the filter that ends step 6 is due
+here too, after the floor is lowered and before you publish, under the same rules.
+The log must then cover everything that
 changed what the store holds, not only the writes: a `drop_range`, an ingestion
 or a `clear` it has no record of is not repeated by the replay, so dropped keys
 come back and ingested ones are gone. With such a gap, go on with the steps below
@@ -443,6 +447,13 @@ take in operands only the log holds.
    call `persist_flushes()`, and only when it returned `Ok` clear your note and
    publish.
 
+   **Publish a watermark above the floor the pass left.** A read at or below
+   `retention_floor()` is refused, and the pass can raise the floor to the
+   highest seqno there is. The tree moves the visible counter given to `Config`
+   past the floor itself. If you keep a watermark of your own, read
+   `retention_floor()` after the pass and publish at least one above it; your
+   next writes take their seqnos from there on.
+
 **Retention is what makes this recoverable.** Records at or below `W` were
 trimmable under section 2, and a trimmed record inside a lost range is gone
 from both the engine and the log — that is precisely the loss
@@ -461,22 +472,29 @@ replacing ingestion, a
 table drop (the tables a range tombstone spans, FIFO eviction) or a
 filtering compaction each raise
 that boundary, and the manifest carries it across a normal reopen. A repair
-carries it too, and you record nothing for it: the rebuilt tree gets the highest
+carries the value too, without a record of yours: the rebuilt tree gets the highest
 floor the store still holds a record of, from the manifest, or from what still
 reads of a damaged one and the tables of synced flushes that collected history
 ([manifest-recovery.md](manifest-recovery.md#retention-floor)). The repaired
 tree refuses the snapshots at or below that value, and the reconciled replay
 above it stays readable.
 
-**When the floor counts as known.** `F` of step 5 is the `retention_floor()` of
+#### When the floor counts as known
+
+`F` of step 5 is the `retention_floor()` of
 the repaired tree, `0` included, if `RepairReport::unknowable_losses` is empty.
 If it is not empty, `F` is not known: a record of the floor may be among what was
 lost, the repaired tree's floor may lie below the real one, and the tree may then
 serve snapshots whose history was collected. Until such a loss is made good from
-another source, trust its latest state only. That outlasts the repair. The tree
-no longer says that its floor was too low, so at a later repair take `F` as not
-known as well, unless the floor has since reached the highest seqno written
-before the first one.
+another source, trust its latest state only.
+
+**That the floor is not known is yours to record.** It outlasts the repair, and
+the tree says it only through the report: once that is acknowledged, a later
+repair that loses nothing hands out one whose `unknowable_losses` is empty. So
+before you acknowledge a report that lists any, note durably, beside `W`, that
+`F` is not known, with the highest seqno written before that repair. While the
+note is there take `F` as not known at every later repair and trust no snapshot
+but the latest. Clear it once `retention_floor()` has reached the seqno in it.
 
 One loss leaves no entry: a manifest edit log that later damage cut off between
 two records reads as the shorter log it once was. Tables the lost edits named are

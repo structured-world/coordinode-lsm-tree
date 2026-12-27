@@ -130,36 +130,58 @@ enum Ordered {
     /// A removal issued behind an ordered sync: a barrier keeps it behind
     /// that sync, so a power loss that loses the sync loses the removal too
     /// and leaves the file as the syncs before it made it.
-    Removed {
-        name: PathBuf,
-        /// Whether the name's entry was not durable yet.
-        was_pending: bool,
-        /// The link group of the file the name was taken from. The name alone
-        /// does not tell that file: another may have taken the name since, and
-        /// lost it again.
-        group: Option<u64>,
-    },
+    Removed(Taken),
     /// A rename issued behind an ordered sync, kept or lost whole: kept, the
     /// destination's old file and the source's name are gone and the
     /// destination holds `bytes`; lost, both names are as the syncs before it
-    /// left them. The flags say each name's entry was not durable yet.
+    /// left them.
     Renamed {
-        from: PathBuf,
-        to: PathBuf,
-        from_pending: bool,
-        to_pending: bool,
+        from: Taken,
+        to: Taken,
         bytes: Option<Vec<u8>>,
     },
 }
 
-impl Ordered {
-    /// Whether the step takes `name` from the file that has it.
-    fn takes(&self, name: &Path) -> bool {
-        match self {
-            Self::Removed { name: gone, .. } => gone == name,
-            Self::Renamed { from, to, .. } => from == name || to == name,
-            Self::Image(..) | Self::Entries(_) => false,
+/// A name an ordered step takes from the file that has it.
+struct Taken {
+    name: PathBuf,
+    /// Whether the name's entry was not durable yet.
+    was_pending: bool,
+    /// The link group of the file the name was taken from. The name alone
+    /// does not tell that file: another may have taken the name since, and
+    /// lost it again.
+    group: Option<u64>,
+    /// Whether a rename that was not queued gave the name to another file
+    /// since: the name is that file's then, whether the step is kept or lost.
+    replaced: bool,
+}
+
+impl Taken {
+    fn new(name: &Path, was_pending: bool, group: Option<u64>) -> Self {
+        Self {
+            name: name.to_path_buf(),
+            was_pending,
+            group,
+            replaced: false,
         }
+    }
+}
+
+impl Ordered {
+    /// The names the step takes, those another file replaced included.
+    fn names(&self) -> impl Iterator<Item = &Taken> {
+        let (first, second) = match self {
+            Self::Removed(taken) => (Some(taken), None),
+            Self::Renamed { from, to, .. } => (Some(from), Some(to)),
+            Self::Image(..) | Self::Entries(_) => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// How the step takes `name`, if it still does.
+    fn taking(&self, name: &Path) -> Option<&Taken> {
+        self.names()
+            .find(|taken| !taken.replaced && taken.name == name)
     }
 }
 
@@ -180,7 +202,7 @@ impl CrashState {
             .enumerate()
             .take(count)
             .filter_map(|(at, sync)| match sync {
-                Ordered::Renamed { to, .. } => Some((at, to)),
+                Ordered::Renamed { to, .. } if !to.replaced => Some((at, &to.name)),
                 _ => None,
             })
             .filter(|&(at, to)| {
@@ -188,7 +210,7 @@ impl CrashState {
                     .iter()
                     .take(count)
                     .skip(at + 1)
-                    .any(|later| later.takes(to))
+                    .any(|later| later.taking(to).is_some())
             })
             .map(|(_, to)| to.clone())
             .collect();
@@ -209,23 +231,31 @@ impl CrashState {
                     }
                 }
                 // Kept, in its place: the file is gone from here on, and an
-                // image of a file made under its name later still lands.
-                Ordered::Removed { name, .. } => {
-                    self.durable.remove(&name);
-                    self.links.remove(&name);
+                // image of a file made under its name later still lands. What
+                // is durable under a name replaced since is the new file's.
+                Ordered::Removed(gone) => {
+                    if !gone.replaced {
+                        self.durable.remove(&gone.name);
+                        self.links.remove(&gone.name);
+                    }
                 }
-                Ordered::Renamed {
-                    from, to, bytes, ..
-                } => {
-                    self.durable.remove(&to);
-                    self.durable.remove(&from);
-                    self.links.remove(&to);
-                    let link = self.links.remove(&from);
+                Ordered::Renamed { from, to, bytes } => {
+                    let link = if from.replaced {
+                        None
+                    } else {
+                        self.durable.remove(&from.name);
+                        self.links.remove(&from.name)
+                    };
+                    if to.replaced {
+                        continue;
+                    }
+                    self.durable.remove(&to.name);
+                    self.links.remove(&to.name);
                     if let Some(bytes) = bytes {
-                        self.set_durable_before(&to, bytes, later);
+                        self.set_durable_before(&to.name, bytes, later);
                     } else if let Some(target) = link {
                         // The link moved, under its new name.
-                        self.links.insert(to, target);
+                        self.links.insert(to.name, target);
                     }
                 }
             }
@@ -236,38 +266,17 @@ impl CrashState {
         // syncs left it; an entry made only after the removal is dropped,
         // one that was pending before it stays pending. A lost rename leaves
         // both of its names so. The first lost step to take a name says which
-        // file has it: the ones after took it from files made since.
+        // file has it: the ones after took it from files made since. A name
+        // replaced since goes back to nobody.
         let mut given_back = HashMap::new();
-        for sync in ordered {
-            match sync {
-                Ordered::Removed {
-                    name,
-                    was_pending,
-                    group,
-                } => {
-                    if !was_pending {
-                        self.pending_entries.remove(&name);
-                    }
-                    given_back.entry(name).or_insert(group);
+        for sync in ordered.as_slice() {
+            for taken in sync.names() {
+                if !taken.was_pending {
+                    self.pending_entries.remove(&taken.name);
                 }
-                Ordered::Renamed {
-                    from,
-                    to,
-                    from_pending,
-                    to_pending,
-                    ..
-                } => {
-                    if !from_pending {
-                        self.pending_entries.remove(&from);
-                    }
-                    if !to_pending {
-                        self.pending_entries.remove(&to);
-                    }
-                    for name in [from, to] {
-                        given_back.entry(name).or_insert(None);
-                    }
+                if !taken.replaced {
+                    given_back.entry(taken.name.clone()).or_insert(taken.group);
                 }
-                Ordered::Image(..) | Ordered::Entries(_) => {}
             }
         }
         for name in given_back.keys() {
@@ -303,15 +312,34 @@ impl CrashState {
 
     /// Drops what the ordered syncs still owe the name `path`, removed or
     /// replaced: a sync of its old file or its old entry does not carry over
-    /// to whatever takes the name.
+    /// to whatever takes the name. The bytes stay with the file under another
+    /// hard link of it.
     fn forget_ordered(&mut self, path: &Path) {
+        for at in 0..self.ordered.len() {
+            let Some((Ordered::Image(name, _), later)) =
+                self.ordered.get(at..).and_then(<[Ordered]>::split_first)
+            else {
+                continue;
+            };
+            if name != path {
+                continue;
+            }
+            let other = self
+                .names_before(path, later)
+                .into_iter()
+                .find(|name| name != path);
+            if let (Some(other), Some(Ordered::Image(name, _))) = (other, self.ordered.get_mut(at))
+            {
+                *name = other;
+            }
+        }
         self.ordered.retain_mut(|sync| match sync {
             Ordered::Image(name, _) => name != path,
             Ordered::Entries(entries) => {
                 entries.retain(|(entry, _)| entry != path);
                 true
             }
-            Ordered::Removed { .. } | Ordered::Renamed { .. } => true,
+            Ordered::Removed(_) | Ordered::Renamed { .. } => true,
         });
     }
 
@@ -331,20 +359,19 @@ impl CrashState {
     /// `path` and every name linked to the file it named before the steps
     /// `later`, less the names that were another file's then.
     fn names_before(&self, path: &Path, later: &[Ordered]) -> Vec<PathBuf> {
-        let group_of = |name: &Path| match later.iter().find(|step| step.takes(name)) {
-            Some(Ordered::Removed { group, .. }) => *group,
-            Some(_) => None,
+        let group_of = |name: &Path| match later.iter().find_map(|step| step.taking(name)) {
+            Some(taken) => taken.group,
             None => self.link_group.get(name).copied(),
         };
         let mut names = alloc::vec![path.to_path_buf()];
         let Some(group) = group_of(path) else {
             return names;
         };
-        let removed = later.iter().filter_map(|step| match step {
-            Ordered::Removed { name, .. } => Some(name),
-            _ => None,
-        });
-        for name in self.link_group.keys().chain(removed) {
+        let taken = later
+            .iter()
+            .flat_map(Ordered::names)
+            .map(|taken| &taken.name);
+        for name in self.link_group.keys().chain(taken) {
             if group_of(name) == Some(group) && !names.contains(name) {
                 names.push(name.clone());
             }
@@ -363,12 +390,14 @@ impl CrashState {
         for step in self.ordered.iter().rev() {
             match step {
                 Ordered::Image(of, bytes) if names.contains(of) => return Some(bytes),
-                Ordered::Renamed { to, bytes, .. } if names.contains(to) => return bytes.as_ref(),
-                Ordered::Removed {
-                    name: gone, group, ..
-                } if own.is_some() && *group == own => names.push(gone.clone()),
-                Ordered::Removed { name: gone, .. } | Ordered::Renamed { from: gone, .. } => {
-                    names.retain(|name| name != gone);
+                Ordered::Renamed { to, bytes, .. } if !to.replaced && names.contains(&to.name) => {
+                    return bytes.as_ref();
+                }
+                Ordered::Removed(gone) if !gone.replaced && own.is_some() && gone.group == own => {
+                    names.push(gone.name.clone());
+                }
+                Ordered::Removed(gone) | Ordered::Renamed { from: gone, .. } if !gone.replaced => {
+                    names.retain(|name| *name != gone.name);
                     if names.is_empty() {
                         return None;
                     }
@@ -416,13 +445,15 @@ impl CrashState {
         self.forget_ordered(path);
         self.durable.remove(path);
         self.links.remove(path);
-        // The name is not to go back to the file a queued removal took it
-        // from.
+        // The name is not to go back to the file a queued step took it from.
         for sync in &mut self.ordered {
-            if let Ordered::Removed { name, group, .. } = sync
-                && name == path
-            {
-                *group = None;
+            let taken = match sync {
+                Ordered::Removed(taken) => [Some(taken), None],
+                Ordered::Renamed { from, to, .. } => [Some(from), Some(to)],
+                Ordered::Image(..) | Ordered::Entries(_) => [None, None],
+            };
+            for taken in taken.into_iter().flatten() {
+                taken.replaced |= taken.name == path;
             }
         }
         self.pending_entries.remove(path);
@@ -459,8 +490,10 @@ impl CrashState {
         self.links.retain(|k, _| !k.starts_with(path));
         self.pending_entries.retain(|k| !k.starts_with(path));
         self.ordered.retain_mut(|sync| match sync {
-            Ordered::Image(name, _) | Ordered::Removed { name, .. } => !name.starts_with(path),
-            Ordered::Renamed { from, to, .. } => !from.starts_with(path) && !to.starts_with(path),
+            Ordered::Image(name, _) => !name.starts_with(path),
+            Ordered::Removed(_) | Ordered::Renamed { .. } => {
+                !sync.names().any(|taken| taken.name.starts_with(path))
+            }
             Ordered::Entries(entries) => {
                 entries.retain(|(entry, _)| !entry.starts_with(path));
                 true
@@ -1271,11 +1304,9 @@ impl Fs for CrashFs {
             state.touched.extend(survivors);
         }
         state.touched.insert(name.clone());
-        state.ordered.push(Ordered::Removed {
-            name,
-            was_pending,
-            group,
-        });
+        state
+            .ordered
+            .push(Ordered::Removed(Taken::new(&name, was_pending, group)));
         Ok(())
     }
 
@@ -1359,10 +1390,8 @@ impl Fs for CrashFs {
             let to_pending = state.pending_entries.contains(to);
             let from_pending = state.pending_entries.contains(from);
             state.ordered.push(Ordered::Renamed {
-                from: from.to_path_buf(),
-                to: to.to_path_buf(),
-                from_pending,
-                to_pending,
+                from: Taken::new(from, from_pending, None),
+                to: Taken::new(to, to_pending, None),
                 bytes,
             });
             state.touched.insert(from.to_path_buf());
@@ -1380,16 +1409,14 @@ impl Fs for CrashFs {
         // is the file's that had it then, and stays for a power loss that loses
         // that step. The name goes as a queued removal of it does, and the file
         // takes its own bytes to the new name.
-        if state.ordered.iter().any(|step| step.takes(from)) {
+        if state.ordered.iter().any(|step| step.taking(from).is_some()) {
             let bytes = state.synced_image(from).cloned();
             let was_pending = state.pending_entries.contains(from);
             let group = state.link_group.remove(from);
             state.forget_name(to);
-            state.ordered.push(Ordered::Removed {
-                name: from.to_path_buf(),
-                was_pending,
-                group,
-            });
+            state
+                .ordered
+                .push(Ordered::Removed(Taken::new(from, was_pending, group)));
             state.touched.insert(from.to_path_buf());
             state.touched.insert(to.to_path_buf());
             state.pending_entries.insert(to.to_path_buf());
@@ -1419,7 +1446,7 @@ impl Fs for CrashFs {
         for sync in &mut state.ordered {
             match sync {
                 Ordered::Image(name, _) if name.as_path() == from => *name = to.to_path_buf(),
-                Ordered::Image(..) | Ordered::Removed { .. } | Ordered::Renamed { .. } => {}
+                Ordered::Image(..) | Ordered::Removed(_) | Ordered::Renamed { .. } => {}
                 Ordered::Entries(entries) => entries.retain(|(entry, _)| entry != from),
             }
         }

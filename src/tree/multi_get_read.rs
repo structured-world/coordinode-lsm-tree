@@ -559,39 +559,35 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let Some(merge) = self.merges.get_mut(slot).and_then(Option::as_mut) else {
             return;
         };
-        match merge.walk.next_table() {
-            Ok(Some(next)) => {
-                // Located once the read has room for its file.
-                Self::note_file_cap(&mut self.file_cap, next.table.descriptor_capacity());
-                merge.table = Some(next);
-                merge.filter = None;
-                self.file_waits.push_back(FileWait::Merge(slot));
-            }
-            Ok(None) => {
-                let Some(merge) = self.merges.get_mut(slot).and_then(Option::take) else {
-                    return;
-                };
-                // A blob tree's merge may read its base from the value log as
-                // it resolves, which blocks: that goes out as a job. Any other
-                // merge resolves from what it holds.
-                if self.ctx.merge_base.is_some() {
-                    out.job(Job::MergeFinish {
-                        idx: merge.idx,
-                        read: merge.walk.into_read(),
-                    });
-                    return;
-                }
-                let value = match &self.ctx.merge_operator {
-                    Some(operator) => merge
-                        .walk
-                        .finish(operator, self.ctx.merge_base.as_ref())
-                        .map(|entry| entry.map(|entry| entry.value)),
-                    None => Ok(None),
-                };
-                self.value_done(merge.idx, value);
-            }
-            Err(_) => self.merge_alone(slot, out),
+        if let Some(next) = merge.walk.next_table() {
+            // Located once the read has room for its file.
+            Self::note_file_cap(&mut self.file_cap, next.table.descriptor_capacity());
+            merge.table = Some(next);
+            merge.filter = None;
+            self.file_waits.push_back(FileWait::Merge(slot));
+            return;
         }
+        let Some(merge) = self.merges.get_mut(slot).and_then(Option::take) else {
+            return;
+        };
+        // A blob tree's merge may read its base from the value log as it
+        // resolves, which blocks: that goes out as a job. Any other merge
+        // resolves from what it holds.
+        if self.ctx.merge_base.is_some() {
+            out.job(Job::MergeFinish {
+                idx: merge.idx,
+                read: merge.walk.into_read(),
+            });
+            return;
+        }
+        let value = match &self.ctx.merge_operator {
+            Some(operator) => merge
+                .walk
+                .finish(operator, self.ctx.merge_base.as_ref())
+                .map(|entry| entry.map(|entry| entry.value)),
+            None => Ok(None),
+        };
+        self.value_done(merge.idx, value);
     }
 
     /// Gives up walking the merge in `slot` and resolves it on its own path,

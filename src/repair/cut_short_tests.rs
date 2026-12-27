@@ -192,6 +192,8 @@ struct Found {
     files: Files,
     /// The writes that can still be read from it.
     rows: Rows,
+    /// Whether the range tombstones it was written with can be.
+    tombstones: bool,
     intact: bool,
 }
 
@@ -353,11 +355,13 @@ fn states_of(input: u32, id: TableId, whole: &[u8]) -> crate::Result<Vec<Found>>
         .data_block_handles()
         .map(|handle| Ok(*handle?.as_ref().offset()))
         .collect::<crate::Result<_>>()?;
+    let tombstones = !table.range_tombstones().is_empty();
     drop(table);
     assert!(blocks.len() > 3, "self-check: a block per row");
     let mut states = vec![Found {
         files: file(whole.to_vec()),
         rows: rows(keys_of(&path, id, &fs)?),
+        tombstones,
         intact: true,
     }];
     let mut damaged = vec![vec![0], vec![blocks.len() - 1]];
@@ -375,21 +379,26 @@ fn states_of(input: u32, id: TableId, whole: &[u8]) -> crate::Result<Vec<Found>>
         let fs: Arc<dyn Fs> = Arc::new(disk_of(&file(bytes.clone()))?);
         let copy = repair_tmp_path(&path);
         // One a salvage cannot rebuild yields nothing.
-        let kept =
+        let (kept, tombstones) =
             if crate::salvage::salvage_sst(&path, copy.clone(), &fs).is_ok() && fs.exists(&copy)? {
-                keys_of(&copy, id, &fs)?
+                (
+                    keys_of(&copy, id, &fs)?,
+                    !open_table(&copy, id, &fs)?.range_tombstones().is_empty(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
         states.push(Found {
             files: file(bytes),
             rows: rows(kept),
+            tombstones,
             intact: false,
         });
     }
     states.push(Found {
         files: file(vec![0xA5; whole.len()]),
         rows: Rows::new(),
+        tombstones: false,
         intact: false,
     });
     Ok(states)
@@ -482,10 +491,27 @@ impl Run {
                 "{case:?}: a write is applied twice: {} reads {read:?}",
                 key(i),
             );
+            // The range tombstone is in input 1, over the writes of it and of
+            // the older one. The outputs kept hold what is left without them.
             let covered = |input: u32| {
                 (flavour == Flavour::DeletesARange) && COVERED.contains(&i) && input <= 1
             };
-            let tombstone_is_whole = self.found(case).nth(1).is_some_and(|input| input.intact);
+            let must_be_deleted = self
+                .found(case)
+                .nth(1)
+                .is_some_and(|input| input.tombstones)
+                || kept.last().is_some_and(|last| *last >= i);
+            // An output around the key tells the deletion too, where it is
+            // used: one behind a lost output may be given up instead.
+            let may_be_deleted = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| case.outputs & (1 << n) != 0)
+                .any(|(_, (_, _, keys))| {
+                    keys.first().is_some_and(|first| *first <= i)
+                        && keys.last().is_some_and(|last| *last >= i)
+                });
             let written: BTreeSet<u32> = (0..INPUTS).filter(|input| writes(*input, i)).collect();
             let in_inputs: BTreeSet<u32> = self
                 .found(case)
@@ -495,9 +521,9 @@ impl Run {
                 .collect();
             for input in &written {
                 let shown = read.contains(input);
-                if covered(*input) {
+                if covered(*input) && (must_be_deleted || may_be_deleted) {
                     assert!(
-                        !shown || !tombstone_is_whole,
+                        !shown || !must_be_deleted,
                         "{case:?}: a deleted write is back: {} reads {read:?}",
                         key(i),
                     );

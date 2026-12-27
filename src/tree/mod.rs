@@ -4517,15 +4517,14 @@ impl Tree {
             .filter(|run| run.holds_range_tombstones())
             .flat_map(|run| run.iter())
         {
-            let rts = table.range_tombstones();
-            let (Some(first), Some(end)) = (rts.first(), table.range_tombstones_end()) else {
-                continue;
-            };
-            if comparator.compare(&first.start, key) == core::cmp::Ordering::Greater
-                || comparator.compare(key, end) != core::cmp::Ordering::Less
+            // The highest seqno of a table counts its tombstones: one not above
+            // the entry holds none that hides it.
+            if table.get_highest_seqno() <= key_seqno
+                || !crate::range::tombstones_reach(table, key, comparator)
             {
                 continue;
             }
+            let rts = table.range_tombstones();
 
             // Binary search: find the first RT whose start is > key (in comparator order).
             // All RTs before that index have start <= key and are candidates.

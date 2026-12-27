@@ -605,14 +605,20 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
     // "Reconcile", not "replay": a merge OPERAND that survived the repair and
     // is applied again is FOLDED TWICE and silently changes the value. The
     // surviving operands must be subtracted first, and a folded chain leaves
-    // none to subtract: there a survivor at or below the retention floor
-    // stands for the older records.
+    // none to subtract: which survivors stand for the older records is told by
+    // the retention floor.
     if scope != WalReplayScope::TailOnly {
         println!(
             "               merge operands are NOT blindly replayable: subtract the survivors \
-             from Tree::scan_since_seqno_in_range first, and leave out what a survivor at or \
-             below the retention floor stands for",
+             from Tree::scan_since_seqno_in_range first, and leave out the older records a \
+             survivor of their key stands for:",
         );
+        println!(
+            "                 floor known and above 0: a survivor at or below it stands for \
+             them, one above it does not",
+        );
+        println!("                 floor known to be 0: no survivor stands for any");
+        println!("                 floor not known: every survivor stands for them");
     }
     // The tail above the watermark W, whatever was lost: an earlier replay
     // that died before it was acknowledged may have flushed a part of it.

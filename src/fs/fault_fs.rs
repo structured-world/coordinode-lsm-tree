@@ -1041,6 +1041,17 @@ impl FaultInjector {
         self.rules.lock().push(rule);
     }
 
+    /// Armed rules that made every fire they were armed for: an operation can
+    /// fail without the code under test reporting it.
+    #[cfg(test)]
+    pub(crate) fn exhausted_rules(&self) -> usize {
+        self.rules
+            .lock()
+            .iter()
+            .filter(|rule| rule.count == 0)
+            .count()
+    }
+
     /// Runs `hook` inside every positional read at `offset` of a file whose
     /// path contains `path`, before the read is served.
     #[cfg(test)]

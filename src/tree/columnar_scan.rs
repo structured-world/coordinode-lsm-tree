@@ -1753,6 +1753,10 @@ impl ColumnarScan {
     /// it keeps every row), with the seqno column
     /// written in the tree's global space as it is gathered (see
     /// [`Self::globalize_seqnos`]). The gather is charged.
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(clippy::unused_self, reason = "only the metrics are read from it")
+    )]
     fn gather_kept(
         &self,
         batch: &ColumnBatch,

@@ -547,29 +547,70 @@ pub(crate) fn commit_repair_tmp(
     Ok(())
 }
 
-/// Records beside the file of table `id` at `path` that the committed manifest
-/// restricts it to `bound`, unless the sidecar there says so already.
-///
-/// # Errors
-///
-/// Propagates a failure to write the sidecar.
+/// Records the restrictions of a committed manifest beside its tables, ahead of
+/// the swaps that remove the damage telling them too.
 #[cfg(feature = "std")]
-fn record_restriction(
-    config: &Config,
-    fs: &dyn crate::fs::Fs,
-    path: &std::path::Path,
-    id: TableId,
-    bound: &[u8],
-) -> crate::Result<()> {
-    let encryption = config.encryption.as_deref();
-    if let Ok(crate::restrict_bound::SidecarRead::Present(of, at)) =
-        crate::restrict_bound::read(fs, path, encryption)
-        && of == id
-        && at.as_slice() == bound
-    {
-        return Ok(());
+struct RestrictionRecords<'a> {
+    config: &'a Config,
+    /// The folders a record was found in rather than written: the run that
+    /// wrote it may have ended before the record's name was durable.
+    found_in: Vec<(Arc<dyn crate::fs::Fs>, PathBuf)>,
+}
+
+#[cfg(feature = "std")]
+impl<'a> RestrictionRecords<'a> {
+    fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            found_in: Vec::new(),
+        }
     }
-    crate::restrict_bound::write(fs, path, encryption, id, bound, config.sync_mode)
+
+    /// Records beside the file of table `id` at `path` that the manifest
+    /// restricts it to `bound`, unless the sidecar there says so already.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to write the sidecar.
+    fn record(
+        &mut self,
+        fs: &Arc<dyn crate::fs::Fs>,
+        path: &std::path::Path,
+        id: TableId,
+        bound: &[u8],
+    ) -> crate::Result<()> {
+        let encryption = self.config.encryption.as_deref();
+        if let Ok(crate::restrict_bound::SidecarRead::Present(of, at)) =
+            crate::restrict_bound::read(&**fs, path, encryption)
+            && of == id
+            && at.as_slice() == bound
+        {
+            if let Some(folder) = path.parent()
+                && !self
+                    .found_in
+                    .iter()
+                    .any(|(seen, at)| Arc::ptr_eq(seen, fs) && at == folder)
+            {
+                self.found_in.push((Arc::clone(fs), folder.to_path_buf()));
+            }
+            return Ok(());
+        }
+        crate::restrict_bound::write(&**fs, path, encryption, id, bound, self.config.sync_mode)
+    }
+
+    /// Makes every record durable; those written already are. Before the first
+    /// swap: what a swap makes durable is its own folder alone, and that after
+    /// the damage is gone.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to sync a folder.
+    fn make_durable(self) -> crate::Result<()> {
+        for (fs, folder) in self.found_in {
+            fs.sync_directory_with(&folder, self.config.sync_mode)?;
+        }
+        Ok(())
+    }
 }
 
 /// A replacement a repair committed and did not put in its place.
@@ -608,6 +649,7 @@ pub(crate) fn finish_published_swaps(
     if swaps.is_empty() {
         return Ok(());
     }
+    let mut records = RestrictionRecords::new(config);
     for (folder, fs) in config.all_tables_folders() {
         if !fs.exists(&folder)? {
             continue;
@@ -632,10 +674,11 @@ pub(crate) fn finish_published_swaps(
                 _ => continue,
             };
             if let Some(bound) = restrictions.get(&id) {
-                record_restriction(config, &*fs, &dirent.path, id, bound)?;
+                records.record(&fs, &dirent.path, id, bound)?;
             }
         }
     }
+    records.make_durable()?;
     for swap in swaps {
         // Two routes may name one folder: the first swap took the file.
         if !swap.fs.exists(&swap.tmp_path)? {
@@ -7374,6 +7417,61 @@ impl Consumed {
     }
 }
 
+/// Gathers what outputs of a run [`Consumed`], one output after another. Not
+/// told by the last of them alone: it may hold range tombstones and no row, and
+/// the run records its end in the output that dropped keys, not in those of
+/// tombstones it wrote behind that one.
+#[cfg(feature = "std")]
+#[derive(Default)]
+struct ConsumedSoFar {
+    /// The greatest key they hold a row of, and the output that has it.
+    last: Option<(UserKey, TableId)>,
+    /// The greatest end they record.
+    end: Option<UserKey>,
+}
+
+#[cfg(feature = "std")]
+impl ConsumedSoFar {
+    /// # Errors
+    ///
+    /// Propagates a failure to read the table.
+    fn add(
+        &mut self,
+        output: &Table,
+        comparator: &dyn crate::comparator::UserComparator,
+    ) -> crate::Result<()> {
+        let is_above = |key: &UserKey, other: Option<&UserKey>| {
+            other.is_none_or(|other| comparator.compare(key, other) == core::cmp::Ordering::Greater)
+        };
+        if let Some(row) = output.iter().next_back() {
+            let key = row?.key.user_key;
+            if is_above(&key, self.last.as_ref().map(|(last, _)| last)) {
+                self.last = Some((key, output.id()));
+            }
+        }
+        if let Some(end) = &output.metadata.lineage_end
+            && is_above(end, self.end.as_ref())
+        {
+            self.end = Some(end.clone());
+        }
+        Ok(())
+    }
+
+    /// What they consumed and the output with their last row; `None` where they
+    /// hold no row. An end that rows were written past since tells nothing.
+    fn consumed(
+        &self,
+        comparator: &dyn crate::comparator::UserComparator,
+    ) -> Option<(Consumed, TableId)> {
+        let (last, output) = self.last.clone()?;
+        let end = self
+            .end
+            .clone()
+            .filter(|end| comparator.compare(end, &last) == core::cmp::Ordering::Greater);
+        Some((Consumed { last, end }, output))
+    }
+}
+
 /// Plans what each input of a run gives up to `slices`, the outputs of it that
 /// are kept.
 ///
@@ -7393,35 +7491,21 @@ fn plan_cuts(
         cuts: Vec::new(),
         settles_every_input: true,
     };
-    let mut last: Option<(UserKey, TableId)> = None;
-    for Slice { table: slice, .. } in slices {
-        if let Some(row) = slice.iter().next_back() {
-            let key = row?.key.user_key;
-            if last.as_ref().is_none_or(|(last, _)| {
-                comparator.compare(&key, last) == core::cmp::Ordering::Greater
-            }) {
-                last = Some((key, slice.id()));
-            }
-        }
-    }
-    let Some((last, last_slice)) = last else {
-        plan.settles_every_input = false;
-        return Ok(plan);
-    };
     // The key the pass ended its last slice before, which the slice records
     // where it dropped keys and its last row does not tell. Without the record
     // only what the slices hold is known to be consumed: a restriction of
     // another input may be one an earlier pass or a missing slice made.
+    let mut consumed = ConsumedSoFar::default();
+    for slice in slices {
+        consumed.add(&slice.table, comparator)?;
+    }
+    let Some((consumed, last_slice)) = consumed.consumed(comparator) else {
+        plan.settles_every_input = false;
+        return Ok(plan);
+    };
     let transformed = slices
         .iter()
         .any(|slice| slice.table.metadata.lineage_transformed);
-    let end = slices
-        .iter()
-        .filter_map(|slice| slice.table.metadata.lineage_end.as_ref())
-        .filter(|end| comparator.compare(end, &last) == core::cmp::Ordering::Greater)
-        .max_by(|a, b| comparator.compare(a, b))
-        .cloned();
-    let consumed = Consumed { last, end };
     for (index, (table, ..)) in recovered_tables.iter().enumerate() {
         if !inputs.contains(&table.id())
             || consumed.is_short_of(lowest_served(table, comparator), comparator)
@@ -7590,18 +7674,15 @@ fn first_outputs_for_lost_rows(
     // The slices of a tight-space pass each start a chain too. The next one
     // goes on where this one ends if no input has a row between the two; a row
     // there may be one the run dropped or one of an output that is gone.
+    let mut so_far = ConsumedSoFar::default();
+    for table in &chain {
+        so_far.add(table, comparator)?;
+    }
     'chains: for (next, complete) in chains {
-        let (Some(first), Some(tail)) = (next.first(), chain.last()) else {
-            break;
-        };
-        let Some(row) = tail.iter().next_back() else {
+        let (Some(first), Some((consumed, _))) = (next.first(), so_far.consumed(comparator)) else {
             break;
         };
         let to = lowest_served(first, comparator);
-        let consumed = Consumed {
-            last: row?.key.user_key,
-            end: tail.metadata.lineage_end.clone(),
-        };
         if comparator.compare(&consumed.last, to) != core::cmp::Ordering::Less {
             return Ok(None);
         }
@@ -7619,11 +7700,11 @@ fn first_outputs_for_lost_rows(
                 }
             }
         }
+        for table in &next {
+            so_far.add(table, comparator)?;
+        }
         chain.extend(next);
     }
-    let Some(tail) = chain.last() else {
-        return Ok(None);
-    };
     let lowest = lowest_served(head, comparator);
     let mut reaches_the_start = false;
     let mut lacks_rows = false;
@@ -7642,12 +7723,8 @@ fn first_outputs_for_lost_rows(
         return Ok(None);
     }
     let kept: crate::HashSet<TableId> = chain.iter().map(|table| table.id()).collect();
-    let Some(row) = tail.iter().next_back() else {
+    let Some((consumed, _)) = so_far.consumed(comparator) else {
         return Ok(None);
-    };
-    let consumed = Consumed {
-        last: row?.key.user_key,
-        end: tail.metadata.lineage_end.clone(),
     };
 
     // The tables the inputs were compacted from hold rows the chain holds too.
@@ -9702,12 +9779,13 @@ fn publish_repaired_manifest(
     // next open writes the sidecar and finishes the swaps. With no swap to
     // come nothing that tells it goes away, and the next open writes it.
     if post_commit_error.is_none() {
+        let mut records = RestrictionRecords::new(config);
         for table in version.iter_tables() {
             let Some(bound) = table.restrict_lower_bound() else {
                 continue;
             };
             let id = table.id();
-            if let Err(e) = record_restriction(config, &*table.fs, &table.path, id, bound) {
+            if let Err(e) = records.record(&table.fs, &table.path, id, bound) {
                 if swap_after_commit.is_empty() {
                     log::warn!(
                         "repair: cannot record the restriction of table {id} beside it ({e}); \
@@ -9722,6 +9800,16 @@ fn publish_repaired_manifest(
                 post_commit_error = Some(e);
                 break;
             }
+        }
+        if post_commit_error.is_none()
+            && !swap_after_commit.is_empty()
+            && let Err(e) = records.make_durable()
+        {
+            log::error!(
+                "repair: cannot make the records of restricted tables durable ({e}); failing \
+                 the repair, which a retry or the next open finishes",
+            );
+            post_commit_error = Some(e);
         }
     }
     if post_commit_error.is_none() {

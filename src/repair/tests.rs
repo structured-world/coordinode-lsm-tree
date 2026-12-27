@@ -665,6 +665,83 @@ fn commit_repair_tmp_keeps_the_moved_sidecar_on_a_retried_swap() -> crate::Resul
     Ok(())
 }
 
+/// The record of a cut whose folder sync failed is on the disk and reads right,
+/// but a power loss still takes it. Guards against a later run that finds it
+/// there swapping away the damage in another folder, the only other sign of the
+/// cut: with the record lost then, the input read as a whole one.
+#[test]
+fn finish_published_swaps_makes_a_found_record_durable_before_the_swap() -> crate::Result<()> {
+    use crate::config::LevelRoute;
+    use crate::fs::{
+        CrashFs, Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, MemFs, SyncMode,
+    };
+    use crate::restrict_bound::SidecarRead;
+    use crate::{Config, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    let crash = CrashFs::new(MemFs::new());
+    let fs: Arc<dyn Fs> = Arc::new(crash.clone());
+    let root = std::path::absolute("/db")?;
+    let cold = std::path::absolute("/cold")?;
+    let (tables, cold_tables) = (root.join("tables"), cold.join("tables"));
+    let cut = tables.join("1");
+    let damaged = cold_tables.join("2");
+    let replacement = repair_tmp_path(&damaged);
+    for folder in [&tables, &cold_tables] {
+        crash.create_dir_all(folder)?;
+    }
+    for path in [&cut, &damaged, &replacement] {
+        let mut file = crash.open(path, &FsOpenOptions::new().write(true).create_new(true))?;
+        file.write_all(b"table")?;
+        file.sync_all()?;
+    }
+    for folder in [&tables, &cold_tables] {
+        crash.sync_directory(folder)?;
+    }
+
+    let failing = FaultFs::new(crash.clone());
+    failing.injector().arm(FaultRule::new(
+        FaultOp::SyncDirectory,
+        Fault::Error(crate::io::ErrorKind::Other),
+    ));
+    let recorded = crate::restrict_bound::write(&failing, &cut, None, 1, b"m", SyncMode::Normal);
+    assert!(recorded.is_err(), "self-check: the folder sync failed");
+    let reads_right = || {
+        crate::restrict_bound::read(&crash, &cut, None)
+            .is_ok_and(|read| matches!(read, SidecarRead::Present(1, bound) if bound == b"m"))
+    };
+    assert!(reads_right(), "self-check: the record is there");
+
+    let config = Config::new(
+        &root,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::clone(&fs))
+    .level_routes(vec![LevelRoute {
+        levels: 0..2,
+        path: cold,
+        fs: Arc::clone(&fs),
+    }]);
+    super::finish_published_swaps(
+        &config,
+        &core::iter::once((1, crate::UserKey::from("m"))).collect(),
+        &[super::PublishedSwap {
+            fs,
+            tmp_path: replacement.clone(),
+            table_path: damaged,
+            id: 2,
+        }],
+    )?;
+    crash.crash();
+    assert!(
+        !crash.exists(&replacement)?,
+        "self-check: the swap is durable"
+    );
+    assert!(reads_right(), "the record of the cut is lost");
+    Ok(())
+}
+
 #[test]
 fn compute_table_checksum_matches_oneshot_xxh3() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -13106,6 +13183,104 @@ fn repair_salvages_a_damaged_output_of_a_whole_run_past_its_leftover_inputs() ->
     Ok(())
 }
 
+/// The output that dropped keys records where its run ended, and one behind it
+/// may hold tombstones alone: no row, and no such record. Guards against the
+/// record being looked for in the last output only: the key the run deleted,
+/// past its last row, then came back from the input still there. The same where
+/// a slice that starts at the recorded end goes on from such an output.
+#[test]
+fn repair_cuts_an_input_at_the_recorded_end_past_an_output_of_tombstones() -> crate::Result<()> {
+    use crate::fs::Fs;
+    use crate::range_tombstone::RangeTombstone;
+    use crate::table::Writer;
+    use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter, ValueType};
+    use std::sync::Arc;
+
+    for next_slice in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let tables = dir.path().join("tables");
+        std::fs::create_dir_all(&tables)?;
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let write = |mut writer: Writer, rows: &[(&str, &str, u64)]| -> crate::Result<()> {
+            for (key, value, seqno) in rows {
+                writer.write(InternalValue::from_components(
+                    key.as_bytes(),
+                    value.as_bytes(),
+                    *seqno,
+                    ValueType::Value,
+                ))?;
+            }
+            assert!(writer.finish()?.is_some(), "a table with rows");
+            Ok(())
+        };
+        // Input 1, which held the weak delete of `f`, is gone.
+        write(
+            Writer::new(tables.join("0"), 0, 0, Arc::clone(&fs))?,
+            &[
+                ("a", "old", 1),
+                ("f", "old", 2),
+                ("m", "old", 3),
+                ("z", "old", 4),
+            ],
+        )?;
+        let output = |id: u64, prev: Option<u64>| -> crate::Result<Writer> {
+            Ok(
+                Writer::new(tables.join(id.to_string()), id, 0, Arc::clone(&fs))?
+                    .use_recency(1)
+                    .use_lineage(Some(vec![0, 1]))
+                    .use_lineage_prev(prev),
+            )
+        };
+        write(
+            output(2, None)?
+                .use_lineage_transformed(true)
+                .use_lineage_end(Some("m".into())),
+            &[("a", "new", 5)],
+        )?;
+        let mut tombstones = output(3, Some(2))?;
+        tombstones.write_range_tombstone(RangeTombstone::new("b".into(), "c".into(), 6));
+        tombstones.cover_range_tombstones("b".into(), "c".into());
+        assert!(tombstones.finish()?.is_some(), "a table of a tombstone");
+        if next_slice {
+            write(output(4, None)?, &[("m", "new", 7)])?;
+        }
+
+        let config = || {
+            Config::new(
+                dir.path(),
+                SequenceNumberCounter::new(100),
+                SequenceNumberCounter::new(100),
+            )
+        };
+        let mut reads = Vec::new();
+        for _ in 0..2 {
+            let report = config().repair()?;
+            let tree = config().open()?;
+            let read = ["a", "f", "m", "z"]
+                .into_iter()
+                .map(|key| {
+                    Ok(tree
+                        .get(key, MAX_SEQNO)?
+                        .map(|value| String::from_utf8_lossy(&value).into_owned()))
+                })
+                .collect::<crate::Result<Vec<_>>>()?;
+            reads.push((read, report));
+            // With the manifest it wrote lost as well, it reads the same.
+            drop(tree);
+            remove_manifest(&StdFs, dir.path())?;
+        }
+        for (read, report) in &reads {
+            let m = if next_slice { "new" } else { "old" };
+            assert_eq!(
+                read.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                [Some("new"), None, Some(m), Some("old")],
+                "next slice {next_slice}: {report:?}",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A table the CLEAN manifest references but whose FILE is gone entirely
 /// has no directory entry to report through: the scan never sees it, so
 /// without consulting the manifest the report would answer `TailOnly` over
@@ -19215,7 +19390,8 @@ fn a_failed_grading_of_a_replacement_leaves_no_salvaged_copy() -> crate::Result<
                 crate::restrict_bound::write(&fs, path, None, 0, b"k0200", SyncMode::Normal)?;
             }
             let faulty = FaultFs::new(fs.clone());
-            faulty.injector().arm(
+            let injector = faulty.injector();
+            injector.arm(
                 FaultRule::new(op, Fault::Error(crate::io::ErrorKind::PermissionDenied))
                     .on_path("healtmp")
                     .skip(skip)
@@ -19228,7 +19404,9 @@ fn a_failed_grading_of_a_replacement_leaves_no_salvaged_copy() -> crate::Result<
             )
             .with_fs(faulty)
             .repair_with_salvage(true);
-            whole_run = result.is_ok();
+            // A repair can go on past a failure, so its success does not tell
+            // that every operation was failed.
+            whole_run = injector.exhausted_rules() == 0;
             let left: Vec<_> = fs
                 .read_dir(&root.join("tables"))?
                 .into_iter()
@@ -19241,6 +19419,8 @@ fn a_failed_grading_of_a_replacement_leaves_no_salvaged_copy() -> crate::Result<
                 result.err()
             );
             if whole_run {
+                assert!(result.is_ok(), "{op:?}: nothing was failed: {result:?}");
+                assert!(skip > 0, "self-check: {op:?} is used on a copy");
                 break;
             }
         }

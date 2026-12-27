@@ -1891,6 +1891,7 @@ impl<I: Iterator<Item = (Bound<UserKey>, Bound<UserKey>)>> Iterator for BatchRan
 mod point_merge;
 pub(crate) use point_merge::{
     MergeRead, MergeTable, MergeWalk, TableFilter, resolve_point_merge, resolve_point_merge_cells,
+    tombstones_reach,
 };
 
 #[cfg(test)]

@@ -133,6 +133,116 @@ fn merge_read_tombstone_past_table_key_range_hides_the_base() -> crate::Result<(
     Ok(())
 }
 
+/// The tables a merge of `n` at `seqno` looks into, by their highest seqnos,
+/// each taken as holding no version of the key.
+fn tables_looked_into(tree: &Tree, seqno: crate::SeqNo) -> crate::Result<Vec<crate::SeqNo>> {
+    let version = tree.get_version_for_snapshot(crate::MAX_SEQNO)?;
+    let mut walk = crate::range::MergeWalk::new(&version, b"n", seqno);
+    let mut seen = Vec::new();
+    while let Some(next) = walk.next_table() {
+        seen.push(next.table.get_highest_seqno());
+        walk.take_table(core::iter::empty())?;
+    }
+    Ok(seen)
+}
+
+/// A merge looks into no table that lies whole below its base, whether that is
+/// a row in the memtable or a deletion in a table: neither for rows nor for
+/// deletions. Guards against every table with a deletion being searched before
+/// the base is known.
+#[test]
+fn merge_read_over_a_newer_base_looks_into_no_older_table() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let tree = open(folder.path(), Some(Arc::new(Concat)))?;
+    for seqno in 1..=3 {
+        tree.insert("a", "v", seqno);
+        tree.remove_range("m", "o", seqno);
+        tree.insert("z", "v", seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    assert_eq!(
+        tables_looked_into(&tree, 10)?,
+        [3],
+        "its deletion hides the older two"
+    );
+    assert_eq!(tables_looked_into(&tree, 3)?, [3, 2], "3 is not visible");
+
+    tree.merge("n", "+", 4);
+    assert_eq!(tables_looked_into(&tree, 10)?, [3], "an operand is no base");
+    tree.insert("n", "base", 5);
+    tree.merge("n", "+", 6);
+    assert_eq!(tables_looked_into(&tree, 10)?, [] as [crate::SeqNo; 0]);
+    assert_eq!(tree.get("n", 10)?.as_deref(), Some(&b"base+"[..]));
+    assert_eq!(tree.get("n", 5)?.as_deref(), Some(&b"+"[..]));
+    Ok(())
+}
+
+/// Merges over deletions spread between tables and memtables read as the
+/// history says at every snapshot, whatever source holds the newest deletion:
+/// the operands above the newest visible base or deletion, over that base.
+/// Guards against a source left out that still hides or holds something.
+#[test]
+fn merge_read_over_deletions_in_any_source_reads_the_history_at_every_seqno() -> crate::Result<()> {
+    // `b`ase, `o`perand and `d`eletion, one per seqno from 1 on; a table ends
+    // after `|`.
+    for history in [
+        "bo|d|o|o",
+        "b|o|do",
+        "bd|o|bo",
+        "b|d|b|oo",
+        "bo|od|o",
+        "d|b|d|o|",
+        "b|o|o|d|",
+        "dbo|do|bo",
+    ] {
+        let folder = tempfile::tempdir()?;
+        let tree = open(folder.path(), Some(Arc::new(Concat)))?;
+        let mut seqno = 0;
+        let mut value: Option<Vec<u8>> = None;
+        let mut expected = Vec::new();
+        for step in history.chars() {
+            if step == '|' {
+                tree.flush_active_memtable(0)?;
+                continue;
+            }
+            seqno += 1;
+            let written = seqno.to_string();
+            match step {
+                'b' => {
+                    tree.insert("n", written.as_str(), seqno);
+                    value = Some(written.into_bytes());
+                }
+                'o' => {
+                    tree.merge("n", written.as_str(), seqno);
+                    value
+                        .get_or_insert_default()
+                        .extend_from_slice(written.as_bytes());
+                }
+                _ => {
+                    tree.remove_range("m", "o", seqno);
+                    value = None;
+                }
+            }
+            expected.push((seqno + 1, value.clone()));
+        }
+        for (snapshot, value) in expected {
+            assert_eq!(
+                tree.get("n", snapshot)?.as_deref(),
+                value.as_deref(),
+                "{history} at {snapshot}"
+            );
+            assert_eq!(
+                tree.multi_get(["n"], snapshot)?
+                    .first()
+                    .and_then(|value| value.as_deref()),
+                value.as_deref(),
+                "{history} at {snapshot}, batched"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The keys a columnar scan of `range` returns at `seqno`.
 #[cfg(feature = "columnar")]
 fn scanned_keys(

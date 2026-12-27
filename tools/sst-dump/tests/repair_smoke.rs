@@ -243,6 +243,16 @@ fn repair_prints_the_wal_replay_obligation_when_coverage_is_lost()
         "re-applying a surviving merge operand folds it twice: the exception must be \
          stated where the obligation is: {stdout}",
     );
+    // Which survivors stand for older records depends on the floor, and after
+    // this repair it is not known: an operator told of the known one alone
+    // would replay records that a survivor has folded in.
+    for rule in [
+        "floor known and above 0: a survivor at or below it",
+        "floor known to be 0: no survivor",
+        "floor not known: every survivor",
+    ] {
+        assert!(stdout.contains(rule), "{rule:?} is not printed: {stdout}");
+    }
 
     Ok(())
 }

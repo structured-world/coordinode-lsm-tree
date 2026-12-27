@@ -2512,6 +2512,138 @@ fn a_lost_removal_does_not_take_the_name_from_a_linked_file_renamed_onto_it() {
     assert_eq!(read(&fs, name_link.to_str().unwrap()), b"A");
     assert_eq!(read(&fs, moved_link.to_str().unwrap()), b"C");
     assert!(!fs.exists(&moved).unwrap());
+    assert!(
+        fs.same_file(&name, &moved_link).unwrap(),
+        "the two names are still one file, not a file and its copy"
+    );
+    // So what is synced through one is durable under the other.
+    write_synced(&fs, folder, name.to_str().unwrap(), b"D", SyncMode::Normal);
+    fs.crash();
+    assert_eq!(read(&fs, moved_link.to_str().unwrap()), b"D");
+}
+
+/// The same onto a name another rename still queued had put a file under: the
+/// name stays the linked file's, whether that rename is kept or lost. Guards
+/// against either rename's bytes being given to the wrong file.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_queued_rename_does_not_take_the_name_from_a_linked_file_renamed_onto_it() {
+    for keeps_the_rename in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let fs = CrashFs::new(crate::fs::StdFs);
+        let [name, before, moved, moved_link, other] =
+            ["name", "before", "moved", "moved-link", "other"].map(|name| dir.path().join(name));
+        for (path, content) in [(&name, b"A"), (&before, b"B"), (&moved, b"C")] {
+            write_synced(
+                &fs,
+                folder,
+                path.to_str().unwrap(),
+                content,
+                SyncMode::Normal,
+            );
+        }
+        fs.hard_link(&moved, &moved_link).unwrap();
+        fs.sync_directory(dir.path()).unwrap();
+        write_synced(
+            &fs,
+            folder,
+            other.to_str().unwrap(),
+            b"X",
+            SyncMode::Barrier,
+        );
+        fs.rename(&before, &name).unwrap();
+        let kept = fs.ordered_steps();
+        fs.rename(&moved, &name).unwrap();
+        assert_eq!(fs.ordered_steps(), kept, "the second rename is not queued");
+        assert_eq!(fs.synced_content(&name).as_deref(), Some(&b"C"[..]));
+
+        fs.crash_keeping(if keeps_the_rename { kept } else { 0 });
+        assert_eq!(read(&fs, moved_link.to_str().unwrap()), b"C");
+        assert_eq!(fs.exists(&before).unwrap(), !keeps_the_rename);
+        // The entry of the second rename was synced by nothing. Without the
+        // first one lost, its name was there before.
+        if fs.exists(&name).unwrap() {
+            assert_eq!(read(&fs, name.to_str().unwrap()), b"C");
+            assert!(fs.same_file(&name, &moved_link).unwrap());
+        } else {
+            assert!(keeps_the_rename, "the name had a durable entry");
+        }
+    }
+}
+
+/// Bytes a barrier synced through one hard link stay with the file when that
+/// name is given to another. Guards against them being dropped with the name:
+/// the other link then fell back to what was durable before.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_link_keeps_the_bytes_synced_through_a_name_replaced_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let fs = CrashFs::new(crate::fs::StdFs);
+    let [name, link, new] = ["name", "link", "new"].map(|name| dir.path().join(name));
+    write_synced(&fs, folder, name.to_str().unwrap(), b"A", SyncMode::Normal);
+    write_synced(&fs, folder, new.to_str().unwrap(), b"N", SyncMode::Normal);
+    fs.hard_link(&name, &link).unwrap();
+    fs.sync_directory(dir.path()).unwrap();
+    write_synced(&fs, folder, name.to_str().unwrap(), b"B", SyncMode::Barrier);
+    fs.rename(&new, &name).unwrap();
+    assert_eq!(fs.synced_content(&link).as_deref(), Some(&b"B"[..]));
+
+    fs.crash_keeping(fs.ordered_steps());
+    assert_eq!(read(&fs, link.to_str().unwrap()), b"B");
+}
+
+/// A file no sync covered, renamed off a name a queued removal took, onto one
+/// with a hard link: neither the file nor the names come back but as they were.
+/// Guards against the file being taken for a synced one or for a linked one.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_unsynced_file_renamed_off_a_removed_name_is_lost_with_the_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let fs = CrashFs::new(crate::fs::StdFs);
+    let [name, to, to_link, other] =
+        ["name", "to", "to-link", "other"].map(|name| dir.path().join(name));
+    write_synced(&fs, folder, name.to_str().unwrap(), b"A", SyncMode::Normal);
+    write_synced(&fs, folder, to.to_str().unwrap(), b"T", SyncMode::Normal);
+    fs.hard_link(&to, &to_link).unwrap();
+    fs.sync_directory(dir.path()).unwrap();
+    write_synced(
+        &fs,
+        folder,
+        other.to_str().unwrap(),
+        b"X",
+        SyncMode::Barrier,
+    );
+    fs.remove_file(&name).unwrap();
+    let mut file = fs
+        .open(&name, &FsOpenOptions::new().write(true).create_new(true))
+        .unwrap();
+    file.write_all(b"new").unwrap();
+    drop(file);
+    fs.rename(&name, &to).unwrap();
+    assert_eq!(fs.synced_content(&to), None);
+    assert_eq!(fs.synced_content(&to_link).as_deref(), Some(&b"T"[..]));
+
+    fs.crash_keeping(0);
+    assert_eq!(read(&fs, name.to_str().unwrap()), b"A");
+    assert_eq!(read(&fs, to_link.to_str().unwrap()), b"T");
+    assert!(!fs.exists(&to).unwrap());
+}
+
+/// A path that leads nowhere, through symlinks that go round, has no synced
+/// content. Guards against the question failing instead of being answered.
+#[cfg(unix)]
+#[test]
+fn synced_content_of_a_symlink_cycle_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = CrashFs::new(crate::fs::StdFs);
+    let [a, b] = ["a", "b"].map(|name| dir.path().join(name));
+    std::os::unix::fs::symlink("b", &a).unwrap();
+    std::os::unix::fs::symlink("a", &b).unwrap();
+    assert!(fs.entry_of(&a).is_err(), "self-check: it leads nowhere");
+    assert_eq!(fs.synced_content(&a), None);
 }
 
 /// Runs `check` over a backend where a hard link is a copy and over one where
