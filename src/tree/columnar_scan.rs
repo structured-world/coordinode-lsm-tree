@@ -246,8 +246,9 @@ impl ScanDeletions {
     }
 
     /// Those over the keys of `group`, which lies above every group asked
-    /// before, by start key. `next` is the group to be asked after it, `None`
-    /// for the last: only the tombstones that reach it too are cloned.
+    /// before, by start key; for the last group some that end below it may be
+    /// among them. `next` is the group to be asked after it, `None` for the
+    /// last: only the tombstones that reach it too are cloned.
     fn over(
         &mut self,
         group: &Group,
@@ -261,10 +262,21 @@ impl ScanDeletions {
                 .least()
                 .is_none_or(|least| cmp.compare(end, least) == Ordering::Greater)
         };
-        let mut over = core::mem::take(&mut self.entered);
         let starting = self
             .ahead
             .partition_point(|(start, _, _)| cmp.compare(start, &group.max) != Ordering::Greater);
+        let mut over = core::mem::take(&mut self.entered);
+        if next.is_none() && over.is_empty() {
+            // Nothing is asked after the last group, so it takes the list as
+            // it is instead of a copy. Some of them may end below the group:
+            // the sweep drops those, and only a list of nothing else is
+            // emptied, as a group without tombstones is read with less work.
+            self.ahead.truncate(starting);
+            if self.ahead.iter().any(|deletion| reaches(deletion, group)) {
+                over = core::mem::take(&mut self.ahead).into();
+            }
+            return over;
+        }
         over.reserve_exact(starting);
         over.extend(
             self.ahead
