@@ -722,6 +722,15 @@ jobs:
       - name: Cross test
         # proptest cases: 32 hardcoded in ProptestConfig
         run: cross test -r --features lz4 --target ${{ matrix.target }}
+      # A test process that is killed writes nothing itself: who killed it, and
+      # over which limit, is in the log of the kernel or of the container engine.
+      - name: Show what the system says about a failure
+        if: failure()
+        run: |
+          sudo dmesg --ctime | tail -n 100
+          free -m
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          docker events --since 30m --until 0s --filter type=container --format '{{json .}}'
 
   # The Linux run of the test suite, built for coverage: the suite and the doc
   # tests run here once and not again in `test`, under the same nextest profile as on the other platforms. The
