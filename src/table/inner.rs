@@ -4,8 +4,6 @@
 
 #[cfg(feature = "metrics")]
 use crate::metrics::Metrics;
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
 
 use super::{
     block_index::BlockIndexImpl, block_layout::BlockLayoutMap, meta::ParsedMeta,
