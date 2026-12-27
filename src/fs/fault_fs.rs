@@ -398,14 +398,13 @@ pub struct FaultInjector {
     /// Changes asked of the backend, refused ones included: see
     /// [`Self::change_count`].
     changes: core::sync::atomic::AtomicUsize,
-    /// How many changes in all pass before every later one is refused, when
-    /// set: see [`Self::stop_after_changes`].
-    change_limit: spin::Mutex<Option<ChangeLimit>>,
-    /// The thread of each change let through and not made yet.
+    /// Which changes pass, and those let through and not made yet: see
+    /// [`Self::stop_after_changes`].
     // no-std: spin::Mutex, waited on by polling.
-    changing: parking_lot::Mutex<Vec<std::thread::ThreadId>>,
-    /// Signalled as a change leaves `changing`.
-    changed: parking_lot::Condvar,
+    passage: parking_lot::Mutex<Passage>,
+    /// Signalled as a change let through is over, and as what waits for the
+    /// limit may go on.
+    passed: parking_lot::Condvar,
     /// The thread whose file removals pass, and the paths other threads were
     /// told are removed, in order: see
     /// [`Self::hold_removals_of_other_threads`].
@@ -422,14 +421,45 @@ pub struct FaultInjector {
     removal_hooks: spin::Mutex<Vec<(String, RemovalHook)>>,
 }
 
+/// Which changes pass, and the ones that did and are not made yet.
+#[derive(Default)]
+struct Passage {
+    /// How many changes in all pass before every later one is refused, when
+    /// set.
+    limit: Option<ChangeLimit>,
+    /// The thread of each change let through and not made yet.
+    changing: Vec<std::thread::ThreadId>,
+}
+
+impl Passage {
+    /// Whether `thread` is to wait until the call made at the limit is over.
+    /// The thread making it is not, nor one inside a change let through: the
+    /// call waits for that change.
+    fn holds(&self, thread: std::thread::ThreadId) -> bool {
+        self.limit
+            .as_ref()
+            .is_some_and(|limit| matches!(limit.call, LimitCall::Running(by) if by != thread))
+            && !self.changing.contains(&thread)
+    }
+}
+
 /// Where [`FaultInjector::stop_in_change`] stops the changes.
 struct ChangeLimit {
     /// How many changes in all pass.
     at: usize,
     /// How many bytes of a write there still reach the backend.
     torn: usize,
-    /// Called once, in the first change that does not pass.
-    reached: Option<Box<dyn FnOnce() + Send>>,
+    /// The call made in the first change that does not pass.
+    call: LimitCall,
+}
+
+/// How far the one call made at a [`ChangeLimit`] came.
+enum LimitCall {
+    Pending(Box<dyn FnOnce() + Send>),
+    /// In the change of this thread, from its wait for the changes let through
+    /// to the return of the call.
+    Running(std::thread::ThreadId),
+    Over,
 }
 
 /// A change let through, from its count to the end of the backend's part.
@@ -439,12 +469,31 @@ struct Change<'a>(&'a FaultInjector);
 impl Drop for Change<'_> {
     fn drop(&mut self) {
         let thread = std::thread::current().id();
-        let mut changing = self.0.changing.lock();
-        if let Some(at) = changing.iter().position(|id| *id == thread) {
-            changing.swap_remove(at);
+        let mut passage = self.0.passage.lock();
+        if let Some(at) = passage.changing.iter().position(|id| *id == thread) {
+            passage.changing.swap_remove(at);
         }
-        drop(changing);
-        self.0.changed.notify_all();
+        drop(passage);
+        self.0.passed.notify_all();
+    }
+}
+
+/// The call at the limit while it runs: over however it ends, a panic
+/// included, so that nothing waits for it forever.
+struct RunningCall<'a>(&'a FaultInjector);
+
+impl Drop for RunningCall<'_> {
+    fn drop(&mut self) {
+        let thread = std::thread::current().id();
+        let mut passage = self.0.passage.lock();
+        // A limit set meanwhile has a call of its own.
+        if let Some(limit) = passage.limit.as_mut()
+            && matches!(limit.call, LimitCall::Running(by) if by == thread)
+        {
+            limit.call = LimitCall::Over;
+        }
+        drop(passage);
+        self.0.passed.notify_all();
     }
 }
 
@@ -803,12 +852,14 @@ impl FaultInjector {
     /// [`Self::stop_after_changes`] that ends inside the change it stops at:
     /// a write there still hands its first `torn` bytes on (all of them, for a
     /// shorter one), and `reached` is called before the change returns, with
-    /// every change let through before it made and every later one waiting. While `reached` runs, nothing the engine
-    /// would do about a failure is done: one that never returns holds the
-    /// process still, for another to kill it at that very point.
+    /// every change let through before it made and every later one waiting.
+    /// While `reached` runs, nothing the engine would do about a failure is
+    /// done: one that never returns holds the process still, for another to
+    /// kill it at that very point.
     ///
-    /// `reached` must not change anything through this wrapper, nor clear or
-    /// stop its injector: it would wait for itself. The backend below is free.
+    /// A change `reached` makes through this wrapper is refused; the backend
+    /// below is free. Setting another stop, or [`Self::clear`], waits until
+    /// `reached` returns, unless called from it.
     ///
     /// # Examples
     ///
@@ -836,14 +887,27 @@ impl FaultInjector {
         torn: usize,
         reached: impl FnOnce() + Send + 'static,
     ) {
-        let mut limit = self.change_limit.lock();
+        let mut passage = self.lock_passage();
         let made = self.changes.load(core::sync::atomic::Ordering::Relaxed);
         // Past the last count a run can reach is no limit at all.
-        *limit = made.checked_add(changes).map(|at| ChangeLimit {
+        passage.limit = made.checked_add(changes).map(|at| ChangeLimit {
             at,
             torn,
-            reached: Some(Box::new(reached)),
+            call: LimitCall::Pending(Box::new(reached)),
         });
+        drop(passage);
+        self.passed.notify_all();
+    }
+
+    /// Locks [`Self::passage`] once this thread is not to wait for the call at
+    /// the limit (see [`Passage::holds`]).
+    fn lock_passage(&self) -> parking_lot::MutexGuard<'_, Passage> {
+        let thread = std::thread::current().id();
+        let mut passage = self.passage.lock();
+        while passage.holds(thread) {
+            self.passed.wait(&mut passage);
+        }
+        passage
     }
 
     /// Changes asked of the backend since the injector was created (or since
@@ -908,35 +972,45 @@ impl FaultInjector {
     /// Counts one change and lets it through, to be made while the returned
     /// value lives; an error if it is past [`Self::stop_after_changes`]. The
     /// first one that is waits for those let through, hands on what `tear`
-    /// makes of the bytes a torn write leaves, and has
-    /// [`Self::stop_in_change`]'s call made.
+    /// makes of the bytes a torn write leaves, and makes
+    /// [`Self::stop_in_change`]'s call; one that comes meanwhile waits until
+    /// the call is over.
     fn admit_change(&self, tear: impl FnOnce(usize) -> io::Result<()>) -> io::Result<Change<'_>> {
         let thread = std::thread::current().id();
+        let refused = || io::Error::new(io::ErrorKind::Other, "stopped");
+        let mut passage = self.lock_passage();
         // Counted under the limit's lock: no change takes a place the limit
-        // set meanwhile counts as made, and none passes while the call runs.
-        let mut limit = self.change_limit.lock();
+        // set meanwhile counts as made.
         let made = self
             .changes
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let Some(limit) = limit.as_mut().filter(|limit| made >= limit.at) else {
-            self.changing.lock().push(thread);
+        let Some(limit) = passage.limit.as_mut().filter(|limit| made >= limit.at) else {
+            passage.changing.push(thread);
             return Ok(Change(self));
         };
-        if let Some(reached) = limit.reached.take() {
-            // This thread's own is one a wrapper above this one let through:
-            // it ends only after this change does.
-            let mut changing = self.changing.lock();
-            while changing.iter().any(|id| *id != thread) {
-                self.changed.wait(&mut changing);
+        let torn = limit.torn;
+        let reached = match core::mem::replace(&mut limit.call, LimitCall::Running(thread)) {
+            LimitCall::Pending(reached) => reached,
+            made => {
+                limit.call = made;
+                return Err(refused());
             }
-            drop(changing);
-            // Called whatever the backend makes of the torn bytes: the change
-            // is the last one either way.
-            let torn = tear(limit.torn);
-            reached();
-            torn?;
+        };
+        // This thread's own is one a wrapper above this one let through: it
+        // ends only after this change does.
+        while passage.changing.iter().any(|id| *id != thread) {
+            self.passed.wait(&mut passage);
         }
-        Err(io::Error::new(io::ErrorKind::Other, "stopped"))
+        // Without the lock: the changes that come meanwhile have to see that
+        // the call runs.
+        drop(passage);
+        let _running = RunningCall(self);
+        // Called whatever the backend makes of the torn bytes: the change is
+        // the last one either way.
+        let torn = tear(torn);
+        reached();
+        torn?;
+        Err(refused())
     }
 
     /// [`Self::admit_change`] for a change of `op` the rules do not see.
@@ -1093,10 +1167,13 @@ impl FaultInjector {
         self.removal_hooks.lock().clear();
         *self.power.lock() = None;
         {
-            let mut limit = self.change_limit.lock();
-            *limit = None;
+            let mut passage = self.lock_passage();
+            passage.limit = None;
+            // Under the lock, as a change is counted.
             self.changes.store(0, core::sync::atomic::Ordering::Relaxed);
+            drop(passage);
         }
+        self.passed.notify_all();
         *self.held_removals.lock() = None;
         self.opens.store(0, core::sync::atomic::Ordering::Relaxed);
     }

@@ -1932,6 +1932,92 @@ fn stop_in_change_waits_for_the_changes_let_through() -> io::Result<()> {
     Ok(())
 }
 
+/// Two layers of one injector count a change once each, and the changes can
+/// stop between the two counts of a change let through above. Guards against
+/// the stop waiting for that change while it waits for the lock of the stop.
+#[test]
+fn stop_in_change_ends_with_a_change_between_two_layers_of_one_injector() -> io::Result<()> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::time::Duration;
+
+    let backend = MemFs::new();
+    let injector = Arc::new(FaultInjector::new());
+    // Between the two layers, so that a removal can be held there.
+    let held = FaultFs::new(FaultFs::with_injector(
+        backend.clone(),
+        Arc::clone(&injector),
+    ));
+    let hold = held.injector();
+    let fs = FaultFs::with_injector(held, Arc::clone(&injector));
+    drop(write_file(&fs, "f")?);
+    let mut file = write_file(&fs, "g")?;
+
+    let (entered, wait_entered) = std::sync::mpsc::channel();
+    hold.hook_removal(
+        "f",
+        Arc::new(move |_, _| {
+            entered.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(100));
+        }),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call = Arc::clone(&calls);
+    // The removal's first count passes, the write after it stops the changes.
+    injector.stop_in_change(1, 0, move || {
+        call.fetch_add(1, Ordering::Relaxed);
+    });
+
+    let (ended, wait_ended) = std::sync::mpsc::channel();
+    // Not joined before the wait below: a deadlock is to fail the test.
+    std::thread::spawn({
+        let ended = ended.clone();
+        move || {
+            let removal = fs.remove_file(Path::new("/d/f"));
+            ended.send(removal.is_err()).expect("the test waits");
+        }
+    });
+    wait_entered.recv().expect("the removal starts");
+    std::thread::spawn(move || {
+        let write = file.write_all(b"refused");
+        ended.send(write.is_err()).expect("the test waits");
+    });
+    for _ in 0..2 {
+        let refused = wait_ended
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the changes stop without a deadlock");
+        assert!(refused);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(backend.exists(Path::new("/d/f"))?, "nothing past the stop");
+    Ok(())
+}
+
+/// A change that comes after the changes stopped is answered only once the
+/// call is over. Guards against another thread running on while the process is
+/// to be held still.
+#[test]
+fn stop_in_change_holds_later_changes_until_the_call_is_over() -> io::Result<()> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let fs = FaultFs::new(MemFs::new());
+    let mut file = write_file(&fs, "f")?;
+    let (entered, wait_entered) = std::sync::mpsc::channel();
+    let over = Arc::new(AtomicBool::new(false));
+    let end = Arc::clone(&over);
+    fs.injector().stop_in_change(0, 0, move || {
+        entered.send(()).expect("the test waits");
+        std::thread::sleep(core::time::Duration::from_millis(100));
+        end.store(true, Ordering::Relaxed);
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(file.write_all(b"refused").is_err()));
+        wait_entered.recv().expect("the changes stop");
+        assert!(fs.remove_file(Path::new("/d/f")).is_err());
+        assert!(over.load(Ordering::Relaxed), "answered during the call");
+    });
+    Ok(())
+}
+
 /// The call is made where the changes stop even if the backend refuses the
 /// torn bytes. Guards against a process that waits for the call to end it
 /// running on past its last change.

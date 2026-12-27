@@ -90,6 +90,11 @@ pub struct RepairReport {
     /// Key coverage the rebuilt manifest LOST, for every excluded table whose
     /// metadata still parsed: `(path, first key, last key, highest seqno)`.
     ///
+    /// The sequence number is the highest the table held, or the repaired
+    /// tree's retention floor where that is higher: up to the floor a
+    /// compaction may have zeroed the table's seqnos, or dropped a delete above
+    /// them together with the put below it.
+    ///
     /// Losing a table's bytes loses what it said about those keys. Older
     /// versions of them survive in other tables and become visible again — a
     /// value the lost table had overwritten, or a key its tombstone had
@@ -203,10 +208,8 @@ pub enum WalReplayScope {
     /// Coverage was lost at or below this sequence number. In addition to the
     /// tail, replay every RETAINED record whose key falls inside a
     /// [`RepairReport::lost_coverage`] range and whose seqno is at or below
-    /// this bound or the retention floor of the lost tree, whichever is higher
-    /// (presence-checking merge operands). The bound is what the lost tables
-    /// still showed: up to the floor a compaction may have zeroed their seqnos,
-    /// or dropped a delete above the bound together with a put below it.
+    /// this bound (presence-checking merge operands). The bound is never below
+    /// the retention floor the repair kept.
     LostUpTo(SeqNo),
     /// At least one excluded table's sequence base was itself lost with the
     /// manifest, so no seqno bound scopes the damage: the whole retained
@@ -231,10 +234,6 @@ impl RepairReport {
     /// unknown seqno bound, or an excluded table whose coverage never
     /// parsed), else [`WalReplayScope::LostUpTo`] the highest lost bound. The
     /// per-range detail (which KEYS are affected) stays in `lost_coverage`.
-    ///
-    /// The bound of [`WalReplayScope::LostUpTo`] is not yet where the replay
-    /// ends: that is the bound or the retention floor of the lost tree,
-    /// whichever is higher.
     #[must_use]
     pub fn wal_replay_scope(&self) -> WalReplayScope {
         if !self.unknowable_losses.is_empty() {
@@ -7056,8 +7055,8 @@ fn judge_outputs(
 ///
 /// A transformed slice lacks the keys a weak delete met its write at, and the
 /// input that held the delete may be the restricted one. The pass ends each
-/// slice before one key for all its inputs, so each gives up all it holds below
-/// that key, whether a slice has it or not.
+/// slice before one key for all its inputs, which such a slice records, so each
+/// gives up all it holds below that key, whether a slice has it or not.
 ///
 /// An output not proven installed is settled the same way where every input of
 /// its run can give up what it holds: it was compacted from all they had below
@@ -7206,6 +7205,36 @@ struct CutPlan {
     settles_every_input: bool,
 }
 
+/// How far up outputs of a run took what its inputs held.
+#[cfg(feature = "std")]
+struct Consumed {
+    /// The last key the outputs hold a row of. Not the end of their range: a
+    /// clipped range tombstone carries that past the last key taken.
+    last: UserKey,
+    /// The key the outputs ended before, where they record it: they dropped
+    /// keys behind `last` that the inputs still hold.
+    end: Option<UserKey>,
+}
+
+#[cfg(feature = "std")]
+impl Consumed {
+    /// Whether the outputs did not reach `key`.
+    fn is_short_of(&self, key: &[u8], comparator: &dyn crate::comparator::UserComparator) -> bool {
+        match &self.end {
+            Some(end) => comparator.compare(key, end) != core::cmp::Ordering::Less,
+            None => comparator.compare(key, &self.last) == core::cmp::Ordering::Greater,
+        }
+    }
+
+    /// The bound that leaves an input what the outputs did not reach, `None`
+    /// where no key is known to be one (see [`least_key_above`]).
+    fn bound(&self, comparator: &dyn crate::comparator::UserComparator) -> Option<UserKey> {
+        self.end
+            .clone()
+            .or_else(|| least_key_above(&self.last, comparator))
+    }
+}
+
 /// Plans what each input of a run gives up to `slices`, the outputs of it that
 /// are kept.
 ///
@@ -7225,8 +7254,6 @@ fn plan_cuts(
         cuts: Vec::new(),
         settles_every_input: true,
     };
-    // The last ROW, not the end of the range: a clipped range tombstone
-    // carries that past the last key the slice consumed.
     let mut last: Option<(UserKey, TableId)> = None;
     for Slice { table: slice, .. } in slices {
         if let Some(row) = slice.iter().next_back() {
@@ -7242,47 +7269,41 @@ fn plan_cuts(
         plan.settles_every_input = false;
         return Ok(plan);
     };
-    // The key the pass ended its last slice before, where a slice dropped keys
-    // and its last row does not tell. An earlier pass may have cut an input
-    // further on, never below what this one consumed. A bound a damaged input
-    // was given may lie past the one the pass set.
+    // The key the pass ended its last slice before, which the slice records
+    // where it dropped keys and its last row does not tell. Without the record
+    // only what the slices hold is known to be consumed: a restriction of
+    // another input may be one an earlier pass or a missing slice made.
     let transformed = slices
         .iter()
         .any(|slice| slice.table.metadata.lineage_transformed);
-    let end = if transformed {
-        recovered_tables
-            .iter()
-            .filter(|(table, fidelity, ..)| fidelity.is_complete() && inputs.contains(&table.id()))
-            .filter_map(|(table, ..)| table.restrict_lower_bound())
-            .filter(|bound| comparator.compare(bound, &last) == core::cmp::Ordering::Greater)
-            .min_by(|a, b| comparator.compare(a, b))
-            .cloned()
-    } else {
-        None
-    };
-    let is_past = |key: &[u8]| match &end {
-        Some(end) => comparator.compare(key, end) != core::cmp::Ordering::Less,
-        None => comparator.compare(key, &last) == core::cmp::Ordering::Greater,
-    };
+    let end = slices
+        .iter()
+        .filter_map(|slice| slice.table.metadata.lineage_end.as_ref())
+        .filter(|end| comparator.compare(end, &last) == core::cmp::Ordering::Greater)
+        .max_by(|a, b| comparator.compare(a, b))
+        .cloned();
+    let consumed = Consumed { last, end };
     for (index, (table, ..)) in recovered_tables.iter().enumerate() {
-        if !inputs.contains(&table.id()) || is_past(lowest_served(table, comparator)) {
+        if !inputs.contains(&table.id())
+            || consumed.is_short_of(lowest_served(table, comparator), comparator)
+        {
             continue;
         }
         // One left out itself is judged by its own inputs, which this run does
         // not name. What a damaged input still has is judged as any.
         if judged.derived.contains(&table.id())
-            || (!transformed && !stand_for(slices, table, &last, comparator)?)
+            || (!transformed && !stand_for(slices, table, &consumed.last, comparator)?)
         {
             plan.settles_every_input = false;
             continue;
         }
-        if !is_past(table.metadata.key_range.max()) {
+        if !consumed.is_short_of(table.metadata.key_range.max(), comparator) {
             plan.cuts.push((index, InputCut::Whole(last_slice)));
             continue;
         }
         // Without such a key the input stays beside the slices, and the
         // overlap is judged as any.
-        let Some(bound) = end.clone().or_else(|| least_key_above(&last, comparator)) else {
+        let Some(bound) = consumed.bound(comparator) else {
             plan.settles_every_input = false;
             continue;
         };
@@ -7435,8 +7456,12 @@ fn first_outputs_for_lost_rows(
         let Some(row) = tail.iter().next_back() else {
             break;
         };
-        let (from, to) = (row?.key.user_key, lowest_served(first, comparator));
-        if comparator.compare(&from, to) != core::cmp::Ordering::Less {
+        let to = lowest_served(first, comparator);
+        let consumed = Consumed {
+            last: row?.key.user_key,
+            end: tail.metadata.lineage_end.clone(),
+        };
+        if comparator.compare(&consumed.last, to) != core::cmp::Ordering::Less {
             return Ok(None);
         }
         if !complete {
@@ -7448,7 +7473,7 @@ fn first_outputs_for_lost_rows(
                 if comparator.compare(&key, to) != core::cmp::Ordering::Less {
                     break;
                 }
-                if comparator.compare(&key, &from) == core::cmp::Ordering::Greater {
+                if consumed.is_short_of(&key, comparator) {
                     break 'chains;
                 }
             }
@@ -7476,12 +7501,13 @@ fn first_outputs_for_lost_rows(
         return Ok(None);
     }
     let kept: crate::HashSet<TableId> = chain.iter().map(|table| table.id()).collect();
-    // The last ROW, not the end of the range: a clipped range tombstone
-    // carries that past the last key consumed.
     let Some(row) = tail.iter().next_back() else {
         return Ok(None);
     };
-    let last = row?.key.user_key;
+    let consumed = Consumed {
+        last: row?.key.user_key,
+        end: tail.metadata.lineage_end.clone(),
+    };
 
     // The tables the inputs were compacted from hold rows the chain holds too.
     // Those of an unreadable table are not known by name, only as older.
@@ -7516,7 +7542,7 @@ fn first_outputs_for_lost_rows(
             }
             let of_the_run = |id: &TableId| inputs.contains(id) || outputs.contains(id);
             let may_be_read_twice = unknown.iter().any(|input| id < *input)
-                && comparator.compare(from, &last) != core::cmp::Ordering::Greater
+                && !consumed.is_short_of(from, comparator)
                 && comparator.compare(lowest, max) != core::cmp::Ordering::Greater;
             if may_be_read_twice || lineage.is_some_and(|from| from.iter().any(of_the_run)) {
                 return Ok(None);
@@ -7528,19 +7554,23 @@ fn first_outputs_for_lost_rows(
             // input starts with; only the first would lose rows.
             return Ok(None);
         }
-        if comparator.compare(from, &last) == core::cmp::Ordering::Greater {
+        if consumed.is_short_of(from, comparator) {
             continue;
         }
-        if comparator.compare(max, &last) != core::cmp::Ordering::Greater {
+        if !consumed.is_short_of(max, comparator) {
             cuts.push((index, InputCut::Whole(head.id())));
             continue;
         }
-        let Some(bound) = least_key_above(&last, comparator) else {
+        let Some(bound) = consumed.bound(comparator) else {
             return Ok(None);
         };
         cuts.push((index, InputCut::Below(bound)));
     }
-    Ok(Some(FirstOutputs { kept, last, cuts }))
+    Ok(Some(FirstOutputs {
+        kept,
+        last: consumed.last,
+        cuts,
+    }))
 }
 
 /// The inputs of each run that was installed and has all its outputs, some
@@ -8396,6 +8426,7 @@ fn rebuild_from_scan(
             let mut union_max = head.metadata.key_range.max().clone();
             let mut open_hi = head.metadata.lineage_last;
             let mut cursor = head_id;
+            let mut chain = vec![head_id];
             while let Some(&next) = next_of.get(&cursor) {
                 if let Some(&next_idx) = by_id.get(&next)
                     && let Some((t, ..)) = recovered_tables.get(next_idx)
@@ -8404,13 +8435,16 @@ fn rebuild_from_scan(
                     open_hi = t.metadata.lineage_last;
                 }
                 cursor = next;
+                chain.push(next);
             }
             let complete_run = open_lo && open_hi;
             let Some(inputs) = &head.metadata.lineage else {
                 continue;
             };
             for input in inputs {
-                if by_id.contains_key(input) {
+                // An output written over its input's name is no input any more.
+                // One an earlier compaction wrote is an input like any.
+                if chain.contains(input) {
                     continue;
                 }
                 // `all_ranges`, not the surviving set: superseding an id the
@@ -9120,8 +9154,9 @@ fn publish_repaired_manifest(
     // floor would refuse history the caller has just made whole. A deployment
     // that knows a higher floor supplies it (`Config::repair_retention_floor`);
     // it never lowers the one on record.
+    let floor = retention_floor.max(config.repair_retention_floor);
     let version = Version::from_levels(version_id, tree_type, levels, blob_file_list, blob_frag)
-        .with_retention_floor(retention_floor.max(config.repair_retention_floor));
+        .with_retention_floor(floor);
 
     // Register the dictionaries the recovered files name. A rebuilt version
     // starts with none, and nothing later puts them back once the write policy
@@ -9344,6 +9379,14 @@ fn publish_repaired_manifest(
     if let Some(earlier) = outstanding {
         fold_report(&mut report, earlier);
     }
+    // What a lost table still showed bounds only what no compaction settled:
+    // up to the floor one may have zeroed its seqnos, or dropped a delete above
+    // them together with the put below it.
+    for (_, _, _, bound) in &mut report.lost_coverage {
+        if let Some(bound) = bound {
+            *bound = (*bound).max(floor);
+        }
+    }
     report.id = report_marker::id_for(&report, version_id, config.clock.as_ref());
 
     // The report exists only in this call, and the commit below may end with
@@ -9520,8 +9563,10 @@ fn publish_repaired_manifest(
     // output is told from a whole one by it alone, and until the swap by the
     // damage. So whatever step a crash stops at, one of the two is there. Never
     // before the commit: the bound would then stand against a manifest that
-    // does not have it. One that cannot be written is republished by the next
-    // open.
+    // does not have it. One that cannot be written before a swap ends the
+    // repair there, the damage left in place to tell the cut: a retry or the
+    // next open writes the sidecar and finishes the swaps. With no swap to
+    // come nothing that tells it goes away, and the next open writes it.
     if post_commit_error.is_none() {
         let encryption = config.encryption.as_deref();
         for table in version.iter_tables() {
@@ -9539,10 +9584,19 @@ fn publish_repaired_manifest(
             if let Err(e) =
                 crate::restrict_bound::write(fs, path, encryption, id, bound, config.sync_mode)
             {
-                log::warn!(
+                if swap_after_commit.is_empty() {
+                    log::warn!(
+                        "repair: cannot record the restriction of table {id} beside it ({e}); \
+                         the next open does",
+                    );
+                    continue;
+                }
+                log::error!(
                     "repair: cannot record the restriction of table {id} beside it ({e}); \
-                     the next open does",
+                     failing the repair, which a retry or the next open finishes",
                 );
+                post_commit_error = Some(e);
+                break;
             }
         }
     }

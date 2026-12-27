@@ -936,9 +936,8 @@ fn is_merged_whole(tree: &AnyTree) -> bool {
 
 /// The replay of section 4: the tail above `w` less the merge operands an
 /// earlier run persisted, then per lost zone the retained records at or below
-/// the bound of the loss or the floor, whichever is higher, less the merge
-/// operands that survived (a multiset from `scan_since_seqno_in_range`) and the
-/// records a survivor stands for. An operand tied with a replayed write of its
+/// the bound the report gives, less the merge operands that survived (a multiset
+/// from `scan_since_seqno_in_range`) and the records a survivor stands for. An operand tied with a replayed write of its
 /// key is replayed either way.
 /// `floor` is the retention floor of the lost tree, `None` when not known.
 /// An UNSCOPABLE loss (`unknowable_losses`) has no bounds, so the whole
@@ -1008,12 +1007,10 @@ fn replay_lost(
 
     let ceiling = match report.wal_replay_scope() {
         WalReplayScope::TailOnly => return Ok(()),
-        // The bound is the highest seqno the lost tables still showed. Up to
-        // the floor a compaction may have zeroed the seqnos they held, or
-        // dropped a delete together with what it hid: replaying the put below
-        // the bound without the delete above it would bring the key back.
-        WalReplayScope::LostUpTo(b) => b.max(folded_through),
-        WalReplayScope::FullHistory => u64::MAX,
+        // The bound takes the floor of the repaired tree in. One that is not
+        // the floor the tree had bounds nothing.
+        WalReplayScope::LostUpTo(b) if floor.is_some() => b,
+        WalReplayScope::LostUpTo(_) | WalReplayScope::FullHistory => u64::MAX,
     };
 
     let zones: Vec<LostZone> = if report.unknowable_losses.is_empty() {
@@ -3084,8 +3081,8 @@ fn reconciled_replay_keeps_an_operand_folded_onto_a_put_of_its_own_seqno() -> ls
     Ok(())
 }
 
-/// Every seqno in the lost table was zeroed, so the bound of the loss is 0,
-/// below all that the table held.
+/// Every seqno in the lost table was zeroed and says nothing of what it held:
+/// the report bounds the loss by the retention floor.
 #[test]
 fn reconciled_replay_restores_a_lost_table_of_zeroed_values() -> lsm_tree::Result<()> {
     let store = LossyStore::new(&[
@@ -3096,17 +3093,18 @@ fn reconciled_replay_restores_a_lost_table_of_zeroed_values() -> lsm_tree::Resul
         Step::LoseNewest,
     ])?;
     assert_eq!(store.floor, 4, "premise: the floor covers both");
-    let tree = store.recover_beside_manifest(0)?;
+    let tree = store.recover_beside_manifest(4)?;
     assert_eq!(text_at(&tree, "a", MAX_SEQNO)?.as_deref(), Some("x"));
     assert_eq!(text_at(&tree, "z", MAX_SEQNO)?.as_deref(), Some("y"));
     Ok(())
 }
 
 /// A delete the bottom level dropped with the put it hid leaves no survivor. It
-/// may lie above the bound of the loss, and the put below it: replaying the put
-/// alone would bring the key back.
+/// may lie above every seqno the lost table shows, and the put below them:
+/// replaying the put alone would bring the key back. The report's bound takes
+/// both in.
 #[test]
-fn reconciled_replay_keeps_a_key_deleted_above_the_bound_of_the_loss() -> lsm_tree::Result<()> {
+fn reconciled_replay_keeps_a_key_deleted_above_the_seqnos_lost() -> lsm_tree::Result<()> {
     let store = LossyStore::new(&[
         put(1, "k", "deleted"),
         Step::Flush,
@@ -3121,7 +3119,7 @@ fn reconciled_replay_keeps_a_key_deleted_above_the_bound_of_the_loss() -> lsm_tr
         put(4, "z", "lost"),
         Step::FlushLost,
     ])?;
-    let tree = store.recover_beside_manifest(4)?;
+    let tree = store.recover_beside_manifest(6)?;
     assert_eq!(text_at(&tree, "a", MAX_SEQNO)?.as_deref(), Some("lost"));
     assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
     Ok(())
@@ -3159,7 +3157,7 @@ fn reconciled_replay_of_a_range_deletion_keeps_a_newer_zeroed_value_outside_the_
     steps.extend([put(4, "l", "x"), Step::FlushLost]);
     let store = LossyStore::new(&steps)?;
 
-    let tree = store.recover_beside_manifest(4)?;
+    let tree = store.recover_beside_manifest(6)?;
     assert!(
         text_at(&tree, "k", MAX_SEQNO)? == Some(newer),
         "the deletion hides the newer value",

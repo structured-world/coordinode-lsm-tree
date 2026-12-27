@@ -968,7 +968,8 @@ fn meta_mirrors_diverge(
                 || t.lineage != m.lineage
                 || t.lineage_prev != m.lineage_prev
                 || t.lineage_transformed != m.lineage_transformed
-                || t.lineage_last != m.lineage_last;
+                || t.lineage_last != m.lineage_last
+                || t.lineage_end != m.lineage_end;
             Ok(if non_derivable_disagree {
                 MirrorDivergence::NonDerivable
             } else {
@@ -1215,6 +1216,7 @@ fn salvage_attempt(
     .use_lineage_prev(table.metadata.lineage_prev)
     .use_lineage_transformed(table.metadata.lineage_transformed)
     .use_lineage_last(table.metadata.lineage_last)
+    .use_lineage_end(table.metadata.lineage_end.clone())
     .use_sync_mode(options.sync_mode)
     // The SST names its extractor but cannot run it, so the rebuilt filter
     // carries prefix hashes only when the caller supplies the extractor, and

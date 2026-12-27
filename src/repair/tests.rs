@@ -11864,7 +11864,8 @@ impl crate::MergeOperator for JoinOperands {
 }
 
 /// A table of a tree a tight-space pass left, as [`repair_reads_after`] writes
-/// it: `(id, compacted from, restricted at, rows)`.
+/// it: `(id, compacted from, restricted at, rows)`. One without rows is a file
+/// that does not read as a table.
 type PassTable<'a> = (
     u64,
     &'a [u64],
@@ -11885,8 +11886,11 @@ fn repair_reads_after(
 
 /// [`repair_reads_after`] with the outputs `dropping` of a compaction that
 /// dropped a key of its inputs, as a weak delete does with the write it meets.
+///
+/// Each comes with the key its slice ended before, `None` for one that does not
+/// record it.
 fn repair_reads_after_dropping(
-    dropping: &[u64],
+    dropping: &[(u64, Option<&str>)],
     tables: &[PassTable<'_>],
     damaged: Option<u64>,
     keys: &[&str],
@@ -11902,12 +11906,18 @@ fn repair_reads_after_dropping(
     let fs: Arc<dyn Fs> = Arc::new(StdFs);
     for (id, lineage, bound, rows) in tables {
         let path = folder.join(id.to_string());
+        if rows.is_empty() {
+            std::fs::write(&path, [0xA5; 4_096])?;
+            continue;
+        }
         let mut writer = Writer::new(path.clone(), *id, 0, Arc::clone(&fs))?;
         if let Some(newest) = lineage.iter().max() {
+            let dropped = dropping.iter().find(|(slice, _)| slice == id);
             writer = writer
                 .use_recency(*newest)
                 .use_lineage(Some(lineage.to_vec()))
-                .use_lineage_transformed(dropping.contains(id));
+                .use_lineage_transformed(dropped.is_some())
+                .use_lineage_end(dropped.and_then(|(_, end)| *end).map(Into::into));
         }
         for (key, value, seqno, kind) in *rows {
             writer.write(InternalValue::from_components(
@@ -12034,7 +12044,7 @@ fn repair_beside_a_slice_that_met_a_weak_delete_does_not_bring_the_write_back() 
         (None, None),
     ] {
         let (reads, _) = repair_reads_after_dropping(
-            &[2],
+            &[(2, Some("m"))],
             &[
                 (
                     0,
@@ -12091,7 +12101,7 @@ fn repair_keeps_every_slice_that_met_a_weak_delete() -> crate::Result<()> {
         (None, Some("m")),
     ] {
         let (reads, left_out) = repair_reads_after_dropping(
-            &[2, 3],
+            &[(2, Some("e")), (3, Some("m"))],
             &[
                 (
                     0,
@@ -12162,7 +12172,7 @@ fn repair_cuts_an_input_where_the_pass_ended_not_at_the_last_row_it_kept() -> cr
         (None, Some(0)),
     ] {
         let (reads, _) = repair_reads_after_dropping(
-            &[2, 3],
+            &[(2, Some("e")), (3, Some("m"))],
             &[
                 (
                     0,
@@ -12203,6 +12213,98 @@ fn repair_cuts_an_input_where_the_pass_ended_not_at_the_last_row_it_kept() -> cr
             ["", "12", "", "", "12", "", "2"],
             "restricted at {first:?}, damaged {damaged:?}",
         );
+    }
+    Ok(())
+}
+
+/// A restriction past a slice that dropped keys may be one an earlier pass made,
+/// or one of a later slice that is damaged, and then says nothing of how far
+/// this slice reached. An input not yet restricted keeps its rows behind the
+/// slice's last one. Guards against them being cut at the other pass's end,
+/// with no table left that holds them.
+#[test]
+fn repair_cuts_no_input_at_the_end_of_another_slice() -> crate::Result<()> {
+    use crate::ValueType::{Value, WeakTombstone};
+
+    // The input an earlier pass restricted, the one whose restriction is
+    // missing, and what the slice kept of them and of an input it consumed
+    // whole. That one held the weak delete of `b`.
+    let restricted: &[(&str, &str, u64, crate::ValueType)] =
+        &[("c", "old", 1, Value), ("m", "1", 2, Value)];
+    let whole: &[(&str, &str, u64, crate::ValueType)] = &[
+        ("b", "1", 3, Value),
+        ("c", "1", 4, Value),
+        ("e", "1", 5, Value),
+        ("m", "2", 6, Value),
+    ];
+    let kept: &[(&str, &str, u64, crate::ValueType)] =
+        &[("a", "3", 7, Value), ("c", "1", 4, Value)];
+    let earlier: &[(&str, &str, u64, crate::ValueType)] = &[("c", "old", 1, Value)];
+
+    let cases: [(&str, u64, Vec<PassTable<'_>>); 4] = [
+        (
+            "the slice of the earlier pass was consumed whole",
+            3,
+            vec![
+                (0, &[], Some("m"), restricted),
+                (1, &[], None, whole),
+                (3, &[0, 1, 2], None, kept),
+            ],
+        ),
+        (
+            "the slice of the earlier pass is outside the run",
+            4,
+            vec![
+                (1, &[], Some("m"), restricted),
+                (2, &[1], None, earlier),
+                (3, &[], None, whole),
+                (4, &[0, 1, 3], None, kept),
+            ],
+        ),
+        (
+            "the slice of the earlier pass was compacted on",
+            5,
+            vec![
+                (1, &[], Some("m"), restricted),
+                (3, &[2], None, earlier),
+                (4, &[], None, whole),
+                (5, &[0, 1, 4], None, kept),
+            ],
+        ),
+        (
+            "a later slice is unreadable",
+            2,
+            vec![
+                (
+                    0,
+                    &[],
+                    Some("m"),
+                    &[
+                        ("a", "3", 7, Value),
+                        ("b", "", 8, WeakTombstone),
+                        ("m", "1", 2, Value),
+                    ],
+                ),
+                (1, &[], None, whole),
+                (2, &[0, 1], None, kept),
+                (3, &[], None, &[]),
+            ],
+        ),
+    ];
+    for (case, slice, tables) in cases {
+        for end in [Some("d"), None] {
+            let (reads, _) = repair_reads_after_dropping(
+                &[(slice, end)],
+                &tables,
+                None,
+                &["a", "b", "c", "e", "m"],
+            )?;
+            assert_eq!(
+                reads,
+                ["3", "", "1", "1", "2"],
+                "{case}, its end recorded as {end:?}",
+            );
+        }
     }
     Ok(())
 }
@@ -12687,6 +12789,77 @@ fn repair_keeps_the_output_of_a_run_that_emptied_an_input() -> crate::Result<()>
         std::fs::metadata(tables.join("2"))?.len() > 0,
         "the only copy of `a` is left as it was"
     );
+    Ok(())
+}
+
+/// The whole run of an installed compaction supersedes each of its inputs, one
+/// an earlier compaction wrote like any other. Its first key may be gone from
+/// the run, so no range tells. Guards against a repair that refuses such a
+/// store, or brings back what the run removed.
+#[test]
+fn repair_leaves_out_an_input_that_is_itself_an_output_for_the_whole_run() -> crate::Result<()> {
+    use crate::fs::Fs;
+    use crate::table::Writer;
+    use crate::{AbstractTree, Config, InternalValue, MAX_SEQNO, SequenceNumberCounter, ValueType};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let tables = dir.path().join("tables");
+    std::fs::create_dir_all(&tables)?;
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let write = |mut writer: Writer, rows: &[(&str, &str, u64)]| -> crate::Result<()> {
+        for (key, value, seqno) in rows {
+            writer.write(InternalValue::from_components(
+                key.as_bytes(),
+                value.as_bytes(),
+                *seqno,
+                ValueType::Value,
+            ))?;
+        }
+        assert!(writer.finish()?.is_some(), "a table with rows");
+        Ok(())
+    };
+    // Compacted from table 0, which is long gone.
+    write(
+        Writer::new(tables.join("1"), 1, 0, Arc::clone(&fs))?
+            .use_recency(0)
+            .use_lineage(Some(vec![0]))
+            .use_lineage_last(true),
+        &[("a", "old", 1), ("z", "old", 2)],
+    )?;
+    write(
+        Writer::new(tables.join("2"), 2, 0, Arc::clone(&fs))?,
+        &[("b", "new", 3), ("z", "new", 4)],
+    )?;
+    // The run removed `a`.
+    write(
+        Writer::new(tables.join("3"), 3, 0, Arc::clone(&fs))?
+            .use_recency(2)
+            .use_lineage(Some(vec![1, 2]))
+            .use_lineage_transformed(true)
+            .use_lineage_last(true),
+        &[("b", "new", 3), ("z", "new", 4)],
+    )?;
+    // The tree had begun to remove the inputs.
+    std::fs::File::create(tables.join("2"))?.set_len(0)?;
+
+    let config = || {
+        Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+    };
+    let report = config().repair()?;
+    assert_eq!(report.recovered, 1, "{report:?}");
+    let tree = config().open()?;
+    for (key, value) in [("a", None), ("b", Some("new")), ("z", Some("new"))] {
+        assert_eq!(
+            tree.get(key, MAX_SEQNO)?.as_deref(),
+            value.map(str::as_bytes),
+            "{key}",
+        );
+    }
     Ok(())
 }
 

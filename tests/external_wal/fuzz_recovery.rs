@@ -1038,10 +1038,46 @@ struct Harm {
     damaged: bool,
     /// Pages of what was not synced may be missing.
     power_lost: bool,
-    /// The manifest's log lost its end. Between two records, or anywhere in
-    /// the mode that drops a torn edit, it reads as the shorter log it once
-    /// was, and the tree opens as it was then.
-    log_cut: bool,
+    log: LogHarm,
+}
+
+/// What the damage did to the manifest's log.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum LogHarm {
+    /// Nothing that reads as a log written that way.
+    #[default]
+    None,
+    /// It lost its end. Between two records, or anywhere in the mode that drops
+    /// a torn edit, it reads as the shorter log it once was, and the tree opens
+    /// as it was then.
+    Cut,
+    /// It is gone. Beside the first snapshot of a store without a file, that
+    /// reads as a creation cut short.
+    Gone,
+}
+
+impl LogHarm {
+    const ALL: [(Self, &str); 3] = [
+        (Self::None, "none"),
+        (Self::Cut, "cut"),
+        (Self::Gone, "gone"),
+    ];
+
+    fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(harm, _)| *harm == self)
+            .expect("a name for each")
+            .1
+    }
+
+    fn named(name: &str) -> Self {
+        Self::ALL
+            .iter()
+            .find(|(_, other)| *other == name)
+            .expect("a harm of the log")
+            .0
+    }
 }
 
 /// Opens the disk without a repair: refused, or right in every read it serves
@@ -1053,10 +1089,11 @@ fn check_open(
     Harm {
         damaged,
         power_lost,
-        log_cut,
+        log,
     }: Harm,
     coverage: &Coverage,
 ) -> Result<(), String> {
+    let log_cut = log == LogHarm::Cut;
     let config = shape.config(Arc::new(image.disk()), caller.next_seqno);
     let tree = match config.open() {
         Ok(tree) => tree,
@@ -1225,7 +1262,7 @@ fn known_floor(repaired: &Repaired) -> Option<u64> {
 fn check_repaired(
     repaired: Repaired,
     caller: &Caller,
-    Harm { log_cut, .. }: Harm,
+    Harm { log, .. }: Harm,
     coverage: &Coverage,
     what: &str,
 ) -> Result<(), String> {
@@ -1240,10 +1277,14 @@ fn check_repaired(
         // With the last flush gone without a trace, so is the floor it set.
         if floor.is_some() && repaired.w >= caller.w {
             // A manifest log cut short may have named the floor of a step that
-            // left no table behind: with nothing folded, the reads below are
-            // right by the lower one too.
+            // left no table behind, as may one gone from a store that holds
+            // none: with nothing folded, the reads below are right by the
+            // lower one too.
+            let log_cut = log == LogHarm::Cut;
             let fits = match found.cmp(&caller.floor) {
-                std::cmp::Ordering::Less => log_cut,
+                std::cmp::Ordering::Less => {
+                    log_cut || log == LogHarm::Gone && report.recovered == 0
+                }
                 std::cmp::Ordering::Equal => true,
                 std::cmp::Ordering::Greater => !caller.floor_exact || log_cut,
             };
@@ -1761,7 +1802,13 @@ fn run_case(seed: u64, scene: &mut Scene, coverage: &Coverage) -> Result<(), Str
     let harm = Harm {
         damaged: !damage.is_empty(),
         power_lost: matches!(end, End::WithoutPower { .. }),
-        log_cut: damage.iter().any(|(what, _)| what == "truncated edits-#"),
+        log: if damage.iter().any(|(what, _)| what == "truncated edits-#") {
+            LogHarm::Cut
+        } else if damage.iter().any(|(what, _)| what == "deleted edits-#") {
+            LogHarm::Gone
+        } else {
+            LogHarm::None
+        },
     };
     caller.compaction_hidden = image.hides_a_compaction(&damage);
     // A table goes with the blob files it refers to.
@@ -2047,11 +2094,11 @@ impl Scene {
         let Harm {
             damaged,
             power_lost,
-            log_cut,
+            log,
         } = self.harm;
         std::fs::write(
             folder.join("harm"),
-            format!("{damaged} {power_lost} {log_cut}"),
+            format!("{damaged} {power_lost} {}", log.name()),
         )
         .expect("a dumped file");
         let unharmed: Vec<_> = self.unharmed.iter().map(|path| path.display()).collect();
@@ -2071,7 +2118,7 @@ impl Scene {
     /// Reads back what [`Self::dump`] wrote to `folder`.
     fn load(folder: &Path) -> Self {
         let harm = std::fs::read_to_string(folder.join("harm")).expect("a dump");
-        let mut harm = harm.split(' ').map(|word| word == "true");
+        let mut harm = harm.split(' ');
         let mut word = || harm.next().expect("three words");
         let next = std::fs::read_to_string(folder.join("next")).expect("a dump");
         let next = match *next.split(' ').collect::<Vec<_>>() {
@@ -2089,9 +2136,9 @@ impl Scene {
             image: Image::of(&StdFs, &folder.join("store")),
             caller: Caller::load(folder).expect("the caller's journal").0,
             harm: Harm {
-                damaged: word(),
-                power_lost: word(),
-                log_cut: word(),
+                damaged: word() == "true",
+                power_lost: word() == "true",
+                log: LogHarm::named(word()),
             },
             unharmed: std::fs::read_to_string(folder.join("unharmed"))
                 .expect("a dump")

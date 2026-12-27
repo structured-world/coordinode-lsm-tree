@@ -10,7 +10,7 @@ use super::repair_tmp_path;
 use crate::compaction::filter::{
     CompactionFilter, Context as FilterContext, Factory, ItemAccessor, Verdict,
 };
-use crate::fs::{FaultFs, Fs, FsOpenOptions, MemFs};
+use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, MemFs};
 use crate::{
     AbstractTree, Config, KvSeparationOptions, MAX_SEQNO, SeqNo, SequenceNumberCounter, TableId,
 };
@@ -696,6 +696,72 @@ fn repair_stopped_at_any_change_without_its_manifest_keeps_a_range_deleted() -> 
 #[test]
 fn repair_stopped_at_any_change_without_its_manifest_keeps_separated_values() -> crate::Result<()> {
     repair_stopped_at_each_change(Flavour::SeparatesValues, true)
+}
+
+/// A repair that cannot record a cut beside its input ends there, and the
+/// damage that tells the inputs lack rows stays on the disk. Guards against the
+/// damaged input being replaced all the same: with the rebuilt manifest lost
+/// too, the replacement read as a whole input, and the rows only the outputs
+/// held were given up with them.
+#[test]
+fn repair_that_cannot_record_a_cut_keeps_what_tells_it() -> crate::Result<()> {
+    for flavour in [Flavour::Folds, Flavour::Filters] {
+        let run = run(flavour)?;
+        let mut stopped = 0;
+        for case in [
+            // Every input holds rows behind the output, so none is removed.
+            Case {
+                inputs: [1, 0, 0],
+                outputs: 0b1,
+            },
+            Case {
+                inputs: [1, 0, 0],
+                outputs: 0b11,
+            },
+            Case {
+                inputs: [3, 2, 1],
+                outputs: 0b11,
+            },
+            Case {
+                inputs: [4, 3, 3],
+                outputs: 0b1,
+            },
+        ] {
+            // Each input has one cut to record at most. One of them fails, or
+            // all from there on.
+            for (recorded, failures) in
+                (0..u64::from(INPUTS)).flat_map(|recorded| [(recorded, 1), (recorded, u64::MAX)])
+            {
+                for loses_manifest in [false, true] {
+                    let fs = run.disk(case)?;
+                    let failing = FaultFs::new(fs.clone());
+                    failing.injector().arm(
+                        FaultRule::new(
+                            FaultOp::Rename,
+                            Fault::Error(crate::io::ErrorKind::PermissionDenied),
+                        )
+                        .on_path(".restrict-bound")
+                        .skip(recorded)
+                        .times(failures),
+                    );
+                    let first = config(Arc::new(failing), flavour)?.repair_with_salvage(true);
+                    if loses_manifest {
+                        lose_manifest(&fs)?;
+                    }
+                    let second = config(Arc::new(fs.clone()), flavour)?.repair_with_salvage(true);
+                    assert!(second.is_ok(), "{case:?}, {recorded}: {second:?}");
+                    run.check(flavour, case, &fs)?;
+                    match first {
+                        Ok(_) => {}
+                        Err(crate::Error::RepairedButUnopened { .. }) => stopped += 1,
+                        Err(e) => panic!("{case:?}, {recorded}: no report: {e:?}"),
+                    }
+                }
+            }
+        }
+        assert!(stopped > 0, "self-check: a cut was to be recorded");
+    }
+    Ok(())
 }
 
 #[test]

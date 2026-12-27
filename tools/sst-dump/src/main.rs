@@ -580,9 +580,7 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
         WalReplayScope::LostUpTo(bound) => {
             println!(
                 "wal replay:    REQUIRED — besides the usual tail, reconcile every retained \
-                 record whose key falls in a range below and whose seqno is at or below {bound} \
-                 or the retention floor, whichever is higher (all of them if the floor is not \
-                 known)",
+                 record whose key falls in a range below and whose seqno is at or below {bound}",
             );
         }
         // An unscopable loss has NEITHER a seqno bound NOR a key range: its

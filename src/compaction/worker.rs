@@ -2101,13 +2101,15 @@ struct SliceCaps {
 /// writer that writes them, bounds them, one more on every key of `cut_keys`
 /// (in key order) the slice passes, each holding the range tombstones of
 /// `tombstones`. No table or blob file spans two of `domains`, so each domain
-/// past the first a slice's keys lie in opens its outputs again.
+/// past the first a slice's keys lie in opens its outputs again. The last one
+/// may record the key the slice ends before, in at most `end_bytes`.
 #[cfg(feature = "std")]
 struct SliceOutputs<'a> {
     probe: &'a crate::table::multi_writer::BoundProbe,
     tombstones: crate::table::writer::RewriteLoad,
     cut_keys: &'a [UserKey],
     domains: Option<&'a dyn crate::KeyDomains>,
+    end_bytes: u64,
 }
 
 /// What a relocating pass moves: the frames its inputs point at in the
@@ -2759,6 +2761,14 @@ fn run_tight_space_compaction(
         return Ok(CompactionResult::nothing());
     }
     let tables_in = inputs.len();
+    // A slice ends before a key of the inputs, which its last output may
+    // record. A table that does not record its longest key may hold any.
+    const LONGEST_KEY: u64 = u16::MAX as u64;
+    let longest_input_key = inputs
+        .iter()
+        .map(|t| t.metadata.longest_user_key.unwrap_or(LONGEST_KEY))
+        .max()
+        .unwrap_or(0);
 
     let comparator = opts.config.comparator.clone();
     // A relocating merge writes the RELOCATED blob payload as well as the
@@ -2806,6 +2816,7 @@ fn run_tight_space_compaction(
         tombstones,
         cut_keys: &cut_keys,
         domains: opts.config.key_domains.as_deref(),
+        end_bytes: probe.slice_end_bound(longest_input_key),
     };
     // Recorded once the first slice takes a key: the pass is sure to run then.
     let mut estimate = Some(estimate);
@@ -2966,9 +2977,9 @@ fn run_tight_space_compaction(
     // makes the slice output shadow any surviving prefix in every crash window; a
     // later normal last-level compaction reclaims the deferred GC. The one pair
     // still dropped is a weak delete with its put: the output is marked
-    // `lineage_transformed`, and repair cuts the survivor where the pass ended,
-    // not at the output's last key. Space is still reclaimed here via the hole
-    // punch, which is what tight-space is for.
+    // `lineage_transformed` and records the key the slice ended before, where
+    // repair cuts the survivor, not behind the output's last key. Space is still
+    // reclaimed here via the hole punch, which is what tight-space is for.
     let bottommost_gc = false;
     let blobs_folder = opts.config.path.join(BLOBS_FOLDER);
     // Canonicalize range tombstones across all inputs (a boundary-spanning RT is

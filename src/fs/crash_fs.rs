@@ -104,10 +104,6 @@ struct CrashState {
     /// took, captured before it went: a crash that loses that step puts the
     /// link back, as it puts a file back from its durable image.
     links: HashMap<PathBuf, Link>,
-    /// Hard-linked names a queued removal took out of their link group, with
-    /// the group: a crash that loses the removal links the name back to a
-    /// name of that group still on disk.
-    unlinked: HashMap<PathBuf, u64>,
     /// What [`SyncMode::Barrier`] synced, in order, and no device flush or
     /// full sync has made durable since: a crash keeps a prefix of it.
     ordered: Vec<Ordered>,
@@ -131,9 +127,16 @@ enum Ordered {
     Entries(Vec<(PathBuf, bool)>),
     /// A removal issued behind an ordered sync: a barrier keeps it behind
     /// that sync, so a power loss that loses the sync loses the removal too
-    /// and leaves the file as the syncs before it made it. The flag says the
-    /// name's entry was not durable yet when it was removed.
-    Removed(PathBuf, bool),
+    /// and leaves the file as the syncs before it made it.
+    Removed {
+        name: PathBuf,
+        /// Whether the name's entry was not durable yet.
+        was_pending: bool,
+        /// The link group of the file the name was taken from. The name alone
+        /// does not tell that file: another may have taken the name since, and
+        /// lost it again.
+        group: Option<u64>,
+    },
     /// A rename issued behind an ordered sync, kept or lost whole: kept, the
     /// destination's old file and the source's name are gone and the
     /// destination holds `bytes`; lost, both names are as the syncs before it
@@ -147,10 +150,23 @@ enum Ordered {
     },
 }
 
+impl Ordered {
+    /// Whether the step takes `name` from the file that has it.
+    fn takes(&self, name: &Path) -> bool {
+        match self {
+            Self::Removed { name: gone, .. } => gone == name,
+            Self::Renamed { from, to, .. } => from == name || to == name,
+            Self::Image(..) | Self::Entries(_) => false,
+        }
+    }
+}
+
 impl CrashState {
     /// Makes durable the first `count` ordered steps, in the order they were
-    /// issued, and drops the rest.
-    fn settle(&mut self, count: usize) {
+    /// issued, and drops the rest. Returns the names whose removal was lost
+    /// from files with hard links, each with the link group of its file: the
+    /// name is to be a link of that file again.
+    fn settle(&mut self, count: usize) -> HashMap<PathBuf, u64> {
         let ordered = core::mem::take(&mut self.ordered);
         // A kept rename made its destination's entry with it: the entry is
         // durable from there, unless a later KEPT step takes the name again
@@ -169,15 +185,7 @@ impl CrashState {
                     .iter()
                     .take(count)
                     .skip(at + 1)
-                    .any(|later| match later {
-                        Ordered::Removed(name, _) => name == to,
-                        Ordered::Renamed {
-                            from: source,
-                            to: target,
-                            ..
-                        } => source == to || target == to,
-                        _ => false,
-                    })
+                    .any(|later| later.takes(to))
             })
             .map(|(_, to)| to.clone())
             .collect();
@@ -185,20 +193,23 @@ impl CrashState {
             self.pending_entries.remove(to);
         }
         let mut ordered = ordered.into_iter();
-        for sync in ordered.by_ref().take(count) {
+        for _ in 0..count {
+            let Some(sync) = ordered.next() else {
+                break;
+            };
+            let later = ordered.as_slice();
             match sync {
-                Ordered::Image(path, bytes) => self.set_durable(&path, bytes),
+                Ordered::Image(path, bytes) => self.set_durable_before(&path, bytes, later),
                 Ordered::Entries(entries) => {
                     for (entry, file) in &entries {
-                        self.entry_made_durable(entry, *file);
+                        self.entry_made_durable(entry, *file, later);
                     }
                 }
                 // Kept, in its place: the file is gone from here on, and an
                 // image of a file made under its name later still lands.
-                Ordered::Removed(path, _) => {
-                    self.durable.remove(&path);
-                    self.links.remove(&path);
-                    self.unlinked.remove(&path);
+                Ordered::Removed { name, .. } => {
+                    self.durable.remove(&name);
+                    self.links.remove(&name);
                 }
                 Ordered::Renamed {
                     from, to, bytes, ..
@@ -208,7 +219,7 @@ impl CrashState {
                     self.links.remove(&to);
                     let link = self.links.remove(&from);
                     if let Some(bytes) = bytes {
-                        self.set_durable(&to, bytes);
+                        self.set_durable_before(&to, bytes, later);
                     } else if let Some(target) = link {
                         // The link moved, under its new name.
                         self.links.insert(to, target);
@@ -221,11 +232,26 @@ impl CrashState {
         // entry durable comes before the lost one. The file stays as the kept
         // syncs left it; an entry made only after the removal is dropped,
         // one that was pending before it stays pending. A lost rename leaves
-        // both of its names so.
+        // both of its names so. The first lost step to take a name says which
+        // file has it: the ones after took it from files made since.
+        let mut unlinked = HashMap::new();
+        let mut taken = HashSet::new();
         for sync in ordered {
             match sync {
-                Ordered::Removed(path, false) => {
-                    self.pending_entries.remove(&path);
+                Ordered::Removed {
+                    name,
+                    was_pending,
+                    group,
+                } => {
+                    if !was_pending {
+                        self.pending_entries.remove(&name);
+                    }
+                    if taken.insert(name.clone()) {
+                        self.link_group.remove(&name);
+                        if let Some(group) = group {
+                            unlinked.insert(name, group);
+                        }
+                    }
                 }
                 Ordered::Renamed {
                     from,
@@ -240,10 +266,12 @@ impl CrashState {
                     if !to_pending {
                         self.pending_entries.remove(&to);
                     }
+                    taken.extend([from, to]);
                 }
-                _ => {}
+                Ordered::Image(..) | Ordered::Entries(_) => {}
             }
         }
+        unlinked
     }
 
     /// Makes durable every ordered step: a device flush, or a full sync that
@@ -255,11 +283,19 @@ impl CrashState {
     /// The entry `path` made durable by a sync of its directory. A regular
     /// file none of whose bytes was ever synced is still there after a power
     /// loss, empty: the file was made with its entry, and the bytes written
-    /// since are what no sync covered.
-    fn entry_made_durable(&mut self, path: &Path, file: bool) {
+    /// since are what no sync covered. One synced through another of its names
+    /// has the bytes of that sync. `later` are the ordered steps issued after
+    /// the sync.
+    fn entry_made_durable(&mut self, path: &Path, file: bool, later: &[Ordered]) {
         self.pending_entries.remove(path);
         if file && !self.durable.contains_key(path) {
-            self.set_durable(path, Vec::new());
+            let bytes = self
+                .names_before(path, later)
+                .iter()
+                .find_map(|name| self.durable.get(name))
+                .cloned()
+                .unwrap_or_default();
+            self.set_durable_before(path, bytes, later);
         }
     }
 
@@ -273,7 +309,7 @@ impl CrashState {
                 entries.retain(|(entry, _)| entry != path);
                 true
             }
-            Ordered::Removed(..) | Ordered::Renamed { .. } => true,
+            Ordered::Removed { .. } | Ordered::Renamed { .. } => true,
         });
     }
 
@@ -290,10 +326,40 @@ impl CrashState {
         }
     }
 
+    /// `path` and every name linked to the file it named before the steps
+    /// `later`, less the names that were another file's then.
+    fn names_before(&self, path: &Path, later: &[Ordered]) -> Vec<PathBuf> {
+        let group_of = |name: &Path| match later.iter().find(|step| step.takes(name)) {
+            Some(Ordered::Removed { group, .. }) => *group,
+            Some(_) => None,
+            None => self.link_group.get(name).copied(),
+        };
+        let mut names = alloc::vec![path.to_path_buf()];
+        let Some(group) = group_of(path) else {
+            return names;
+        };
+        let removed = later.iter().filter_map(|step| match step {
+            Ordered::Removed { name, .. } => Some(name),
+            _ => None,
+        });
+        for name in self.link_group.keys().chain(removed) {
+            if group_of(name) == Some(group) && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
     /// Records `bytes` as the durable image of `path` and of every name
     /// linked to it.
     fn set_durable(&mut self, path: &Path, bytes: Vec<u8>) {
-        let mut names = self.names_of(path);
+        self.set_durable_before(path, bytes, &[]);
+    }
+
+    /// [`Self::set_durable`] for the file `path` named before the steps
+    /// `later`.
+    fn set_durable_before(&mut self, path: &Path, bytes: Vec<u8>, later: &[Ordered]) {
+        let mut names = self.names_before(path, later);
         let last = names.pop().unwrap_or_else(|| path.to_path_buf());
         for name in names {
             self.durable.insert(name, bytes.clone());
@@ -309,7 +375,15 @@ impl CrashState {
         self.forget_ordered(path);
         self.durable.remove(path);
         self.links.remove(path);
-        self.unlinked.remove(path);
+        // The name is not to go back to the file a queued removal took it
+        // from.
+        for sync in &mut self.ordered {
+            if let Ordered::Removed { name, group, .. } = sync
+                && name == path
+            {
+                *group = None;
+            }
+        }
         self.pending_entries.remove(path);
         let touched = self.touched.remove(path);
         if let Some(group) = self.link_group.remove(path)
@@ -342,10 +416,9 @@ impl CrashState {
         self.durable.retain(|k, _| !k.starts_with(path));
         self.touched.retain(|k| !k.starts_with(path));
         self.links.retain(|k, _| !k.starts_with(path));
-        self.unlinked.retain(|k, _| !k.starts_with(path));
         self.pending_entries.retain(|k| !k.starts_with(path));
         self.ordered.retain_mut(|sync| match sync {
-            Ordered::Image(name, _) | Ordered::Removed(name, _) => !name.starts_with(path),
+            Ordered::Image(name, _) | Ordered::Removed { name, .. } => !name.starts_with(path),
             Ordered::Renamed { from, to, .. } => !from.starts_with(path) && !to.starts_with(path),
             Ordered::Entries(entries) => {
                 entries.retain(|(entry, _)| !entry.starts_with(path));
@@ -539,18 +612,16 @@ impl CrashFs {
         // The names the file had at each step, walking back: an image is of the
         // file, whichever of them it was synced through, and an entry step
         // takes a name from the file that had it or gives it to another.
-        let group = state.link_group.get(&name);
+        let own = state.link_group.get(&name).copied();
         let mut names = state.names_of(&name);
         for step in state.ordered.iter().rev() {
             match step {
                 Ordered::Image(of, bytes) if names.contains(of) => return Some(bytes.clone()),
                 Ordered::Renamed { to, bytes, .. } if names.contains(to) => return bytes.clone(),
-                Ordered::Removed(gone, _)
-                    if group.is_some() && state.unlinked.get(gone) == group =>
-                {
-                    names.push(gone.clone());
-                }
-                Ordered::Removed(gone, _) | Ordered::Renamed { from: gone, .. } => {
+                Ordered::Removed {
+                    name: gone, group, ..
+                } if own.is_some() && *group == own => names.push(gone.clone()),
+                Ordered::Removed { name: gone, .. } | Ordered::Renamed { from: gone, .. } => {
                     names.retain(|name| name != gone);
                     if names.is_empty() {
                         return None;
@@ -574,7 +645,7 @@ impl CrashFs {
     /// As [`crash`](Self::crash).
     pub fn crash_keeping(&self, kept: usize) {
         let mut state = self.state.lock();
-        state.settle(kept);
+        let mut unlinked = state.settle(kept);
         // An entry its directory never made durable is lost with whatever
         // content it had.
         let lost: Vec<PathBuf> = state.pending_entries.drain().collect();
@@ -599,10 +670,12 @@ impl CrashFs {
                 ),
             }
             state.forget_under(folder);
+            unlinked.retain(|name, _| !name.starts_with(folder));
         }
         for path in &lost {
             // One gone with a lost folder above it is gone already: its
             // removal below finds nothing.
+            unlinked.remove(path);
             state.durable.remove(path);
             state.links.remove(path);
             state.link_group.remove(path);
@@ -624,7 +697,7 @@ impl CrashFs {
                 self.restore_link(&path, link);
                 continue;
             }
-            if state.unlinked.contains_key(&path) {
+            if unlinked.contains_key(&path) {
                 // Linked back below, once its group's names are restored.
                 continue;
             }
@@ -645,9 +718,8 @@ impl CrashFs {
 
         // A hard link whose removal was lost comes back as a link of a name
         // its file still has, not as a copy of it.
-        let unlinked: Vec<(PathBuf, u64)> = state.unlinked.drain().collect();
         for (path, group) in unlinked {
-            self.relink(&state, &path, group);
+            self.relink(&mut state, path, group);
         }
 
         // Post-crash, only durable files exist and they are "clean"; a link
@@ -693,17 +765,18 @@ impl CrashFs {
         }
     }
 
-    /// Makes `path` a hard link of a name of link group `group` on disk, in
-    /// place of whatever the run left under it; with no such name left, the
-    /// file is gone with every name, and so is `path`.
-    fn relink(&self, state: &CrashState, path: &Path, group: u64) {
+    /// Makes `path` a name of link group `group` again, in place of whatever
+    /// the run left under it: a hard link of a name of the group on disk, or,
+    /// with none left, the file its durable image makes. Without an image the
+    /// file is gone, and so is `path`.
+    fn relink(&self, state: &mut CrashState, path: PathBuf, group: u64) {
         let source = state
             .link_group
             .iter()
             .filter(|&(_, &other)| other == group)
             .map(|(name, _)| name.clone())
             .find(|name| matches!(self.inner.exists(name), Ok(true)));
-        match self.inner.remove_file(path) {
+        match self.inner.remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => panic!(
@@ -711,16 +784,23 @@ impl CrashFs {
                 path.display()
             ),
         }
-        let Some(source) = source else {
+        if let Some(source) = source {
+            self.inner.hard_link(&source, &path).unwrap_or_else(|e| {
+                panic!(
+                    "crash(): linking {} back to {} failed: {e}",
+                    path.display(),
+                    source.display()
+                )
+            });
+            if let Some(bytes) = state.durable.get(&source).cloned() {
+                state.durable.insert(path.clone(), bytes);
+            }
+        } else if let Some(bytes) = state.durable.get(&path) {
+            self.restore_durable(&path, bytes);
+        } else {
             return;
-        };
-        self.inner.hard_link(&source, path).unwrap_or_else(|e| {
-            panic!(
-                "crash(): linking {} back to {} failed: {e}",
-                path.display(),
-                source.display()
-            )
-        });
+        }
+        state.link_group.insert(path, group);
     }
 
     /// Puts back the symbolic link `path`, in place of whatever the run left
@@ -981,7 +1061,7 @@ impl CrashFs {
         }
         state.settle_all();
         for (entry, file) in &covered {
-            state.entry_made_durable(entry, *file);
+            state.entry_made_durable(entry, *file, &[]);
         }
         Ok(())
     }
@@ -1007,7 +1087,14 @@ impl CrashFs {
             let mut state = self.state.lock();
             state.touched.insert(dst.to_path_buf());
             state.pending_entries.insert(dst.to_path_buf());
-            (state.durable.get(src).cloned(), state.touched.contains(src))
+            // The image under a name a queued step took is the file's that had
+            // it before.
+            let image = if state.ordered.iter().any(|step| step.takes(src)) {
+                None
+            } else {
+                state.durable.get(src).cloned()
+            };
+            (image, state.touched.contains(src))
         };
         let dst_image = match src_durable {
             Some(bytes) => Some(bytes),
@@ -1146,24 +1233,26 @@ impl Fs for CrashFs {
         }
         let was_pending = state.pending_entries.contains(&name);
         // A name with hard links leaves its group now, so a file made under
-        // it later is its own; a lost removal links it back to the group.
-        if state.names_of(&name).len() > 1
-            && let Some(group) = state.link_group.remove(&name)
+        // it later is its own; a lost removal links it back to the group. Its
+        // image stays: it is what the name had before the queued steps.
+        let group = state.link_group.remove(&name);
+        if let Some(group) = group
+            && state.touched.contains(&name)
         {
-            if state.touched.contains(&name) {
-                let survivors: Vec<PathBuf> = state
-                    .link_group
-                    .iter()
-                    .filter(|&(_, &other)| other == group)
-                    .map(|(other, _)| other.clone())
-                    .collect();
-                state.touched.extend(survivors);
-            }
-            state.durable.remove(&name);
-            state.unlinked.insert(name.clone(), group);
+            let survivors: Vec<PathBuf> = state
+                .link_group
+                .iter()
+                .filter(|&(_, &other)| other == group)
+                .map(|(other, _)| other.clone())
+                .collect();
+            state.touched.extend(survivors);
         }
         state.touched.insert(name.clone());
-        state.ordered.push(Ordered::Removed(name, was_pending));
+        state.ordered.push(Ordered::Removed {
+            name,
+            was_pending,
+            group,
+        });
         Ok(())
     }
 
@@ -1247,15 +1336,7 @@ impl Fs for CrashFs {
             // it held (a removal, a rename away or onto it): what the name
             // had before belongs to that file. The file renamed now has only
             // what that step and the ones after gave it.
-            let since = state.ordered.iter().rposition(|sync| match sync {
-                Ordered::Removed(name, _) => name.as_path() == from,
-                Ordered::Renamed {
-                    from: source,
-                    to: target,
-                    ..
-                } => source.as_path() == from || target.as_path() == from,
-                _ => false,
-            });
+            let since = state.ordered.iter().rposition(|sync| sync.takes(from));
             let queued = state
                 .ordered
                 .iter()
@@ -1289,6 +1370,8 @@ impl Fs for CrashFs {
             state.touched.insert(to.to_path_buf());
             // The destination's entry is new until its directory is synced.
             state.pending_entries.insert(to.to_path_buf());
+            // The group of the file replaced is not the renamed one's.
+            state.link_group.remove(to);
             if let Some(group) = state.link_group.remove(from) {
                 state.link_group.insert(to.to_path_buf(), group);
             }
@@ -1312,7 +1395,7 @@ impl Fs for CrashFs {
         for sync in &mut state.ordered {
             match sync {
                 Ordered::Image(name, _) if name.as_path() == from => *name = to.to_path_buf(),
-                Ordered::Image(..) | Ordered::Removed(..) | Ordered::Renamed { .. } => {}
+                Ordered::Image(..) | Ordered::Removed { .. } | Ordered::Renamed { .. } => {}
                 Ordered::Entries(entries) => entries.retain(|(entry, _)| entry != from),
             }
         }

@@ -275,11 +275,10 @@ take in operands only the log holds.
      of step 3 for its merge operands, and end with step 6.
    - `LostUpTo(b)` — in addition to the tail, replay every RETAINED record
      whose key falls inside a `lost_coverage` range and whose seqno is at or
-     below `b` or the retention floor `F` of step 5, whichever is higher (all
-     of them if `F` is not known). `b` is the highest seqno the lost tables
-     still showed, and up to `F` that says too little: a compaction may have
-     zeroed the seqnos they held, or dropped a delete above `b` together with
-     the put below it, which a replay up to `b` alone would bring back.
+     below `b`. `b` is the highest seqno the lost tables still showed, or the
+     retention floor `F` of step 5 if that is higher: up to `F` a compaction
+     may have zeroed the seqnos they held, or dropped a delete above them
+     together with the put below it, which a shorter replay would bring back.
    - `FullHistory` — same, with no seqno filter: a loss whose sequence base
      died with the manifest, or an excluded table whose coverage never
      parsed (`unknowable_losses`), leaves no bound that scopes the damage.
@@ -418,8 +417,7 @@ from both the engine and the log — that is precisely the loss
 `lost_coverage` reports. A deployment that wants repairs to be lossless must
 ARCHIVE trimmed segments (a retention window) instead of deleting them at the
 watermark, and `wal_replay_scope()` tells it how deep the archive must reach:
-up to `b` or `F`, whichever is higher, for `LostUpTo(b)`, unbounded for
-`FullHistory`.
+up to `b` for `LostUpTo(b)`, unbounded for `FullHistory`.
 
 Run all six steps BEFORE publishing your visible watermark, so readers never
 observe the repaired-but-not-yet-reconciled state.
@@ -451,8 +449,10 @@ before the first one.
 One loss leaves no entry: a manifest edit log that later damage cut off between
 two records reads as the shorter log it once was. Tables the lost edits named are
 then missed or found unnamed, but the floor of an edit that named none (a `clear`
-of a store without tables) is gone unseen. The floor then reads too low where
-nothing was folded, and the replay is still right.
+of a store without tables) is gone unseen. So it is with the whole log gone from
+beside the first snapshot of a store that holds no file: what is left reads as a
+creation cut short. The floor then reads too low where nothing was folded, and
+the replay is still right.
 
 The two ways of being wrong are not alike. Too high a floor refuses more
 snapshots and leaves out more records, and the latest state is still right,

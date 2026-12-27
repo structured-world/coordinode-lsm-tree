@@ -913,6 +913,12 @@ pub struct Writer {
     /// the marker key `lineage_last`, only alongside `lineage`.
     lineage_last: bool,
 
+    /// The key a tight-space pass ended this slice before, for a slice's last
+    /// output whose window dropped keys: manifest repair cuts the inputs there
+    /// rather than behind the output's last row. Persisted as `lineage_end`,
+    /// only alongside `lineage`.
+    lineage_end: Option<UserKey>,
+
     /// What a synced flush writes about itself into the table (the `flush#`
     /// properties), so an open can install it with no manifest edit naming
     /// it; `None` for every other table.
@@ -1406,6 +1412,7 @@ impl Writer {
             lineage_prev: None,
             lineage_transformed: false,
             lineage_last: false,
+            lineage_end: None,
             flush_mark: None,
             writing: None,
             copied_writing_below: Vec::new(),
@@ -1746,6 +1753,7 @@ impl Writer {
             lineage_prev: self.lineage_prev,
             lineage_transformed: self.lineage_transformed,
             lineage_last: self.lineage_last,
+            lineage_end: self.lineage_end.clone(),
             flush_mark: self.flush_mark,
             writing_below: self.writing.as_ref().map_or_else(
                 || self.copied_writing_below.clone(),
@@ -2494,6 +2502,7 @@ impl Writer {
             .use_lineage_prev(meta.lineage_prev)
             .use_lineage_transformed(meta.lineage_transformed)
             .use_lineage_last(meta.lineage_last)
+            .use_lineage_end(meta.lineage_end.clone())
             .use_zone_map(has_zone_map)
             // A source with a seqno_bounds section keeps its seqno-scoped
             // block-skip: the writer re-derives the per-block ranges from
@@ -2819,6 +2828,38 @@ impl Writer {
     /// [`Self::lineage_last`]).
     pub(crate) fn mark_lineage_last(&mut self) {
         self.lineage_last = true;
+    }
+
+    /// Records the key this output's slice ended before (callable at finish
+    /// time; see [`Self::lineage_end`]).
+    #[cfg(feature = "std")]
+    pub(crate) fn mark_lineage_end(&mut self, end: UserKey) {
+        self.lineage_end = Some(end);
+    }
+
+    /// Bytes [`Self::mark_lineage_end`] adds to the table for a key of
+    /// `key_len` bytes, from above: the property in both meta copies.
+    #[cfg(feature = "std")]
+    pub(crate) fn lineage_end_bound(&self, key_len: u64) -> u64 {
+        // The property's name, and its lengths, seqno and type.
+        const ENTRY: u64 = b"lineage_end".len() as u64 + 32;
+        2 * crate::table::block::framed_len_bound(
+            ENTRY + key_len,
+            crate::table::block::BlockType::Meta,
+            CompressionType::None,
+            self.encryption.as_deref(),
+            self.ecc.map(|_| crate::table::block::EccParams::RS_4_2),
+        )
+    }
+
+    /// Sets the slice's end at build time (see [`Self::lineage_end`]); the
+    /// rewrite path carries a source table's onto its replacement.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub(crate) fn use_lineage_end(mut self, end: Option<UserKey>) -> Self {
+        self.assert_not_started("use_lineage_end");
+        self.lineage_end = end;
+        self
     }
 
     /// Makes the table describe itself as table `index` of synced flush `seq`
@@ -5837,6 +5878,9 @@ struct MetaSectionParams<'a> {
     /// `true` writes the `lineage_last` marker (only alongside `lineage`):
     /// this output closed its compaction run.
     lineage_last: bool,
+    /// `Some(_)` writes `lineage_end` (only alongside `lineage`): the key the
+    /// output's slice ended before.
+    lineage_end: Option<UserKey>,
     /// A synced flush's self-description: written as the `flush#` properties.
     flush_mark: Option<crate::table::meta::FlushMark>,
     /// The ids below this table's of the files its folder was still writing
@@ -6194,6 +6238,9 @@ fn encode_meta_payload(
         }
         if p.lineage_last {
             meta_items.push(meta("lineage_last", &[]));
+        }
+        if let Some(end) = &p.lineage_end {
+            meta_items.push(meta("lineage_end", end));
         }
     }
 

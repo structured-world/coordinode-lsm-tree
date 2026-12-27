@@ -401,12 +401,13 @@ without a manifest decides, run by run:
   key they do not hold, and no row a damaged slice may have lost. Where a weak
   delete took a put with it in one of the slices, the missing key is no sign of a
   loss, and their last key does not tell how far the pass came. A pass ends each
-  slice before one key for all its inputs, so the least restriction above the
-  slices is taken for the cut instead. Under a
-  comparator other than the byte order there is no key to name for the cut, so
-  only an input held whole gives way there. An input that has to stay overlaps
-  the slices: without a merge operator both are kept and read right, with one
-  the repair fails with `Unrecoverable` and removes nothing.
+  slice before one key for all its inputs, and such a slice records that key in
+  its metadata, so the cut is made there. A slice written by a release that did
+  not record it is taken to end at its last key. Under a comparator other than
+  the byte order there is no key to name for the cut, so only an input held
+  whole gives way there. An input that has to stay overlaps the slices: without
+  a merge operator both are kept and read right, with one the repair fails with
+  `Unrecoverable` and removes nothing.
   The last slice consumes the rest of every input, and they are removed one by
   one. One that is gone may therefore have been consumed by a slice whose rows
   the others seem to hold: such a slice is kept, and the others give way to it.
@@ -431,9 +432,10 @@ without a manifest decides, run by run:
   noted anywhere: one is damaged or gone, one is restricted past the first
   output, or none reaches down to where that output starts. The repair records
   each cut in a `.restrict-bound` sidecar right after its commit and before it
-  replaces a damaged input, so wherever it is stopped, and with the manifest it
-  wrote lost as well, the next repair finds one or the other and decides the
-  same.
+  replaces a damaged input, and replaces none if a sidecar cannot be written
+  (`RepairedButUnopened`, which the next open finishes). So wherever it is
+  stopped, and with the manifest it wrote lost as well, the next repair finds
+  one or the other and decides the same.
 - **A run with an input gone or emptied and every output there, one or more
   damaged**, was installed, and the inputs left are the ones the tree was
   removing. Under a merge operator, or where the run removed rows, they are left
