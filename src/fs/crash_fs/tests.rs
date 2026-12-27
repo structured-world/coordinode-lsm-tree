@@ -2572,6 +2572,57 @@ fn a_queued_rename_does_not_take_the_name_from_a_linked_file_renamed_onto_it() {
     }
 }
 
+/// The same of the name a queued rename moved its file off. Guards against a
+/// power loss that keeps that rename dropping the bytes of the linked file put
+/// there since, and against one that loses it bringing the moved file back
+/// there beside its new name.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_queued_rename_does_not_take_its_old_name_from_a_linked_file_renamed_onto_it() {
+    for keeps_the_rename in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let fs = CrashFs::new(crate::fs::StdFs);
+        let [name, before, moved, moved_link, other] =
+            ["name", "before", "moved", "moved-link", "other"].map(|name| dir.path().join(name));
+        for (path, content) in [(&name, b"A"), (&before, b"B"), (&moved, b"C")] {
+            write_synced(
+                &fs,
+                folder,
+                path.to_str().unwrap(),
+                content,
+                SyncMode::Normal,
+            );
+        }
+        fs.hard_link(&moved, &moved_link).unwrap();
+        fs.sync_directory(dir.path()).unwrap();
+        write_synced(
+            &fs,
+            folder,
+            other.to_str().unwrap(),
+            b"X",
+            SyncMode::Barrier,
+        );
+        fs.rename(&before, &name).unwrap();
+        let kept = fs.ordered_steps();
+        fs.rename(&moved, &before).unwrap();
+        assert_eq!(fs.ordered_steps(), kept, "the second rename is not queued");
+        assert_eq!(fs.synced_content(&before).as_deref(), Some(&b"C"[..]));
+
+        fs.crash_keeping(if keeps_the_rename { kept } else { 0 });
+        assert_eq!(read(&fs, moved_link.to_str().unwrap()), b"C");
+        let expected: &[u8] = if keeps_the_rename { b"B" } else { b"A" };
+        assert_eq!(read(&fs, name.to_str().unwrap()), expected);
+        // The entry of the second rename was synced by nothing. Without the
+        // first one lost, its name was there before.
+        if fs.exists(&before).unwrap() {
+            assert_eq!(read(&fs, before.to_str().unwrap()), b"C");
+        } else {
+            assert!(keeps_the_rename, "the name had a durable entry");
+        }
+    }
+}
+
 /// Bytes a barrier synced through one hard link stay with the file when that
 /// name is given to another. Guards against them being dropped with the name:
 /// the other link then fell back to what was durable before.

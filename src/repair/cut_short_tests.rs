@@ -10,7 +10,7 @@ use super::repair_tmp_path;
 use crate::compaction::filter::{
     CompactionFilter, Context as FilterContext, Factory, ItemAccessor, Verdict,
 };
-use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, MemFs};
+use crate::fs::{CrashFs, Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, MemFs};
 use crate::{
     AbstractTree, Config, KvSeparationOptions, MAX_SEQNO, SeqNo, SequenceNumberCounter, TableId,
 };
@@ -866,6 +866,80 @@ fn repair_retried_while_a_cut_cannot_be_recorded_keeps_what_tells_it() -> crate:
 #[test]
 fn open_while_a_cut_cannot_be_recorded_keeps_what_tells_it() -> crate::Result<()> {
     retry_that_cannot_record_a_cut(|config| config.open().map(drop))
+}
+
+/// A sync of the tables' folder fails in a repair and again in its retry, power
+/// is lost and the manifest too, and the last repair still keeps every write
+/// once. Guards against a retry that finds the record of a cut, which a power
+/// loss can still take, and replaces the damaged input although it could not
+/// make that record durable.
+#[test]
+fn repair_retried_while_the_folder_does_not_sync_keeps_what_tells_a_cut() -> crate::Result<()> {
+    let flavour = Flavour::Folds;
+    let run = run(flavour)?;
+    let case = Case {
+        inputs: [1, 0, 0],
+        outputs: 0b11,
+    };
+    let damaged = table_path(0)?;
+    let found = files(&run.disk(case)?)?.remove(&damaged);
+    assert!(found.is_some(), "self-check: the damaged input is there");
+    // Repairs what `disk` holds, the sync after the first `skip` failing. Says
+    // whether there was one to fail, and whether it was the one behind the
+    // swap of the damaged input: a disk keeps the old file or the new one
+    // under that name then, `CrashFs` neither.
+    let repair = |disk: &CrashFs, skip: u64| -> crate::Result<(bool, bool)> {
+        let failing = FaultFs::new(disk.clone());
+        let injector = failing.injector();
+        injector.arm(
+            FaultRule::new(
+                FaultOp::SyncDirectory,
+                Fault::Error(crate::io::ErrorKind::PermissionDenied),
+            )
+            .on_path("tables")
+            .skip(skip)
+            .once(),
+        );
+        let repaired = config(Arc::new(failing), flavour)?.repair_with_salvage(true);
+        let failed = injector.exhausted_rules() > 0;
+        assert!(failed || repaired.is_ok(), "{skip}: {repaired:?}");
+        let swapped = files(disk)?.remove(&damaged) != found;
+        Ok((failed, failed && repaired.is_err() && swapped))
+    };
+    // The retry finishes the first repair by its manifest, or repairs anew
+    // without it.
+    for loses_manifest in [false, true] {
+        let mut both_failed = 0;
+        for first in 0.. {
+            let mut first_failed = false;
+            for second in 0.. {
+                let fs = run.disk(case)?;
+                let disk = CrashFs::new(fs.clone());
+                let (failed, first_in_doubt) = repair(&disk, first)?;
+                first_failed = failed;
+                if loses_manifest {
+                    lose_manifest(&fs)?;
+                }
+                let (second_failed, second_in_doubt) = repair(&disk, second)?;
+                if !first_in_doubt && !second_in_doubt {
+                    both_failed += u32::from(first_failed && second_failed);
+                    disk.crash();
+                }
+                lose_manifest(&fs)?;
+                let last = config(Arc::new(fs.clone()), flavour)?.repair_with_salvage(true);
+                assert!(last.is_ok(), "{first}, {second}: {last:?}");
+                run.check(flavour, case, &fs)?;
+                if !second_failed {
+                    break;
+                }
+            }
+            if !first_failed {
+                break;
+            }
+        }
+        assert!(both_failed > 0, "self-check: there were syncs to fail");
+    }
+    Ok(())
 }
 
 #[test]

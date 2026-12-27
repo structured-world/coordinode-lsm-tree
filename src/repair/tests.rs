@@ -723,16 +723,31 @@ fn finish_published_swaps_makes_a_found_record_durable_before_the_swap() -> crat
         path: cold,
         fs: Arc::clone(&fs),
     }]);
-    super::finish_published_swaps(
-        &config,
-        &core::iter::once((1, crate::UserKey::from("m"))).collect(),
-        &[super::PublishedSwap {
-            fs,
-            tmp_path: replacement.clone(),
-            table_path: damaged,
-            id: 2,
-        }],
-    )?;
+    let restrictions = core::iter::once((1, crate::UserKey::from("m"))).collect();
+    let swaps = [super::PublishedSwap {
+        fs,
+        tmp_path: replacement.clone(),
+        table_path: damaged,
+        id: 2,
+    }];
+    // A record that still cannot be made durable leaves the damage in place.
+    failing.injector().arm(
+        FaultRule::new(
+            FaultOp::SyncDirectory,
+            Fault::Error(crate::io::ErrorKind::Other),
+        )
+        .once(),
+    );
+    let still_failing = config
+        .clone()
+        .with_shared_fs(Arc::new(failing) as Arc<dyn Fs>);
+    assert!(
+        super::finish_published_swaps(&still_failing, &restrictions, &swaps).is_err(),
+        "the failed sync of the record is lost",
+    );
+    assert!(crash.exists(&replacement)?, "the damage is swapped away");
+
+    super::finish_published_swaps(&config, &restrictions, &swaps)?;
     crash.crash();
     assert!(
         !crash.exists(&replacement)?,
