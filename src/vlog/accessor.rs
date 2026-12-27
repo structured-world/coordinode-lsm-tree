@@ -349,7 +349,7 @@ impl<'a> Accessor<'a> {
         size: usize,
         ahead: &mut Option<AskAhead<'_>>,
     ) -> bool {
-        let warm = crate::file::is_warm(file, offset);
+        let warm = crate::file::holds(file, offset, size as u64);
         if warm == Some(true) {
             return true;
         }
@@ -556,8 +556,8 @@ impl<'a> Accessor<'a> {
         }
         let file = self.file(tree_id, blob_file).ok()?;
         if ahead.when == AskWhen::UnlessHeld {
-            let (start, _) = chunks_span(blob_file, head_frame, read).ok()?;
-            if crate::file::is_warm(file.as_ref(), start) == Some(true) {
+            let (start, end) = chunks_span(blob_file, head_frame, read).ok()?;
+            if crate::file::holds(file.as_ref(), start, end - start) == Some(true) {
                 streams.chunks_found_held(tree_id, head, ask.last);
                 return None;
             }

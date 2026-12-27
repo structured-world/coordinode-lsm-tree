@@ -431,6 +431,13 @@ pub(crate) fn is_warm(_file: &dyn FsFile, _offset: u64) -> Option<bool> {
     None
 }
 
+/// Whether the page cache holds the `size` bytes of `file` at `offset`, told by
+/// the middle one: the pages at their ends hold bytes of what lies next to them,
+/// and a read of that brought them in.
+pub(crate) fn holds(file: &dyn FsFile, offset: u64, size: u64) -> Option<bool> {
+    is_warm(file, offset + size / 2)
+}
+
 /// [`read_exact`] that calls `waits` before it waits for the device, or may:
 /// not at all where the page cache holds every byte and the backend can tell,
 /// which costs that read no call beyond its own. For a range likely held: one
