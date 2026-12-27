@@ -132,6 +132,14 @@ impl RowPageSet {
         Self::Range(0..count)
     }
 
+    /// How many row pages are selected.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Range(range) => range.len(),
+            Self::Listed(listed) => listed.len(),
+        }
+    }
+
     /// The selected row pages, ascending.
     fn iter(&self) -> impl Iterator<Item = u16> + '_ {
         let (range, listed) = match self {
@@ -387,7 +395,13 @@ impl Wanted<'_> {
     /// page count plus its row page, and only the parts are looked at.
     fn slots(&self, directory: &PageDirectory) -> PageSlots {
         let row_page_count = directory.row_pages().len();
-        let mut slots = PageSlots::new();
+        // Each column is one part, so a projection wants no more parts than it
+        // names columns.
+        let parts = directory.entries().len() / row_page_count.max(1);
+        let wanted = self
+            .columns
+            .map_or(parts, |columns| columns.len().min(parts));
+        let mut slots = PageSlots::with_capacity(wanted * self.row_pages.len());
         for (part, first) in directory
             .entries()
             .iter()
@@ -1507,25 +1521,32 @@ impl RowGroupBlocks {
     pub(crate) fn to_row_pages(&self, copied: &mut usize) -> crate::Result<RowPages> {
         use crate::table::columnar::{Column, ColumnBatch, DecodeBudget};
 
-        let outside = || crate::Error::InvalidHeader("columnar: row page outside the group");
         let mut budget = DecodeBudget::default();
-        let (ordinals, columns) = self.by_row_page(
+        let row_pages = self.row_pages.len();
+        let per_page = self.pages.len() / row_pages.max(1);
+        let mut ordinals = Vec::with_capacity(row_pages);
+        let mut batches = Vec::with_capacity(row_pages);
+        for ordinal in self.row_pages.iter() {
+            ordinals.push(ordinal);
+            batches.push(ColumnBatch {
+                row_count: self
+                    .directory
+                    .row_page_rows(ordinal)
+                    .ok_or(Self::OUTSIDE_THE_GROUP)?,
+                columns: Vec::with_capacity(per_page),
+            });
+        }
+        self.each_page(
             |_| true,
             |page, rows, stamp| Column::decode_page(page, rows, stamp, copied, &mut budget),
             |column| column.column_id,
+            |at, column| {
+                let batch = batches.get_mut(at.place).ok_or(Self::OUTSIDE_THE_GROUP)?;
+                batch.columns.push(column);
+                Ok(())
+            },
         )?;
-        let mut batches = Vec::with_capacity(ordinals.len());
-        for (columns, &ordinal) in columns.into_iter().zip(&ordinals) {
-            let row_count = self.directory.row_page_rows(ordinal).ok_or_else(outside)?;
-            batches.push(ColumnBatch {
-                row_count,
-                columns: columns.into_vec(),
-            });
-        }
-        Ok(RowPages {
-            ordinals: ordinals.into_vec(),
-            batches,
-        })
+        Ok(RowPages { ordinals, batches })
     }
 
     /// The pages of the columns `want` names among those the read selected,
@@ -1546,25 +1567,42 @@ impl RowGroupBlocks {
     ) -> crate::Result<PerRowPage<crate::table::columnar::RowPageColumns<'_>>> {
         use crate::table::columnar::{Column, RowPageColumns};
 
-        let (ordinals, columns) = self.by_row_page(
+        // Every row page's list is made where it stays, at the size it ends
+        // at: a parsed column is large, so a list that grew, or one built
+        // elsewhere and moved in, would copy them all again.
+        let row_pages = self.row_pages.len();
+        let per_page = self.pages.len() / row_pages.max(1);
+        let mut pages = PerRowPage::with_capacity(row_pages);
+        for ordinal in self.row_pages.iter() {
+            pages.push(RowPageColumns {
+                ordinal,
+                start: self
+                    .directory
+                    .row_page_start(ordinal)
+                    .ok_or(Self::OUTSIDE_THE_GROUP)?,
+                rows: self
+                    .directory
+                    .row_page_rows(ordinal)
+                    .ok_or(Self::OUTSIDE_THE_GROUP)?,
+                columns: PageColumns::with_capacity(per_page),
+            });
+        }
+        self.each_page(
             want,
             |page, rows, stamp| budget.parsed(Column::parse_page(page, rows, stamp)?),
             |column| column.column_id,
+            |at, column| {
+                let page = pages.get_mut(at.place).ok_or(Self::OUTSIDE_THE_GROUP)?;
+                page.columns.push(column);
+                Ok(())
+            },
         )?;
-        let outside = || crate::Error::InvalidHeader("columnar: row page outside the group");
-        columns
-            .into_iter()
-            .zip(ordinals)
-            .map(|(columns, ordinal)| {
-                Ok(RowPageColumns {
-                    ordinal,
-                    start: self.directory.row_page_start(ordinal).ok_or_else(outside)?,
-                    rows: self.directory.row_page_rows(ordinal).ok_or_else(outside)?,
-                    columns,
-                })
-            })
-            .collect()
+        Ok(pages)
     }
+
+    /// What a read naming a row page the group does not have fails with.
+    const OUTSIDE_THE_GROUP: crate::Error =
+        crate::Error::InvalidHeader("columnar: row page outside the group");
 
     /// Refuses a group no reading of it can trust: one of no rows, or holding
     /// an encoding part this build does not decode.
@@ -1590,40 +1628,6 @@ impl RowGroupBlocks {
             ));
         }
         Ok(())
-    }
-
-    /// Reads every fetched page of a column `want` names with `read`, filing
-    /// what it returns under its row page: the selected row pages' ordinals
-    /// and, per row page in row order, its columns in write order.
-    /// `column_of` names the column a result holds, which must be the one the
-    /// directory filed its page under.
-    ///
-    /// The checks every reading of a group makes before trusting its pages
-    /// live here, so the decoded and the parsed readings cannot drift apart.
-    fn by_row_page<'s, T>(
-        &'s self,
-        want: impl Fn(u16) -> bool,
-        read: impl FnMut(&'s crate::Slice, u32, PageStamp) -> crate::Result<T>,
-        column_of: impl Fn(&T) -> u16,
-    ) -> crate::Result<(RowPageOrdinals, PerRowPage<PageColumns<T>>)> {
-        let ordinals: RowPageOrdinals = self.row_pages.iter().collect();
-        // One column list per row page read, sized for every column the read
-        // fetched.
-        let per_page = self.pages.len() / ordinals.len().max(1);
-        let mut columns: PerRowPage<PageColumns<T>> = ordinals
-            .iter()
-            .map(|_| PageColumns::with_capacity(per_page))
-            .collect();
-        self.each_page(want, read, column_of, |at, column| {
-            columns
-                .get_mut(at.place)
-                .ok_or(crate::Error::InvalidHeader(
-                    "columnar: page names a row page the group does not have",
-                ))?
-                .push(column);
-            Ok(())
-        })?;
-        Ok((ordinals, columns))
     }
 
     /// The pages of the columns `want` names among those the read selected,

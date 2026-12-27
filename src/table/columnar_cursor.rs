@@ -605,16 +605,19 @@ impl ColumnarCursor {
                 if keep.as_ref().is_some_and(|kept| kept.count() == 0) {
                     continue;
                 }
-                let columns = page
-                    .columns
-                    .into_iter()
+                let mut columns = Vec::with_capacity(page.columns.len());
+                for column in page.columns {
                     // A column read only for the predicate is never decoded.
-                    .filter(|c| self.added_predicate_column != Some(c.column_id))
-                    .map(|c| match &keep {
-                        Some(kept) => c.decode_rows(row_count, kept, &mut copied, &mut budget),
-                        None => c.decode(row_count, &mut copied, &mut budget),
-                    })
-                    .collect::<crate::Result<Vec<_>>>()?;
+                    if self.added_predicate_column == Some(column.column_id) {
+                        continue;
+                    }
+                    columns.push(match &keep {
+                        Some(kept) => {
+                            column.decode_rows(row_count, kept, &mut copied, &mut budget)?
+                        }
+                        None => column.decode(row_count, &mut copied, &mut budget)?,
+                    });
+                }
                 let at = PageAt {
                     group: *group,
                     ordinal,
@@ -770,12 +773,13 @@ impl Table {
             ));
         };
         let rows = page.rows;
-        page.columns
-            .into_iter()
-            .map(|column| match &at.rows {
-                Some(kept) => column.decode_rows(rows, kept, copied, &mut budget),
-                None => column.decode(rows, copied, &mut budget),
-            })
-            .collect()
+        let mut columns = Vec::with_capacity(page.columns.len());
+        for column in page.columns {
+            columns.push(match &at.rows {
+                Some(kept) => column.decode_rows(rows, kept, copied, &mut budget)?,
+                None => column.decode(rows, copied, &mut budget)?,
+            });
+        }
+        Ok(columns)
     }
 }

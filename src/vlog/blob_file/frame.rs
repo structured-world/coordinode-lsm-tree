@@ -539,7 +539,12 @@ impl DecodedFrame {
     ///
     /// As [`Self::chunk_table`], and a row that does not parse.
     pub(crate) fn chunk_specs(&self) -> crate::Result<ChunkSpecs> {
-        self.chunks()?.collect()
+        let chunks = self.chunks()?;
+        let mut specs = ChunkSpecs::with_capacity(chunks.len());
+        for spec in chunks {
+            specs.push(spec?);
+        }
+        Ok(specs)
     }
 
     /// Bytes this frame takes in a cache: what it decoded, its entries and

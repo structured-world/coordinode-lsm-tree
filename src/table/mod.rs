@@ -9574,7 +9574,8 @@ impl Table {
             .and_then(|starts| starts.get(&group.group.offset().0))
             .map(|&start| (self.delete_bitmap.as_ref(), start));
         let mut budget = DecodeBudget::default();
-        let mut pages: PerRowPage<WindowPage<'_>> = PerRowPage::new();
+        let selected = blocks.row_pages.len();
+        let mut pages: PerRowPage<WindowPage<'_>> = PerRowPage::with_capacity(selected);
         // A column's pages arrive in row order, so the first column opens each
         // page and the ones after it are added to the page in place.
         blocks.each_page_column(
@@ -9592,10 +9593,6 @@ impl Table {
         )?;
         // A row page none of whose columns arrived was never opened, and its
         // rows would go unasked. One that lacks some of them is refused below.
-        let selected = match &blocks.row_pages {
-            RowPageSet::Range(range) => range.len(),
-            RowPageSet::Listed(listed) => listed.len(),
-        };
         if pages.len() != selected {
             return Err(crate::Error::InvalidHeader(
                 "columnar: row group missing the intrinsic columns",
@@ -9643,7 +9640,7 @@ impl Table {
                 &PageWant::projected(&value_columns, RowPageSelect::Range(first.ordinal..end)),
             )?;
             let mut budget = budget.clone();
-            let mut values: PerRowPage<ValueColumns<'_>> = PerRowPage::new();
+            let mut values: PerRowPage<ValueColumns<'_>> = PerRowPage::with_capacity(run.len());
             blocks.each_page_column(
                 |column_id| column_id >= COL_VALUE,
                 &mut budget,
