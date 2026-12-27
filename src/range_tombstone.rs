@@ -218,6 +218,9 @@ pub(crate) struct TableTombstones {
     /// The highest seqno of any of them, `None` without tombstones. A table
     /// whose rows are newer than its tombstones is ruled out by it too.
     highest_seqno: Option<SeqNo>,
+    /// The greatest end, kept here so that a read rules the table out without
+    /// following `furthest`.
+    greatest_end: Option<UserKey>,
 }
 
 impl TableTombstones {
@@ -248,6 +251,7 @@ impl TableTombstones {
         }
         Self {
             highest_seqno: tombstones.iter().map(|rt| rt.seqno).max(),
+            greatest_end: last.map(|(_, end)| end.clone()),
             sorted: tombstones,
             furthest,
         }
@@ -257,21 +261,13 @@ impl TableTombstones {
         &self.sorted
     }
 
-    /// The end of the tombstone at `index` of `furthest`.
-    fn end_of(&self, index: u32) -> Option<&UserKey> {
-        self.sorted.get(index as usize).map(|rt| &rt.end)
-    }
-
     /// Whether `key` lies in the stretch from the first start to the greatest
     /// end: outside of it no tombstone holds the key. The stretch may reach
     /// past the table's key range.
     pub(crate) fn may_hold(&self, key: &[u8], comparator: &dyn UserComparator) -> bool {
         use core::cmp::Ordering;
 
-        let (Some(first), Some(end)) = (
-            self.sorted.first(),
-            self.furthest.last().and_then(|&index| self.end_of(index)),
-        ) else {
+        let (Some(first), Some(end)) = (self.sorted.first(), &self.greatest_end) else {
             return false;
         };
         comparator.compare(&first.start, key) != Ordering::Greater
@@ -327,14 +323,7 @@ impl TableTombstones {
         let mut found = None;
         // The furthest one known to reach past the key.
         let mut reaching = None;
-        for (index, (rt, &furthest)) in self
-            .sorted
-            .iter()
-            .zip(&self.furthest)
-            .enumerate()
-            .take(starting)
-            .rev()
-        {
+        for (index, rt) in self.sorted.iter().enumerate().take(starting).rev() {
             // The start is at or below the key by the search; the seqnos are
             // cheaper to compare than the end, so they go first.
             if Some(rt.seqno) <= floor || !rt.visible_at(read_seqno) {
@@ -346,17 +335,25 @@ impl TableTombstones {
                     break;
                 }
                 floor = found;
-            } else if furthest as usize == index {
-                break;
-            } else if reaching != Some(furthest) {
-                if self
-                    .end_of(furthest)
-                    .is_none_or(|end| comparator.compare(key, end) != Ordering::Less)
-                {
-                    break;
-                }
-                reaching = Some(furthest);
+                continue;
             }
+            if index == 0 {
+                break;
+            }
+            let furthest = self.furthest.get(index).map_or(index, |&at| at as usize);
+            if reaching == Some(furthest) {
+                continue;
+            }
+            // This one, which ends at or below the key, or an earlier one.
+            if furthest == index
+                || self
+                    .sorted
+                    .get(furthest)
+                    .is_none_or(|rt| comparator.compare(key, &rt.end) != Ordering::Less)
+            {
+                break;
+            }
+            reaching = Some(furthest);
         }
         found
     }
