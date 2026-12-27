@@ -4514,12 +4514,9 @@ impl Tree {
             .filter(|run| run.holds_range_tombstones())
             .flat_map(|run| run.iter())
         {
-            // The highest seqno of a table counts its tombstones: one not above
-            // the entry holds none that hides it.
-            if table.get_highest_seqno() > key_seqno
-                && table
-                    .tombstones()
-                    .hides(key, key_seqno, read_seqno, comparator)
+            if table
+                .tombstones()
+                .hides(key, key_seqno, read_seqno, comparator)
             {
                 return true;
             }

@@ -215,6 +215,9 @@ pub(crate) struct TableTombstones {
     /// and those before it: a walk back from a key ends once that one ends at
     /// or below the key, as none before it reaches the key either.
     furthest: Vec<u32>,
+    /// The highest seqno of any of them, `None` without tombstones. A table
+    /// whose rows are newer than its tombstones is ruled out by it too.
+    highest_seqno: Option<SeqNo>,
 }
 
 impl TableTombstones {
@@ -244,6 +247,7 @@ impl TableTombstones {
             last = Some(reaching);
         }
         Self {
+            highest_seqno: tombstones.iter().map(|rt| rt.seqno).max(),
             sorted: tombstones,
             furthest,
         }
@@ -310,6 +314,10 @@ impl TableTombstones {
     ) -> Option<SeqNo> {
         use core::cmp::Ordering;
 
+        // Also ends it without tombstones: `None` is above no floor.
+        if self.highest_seqno <= floor {
+            return None;
+        }
         if !self.may_hold(key, comparator) {
             return None;
         }
