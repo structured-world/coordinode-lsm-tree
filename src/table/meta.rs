@@ -409,6 +409,12 @@ pub struct ParsedMeta {
     /// it proves the surviving set is the run's COMPLETE output set.
     pub lineage_last: bool,
 
+    /// The key a tight-space pass ended this slice before, from the optional
+    /// `lineage_end` property: every input gave up all it held below that
+    /// key. Written on a slice's last output when the merge dropped keys while
+    /// writing it, since its last row then does not tell where the slice ended.
+    pub lineage_end: Option<crate::UserKey>,
+
     /// The ids below this table's of the files its folder was still writing
     /// when it was finished, ascending, from the optional `writing_below`
     /// property (empty when none was). Every other id below this table's in
@@ -957,6 +963,9 @@ impl ParsedMeta {
         let lineage_last = block
             .point_read(b"lineage_last", SeqNo::MAX, &cmp)?
             .is_some();
+        let lineage_end = block
+            .point_read(b"lineage_end", SeqNo::MAX, &cmp)?
+            .map(|item| item.value);
         // Consecutive little-endian ids, as `lineage`; absent when the
         // folder was writing no file below this one.
         let writing_below = match block.point_read(b"writing_below", SeqNo::MAX, &cmp)? {
@@ -1062,6 +1071,7 @@ impl ParsedMeta {
             lineage_prev,
             lineage_transformed,
             lineage_last,
+            lineage_end,
             writing_below,
             flush,
         })

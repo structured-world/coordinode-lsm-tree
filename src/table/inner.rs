@@ -4,8 +4,6 @@
 
 #[cfg(feature = "metrics")]
 use crate::metrics::Metrics;
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
 
 use super::{
     block_index::BlockIndexImpl, block_layout::BlockLayoutMap, meta::ParsedMeta,
@@ -19,7 +17,7 @@ use crate::{
     encryption::EncryptionProvider,
     file_accessor::FileAccessor,
     fs::Fs,
-    range_tombstone::RangeTombstone,
+    range_tombstone::TableTombstones,
     table::{filter::block::FilterBlock, writer::LinkedFile},
     tree::inner::TreeId,
 };
@@ -177,11 +175,7 @@ pub struct Inner {
     pub(crate) probe_stats: once_cell::race::OnceBox<crate::table::probe_stats::ProbeStats>,
 
     /// Range tombstones stored in this table. Loaded on open.
-    pub(crate) range_tombstones: Vec<RangeTombstone>,
-
-    /// The greatest end of `range_tombstones` in the tree's key order, so a
-    /// point read rules the table out in two compares.
-    pub(crate) range_tombstones_end: Option<crate::UserKey>,
+    pub(crate) range_tombstones: TableTombstones,
 
     /// Inner zstd-block layout index, loaded on open from the optional
     /// `block_layout` section. Empty (no entries) when the table has no

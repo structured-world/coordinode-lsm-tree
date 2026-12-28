@@ -19,6 +19,18 @@
 //! and P999 where there are enough samples to tell them from the maximum, and
 //! after them what a whole forward scan allocates: how many times, and its peak
 //! in bytes above where it began.
+//!
+//! With the `columnar` feature, a columnar scan of the same rows as well, in
+//! one table or cut into disjoint ones, each a group the scan reads on its
+//! own, under tombstones that each lie in one group or reach from the first to
+//! the last. Their keys are too long to be stored inline, as real ones are.
+//! `RT_MERGE_ONLY=columnar` runs these alone.
+//!
+//! And point reads over many tables that each hold tombstones across the whole
+//! key space, none of them over a key read, by where the rows lie: written
+//! after every tombstone, in the memtable (`memtable`) or in a table (`table`),
+//! or the bases written before them all and the operands after (`split`), where
+//! no table can be left out. `RT_MERGE_ONLY=tables` runs these alone.
 
 use lsm_tree::{
     AbstractTree, AnyTree, Config, Guard, MergeOperator, SeqNo, SequenceNumberCounter, UserValue,
@@ -159,6 +171,187 @@ fn timed(
     Ok(percentiles(samples))
 }
 
+/// Columnar scans to their first batch and whole, over `tables` disjoint
+/// tables under `tombstones` tombstones older than every row. `reaching` ones
+/// span all the tables; the others are narrow, spread between the keys.
+#[cfg(feature = "columnar")]
+fn columnar_scans(
+    passes: usize,
+    tables: u32,
+    tombstones: u32,
+    reaching: bool,
+) -> lsm_tree::Result<()> {
+    use lsm_tree::table::columnar::COL_USER_KEY;
+
+    /// Key `at` behind a prefix that keeps it out of the inline form.
+    fn long_key(at: u32) -> Vec<u8> {
+        [
+            b"a prefix of 28 bytes, shared".as_slice(),
+            &at.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    let folder = tempfile::tempdir()?;
+    let tree = Config::new(
+        &folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .open()?;
+    let AnyTree::Standard(tree) = tree else {
+        panic!("a standard tree");
+    };
+    tree.update_runtime_config(|config| config.columnar = true)?;
+
+    let mut seqno = 1;
+    for i in 0..tombstones {
+        let (start, end) = if reaching {
+            (i, KEYS * 2 + i)
+        } else {
+            let at = (u64::from(i) * u64::from(KEYS) / u64::from(tombstones)) as u32 * 2 + 1;
+            (at, at + 1)
+        };
+        tree.remove_range(long_key(start), long_key(end), seqno);
+        seqno += 1;
+    }
+    for i in 0..KEYS {
+        tree.insert(long_key(i * 2), [0_u8; 8], seqno);
+        seqno += 1;
+        if (i + 1) % (KEYS / tables) == 0 {
+            tree.flush_active_memtable(0)?;
+        }
+    }
+
+    let first_batch = timed(passes, 1, || {
+        let batch = tree
+            .columnar_scan(&[COL_USER_KEY][..], None, seqno, ..)?
+            .next();
+        assert!(batch.is_some());
+        Ok(())
+    })?;
+    let whole = || -> lsm_tree::Result<()> {
+        let mut rows = 0;
+        for batch in tree.columnar_scan(&[COL_USER_KEY][..], None, seqno, ..)? {
+            rows += batch?.row_count;
+        }
+        assert_eq!(rows, KEYS);
+        Ok(())
+    };
+    let scan = timed(passes, KEYS, whole)?;
+
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let allocations_before = ALLOCATIONS.load(Relaxed);
+    whole()?;
+    let allocations = ALLOCATIONS.load(Relaxed) - allocations_before;
+    let peak = PEAK.load(Relaxed) - before;
+
+    let reach = if reaching { "reaching" } else { "narrow" };
+    println!(
+        "columnar tables {tables} tombstones {tombstones} {reach}: \
+         first_batch {first_batch} ns, scan {scan} ns/row, \
+         {allocations} allocations, peak {peak} bytes",
+    );
+    Ok(())
+}
+
+/// Where the rows of [`gets_over_tables`] lie.
+#[derive(Clone, Copy, Debug)]
+enum Rows {
+    Memtable,
+    Table,
+    Split,
+}
+
+/// Point reads of `GETS` keys of `operands` operands each, over `tables`
+/// tables of `tombstones` tombstones each.
+fn gets_over_tables(
+    passes: usize,
+    tables: u32,
+    tombstones: u32,
+    operands: u32,
+    rows: Rows,
+) -> lsm_tree::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let tree = Config::new(
+        &folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_merge_operator(Some(Arc::new(Concat) as Arc<dyn MergeOperator>))
+    .open()?;
+
+    let mut seqno = 1;
+    let bases = |seqno: &mut SeqNo| {
+        for i in 0..GETS {
+            tree.insert(key(i), [0_u8; 8], *seqno);
+            *seqno += 1;
+        }
+    };
+    if matches!(rows, Rows::Split) {
+        bases(&mut seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    for _ in 0..tables {
+        for i in 0..tombstones {
+            // The first and the last lie at the ends, so each table's
+            // tombstones span every key.
+            let last = u64::from(tombstones - 1).max(1);
+            let at = (u64::from(i) * u64::from(GETS) / last) as u32 * 2;
+            let start = at.saturating_sub(1);
+            tree.remove_range(
+                start.to_be_bytes().to_vec(),
+                [start.to_be_bytes().as_slice(), &[0]].concat(),
+                seqno,
+            );
+            seqno += 1;
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    if !matches!(rows, Rows::Split) {
+        bases(&mut seqno);
+    }
+    for _ in 0..operands {
+        for i in 0..GETS {
+            tree.merge(key(i), [1_u8; 8], seqno);
+            seqno += 1;
+        }
+    }
+    if matches!(rows, Rows::Table) {
+        tree.flush_active_memtable(0)?;
+    }
+
+    // Key 0 is left out: the first tombstone of each table begins there.
+    let mut gets = Vec::with_capacity(passes * GETS as usize);
+    for _ in 0..passes {
+        for i in 1..GETS {
+            let at = key(i);
+            let start = Instant::now();
+            let value = tree.get(at, seqno)?;
+            gets.push(start.elapsed().as_nanos() as f64);
+            assert!(value.is_some());
+        }
+    }
+    let get = percentiles(gets);
+
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let allocations_before = ALLOCATIONS.load(Relaxed);
+    for i in 1..GETS {
+        assert!(tree.get(key(i), seqno)?.is_some());
+    }
+    let allocations = ALLOCATIONS.load(Relaxed) - allocations_before;
+    let peak = PEAK.load(Relaxed) - before;
+
+    println!(
+        "tables {tables} tombstones {tombstones} operands {operands} rows {rows:?}: \
+         get {get} ns, {:.1} allocations a get, peak {peak} bytes",
+        allocations as f64 / f64::from(GETS - 1),
+    );
+    Ok(())
+}
+
 fn main() -> lsm_tree::Result<()> {
     #[cfg(feature = "mimalloc")]
     eprintln!(
@@ -168,6 +361,34 @@ fn main() -> lsm_tree::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_SAMPLES);
+
+    let only = std::env::var("RT_MERGE_ONLY").ok();
+    let runs = |part: &str| only.as_deref().is_none_or(|only| only == part);
+
+    #[cfg(feature = "columnar")]
+    if runs("columnar") {
+        for tables in [1, 32] {
+            for tombstones in [0, 64, 1_000, 10_000] {
+                for reaching in [false, true] {
+                    columnar_scans(passes, tables, tombstones, reaching)?;
+                }
+            }
+        }
+    }
+    if runs("tables") {
+        for tables in [1, 16, 64] {
+            for tombstones in [2, 64, 1_000] {
+                for operands in [0, 4] {
+                    for rows in [Rows::Memtable, Rows::Table, Rows::Split] {
+                        gets_over_tables(passes, tables, tombstones, operands, rows)?;
+                    }
+                }
+            }
+        }
+    }
+    if only.is_some() {
+        return Ok(());
+    }
 
     for (tombstones, operands, newer) in [0, 1, 4, 16, 64, 256, 1_000, 10_000]
         .into_iter()

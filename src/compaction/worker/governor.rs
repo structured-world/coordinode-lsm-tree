@@ -974,7 +974,7 @@ impl<'a> SliceGovernor<'a> {
             .outputs
             .probe
             .rewrite_bound(&rows, m.cut_keys + m.table_domains.max(1) - 1);
-        (tables, blobs)
+        (tables + self.outputs.end_bytes, blobs)
     }
 }
 

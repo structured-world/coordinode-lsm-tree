@@ -206,6 +206,188 @@ impl PartialOrd for RangeTombstone {
     }
 }
 
+/// The range tombstones of one table, ordered for the reads of a key.
+#[derive(Debug, Default)]
+pub(crate) struct TableTombstones {
+    /// By start ascending, then by seqno descending, in the tree's key order.
+    sorted: Vec<RangeTombstone>,
+    /// For each of `sorted`, the index of the one that ends furthest among it
+    /// and those before it: a walk back from a key ends once that one ends at
+    /// or below the key, as none before it reaches the key either.
+    furthest: Vec<u32>,
+    /// The highest seqno of any of them, `None` without tombstones. A table
+    /// whose rows are newer than its tombstones is ruled out by it too.
+    highest_seqno: Option<SeqNo>,
+    /// The greatest end, kept here so that a read rules the table out without
+    /// following `furthest`.
+    greatest_end: Option<UserKey>,
+}
+
+impl TableTombstones {
+    pub(crate) fn new(
+        mut tombstones: Vec<RangeTombstone>,
+        comparator: &dyn UserComparator,
+    ) -> Self {
+        tombstones.sort_unstable_by(|a, b| {
+            comparator
+                .compare(&a.start, &b.start)
+                .then_with(|| b.seqno.cmp(&a.seqno))
+        });
+        let mut furthest = Vec::with_capacity(tombstones.len());
+        let mut last: Option<(u32, &UserKey)> = None;
+        // A table's tombstones are decoded from one block, whose length is a
+        // u32, so the indexes fit.
+        for (index, rt) in (0_u32..).zip(&tombstones) {
+            let reaching = match last {
+                Some(held)
+                    if comparator.compare(&rt.end, held.1) != core::cmp::Ordering::Greater =>
+                {
+                    held
+                }
+                _ => (index, &rt.end),
+            };
+            furthest.push(reaching.0);
+            last = Some(reaching);
+        }
+        Self {
+            highest_seqno: tombstones.iter().map(|rt| rt.seqno).max(),
+            greatest_end: last.map(|(_, end)| end.clone()),
+            sorted: tombstones,
+            furthest,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[RangeTombstone] {
+        &self.sorted
+    }
+
+    /// Those that may hold a key of `bounds`, found by two searches: every one
+    /// left out holds none, one in the slice may still end below the bounds.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn near(
+        &self,
+        bounds: &(core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
+        comparator: &dyn UserComparator,
+    ) -> &[RangeTombstone] {
+        use core::{cmp::Ordering, ops::Bound};
+
+        let to = self.sorted.partition_point(|rt| match &bounds.1 {
+            Bound::Included(hi) => comparator.compare(&rt.start, hi) != Ordering::Greater,
+            Bound::Excluded(hi) => comparator.compare(&rt.start, hi) == Ordering::Less,
+            Bound::Unbounded => true,
+        });
+        // The end furthest reached so far only grows, so those before the
+        // first that reaches past the lower bound end below it all.
+        let from = self.furthest.partition_point(|&at| match &bounds.0 {
+            Bound::Included(lo) | Bound::Excluded(lo) => self
+                .sorted
+                .get(at as usize)
+                .is_some_and(|rt| comparator.compare(&rt.end, lo) != Ordering::Greater),
+            Bound::Unbounded => false,
+        });
+        self.sorted.get(from..to).unwrap_or_default()
+    }
+
+    /// Whether `key` lies in the stretch from the first start to the greatest
+    /// end: outside of it no tombstone holds the key. The stretch may reach
+    /// past the table's key range.
+    pub(crate) fn may_hold(&self, key: &[u8], comparator: &dyn UserComparator) -> bool {
+        use core::cmp::Ordering;
+
+        let (Some(first), Some(end)) = (self.sorted.first(), &self.greatest_end) else {
+            return false;
+        };
+        comparator.compare(&first.start, key) != Ordering::Greater
+            && comparator.compare(key, end) == Ordering::Less
+    }
+
+    /// Whether a tombstone above `key_seqno` that a read at `read_seqno` sees
+    /// holds `key`.
+    pub(crate) fn hides(
+        &self,
+        key: &[u8],
+        key_seqno: SeqNo,
+        read_seqno: SeqNo,
+        comparator: &dyn UserComparator,
+    ) -> bool {
+        self.find::<false>(key, Some(key_seqno), read_seqno, comparator)
+            .is_some()
+    }
+
+    /// The seqno of the newest tombstone holding `key` that a read at
+    /// `read_seqno` sees, if it is above `floor`.
+    pub(crate) fn newest_over(
+        &self,
+        key: &[u8],
+        floor: Option<SeqNo>,
+        read_seqno: SeqNo,
+        comparator: &dyn UserComparator,
+    ) -> Option<SeqNo> {
+        self.find::<true>(key, floor, read_seqno, comparator)
+    }
+
+    /// The seqno of a tombstone holding `key`, above `floor` and seen at
+    /// `read_seqno`: the newest such one, or the first met.
+    fn find<const NEWEST: bool>(
+        &self,
+        key: &[u8],
+        mut floor: Option<SeqNo>,
+        read_seqno: SeqNo,
+        comparator: &dyn UserComparator,
+    ) -> Option<SeqNo> {
+        use core::cmp::Ordering;
+
+        // Also ends it without tombstones: `None` is above no floor.
+        if self.highest_seqno <= floor {
+            return None;
+        }
+        if !self.may_hold(key, comparator) {
+            return None;
+        }
+        // The first one starts at or below the key, as just compared.
+        let starting = 1 + self.sorted.get(1..).map_or(0, |later| {
+            later.partition_point(|rt| comparator.compare(&rt.start, key) != Ordering::Greater)
+        });
+        let mut found = None;
+        // The furthest one known to reach past the key: at first the one with
+        // the greatest end, compared above too.
+        let mut reaching = self.furthest.last().map(|&at| at as usize);
+        for (index, rt) in self.sorted.iter().enumerate().take(starting).rev() {
+            // The start is at or below the key by the search; the seqnos are
+            // cheaper to compare than the end, so they go first.
+            if Some(rt.seqno) <= floor || !rt.visible_at(read_seqno) {
+                continue;
+            }
+            if reaching == Some(index) || comparator.compare(key, &rt.end) == Ordering::Less {
+                found = Some(rt.seqno);
+                if !NEWEST {
+                    break;
+                }
+                floor = found;
+                continue;
+            }
+            if index == 0 {
+                break;
+            }
+            let furthest = self.furthest.get(index).map_or(index, |&at| at as usize);
+            if reaching == Some(furthest) {
+                continue;
+            }
+            // This one, which ends at or below the key, or an earlier one.
+            if furthest == index
+                || self
+                    .sorted
+                    .get(furthest)
+                    .is_none_or(|rt| comparator.compare(key, &rt.end) != Ordering::Less)
+            {
+                break;
+            }
+            reaching = Some(furthest);
+        }
+        found
+    }
+}
+
 /// Information about a covering range tombstone, used for table-skip decisions.
 ///
 /// A covering tombstone fully covers a table's key range and has a seqno

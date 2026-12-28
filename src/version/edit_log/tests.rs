@@ -252,14 +252,21 @@ fn an_edit_too_large_for_one_record_writes_nothing() -> crate::Result<()> {
     Ok(())
 }
 
+/// A log that is not there is no empty log: the replay says so, in every mode,
+/// and leaves it to recovery whether its edits were lost with it.
 #[test]
-fn replay_absent_log_is_empty() {
+fn replay_absent_log_says_it_is_not_there() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("edits-missing");
-    assert_eq!(
-        replay_log(&StdFs, &path, ManifestRecoveryMode::AbsoluteConsistency).expect("replay"),
-        Vec::new()
-    );
+    for mode in [
+        ManifestRecoveryMode::AbsoluteConsistency,
+        ManifestRecoveryMode::TolerateCorruptedTailRecords,
+    ] {
+        match replay_log(&StdFs, &path, mode) {
+            Err(crate::Error::Io(e)) => assert_eq!(e.kind(), crate::io::ErrorKind::NotFound),
+            other => panic!("{mode:?}: {other:?}"),
+        }
+    }
     assert_eq!(log_size(&StdFs, &path).expect("size"), 0);
 }
 

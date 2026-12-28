@@ -90,6 +90,71 @@ fn a_filter_reads_a_chunked_value_whole_under(
     Ok(())
 }
 
+/// Every compaction offers a value to the filter again, one the filter wrote
+/// included, which is why a filter has to leave its own output as it is. Guards
+/// the documented contract: were a rewritten value offered once only, a filter
+/// whose rule changed could no longer reach it.
+#[test]
+fn a_filter_is_asked_again_about_a_value_it_wrote() -> lsm_tree::Result<()> {
+    /// Marks a value once, and notes every value it is asked about.
+    struct Mark(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl CompactionFilter for Mark {
+        fn filter_item(
+            &mut self,
+            item: ItemAccessor<'_>,
+            _ctx: &CompactionFilterContext,
+        ) -> lsm_tree::Result<Verdict> {
+            let value = item.value()?.to_vec();
+            self.0.lock().unwrap().push(value.clone());
+            Ok(if value.starts_with(b"marked:") {
+                Verdict::Keep
+            } else {
+                Verdict::ReplaceValue([b"marked:", value.as_slice()].concat().into())
+            })
+        }
+    }
+    struct MarkFactory(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Factory for MarkFactory {
+        fn name(&self) -> &str {
+            "mark"
+        }
+        fn make_filter(&self, _ctx: &CompactionFilterContext) -> Box<dyn CompactionFilter> {
+            Box::new(Mark(self.0.clone()))
+        }
+    }
+
+    for separation in [
+        None,
+        Some(KvSeparationOptions::default().separation_threshold(2)),
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let folder = get_tmp_folder();
+        let tree = lsm_tree::Config::new(
+            &folder,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_kv_separation(separation)
+        .with_compaction_filter_factory(Some(Arc::new(MarkFactory(asked.clone()))))
+        .open()?;
+        tree.insert("k", "value", 0);
+        tree.flush_active_memtable(0)?;
+        for _ in 0..2 {
+            tree.major_compact(u64::MAX, 0)?;
+            assert_eq!(
+                tree.get("k", SeqNo::MAX)?.as_deref(),
+                Some(b"marked:value".as_slice()),
+            );
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [b"value".to_vec(), b"marked:value".to_vec()],
+            "the second compaction offers what the first wrote",
+        );
+    }
+    Ok(())
+}
+
 fn filter_basic(blob: bool) -> lsm_tree::Result<()> {
     struct FilterState {
         expect_blob: bool,

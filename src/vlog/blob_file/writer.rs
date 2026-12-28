@@ -420,7 +420,7 @@ type EncodedChunk = (Option<Vec<u8>>, ChunkSpec);
 
 /// The chunks of one value as encoded: in place for a value of up to eight
 /// chunks, as its rows are when it is read.
-type EncodedChunks = smallvec::SmallVec<[EncodedChunk; 8]>;
+type EncodedChunks = smallvec::SmallVec<EncodedChunk, 8>;
 
 /// A writer's codec as a worker holds it, its dictionary shared rather than
 /// borrowed: a worker outlives the borrow of the writer.

@@ -378,26 +378,19 @@ matching entry (and add one for a new subsystem).
   (`upgrade_version_with_seqno` clamps), so after a counter reset a drop or a
   filtering compaction cannot install below the current version and raise the
   floor only that far. A
-  manifest rebuilt by `Config::repair` seeds the floor from
-  `Config::repair_retention_floor` (default `0`): the tables cannot record it
-  and the engine must not guess it (see
-  [manifest-recovery.md](manifest-recovery.md#retention-floor)). Left at `0`
-  on a tree that had collected history, the repaired tree refuses nothing:
-  a read, and a `has_changed_in_range` over a window from before the lost
-  floor, answer from what is left. The floor does not cover the tables a
+  manifest rebuilt by `Config::repair` takes the highest floor the store
+  records: in its manifest, or, where that does not load, in what still reads
+  of it and in the tables of the synced flushes that part does not decide (see
+  [manifest-recovery.md](manifest-recovery.md#retention-floor)).
+  `Config::repair_retention_floor` raises it and never lowers it. A record that
+  was lost is not guessed: `RepairReport::unknowable_losses` is then not
+  empty, the floor may be too low, and a read, or a `has_changed_in_range`
+  over a window from before the lost floor, answers from what is left. The
+  floor does not cover the tables a
   repair excluded or salvaged in part, whatever its value: only the
   `RepairReport` names them, and neither call consults it. Their answers hold
-  again once the caller has replayed the reported loss (see
-  [external-wal.md](external-wal.md#4-replay-after-repair)). For a snapshot
-  read below a surviving newer record, and for `has_changed_in_range`, that
-  replay includes the lost records the newer one supersedes, which step 5
-  there skips: folding, zeroing and collecting a record all raise the floor to
-  its seqno or above, so above the floor a surviving record never stands for a
-  lost one. Step 5 applies at and below a floor above 0, and to the whole
-  history when the floor is not known. A floor known to be 0 says that nothing
-  was folded, and `has_changed_in_range` then answers a window from seqno 0:
-  step 5 applies to no record, and the lost ones of seqno 0 are replayed too.
-  A merge operand that survived is not replayed in any of these cases (test
+  again once the caller has replayed the reported loss with the floor known, by
+  [external-wal.md](external-wal.md#4-replay-after-repair) (test
   `lost_record_below_a_surviving_newer_one_is_met_once_written_back`).
 
 - **Retention costs the superseded versions above the floor, the history
@@ -420,14 +413,24 @@ matching entry (and add one for a new subsystem).
   Pinned by the `retained_history_*` tests in
   `tests/retention_by_live_readers.rs`.
 
-- **Re-applying a put / delete at its original seqno is idempotent; a merge
-  operand is NOT.** For a put or delete, the same (key, value, seqno) reproduces
-  the same MVCC version (an overwrite), which is what makes external-WAL replay
-  safe. A merge operand re-applied on top of its already-persisted self is folded
+- **Re-applying a put / delete at its original seqno changes no read; a merge
+  operand does.** An insert replaces no entry: the memtable keeps every entry of
+  one key and seqno, and a read finds the one applied last. A put or delete
+  applied again therefore reads the same, as long as the tables hold nothing
+  newer of the key. A merge operand re-applied on top of its already-persisted self is folded
   a second time by merge resolution (see [Merge operators](#merge-operators)
   below), so a counter would double-count. External-WAL replay must therefore
   apply each record exactly once, strictly above the durable watermark, never
   relying on over-replay being harmless (see [external-wal.md](external-wal.md)).
+
+- **A point read trusts a newer source to hold the newer records of a key.** It
+  returns what the memtable has without asking the tables, and what a level has
+  without asking the levels below; only level 0, and a deeper level of several
+  runs, is compared by seqno. A caller that writes a record older than one a
+  table already holds breaks this until both are in one level. A replay after a
+  repair does so, and ends with a flush and a major compaction for that reason
+  ([external-wal.md](external-wal.md#4-replay-after-repair), step 6; test
+  `reconciled_replay_folds_a_surviving_operand_onto_a_lost_put`).
 
 ## Range tombstones
 
@@ -436,6 +439,16 @@ matching entry (and add one for a new subsystem).
   seqno is newer than the point's; ordering vs point writes is by seqno, same as
   point deletes. Enforced in `src/range_tombstone.rs` /
   `src/range_tombstone_filter.rs` and the range-delete tests.
+- **A table's key range does not bound its range tombstones from above.** A
+  compaction cuts a tombstone at the next output's first key, or just past the
+  last output's last key, and leaves the recorded range at the rows, so that
+  outputs stay disjoint. None starts below the range, and a table of tombstones
+  alone takes its range from them. Every reader therefore finds a tombstone by its
+  own span, whatever the table's key range, and a repair takes such a table for
+  whole. Enforced in `src/table/multi_writer.rs` (`write_rts_to_writer`),
+  `src/range.rs`, `src/tree/mod.rs` and `src/table/mod.rs`
+  (`finish_meta_bounds`; test
+  `repair_keeps_compacted_tables_whose_range_tombstone_ends_past_their_keys`).
 - **A compaction drops a piece of a range tombstone only where no table outside
   it holds a key.** Each output takes the pieces of the tombstones within its
   share of the key space, so the pieces below the first output's first key and
@@ -478,8 +491,12 @@ matching entry (and add one for a new subsystem).
   operands oldest-to-newest on top of the base value; a partial fold during
   compaction must yield the same result as a full fold at read time, so the
   operator is required to be associative. A non-associative operator would make
-  the answer depend on compaction timing. Enforced in `src/merge.rs` /
-  `src/merge_source.rs` and the merge-operator tests.
+  the answer depend on compaction timing. A chain ends at a delete of the key, a
+  range tombstone's included: operands above it never fold with those below,
+  neither in a flush, whose tombstones lie in the memtables beside them, nor in a
+  compaction. Enforced in `src/merge.rs` /
+  `src/merge_source.rs` and the merge-operator tests
+  (`merge_flush_across_a_range_deletion_folds_only_what_is_above_it`).
 
 ## Recovery / ECC
 

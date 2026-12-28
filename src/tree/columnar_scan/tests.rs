@@ -7,6 +7,7 @@ use test_log::test;
 fn empty_scan(metrics: alloc::sync::Arc<crate::Metrics>) -> ColumnarScan {
     ColumnarScan {
         groups: alloc::collections::VecDeque::new(),
+        deletions: ScanDeletions::default(),
         current: None,
         projection: Vec::new(),
         fields: Vec::new(),
@@ -162,18 +163,69 @@ fn a_row_after_a_held_batch_is_written_after_it() -> crate::Result<()> {
     Ok(())
 }
 
+/// The last group of a scan is handed the collected tombstones themselves,
+/// not a copy of them, which a scan under many range deletions would pay for
+/// before its first batch; those starting past the group are left out, and a
+/// list where none reaches the group comes out empty.
+#[test]
+fn scan_deletions_over_the_last_group_hands_out_the_list_itself() {
+    let cmp = crate::comparator::default_comparator();
+    let cmp = cmp.as_ref();
+    let group = |min: &[u8], max: &[u8]| Group {
+        segments: alloc::vec![Segment {
+            source: Source::Memtable(alloc::sync::Arc::new(crate::memtable::Memtable::new(
+                0,
+                crate::comparator::default_comparator(),
+            ))),
+            min: min.into(),
+            max: max.into(),
+            global: 0,
+            visibility: SeqnoVisibility::All,
+            may_dup: true,
+            recency_rank: 0,
+            whole: true,
+            cells: false,
+        }],
+        max: max.into(),
+    };
+    let found: Vec<Deletion> = alloc::vec![
+        (b"c".into(), b"p".into(), 1),
+        (b"m".into(), b"n".into(), 2),
+        (b"x".into(), b"z".into(), 3),
+    ];
+    let expected: Vec<Deletion> = found.iter().take(2).cloned().collect();
+    let at = found.as_ptr();
+    let mut deletions = ScanDeletions {
+        ahead: found.into(),
+        entered: Vec::new(),
+    };
+    let over = deletions.over(&group(b"m", b"q"), None, cmp);
+    assert_eq!(expected, over);
+    assert_eq!(at, over.as_ptr(), "the list is moved, not copied");
+
+    let mut below = ScanDeletions {
+        ahead: alloc::vec![(b"c".into(), b"m".into(), 1)].into(),
+        entered: Vec::new(),
+    };
+    assert!(
+        below.over(&group(b"m", b"q"), None, cmp).is_empty(),
+        "an end is exclusive, so the only tombstone holds no key of the group"
+    );
+}
+
 /// The sweep finds a row covered exactly when some tombstone over it is
-/// newer than the row, whatever the tombstones' overlap and order: checked
-/// against every tombstone in turn, over keys that ascend and repeat.
+/// newer than the row, whatever the tombstones' overlap and the order of
+/// their seqnos: checked against every tombstone in turn, over keys that
+/// ascend and repeat.
 #[test]
 fn a_tombstone_sweep_covers_what_a_check_of_every_tombstone_covers() {
     let cmp = crate::comparator::default_comparator();
     let cmp = cmp.as_ref();
     let key = |i: u8| alloc::vec![b'k', i];
     let rts: Vec<(UserKey, UserKey, SeqNo)> = [
-        (5u8, 20u8, 9u64),
-        (0, 4, 3),
+        (0u8, 4u8, 3u64),
         (2, 30, 1),
+        (5, 20, 9),
         (10, 12, 15),
         (11, 25, 6),
         (18, 19, 20),

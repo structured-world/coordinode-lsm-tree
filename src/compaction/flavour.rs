@@ -887,7 +887,8 @@ pub(super) trait CompactionFlavour {
 
     /// Ends the keys this merge answers for before `end`, a key it found the
     /// end of only as it ran (a tight-space slice): no piece of a range
-    /// tombstone written beside its outputs reaches `end`, and a relocation's
+    /// tombstone written beside its outputs reaches `end`, the last output
+    /// records it when keys were dropped as it was written, and a relocation's
     /// frames below it that no pointer claimed are drained into its frontier.
     #[cfg(feature = "std")]
     fn end_before(&mut self, end: UserKey);

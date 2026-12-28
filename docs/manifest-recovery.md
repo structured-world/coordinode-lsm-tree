@@ -71,18 +71,26 @@ writes before that displaces a source. A replacement is built under a name no
 scan adopts (`{id}.repair-tmp` for a table, a fresh id for a blob file) and only
 swapped onto the name the manifest gives it afterwards. A crash at any earlier
 point therefore leaves the tree byte-for-byte as it was found, plus unpublished
-files a later run discards — so the retry re-derives the same answer from the
-same bytes. This is the copy-on-write discipline, not a journal: the old tree
-stays intact until the rebuilt snapshot's rename installs it.
+files — so the retry re-derives the same answer from the same bytes. This is
+the copy-on-write discipline, not a journal: the old tree stays intact until the
+rebuilt snapshot's rename installs it.
+
+A replacement such a crash leaves is graded as one more damaged copy of its
+table, by the rows it yields; those below a restriction bound, which no read
+reaches, do not count. It is dropped unless its source has been damaged
+further since, or is gone, and it yields more rows. It is then kept, and its
+path is in the report's `unknowable_losses`: what the earlier run could not read
+is on no record.
 
 **Durable intermediate state, if it exists at all, records absolute facts —
 never deltas.** A journal replays block *contents* because only absolute
 writes are idempotent under repeated replay; a recorded `old place -> new
 place` mapping is a delta, and re-applying one to already-relocated handles
 destroys live data. Recovery therefore persists no relocation records. It also
-carries **nothing between runs**: a leftover from a crashed attempt cannot be
+carries **no decision between runs**: what a crashed attempt concluded cannot be
 validated against a tree that may have changed underneath it, so each run
-re-derives its whole picture from a fresh scan.
+re-derives its whole picture from a fresh scan of the files, a leftover
+replacement among them.
 
 **In-place mutation is legal only when its result can be re-derived by
 scanning.** When free space allows a copy, a damaged artifact is rebuilt into
@@ -254,17 +262,23 @@ no rollback that must retract one. Only two on-disk states remain, both safe: a
 sidecar present means the restriction is committed, so honoring its bound drops
 only prefix the installed output already covers; and a slice that committed but
 crashed before writing its sidecar leaves an unpunched input with no sidecar,
-which recovers unrestricted while the committed output shadows the redundant
-prefix by sequence number. That shadowing is total because a tight-space slice
-output is a **superset** of its consumed inputs — the slice merge applies no
-removal semantics at all: no bottommost GC (no tombstone drop, no seqno
-zeroing) and no user compaction filter (its verdicts are deferred to the next
-normal compaction), so the output retains every record, including a tombstone
-whose deleted key also lived in this survivor's prefix but whose
-tombstone-bearing sibling was fully consumed. Ordinary last-level
-GC would have dropped that tombstone and re-exposed the key; retaining it keeps
-the unrestricted survivor's prefix fully shadowed, so nothing resurrects. Space is
-reclaimed by the hole punch, and a later normal compaction does the deferred GC.
+which still holds all the slice took from it. What a repair makes of the two
+side by side is under [Compaction outputs beside their
+inputs](#compaction-outputs-beside-their-inputs).
+
+A tight-space slice output holds every key it consumed, with one exception. The
+slice merge applies no bottommost GC (no tombstone drop, no seqno zeroing) and no
+user compaction filter (its verdicts are deferred to the next normal
+compaction). Merge operands it may fold into one record, at the sequence number
+of the newest. So the output has even a tombstone whose deleted key also lived in
+a surviving input's prefix but whose tombstone-bearing sibling was fully
+consumed; an input can give up its prefix to it without a deleted key coming
+back. The exception is a weak delete that meets its put: both go, and the slice
+says in its metadata that it dropped rows. Until the put's input is cut, the put
+reads as live again beside such a slice, so a repair has to cut it even at a key
+the slice does not hold ([below](#compaction-outputs-beside-their-inputs)). Space
+is reclaimed by the hole punch, and a later normal compaction does the deferred
+GC.
 
 ## Blob frontier resolution
 
@@ -324,27 +338,140 @@ A live tree refuses a snapshot read at or below its *retention floor*
 (`Error::SnapshotBelowRetention`), and the manifest records that boundary with
 the version so the refusal holds across a reopen: a GC compaction raises it to its watermark minus one (capped at the
 compaction's own install seqno), a `clear`, a replacing ingestion, a table
-drop or a compaction whose filter transformed rows to the install's own seqno. The lost manifest
-was the floor's only durable copy, and the tables cannot stand in for it: a
-GC compaction zeroes the seqnos of the rows it settles, so a table's highest
-seqno reads as `0` precisely on the trees where history was collected.
+drop or a compaction whose filter transformed rows to the install's own seqno.
 
-Nor may the rebuilt manifest guess the floor high (say, at the highest
-persisted seqno): the external-WAL reconciliation that follows a repair
-([external-wal.md](external-wal.md), section 4) restores intermediate
-snapshots and reads them back, so a guessed floor would refuse history the
-caller has just made whole. The floor is therefore **supplied by the caller**:
-`Config::repair_retention_floor(floor)` seeds the rebuilt manifest with it,
-and the reopened tree refuses every snapshot at or below `floor` exactly as it
-did before the manifest was lost. Record `AbstractTree::retention_floor()` in
-the deployment's own durable state (it folds in every operation that moved
-the boundary: GC compactions, `clear`, replacing ingestions, table drops,
-filtering compactions raise it, `lower_retention_floor` after a rebuild lowers it) and pass the
-last recorded value; deriving it from GC watermarks
-alone would miss the drops. Left at the default `0`, a repaired tree serves
-every snapshot, which is correct only if history was never collected. No
-resurrection question arises: the floor discards nothing, it only declines to
-answer what cannot be answered honestly.
+A repair seeds the rebuilt manifest with the highest floor the store still holds
+a record of. Which records there are depends on what was damaged:
+
+| Damage | Where the floor comes from |
+|---|---|
+| The manifest loads; tables or blobs are damaged | the manifest, with the floors of the synced flushes it does not name yet, a damaged one included |
+| The snapshot or its edit log is damaged | the snapshot's own section if it reads, then the log's edits up to the first damaged one, and the tables of flushes above the flush watermark those give |
+| No manifest is left | the tables of flushes |
+
+An edit carries the floor as a whole value, not as a change, so the last one that
+reads decides, and it counts even when the snapshot under it does not read. A
+table carries a floor only as the last table of a synced flush that itself
+collected history; it counts whether the repair keeps the table or not, since
+what the flush collected is gone either way. Two kinds of table are left aside:
+
+- Those of flushes the readable part of the manifest already decides. Its floor
+  counts them, along with a later `lower_retention_floor`, which they would undo.
+- Those a `clear` or a replacing ingestion dropped, by its replace mark (below):
+  they describe content the tree no longer holds.
+
+A floor a compaction, a `clear` or a table drop raised is in the manifest alone.
+Lost with it, that floor cannot be derived: a GC compaction zeroes the seqnos of
+the rows it settles, so a table's highest seqno reads as `0` precisely on the
+trees where history was collected. The repair does not guess it high either (say,
+at the highest persisted seqno): the external-WAL reconciliation that follows a
+repair ([external-wal.md](external-wal.md), section 4) restores intermediate
+snapshots and reads them back, so a guessed floor would refuse history the caller
+has just made whole. The report says when a record may be missing:
+`RepairReport::unknowable_losses` is then not empty. It names the manifest when
+none loaded, and a returned flush of which a table is missing. While it is empty,
+the repaired tree's floor is the one the tree had. A lowering whose record is lost
+leaves the higher floor in place, which refuses more and serves nothing wrong.
+
+`Config::repair_retention_floor(floor)` raises the seeded floor for a caller that
+knows a higher one, and never lowers it. It is taken as it is, and a floor above
+the newest write refuses the latest state too. No resurrection question arises:
+the floor discards nothing, it only declines to answer what cannot be answered
+honestly.
+
+## Compaction outputs beside their inputs
+
+A compaction writes its outputs before the edit that installs them and removes
+its inputs after it, so a crash can leave both on the disk. Both must not be
+kept: a merge operand in an input would count again beside the output that folded
+it, and a row a compaction filter removed would come back. Each output records
+the ids of its run's inputs, its place among the run's outputs, whether it is the
+last of them, and whether a filter changed what it holds. From these a repair
+without a manifest decides, run by run:
+
+- **An output whose inputs are all there whole** and that no filter changed is
+  left out: the inputs hold all it does.
+- **A slice of a tight-space pass whose inputs are restricted past it** is kept
+  beside them: it holds the only copy of what they gave up. An earlier pass may
+  have restricted them instead, so a restriction alone does not tell; a record
+  of the slice that no input holds any more does. The restrictions of one slice
+  are recorded input by input, and a crash can come between two of them. The
+  repair then completes them: an input not yet restricted is cut behind the last
+  key of the slices kept, or left out where they hold it whole. It gives up no
+  key they do not hold, and no row a damaged slice may have lost, unless a weak
+  delete took a put with it in one of the slices. The missing key is then no sign
+  of a loss, and their last key does not tell how far the pass came. A pass ends
+  each slice before one key for all its inputs, and such a slice records that key
+  in its metadata, so the cut is made there, and the input gives up every key
+  below it. If such a slice is damaged as well, a key it lacks was either lost
+  with a block or deleted, and nothing on the disk tells which. The key is not
+  read from the input, so no deleted one comes back, and the ranges the slice
+  lost are in `lost_coverage` for the replay. A repair that still has the
+  manifest ends the same: every input there had given the key up. A slice written
+  by a release that did not record its end is taken to end at its last key; under
+  a comparator other than the byte order there is then no key to name for the
+  cut, so only an input held whole gives way there. An input that has to stay
+  overlaps the slices: without
+  a merge operator both are kept and read right, with one the repair fails with
+  `Unrecoverable` and removes nothing.
+  The last slice consumes the rest of every input, and they are removed one by
+  one. One that is gone may therefore have been consumed by a slice whose rows
+  the others seem to hold: such a slice is kept, and the others give way to it.
+- **An input the surviving outputs hold whole**, by their key ranges in an
+  unbroken row or because every output of the run is there, is left out. So are
+  the inputs that input was itself compacted from, except one restricted past a
+  slice, which still holds the rest of its rows.
+- **A run that proves neither, with every input still there whole**, gives way to
+  its inputs: it is taken for one cut short before its install. One that was
+  installed and lost an output before its inputs were removed looks the same. No
+  row is lost by this. Rows a compaction filter removed can be read again until
+  the next compaction asks the filter; the report's `excluded_files` says so for
+  such an output.
+- **A run whose inputs no longer hold all their rows** keeps its first outputs.
+  A run writes its outputs in key order, so the unbroken row of them from the
+  first holds all the run kept of its inputs up to its last key. Each input is
+  cut behind that key or, where it ends below it, left out, so no row is read
+  twice; the outputs behind the first one gone are left out where all the inputs
+  are still there. What a damaged input held behind that key is lost and
+  reported: in `lost_coverage` or, when its metadata does not read, in
+  `unknowable_losses`. That the inputs lack rows is read off the tables, never
+  noted anywhere: one is damaged or gone, one is restricted past the first
+  output, or none reaches down to where that output starts. The repair records
+  each cut in a `.restrict-bound` sidecar right after its commit and before it
+  replaces a damaged input, and replaces none if a sidecar cannot be written
+  (`RepairedButUnopened`). The next open or a retry of the repair finishes it in
+  the same order, and fails without replacing anything while a sidecar still
+  cannot be written. So wherever it is
+  stopped, and with the manifest it wrote lost as well, the next repair finds
+  one or the other and decides the same.
+- **A run with an input gone or emptied and every output there, one or more
+  damaged**, was installed, and the inputs left are the ones the tree was
+  removing. Under a merge operator, or where the run removed rows, they are left
+  out, and the damaged outputs are salvaged as any table is: the report names
+  what they lost. Elsewhere the inputs stay beside the outputs, as they may still
+  hold a row an output lost.
+- **Where the first outputs cannot be told**, a run with an input gone or
+  emptied was installed and has lost an output since. This is so when an output
+  starts above an input that still has rows below it, when an output behind the
+  one gone overlaps an input still there, when the run was split by key ranges,
+  when an older table one of the inputs was compacted from is still
+  there, or when the comparator is not the byte order and an input would have to
+  be cut. Where keeping the two would count operands twice or bring filtered
+  rows back, the repair fails with `Unrecoverable`. A tight-space slice
+  reads the same when none of its restrictions could be written, the process ran
+  on and removed an input the slice had consumed whole, and the manifest was lost
+  before the next open, which writes them again.
+
+The record is in the output's own metadata, so it is gone with the output. A
+tree empties the tables a compaction consumed without syncing that, and a power
+loss may keep the emptying of an output a later compaction consumed and undo
+that of its older inputs. It may bring back the file of a table that a range
+drop or an eviction removed, too. Nothing on the disk then tells those files
+from live tables, and the repair keeps them. A snapshot that still reads does
+not help once its edit log is lost: a table it does not name may have been
+installed after it, and leaving that one out would lose live rows. A caller
+whose log is whole starts over instead ([external-wal.md](external-wal.md),
+section 4).
 
 ## Replacing ingestions
 

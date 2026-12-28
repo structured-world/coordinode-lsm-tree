@@ -365,6 +365,7 @@ impl Table {
                     | b"lineage_prev"
                     | b"lineage_transformed"
                     | b"lineage_last"
+                    | b"lineage_end"
                     | b"writing_below"
                     | b"descriptor#replacing"
             )

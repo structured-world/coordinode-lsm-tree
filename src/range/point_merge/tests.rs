@@ -23,7 +23,7 @@ fn take_versions_stops_at_the_first_base() -> crate::Result<()> {
         ]
         .into_iter()
         .inspect(|_| read.set(read.get() + 1))
-        .map(Ok),
+        .map(crate::Result::Ok),
         4,
         &mut entries,
     )?;
@@ -47,7 +47,7 @@ fn take_versions_takes_every_operand_without_a_base() -> crate::Result<()> {
             version(2, ValueType::MergeOperand),
         ]
         .into_iter()
-        .map(Ok),
+        .map(crate::Result::Ok),
         0,
         &mut entries,
     )?;
