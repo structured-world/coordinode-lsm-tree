@@ -22,6 +22,9 @@
 //! values are cached for this bench, which is not the default.
 //!
 //! `cargo test` runs a small data set and a few reads, `cargo bench` all of it.
+//! `CENSUS_WORKLOADS`, as `blobs,columnar`, runs only the workloads whose name
+//! contains one of those; an argument may be the value of a test runner's
+//! option, so none is taken for a name.
 
 use lsm_tree::{
     AbstractTree, AdmissionCensus, AnyTree, Cache, CompressionType, Config, KvSeparationOptions,
@@ -196,7 +199,14 @@ fn main() -> lsm_tree::Result<()> {
     } else {
         (DATA_BYTES / 64, 50)
     };
+    let named = std::env::var("CENSUS_WORKLOADS").ok();
     for workload in &WORKLOADS {
+        if named
+            .as_ref()
+            .is_some_and(|named| !named.split(',').any(|n| workload.name.contains(n)))
+        {
+            continue;
+        }
         let keys = data_bytes / workload.value_len as u64;
         // Blobs copy their value on every read: fewer of them.
         // At least one read, or the small run of 1 MiB values reads none.

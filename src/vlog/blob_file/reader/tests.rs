@@ -198,18 +198,58 @@ fn a_range_covers_only_its_chunks() -> crate::Result<()> {
     let reader = Reader::new(&blob_file, &file);
     let head = reader.read_frame(handles[0].frame, &mut 0)?;
 
-    assert_eq!(covering_chunks(&head, &(0..700))?, (0..3, 0));
-    assert_eq!(covering_chunks(&head, &(310..320))?, (1..2, 10));
-    assert_eq!(covering_chunks(&head, &(299..301))?, (0..2, 299));
-    assert_eq!(covering_chunks(&head, &(600..700))?, (2..3, 0));
+    let table = head.chunk_table()?;
+    assert_eq!(covering_chunks(table.0, &(0..700)), (0..3, 0));
+    assert_eq!(covering_chunks(table.0, &(310..320)), (1..2, 10));
+    assert_eq!(covering_chunks(table.0, &(299..301)), (0..2, 299));
+    assert_eq!(covering_chunks(table.0, &(600..700)), (2..3, 0));
 
     let chunks = chunk_frames(&head, handles[0].frame, blob_file.frame_count())?;
     let second = read_chunk(&reader, &blob_file, &head, chunks.start, 1)?;
+    let part = part_of_chunk(&second, 1, table, 700, 10, 10)?;
+    assert_eq!(&*part, &value[310..320]);
+    // Past the chunk's end, as the value's shorter last chunk, or as one the
+    // table does not have.
+    for (at, skip, len) in [(1, 290, 11), (1, u64::MAX, 1), (2, 10, 10), (3, 10, 10)] {
+        assert!(
+            matches!(
+                part_of_chunk(&second, at, table, 700, skip, len),
+                Err(crate::Error::InvalidHeader("Blob"))
+            ),
+            "chunk {at}, {len} bytes at {skip}"
+        );
+    }
     let part = assemble(&head, &[Box::new(second)], Some(&(310..320)))?;
     assert_eq!(&*part, &value[310..320]);
     // Chunks past the file's last frame: a damaged head, refused before any
     // caller reserves room for them.
     assert!(chunk_frames(&head, handles[0].frame, chunks.end as usize - 1).is_err());
+    Ok(())
+}
+
+/// A range is handed out of the read of its chunks only where it is at least
+/// half of that read, which it keeps in memory: a byte less is gathered, of a
+/// read of an odd length too.
+#[test]
+fn a_range_under_half_of_its_read_is_not_a_view_of_it() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let value: Vec<u8> = (0..599_u32).map(|i| (i % 251) as u8).collect();
+    let (blob_file, handles) = write(&folder, CompressionType::None, &[(b"big", &value)])?;
+    let file = File::open(&blob_file.0.path)?;
+    let reader = Reader::new(&blob_file, &file);
+    let head = reader.read_frame(handles[0].frame, &mut 0)?;
+    let first = handles[0].frame + 1;
+    let mut read = reader.read_frame_bytes(first)?.to_vec();
+    read.extend_from_slice(&reader.read_frame_bytes(first + 1)?);
+    let read = Slice::from(read);
+    let chunks = [
+        read_chunk(&reader, &blob_file, &head, first, 0)?,
+        read_chunk(&reader, &blob_file, &head, first, 1)?,
+    ];
+    let view =
+        |range: Range<u64>| view_of_read(&head, &chunks, &range, &read, CompressionType::None);
+    assert_eq!(view(299..599)?.as_deref(), Some(&value[299..599]));
+    assert_eq!(view(299..598)?, None, "299 bytes would keep 599");
     Ok(())
 }
 

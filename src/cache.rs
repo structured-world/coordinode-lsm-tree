@@ -301,6 +301,14 @@ pub struct Cache {
     /// readers that miss the same block or blob at once share one read and
     /// one decode. Only a miss consults it.
     loads: Loads,
+    /// The chunked values being read in order by ranges, to read ahead of
+    /// those reads. Only a read that goes to the file consults it.
+    streams: crate::vlog::read_streams::ReadStreams,
+}
+
+/// What the reads of the value whose head lies at `head` are followed by.
+fn stream_of(vlog_id: crate::TreeId, head: BlobFrameAt) -> u64 {
+    core::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, blob_frame_key(vlog_id, head))
 }
 
 /// The registry of cold loads in flight.
@@ -327,6 +335,10 @@ pub(crate) enum LoadIdentity {
     /// A blob file frame. The key a reader asks for is checked against the
     /// frame the load returns, as a cache hit checks it.
     BlobFrame,
+    /// A chunked value read whole, at its head's place. Apart from a read of
+    /// the head alone, so a range read never waits for the whole value, nor a
+    /// whole read for a head it would still have to read the chunks of.
+    BlobValue,
     /// Growth of a block's partially decoded prefix. Waiters take no value:
     /// once the growth ends they look at the cached prefix again.
     #[cfg(feature = "zstd")]
@@ -437,7 +449,7 @@ pub(crate) enum RecordClaim<'a> {
 }
 
 /// The lead of a blob frame load, as [`BlockLead`] for a block.
-pub(crate) struct BlobLead<'a>(LoadLead<'a>);
+pub(crate) struct BlobLead<'a>(LoadLead<'a>, Option<crate::inflight::BatchToken>);
 
 impl BlobLead<'_> {
     /// Hands the frame read to the waiters, caching it first when `fill` says
@@ -454,11 +466,11 @@ impl BlobLead<'_> {
         if !fill && !self.0.has_waiters() {
             return;
         }
-        let item = Item::BlobFrame(alloc::sync::Arc::clone(frame));
         if fill {
-            cache.data.insert(blob_frame_key(vlog_id, at), item.clone());
+            cache.insert_blob_frame(vlog_id, at, alloc::sync::Arc::clone(frame));
         }
-        self.0.publish(item);
+        let Self(lead, _batch) = self;
+        lead.publish(Item::BlobFrame(alloc::sync::Arc::clone(frame)));
     }
 
     /// Whether a read waits on this one.
@@ -575,7 +587,55 @@ impl Cache {
                 DEFAULT_LOAD_COALESCING_AFTER,
                 rustc_hash::FxBuildHasher,
             ),
+            streams: crate::vlog::read_streams::ReadStreams::new(),
         }
+    }
+
+    /// Notes that chunks `read` of the `count` chunks of `chunk_size` bytes
+    /// of the value whose head lies at `head` are about to be read from the
+    /// file, from the first one's start if `from_start`; returns the chunks to
+    /// ask for ahead (see
+    /// [`crate::vlog::read_streams::ReadStreams::note`]).
+    pub(crate) fn note_chunks_read(
+        &self,
+        vlog_id: crate::TreeId,
+        head: BlobFrameAt,
+        read: &core::ops::Range<u32>,
+        from_start: bool,
+        count: u32,
+        chunk_size: u32,
+    ) -> Option<crate::vlog::read_streams::Ahead> {
+        self.streams.note(
+            stream_of(vlog_id, head),
+            read,
+            from_start,
+            count,
+            chunk_size,
+        )
+    }
+
+    /// Records that the chunks up to `to` of the value whose head lies at
+    /// `head` are asked for, ahead of the read that ended with chunk `last`.
+    pub(crate) fn chunks_asked(
+        &self,
+        vlog_id: crate::TreeId,
+        head: BlobFrameAt,
+        last: u32,
+        to: u32,
+    ) {
+        self.streams.asked(stream_of(vlog_id, head), last, to);
+    }
+
+    /// Records that the page cache holds chunk `last` of the value whose head
+    /// lies at `head`, about to be read, which nothing asked for.
+    pub(crate) fn chunks_found_held(&self, vlog_id: crate::TreeId, head: BlobFrameAt, last: u32) {
+        self.streams.found_held(stream_of(vlog_id, head), last);
+    }
+
+    /// Records that a file refused a read that does not wait (see
+    /// [`crate::vlog::read_streams::ReadStreams::refused`]).
+    pub(crate) fn held_reads_refused(&self) {
+        self.streams.refused();
     }
 
     /// Claims the cold load of the block at `offset` after a cache miss.
@@ -735,18 +795,17 @@ impl Cache {
             .estimate(&(TAG_PARTIAL_BLOCK, id.tree_id(), id.table_id(), *offset).into())
     }
 
-    /// Claims the cold read of the blob frame at `at`, as
-    /// [`Self::claim_block`] does for a block.
+    /// Claims the cold read of the blob frame at `at`, or of the whole value
+    /// the head there names, as `identity` says, as [`Self::claim_block`] does
+    /// for a block.
     pub(crate) fn claim_blob_frame(
         &self,
         vlog_id: crate::TreeId,
         at: BlobFrameAt,
+        identity: LoadIdentity,
     ) -> BlobClaim<'_> {
-        match self
-            .loads
-            .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
-        {
-            crate::inflight::Claim::Lead(lead) => BlobClaim::Lead(BlobLead(lead)),
+        match self.loads.claim(blob_frame_key(vlog_id, at), identity) {
+            crate::inflight::Claim::Lead(lead) => BlobClaim::Lead(BlobLead(lead, None)),
             crate::inflight::Claim::Join(join) => {
                 let shared = if crate::inflight::may_wait() {
                     join.wait()
@@ -759,6 +818,32 @@ impl Cache {
                 }
             }
             crate::inflight::Claim::Alone => BlobClaim::Alone,
+        }
+    }
+
+    /// Claims the cold read of the chunk at `at` for a read about to fetch it
+    /// along with others of its value. Waits for another read of it only while
+    /// this thread leads none of a batch, as [`Self::claim_page`] does for a
+    /// page: from the first chunk it leads on, others may be waiting on it,
+    /// and a chunk another read is loading is read again alone.
+    pub(crate) fn claim_chunk(&self, vlog_id: crate::TreeId, at: BlobFrameAt) -> BlobClaim<'_> {
+        if !crate::inflight::batches_may_lead() {
+            return BlobClaim::Alone;
+        }
+        match self
+            .loads
+            .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
+        {
+            crate::inflight::Claim::Lead(lead) => {
+                BlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
+            }
+            crate::inflight::Claim::Join(join) if crate::inflight::may_wait() => {
+                match join.wait() {
+                    Some(Item::BlobFrame(frame)) => BlobClaim::Shared(frame),
+                    _ => BlobClaim::Alone,
+                }
+            }
+            crate::inflight::Claim::Join(_) | crate::inflight::Claim::Alone => BlobClaim::Alone,
         }
     }
 
@@ -775,7 +860,7 @@ impl Cache {
             .loads
             .claim(blob_record_key(vlog_id, at, index), LoadIdentity::BlobFrame)
         {
-            crate::inflight::Claim::Lead(lead) => RecordClaim::Lead(BlobLead(lead)),
+            crate::inflight::Claim::Lead(lead) => RecordClaim::Lead(BlobLead(lead, None)),
             crate::inflight::Claim::Join(join) => {
                 let shared = if crate::inflight::may_wait() {
                     join.wait()
@@ -985,6 +1070,29 @@ impl Cache {
         timer: crate::inflight::LoadTimer,
     ) {
         self.loads.record_load(&blob_frame_key(vlog_id, at), timer);
+    }
+
+    /// Records a read of `frames` of a blob file that `timer` timed, issued
+    /// together: each takes an even share of it.
+    pub(crate) fn record_blob_loads(
+        &self,
+        vlog_id: crate::TreeId,
+        blob_file_id: crate::vlog::BlobFileId,
+        frames: core::ops::Range<u32>,
+        timer: crate::inflight::LoadTimer,
+    ) {
+        self.loads.record_loads(
+            frames.map(|frame| {
+                blob_frame_key(
+                    vlog_id,
+                    BlobFrameAt {
+                        blob_file_id,
+                        frame,
+                    },
+                )
+            }),
+            timer,
+        );
     }
 
     /// Records the cold read of the row group at `offset` that `timer` timed.
@@ -1516,15 +1624,52 @@ impl Cache {
     }
 
     /// Caches a blob file frame, checked and decoded, under its file and
-    /// frame number.
+    /// frame number. A head never takes the place of its value held whole,
+    /// cached by a read that ran beside the head's.
     pub(crate) fn insert_blob_frame(
         &self,
         vlog_id: crate::TreeId,
         at: BlobFrameAt,
         frame: alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>,
     ) {
-        self.data
-            .insert(blob_frame_key(vlog_id, at), Item::BlobFrame(frame));
+        use crate::vlog::blob_file::frame::FrameKind;
+        let key = blob_frame_key(vlog_id, at);
+        if frame.header.kind != FrameKind::Head {
+            self.data.insert(key, Item::BlobFrame(frame));
+            return;
+        }
+        self.data.insert_unless(
+            key,
+            Item::BlobFrame(frame),
+            |held| matches!(held, Item::BlobFrame(held) if held.header.kind != FrameKind::Head),
+        );
+    }
+
+    /// Takes `chunks`, the frames of the chunks of the value at `at`, out of
+    /// the cache where it holds the value whole, which would otherwise be held
+    /// twice. A value the cache had no room for leaves them: they are all there
+    /// is of it.
+    pub(crate) fn evict_chunks_of_whole(
+        &self,
+        vlog_id: crate::TreeId,
+        at: BlobFrameAt,
+        chunks: core::ops::Range<u32>,
+    ) {
+        use crate::vlog::blob_file::frame::FrameKind;
+        let whole = self.take(&blob_frame_key(vlog_id, at), false, |item| match item {
+            Item::BlobFrame(frame) => Some(frame.header.kind != FrameKind::Head),
+            _ => None,
+        });
+        if whole != Some(true) {
+            return;
+        }
+        for frame in chunks {
+            let key = blob_frame_key(vlog_id, BlobFrameAt { frame, ..at });
+            // Rarely there, and a removal takes the shard's lock.
+            if self.data.contains(&key) {
+                self.data.remove(&key);
+            }
+        }
     }
 
     /// Whether a blob file frame is already cached.

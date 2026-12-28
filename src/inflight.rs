@@ -715,7 +715,6 @@ where
     /// a sampled one, into the estimate of each one's shard, as what each
     /// took: the read's length shared among them, since they were asked for
     /// together.
-    #[cfg(feature = "columnar")]
     pub(crate) fn record_loads(&self, keys: impl Iterator<Item = K> + Clone, timer: LoadTimer) {
         #[cfg(feature = "std")]
         if let Some(started) = timer.started {

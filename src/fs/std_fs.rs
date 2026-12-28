@@ -967,6 +967,80 @@ pub(crate) fn is_cached(fd: i32, offset: u64) -> Option<bool> {
     (rc == 0).then_some(stat.cache > 0)
 }
 
+/// Reads into `buf` what the page cache holds of `fd` from `offset` on, up to
+/// the first byte it would have to wait for (`preadv2(2)`, `RWF_NOWAIT`). For
+/// a range likely held whole: a page it misses is read by a request of its own
+/// (see [`is_cached`]).
+///
+/// Leaves `buf` as it was where the file system refuses such reads or this one
+/// fails: the plain read that follows reports it. Returns whether they are
+/// refused, as every later one of the file will be.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_cached(fd: i32, buf: &mut super::ReadBuf<'_>, offset: u64) -> bool {
+    let mut refused = false;
+    // SAFETY: the kernel writes the memory alone, within its length, and
+    // returns how many bytes from its start it wrote.
+    #[expect(unsafe_code, reason = "see safety")]
+    let read = unsafe {
+        buf.fill_with(|memory| {
+            let got = read_nowait(fd, memory.as_mut_ptr().cast(), memory.len(), offset);
+            Ok(got.unwrap_or_else(|error| {
+                refused = matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS));
+                0
+            }))
+        })
+    };
+    debug_assert!(read.is_ok(), "the closure returns no error");
+    refused
+}
+
+/// `preadv2(2)` with `RWF_NOWAIT`: reads up to `len` bytes of `fd` at
+/// `offset` that need no wait for the device, and returns how many from the
+/// start of `dst` it wrote.
+///
+/// The system call, not glibc's wrapper, which only exists from glibc 2.26.
+///
+/// # Safety
+///
+/// `dst` names `len` writable bytes, alive for the call.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn read_nowait(
+    fd: i32,
+    dst: *mut u8,
+    len: usize,
+    offset: u64,
+) -> std::io::Result<usize> {
+    let to = libc::iovec {
+        iov_base: dst.cast(),
+        iov_len: len,
+    };
+    // Both halves of the offset, each a `long`: a 64-bit kernel takes the whole
+    // from the low one and shifts the high one out (`pos_from_hilo`,
+    // fs/read_write.c).
+    #[cfg_attr(
+        target_pointer_width = "32",
+        expect(
+            clippy::cast_possible_truncation,
+            reason = "the offset is split into its low and high 32 bits"
+        )
+    )]
+    let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
+    // SAFETY: the caller promises the memory; the kernel writes nothing else.
+    #[expect(unsafe_code, reason = "see safety")]
+    let got = unsafe {
+        libc::syscall(
+            libc::SYS_preadv2,
+            libc::c_long::from(fd),
+            &raw const to,
+            libc::c_long::from(1u8),
+            low,
+            high,
+            libc::c_long::from(libc::RWF_NOWAIT),
+        )
+    };
+    usize::try_from(got).map_err(|_| std::io::Error::last_os_error())
+}
+
 // ---------------------------------------------------------------------------
 // Positioned reads into memory that may be uninitialized
 // ---------------------------------------------------------------------------

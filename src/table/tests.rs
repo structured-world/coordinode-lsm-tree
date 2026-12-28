@@ -12164,6 +12164,15 @@ pub(crate) fn evicts(file: &std::fs::File) -> crate::Result<bool> {
     Ok(cold)
 }
 
+/// Whether the system of `file`, not empty, refuses reads that do not wait:
+/// one of a byte its page cache holds then goes the way of one that waits.
+#[cfg(target_os = "linux")]
+pub(crate) fn refuses_nowait(file: &std::fs::File) -> bool {
+    let mut refuses = false;
+    crate::file::read_exact_or(file, 0, 1, |refused| refuses = refused).expect("not empty");
+    refuses
+}
+
 /// A lookup reads a cold data block of 4 MiB or more in one request through
 /// its random-access descriptor, on any device: a point read takes its own
 /// bytes and nothing the kernel would read ahead of them, as `RocksDB` reads.

@@ -154,6 +154,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(test, feature = "mimalloc"))]
 mod mimalloc_tests;
 
+#[cfg(test)]
+mod race;
+
 // f64 ceil / round: the native `f64` methods are std-only (they bind to
 // platform float intrinsics), so the `no_std` build routes through `libm`.
 // std keeps the native path (equal or faster); the results are identical.
