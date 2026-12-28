@@ -2640,8 +2640,18 @@ fn reconciled_replay_over_a_filtered_survivor_needs_the_filter_again() -> lsm_tr
         assert_eq!(text_at(&tree, key, floor + 1)?.as_deref(), Some("1"));
     }
 
-    // A caller that died before it noted the pass runs it again. The filter
-    // keeps what it wrote, so the watermark published above the floor holds.
+    // A caller that died before it noted the pass runs it again after the
+    // restart, its counter past the floor. The filter keeps what it wrote, so
+    // the watermark published above the floor holds.
+    drop(tree);
+    let tree = Config::new(
+        store.dir.path(),
+        SequenceNumberCounter::new(floor + 1),
+        SequenceNumberCounter::default(),
+    )
+    .with_merge_operator(Some(Arc::new(CounterMerge)))
+    .with_compaction_filter_factory(Some(Arc::new(RedactFactory)))
+    .open()?;
     let before = table_ids(&tree)?;
     tree.major_compact(u64::MAX, 0)?;
     assert!(before.is_disjoint(&table_ids(&tree)?), "every table is new");
