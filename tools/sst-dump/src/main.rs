@@ -621,7 +621,7 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
         println!("                 floor not known: every value or tombstone stands for them");
         println!(
             "                 a surviving merge operand stands for no older one, unless the \
-             merge operator composes operands: the full procedure tells which it took in",
+             merge operator composes operands: the full procedure has the log decide such a key",
         );
     }
     // The tail above the watermark W, whatever was lost: an earlier replay

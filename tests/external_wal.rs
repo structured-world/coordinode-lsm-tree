@@ -1005,7 +1005,7 @@ fn replay_lost(
     for record in records {
         for write in Write::all_of(&record.op) {
             match write {
-                Write::Point { key } => {
+                Write::Point { key, .. } => {
                     point_writes.insert((key, record.seqno));
                 }
                 Write::WeakDelete { key } => {
@@ -1168,9 +1168,20 @@ fn replay_lost(
                 }
             }
         }
-        // An operator that composes leaves one operand for several, at the
-        // seqno of the newest: those are in it, and no older one is.
-        let composed = composed_spans(operator, records, &survived, folded_through)?;
+        // Under an operator that composes, a surviving operand may be several,
+        // and nothing tells which: the log decides these keys by itself.
+        let settled = settled_keys(
+            operator,
+            records,
+            &survived,
+            &stands_for_older,
+            folded_through.min(w),
+        )?;
+        let is_settled = |key: &[u8], seqno: u64| {
+            settled
+                .get(key)
+                .is_some_and(|(through, _)| seqno <= *through)
+        };
         // A zeroed value may be older than a lost record at or below
         // `folded_through`, or newer. The log decides: holding a write that
         // hides older history, it holds everything after it too, so replaying
@@ -1196,10 +1207,7 @@ fn replay_lost(
             stands_for_older.get(key).map_or_else(
                 || seqno <= folded_through && zeroed.contains(key),
                 |&survivor| seqno <= survivor,
-            ) || composed
-                .get(key)
-                .is_some_and(|spans| spans.iter().any(|span| span.contains(&seqno)))
-                || rt_covered(key, seqno)
+            ) || rt_covered(key, seqno)
         };
         // A POINT record TIED with the survivor replays: equal-seqno point
         // values resolve by SOURCE recency, not by seqno, so the seqno
@@ -1228,19 +1236,31 @@ fn replay_lost(
                     // Left out if it survived, or is folded into (or hidden
                     // by) a surviving value or tombstone.
                     zone.covers_key(key)
+                        && !is_settled(key, seqno)
                         && (hidden_by_a_replayed_write
                             || !(take_survivor(&mut survived, key, seqno, value)
                                 || operand_superseded(key, seqno)))
                 }
-                Write::WeakDelete { key } => zone.covers_key(key) && !weak_superseded(key, seqno),
+                Write::WeakDelete { key } => {
+                    zone.covers_key(key) && !is_settled(key, seqno) && !weak_superseded(key, seqno)
+                }
                 // A record a survivor stands for is left out; one TIED with
                 // that survivor replays (see `point_superseded`).
-                Write::Point { key } => zone.covers_key(key) && !point_superseded(key, seqno),
+                Write::Point { key, .. } => {
+                    zone.covers_key(key) && !is_settled(key, seqno) && !point_superseded(key, seqno)
+                }
                 // Selected by SPAN OVERLAP with the lost coverage (its
                 // half-open `[start, end)` against the inclusive `[lo, hi]`),
                 // and replayed blindly: idempotent at its original seqno.
                 Write::Range { start, end } => zone.overlaps_span(start, end),
             })?;
+        }
+        // The newest entry of its seqno, such a value hides the operand that
+        // survived there and all below it.
+        for (key, (seqno, value)) in settled {
+            if let Some(value) = value {
+                tree.insert(key, value, seqno);
+            }
         }
     }
     Ok(())
@@ -1262,71 +1282,78 @@ fn events_since(
     })
 }
 
-/// The seqnos of the logged operands that each composed operand among
-/// `survived` was made of, by key; none unless `operator` composes. A
-/// composition takes in the operands of a key without a gap, so they are the
-/// ones from its seqno down whose fold gives its bytes, or every one logged if
-/// the log was trimmed above the oldest.
-fn composed_spans(
+/// The keys whose highest operand among `survived`, at or below
+/// `folded_through`, may be several composed into one, with its seqno and the
+/// value the log gives the key there; none unless `operator` composes. The
+/// bytes of the operand do not tell which it took in: others may give the same,
+/// and the operator may refuse in one fold what it composed in two. A key whose
+/// log does not reach back to its base has no value: any operand logged up to
+/// that seqno may be in the one that survived.
+fn settled_keys(
     operator: &dyn MergeOperator,
     records: &[WalRecord],
     survived: &SurvivingOperands,
+    stands_for_older: &std::collections::HashMap<Vec<u8>, u64>,
     folded_through: u64,
-) -> lsm_tree::Result<std::collections::HashMap<Vec<u8>, Vec<std::ops::RangeInclusive<u64>>>> {
-    let mut composed: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
+) -> lsm_tree::Result<std::collections::HashMap<Vec<u8>, (u64, Option<UserValue>)>> {
+    let mut settled = std::collections::HashMap::new();
     if !operator.composes_operands() {
-        return Ok(composed);
+        return Ok(settled);
     }
-    for (key, seqno, bytes) in survived.keys().filter(|(_, at, _)| *at <= folded_through) {
-        // The chain it heads: the operands since the last write that hides
-        // what is older, oldest first.
-        let mut chain: Vec<(u64, &[u8])> = Vec::new();
-        for record in records.iter().filter(|record| record.seqno <= *seqno) {
+    let mut highest: std::collections::HashMap<&[u8], u64> = std::collections::HashMap::new();
+    for (key, seqno, _) in survived.keys().filter(|(_, at, _)| *at <= folded_through) {
+        let at = highest.entry(key).or_default();
+        *at = (*at).max(*seqno);
+    }
+    // A caller applies concurrent writes in any order, and a fold has one.
+    let mut history: Vec<&WalRecord> = records.iter().collect();
+    history.sort_by_key(|record| record.seqno);
+    // These tests write from seqno 1 on, so a log that has it was not trimmed.
+    let is_whole = history.first().is_some_and(|record| record.seqno == 1);
+
+    for (key, through) in highest {
+        // A newer survivor hides the operand, and decides.
+        if stands_for_older.get(key).is_some_and(|&at| at >= through) {
+            continue;
+        }
+        let mut reaches_base = is_whole;
+        let mut base: Option<(u64, &[u8])> = None;
+        let mut operands: Vec<(u64, &[u8])> = Vec::new();
+        for record in history.iter().filter(|record| record.seqno <= through) {
             for write in Write::all_of(&record.op) {
                 match write {
                     Write::Operand { key: k, value } if k == key => {
-                        chain.push((record.seqno, value));
+                        operands.push((record.seqno, value));
                     }
-                    Write::Point { key: k } | Write::WeakDelete { key: k } if k == key => {
-                        chain.clear();
+                    Write::Point { key: k, value } if k == key => {
+                        reaches_base = true;
+                        base = value.map(|value| (record.seqno, value));
+                        operands.clear();
                     }
-                    Write::Range { start, end }
-                        if key.as_slice() >= start && key.as_slice() < end =>
-                    {
-                        chain.clear();
+                    Write::WeakDelete { key: k } if k == key => {
+                        reaches_base = true;
+                        base = None;
+                        operands.clear();
+                    }
+                    // One tied with the deletion is not hidden by it.
+                    Write::Range { start, end } if key >= start && key < end => {
+                        reaches_base = true;
+                        base = base.filter(|(at, _)| *at >= record.seqno);
+                        operands.retain(|(at, _)| *at >= record.seqno);
                     }
                     _ => {}
                 }
             }
         }
-        // Survived as it was logged.
-        if chain.contains(&(*seqno, bytes.as_slice())) {
-            continue;
-        }
-        let mut oldest = 0;
-        for first in (0..chain.len()).rev() {
-            let (at, _) = chain[first];
-            // The operands of one seqno are taken in together.
-            if first > 0 && chain[first - 1].0 == at {
-                continue;
-            }
-            let operands: Vec<&[u8]> = chain[first..].iter().map(|(_, value)| *value).collect();
-            // A refusal is no match: the operator may refuse a part of a chain
-            // and take the whole of it.
-            if operator
-                .merge(key, None, &operands)
-                .is_ok_and(|fold| *fold == **bytes)
-            {
-                oldest = at;
-                break;
-            }
-        }
-        composed
-            .entry(key.clone())
-            .or_default()
-            .push(oldest..=*seqno);
+        let value = if reaches_base {
+            let operands: Vec<&[u8]> = operands.iter().map(|(_, value)| *value).collect();
+            Some(operator.merge(key, base.map(|(_, value)| value), &operands)?)
+        } else {
+            None
+        };
+        settled.insert(key.to_vec(), (through, value));
     }
-    Ok(composed)
+    Ok(settled)
 }
 
 /// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
@@ -1345,8 +1372,11 @@ fn take_survivor(survived: &mut SurvivingOperands, key: &[u8], seqno: u64, value
 
 /// One write of a logged record, by what decides whether it is replayed.
 enum Write<'a> {
-    /// A put or a point delete.
-    Point { key: &'a [u8] },
+    /// A put, or a point delete, which has no value.
+    Point {
+        key: &'a [u8],
+        value: Option<&'a [u8]>,
+    },
     /// A weak (single) delete.
     WeakDelete { key: &'a [u8] },
     /// A merge operand.
@@ -1358,7 +1388,11 @@ enum Write<'a> {
 impl<'a> Write<'a> {
     fn of_entry(entry: &'a BatchEntry) -> Self {
         match entry {
-            BatchEntry::Insert { key, .. } | BatchEntry::Remove { key } => Self::Point { key },
+            BatchEntry::Insert { key, value } => Self::Point {
+                key,
+                value: Some(value),
+            },
+            BatchEntry::Remove { key } => Self::Point { key, value: None },
             BatchEntry::RemoveWeak { key } => Self::WeakDelete { key },
             BatchEntry::Merge { key, value } => Self::Operand { key, value },
         }
@@ -1367,7 +1401,11 @@ impl<'a> Write<'a> {
     /// The writes of `op`: one, or one per entry of a batch.
     fn all_of(op: &'a WalOp) -> Vec<Self> {
         match op {
-            WalOp::Insert { key, .. } | WalOp::Remove { key } => vec![Self::Point { key }],
+            WalOp::Insert { key, value } => vec![Self::Point {
+                key,
+                value: Some(value),
+            }],
+            WalOp::Remove { key } => vec![Self::Point { key, value: None }],
             WalOp::RemoveWeak { key } => vec![Self::WeakDelete { key }],
             WalOp::Merge { key, value } => vec![Self::Operand { key, value }],
             WalOp::RemoveRange { start, end } => vec![Self::Range { start, end }],
@@ -2806,6 +2844,25 @@ fn reconciled_replay_over_a_filtered_survivor_needs_the_filter_again() -> lsm_tr
         text_at(&tree, "secret", floor + 1)?.as_deref(),
         Some("redacted")
     );
+    drop(tree);
+
+    // The report is acknowledged only after the pass, so a caller that died
+    // before that gets it again and runs everything once more, the replay under
+    // the floor the pass has raised.
+    let config = LossyStore::config(store.dir.path());
+    let (tree, report) = config.open_or_repair(lsm_tree::RepairPolicy::default())?;
+    let report = report.expect("still owed");
+    let raised = tree.retention_floor();
+    reconcile_after_repair(&tree, &store.wal.records()?, &report, store.w, Some(raised))?;
+    drop(tree);
+    let tree = LossyStore::config(store.dir.path())
+        .with_compaction_filter_factory(Some(Arc::new(RedactFactory)))
+        .open()?;
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(tree.acknowledge_repair_report(report.id)?);
+    for (key, value) in [("secret", "redacted"), ("a", "1"), ("z", "1")] {
+        assert_eq!(text_at(&tree, key, MAX_SEQNO)?.as_deref(), Some(value));
+    }
     Ok(())
 }
 
@@ -3286,10 +3343,10 @@ fn reconciled_replay_counts_an_operand_after_a_logged_weak_delete_once() -> lsm_
 }
 
 /// Under an operator that composes, a compaction that does not see the base of
-/// a chain folds its operands into one, which survives with bytes no logged
-/// operand has. The log tells which it took in. Guards against those being
-/// added again beside it, and against a lost operand from below them being
-/// left out as one of them.
+/// a chain folds its operands into one, and its bytes do not tell which it took
+/// in. The value the log gives the key replaces it. Guards against those being
+/// added again beside it, and against a lost operand from below them being left
+/// out as one of them while the log reaches back to the base.
 #[test]
 fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Result<()> {
     let counter = b"counter".as_slice();
@@ -3363,18 +3420,84 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
             Step::FlushLost,
         ]
     };
+    // Composed in two steps, the last two first. The operator refuses the same
+    // operands in one, so no fold of logged ones gives the bytes that survived.
+    let regrouped = || {
+        vec![
+            set_counter(1, -10),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(2, 5),
+            Step::FlushLost,
+            Step::MoveTo(5),
+            add(4, 1),
+            Step::Flush,
+            add(5, -1),
+            Step::Flush,
+            Step::CompactAboveTheBase(6),
+            // A concurrent writer applies its lower seqno late.
+            add(3, i64::MAX),
+            Step::Flush,
+            Step::CompactAboveTheBase(6),
+        ]
+    };
+    // The first two cancel out, so the bytes are those of the last as logged.
+    let offsetting = || {
+        vec![
+            set_counter(1, 1),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(2, 5),
+            Step::Flush,
+            add(3, -5),
+            Step::Flush,
+            add(4, 7),
+            Step::Flush,
+            Step::CompactAboveTheBase(6),
+            put(7, "other", "lost"),
+            Step::FlushLost,
+        ]
+    };
+    // Merged into and never put: the log is whole, and there is no base in it.
+    let never_put = || {
+        vec![
+            add(1, 5),
+            Step::FlushLost,
+            Step::MoveTo(5),
+            add(2, 7),
+            Step::Flush,
+            add(3, 9),
+            Step::Flush,
+            Step::CompactAboveTheBase(6),
+        ]
+    };
+    let mut parts = composed(&regrouped())?;
+    parts.sort_unstable();
+    assert_eq!(parts, [(2, 5), (5, i64::MAX)], "premise");
+    assert_eq!(composed(&offsetting())?, [(4, 7)], "premise");
+    let mut parts = composed(&never_put())?;
+    parts.sort_unstable();
+    assert_eq!(parts, [(1, 5), (3, 16)], "premise");
     assert_eq!(composed(&refused_in_part())?, [(4, i64::MAX)], "premise");
     assert_eq!(composed(&whole())?, [(3, 12)], "premise: composed");
     let mut both = composed(&beside_a_lost_one())?;
     both.sort_unstable();
     assert_eq!(both, [(2, 5), (4, 16)], "premise: the lost one was not");
 
-    for (steps, trimmed_through, value) in [
-        (whole(), 0, 1 + 5 + 7),
+    let mut wrong = Vec::new();
+    for (case, steps, trimmed_through, value) in [
+        ("whole", whole(), 0, 1 + 5 + 7),
         // The log no longer holds all it took in.
-        (whole(), 2, 1 + 5 + 7),
-        (beside_a_lost_one(), 0, 1 + 5 + 7 + 9),
-        (refused_in_part(), 0, i64::MAX - 10),
+        ("whole", whole(), 2, 1 + 5 + 7),
+        ("beside a lost one", beside_a_lost_one(), 0, 1 + 5 + 7 + 9),
+        // Without the base in the log the lost one looks like one taken in, and
+        // is not added: it stays lost, and nothing is counted twice.
+        ("beside a lost one", beside_a_lost_one(), 1, 1 + 7 + 9),
+        ("refused in part", refused_in_part(), 0, i64::MAX - 10),
+        ("regrouped", regrouped(), 0, i64::MAX - 5),
+        ("offsetting", offsetting(), 0, 1 + 7),
+        ("offsetting", offsetting(), 2, 1 + 7),
+        ("never put", never_put(), 0, 5 + 7 + 9),
     ] {
         let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
         store.wal.trim_through(trimmed_through)?;
@@ -3383,13 +3506,13 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
             let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
             store.wal.trim_through(trimmed_through)?;
             let tree = store.recover_with(floor)?;
-            assert_eq!(
-                counter_at(&tree, MAX_SEQNO)?,
-                Some(value),
-                "trimmed through {trimmed_through}, floor {floor:?}"
-            );
+            let read = counter_at(&tree, MAX_SEQNO)?;
+            if read != Some(value) {
+                wrong.push((case, trimmed_through, floor, read, value));
+            }
         }
     }
+    assert_eq!(wrong, [], "case, trimmed through, floor, read, expected");
     Ok(())
 }
 

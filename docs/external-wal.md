@@ -251,7 +251,8 @@ your next writes take their seqnos from there on.
 
 The log holds what a compaction filter took out as well, so
 where readers must not see that, the pass with the filter that ends step 6 is due
-here too, after the floor is lowered and before you publish, under the same rules.
+here too, after the floor is lowered and before you acknowledge the report, under
+the same rules.
 The log must then cover everything that
 changed what the store holds, not only the writes: an ingestion or a `clear` it
 has no record of is not repeated by the replay, so cleared keys come back and
@@ -373,8 +374,7 @@ take in operands only the log holds.
    that stands for older records, and the range tombstones that do. Leave
    out of the replay:
    - an operand at or below that value or tombstone (the fold took in the
-     operands up to and including the chain head's seqno), or taken into a
-     composed operand (below), unless step 3 has
+     operands up to and including the chain head's seqno), unless step 3 has
      it go with a replayed put or delete;
    - a put or delete strictly below it. One TIED with it is replayed: point
      values of one seqno are told apart by the order they were applied in,
@@ -398,17 +398,26 @@ take in operands only the log holds.
    **An operand composed of several.** If your operator sets
    `MergeOperator::composes_operands`, a compaction that does not see the base
    of a chain folds its operands into one, which stays an operand at the seqno
-   of the newest. A surviving operand at or below `F` whose bytes no logged
-   operand of its key and seqno has is such a one, and step 3 matches it with
-   none. It took in the operands of its key from its seqno down without a gap,
-   so the log tells which: merge them with your operator and no base, starting
-   from that seqno and adding the next older one each time, no further than the
-   last put or delete of the key, until the result has its bytes. Where your
-   operator refuses a merge, go on with the next one: it may refuse a part of a
-   chain and take the whole. Leave those
-   out and replay the older ones. If no result has them, the log was trimmed
-   above the oldest it took in: leave out every logged operand of the key at or
-   below its seqno.
+   of the newest. Its bytes do not tell which it took in, nor that it took in
+   any: `+5`, `-5` and `+7` compose into the bytes of the last. So under such an
+   operator step 3's match by bytes holds only for operands above `F`. Take each
+   key that has a surviving operand at or below `F`, and of those operands the
+   highest seqno `s`. If a surviving value or tombstone at `s` or above stands for older
+   records of the key, it decides, by the rules above. Otherwise the log does:
+   - The log holds a put, a delete (a weak one included) or a range deletion of
+     the key at or below `s`, or every record since the store was created: it
+     then holds all that made the key what it was at `s`. Merge, in seqno order,
+     the operands logged from that write up to `s` onto its value, or onto no
+     base after a delete, and insert the result as a put at `s`. As the newest
+     entry of its seqno it hides the operand that survived there and all below
+     it. Leave out every other record of the key at or below `s`, except a range
+     deletion. If your operator refuses this merge, stop: the log does not
+     give the key a value, so do not acknowledge the report until you have one
+     from another source.
+   - The log does not reach back that far: any operand it holds at or below `s`
+     may be in the one that survived. Leave them all out. One that was lost and
+     never folded cannot be told from those, and stays lost: keep the log back to
+     the last put of a key that is merged into.
 
    **A value at seqno 0**, unless `F` is known to be 0, was zeroed: it stands
    for a history that ended at an unknown seqno up to `F` (up to any, if `F`
@@ -459,7 +468,7 @@ take in operands only the log holds.
    watermark, 0 included: it would drop or rewrite records before the first
    read, and raise the retention floor over snapshots the replay restored. Open
    the repaired tree with `Config::with_compaction_filter_factory(None)`, and
-   with the filter again once the report is acknowledged.
+   with the filter again once this compaction is done and durable.
 
    **A filter's verdicts are undone where the log was replayed.** The log holds
    what was written, not what a filter made of it. A put the filter removed is
@@ -467,11 +476,14 @@ take in operands only the log holds.
    the same seqno. The repair may also have brought such rows back by itself
    ([manifest-recovery.md](manifest-recovery.md#compaction-outputs-beside-their-inputs)).
    If readers must not see what the filter takes out, as with redacted or
-   expired data, run one `major_compact` with the filter after the
-   acknowledgement and before publishing your visible watermark. Note that it is
-   due before you acknowledge: afterwards the report no longer reminds you. As
-   any compaction with a filter that removes or rewrites, it raises the retention
-   floor.
+   expired data, the step has a second part: reopen the tree with the filter, run
+   one `major_compact`, and only when that is done and durable too acknowledge the
+   report and publish your visible watermark. The report is what records that the
+   pass is due, so no note of your own is needed: a process that dies before the
+   acknowledgement gets the report again and runs all steps again, this pass
+   included, the replay once more without the filter. As
+   any compaction with a filter that removes or rewrites, the pass raises the
+   retention floor, and a repeat takes the raised one as `F`.
 
    The pass also asks the filter about rows it has already rewritten, and so
    does one run again after a restart. Every compaction that merges rows does the
@@ -488,8 +500,8 @@ take in operands only the log holds.
    `RuntimeConfig::tight_space_compaction` off meanwhile: that mode rewrites
    tables without asking the filter. Under `CompactionDurability::Deferred` the
    result is in memory only, and a power loss brings the unfiltered tables back:
-   call `persist_flushes()`, and only when it returned `Ok` clear your note and
-   publish.
+   call `persist_flushes()`, and only when it returned `Ok` acknowledge the
+   report and publish.
 
    **Publish a watermark above the floor the pass left.** A read at or below
    `retention_floor()` is refused, and the pass can raise the floor to the

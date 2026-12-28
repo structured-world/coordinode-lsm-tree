@@ -88,8 +88,8 @@ record of each restriction. That is the `.restrict-bound` sidecar, and the order
 in step 3 is what makes it trustworthy: because the sidecar is written *strictly
 after* the version install commits, **a sidecar on disk proves its restriction is
 committed.** An aborted or crashed slice can never leave an uncommitted sidecar
-behind, so there is no rollback that must chase one down. The two remaining crash
-windows are both safe:
+behind, so there is no rollback that must chase one down. That leaves two crash
+windows, and one case, below them, that a repair refuses:
 
 - *Committed, sidecar written, not yet punched.* Recovery honors the bound (the
   installed output covers the dropped prefix); the punch is pure reclaim and its
@@ -109,9 +109,18 @@ windows are both safe:
   in this window (the punch follows the sidecar write), so this slice reclaims
   nothing from that input; a later compaction reclaims it.
 
-Either way, reopening a partially-rewritten tree yields a consistent state with
-every key readable, and a later compaction continues the work. The recovery rules
-are specified in `docs/manifest-recovery.md`.
+In both windows a partially-rewritten tree comes back in a consistent state with
+every key readable, and a later compaction continues the work.
+
+The repair fails with `Error::Unrecoverable`, and removes nothing, where the disk
+no longer shows that the slice was installed: writing the sidecars failed for
+every input, the process ran on and removed an input the slice had consumed
+whole, and the manifest was lost before the next open, which writes the sidecars
+again. It does so where keeping the slice beside the inputs left would count
+merge operands twice or bring back rows a filter removed. With the manifest
+intact the tree opens as usual. A slice damaged on the disk can make a repair
+refuse too. The recovery rules are specified in
+`docs/manifest-recovery.md`.
 
 ## KV-separated trees
 
