@@ -375,51 +375,70 @@ fn columnar_scan_stopped_at_its_first_batch_leaves_later_tombstones_alone() -> c
 }
 
 /// A columnar scan returns the keys a row scan does, at every snapshot and
-/// over any range, where deletions of each table lie in its own keys, in those
-/// of tables after it and in those of tables before it. Guards against one
-/// lost, or left over, as the scan goes from table to table.
+/// over any range, where each table has deletions of its own and the memtable
+/// has some over all of them. Guards against one lost, or left over, as the
+/// scan goes from table to table: with the tables disjoint, each read on its
+/// own, and with their deletions reaching over others, which are then merged.
 #[cfg(feature = "columnar")]
 #[test]
 fn columnar_scan_over_tables_with_their_own_tombstones_returns_what_a_row_scan_does()
 -> crate::Result<()> {
     use crate::Guard;
 
-    let folder = tempfile::tempdir()?;
-    let tree = open(folder.path(), None)?;
-    tree.update_runtime_config(|cfg| cfg.columnar = true)?;
-    let key = |at: u32| crate::UserKey::from(at.to_be_bytes());
-    // Rows of table `t` lie in `t * 10..t * 10 + 10`; a deletion starts at a
-    // place and has a length spread over all of them, so some stay inside, some
-    // reach over the next tables and some lie wholly in other tables.
-    let mut seqno = 1;
-    for table in 0_u32..12 {
-        for at in 0..10 {
-            tree.insert(key(table * 10 + at), "v", seqno);
-            seqno += 1;
-        }
-        for i in 0..4 {
-            let start = (table * 37 + i * 29) % 118;
-            let len = 1 + (table + i) % 4 * 11;
-            tree.remove_range(key(start), key(start + len), seqno);
-            seqno += 1;
-        }
-        // The last deletions stay in the memtable.
-        if table < 11 {
-            tree.flush_active_memtable(0)?;
-        }
-    }
+    const TABLES: u32 = 12;
 
-    for (lo, hi) in [(0, 200), (0, 9), (13, 57), (45, 45), (60, 119)] {
-        for snapshot in 0..=seqno {
-            let mut rows = Vec::new();
-            for row in tree.range(key(lo)..=key(hi), snapshot, None) {
-                rows.push(row.key()?.to_vec());
+    let key = |at: u32| crate::UserKey::from(at.to_be_bytes());
+    for disjoint in [true, false] {
+        let folder = tempfile::tempdir()?;
+        let tree = open(folder.path(), None)?;
+        tree.update_runtime_config(|cfg| cfg.columnar = true)?;
+        // Rows of table `t` lie in `t * 10..t * 10 + 10`; the last ones, and
+        // the deletions spread over all tables, stay in the memtable.
+        let mut seqno = 1;
+        for table in 0..TABLES {
+            for at in 0..10 {
+                tree.insert(key(table * 10 + at), "v", seqno);
+                seqno += 1;
             }
-            assert_eq!(
-                scanned_keys(&tree, snapshot, key(lo)..=key(hi))?,
-                rows,
-                "{lo}..={hi} at {snapshot}"
+            let in_memtable = table == TABLES - 1;
+            for i in 0..4 {
+                let (start, len) = if disjoint && !in_memtable {
+                    (table * 10 + 1 + i * 2, 1)
+                } else {
+                    ((table * 37 + i * 29) % 118, 1 + (table + i) % 4 * 11)
+                };
+                tree.remove_range(key(start), key(start + len), seqno);
+                seqno += 1;
+            }
+            if !in_memtable {
+                tree.flush_active_memtable(0)?;
+            }
+        }
+        if disjoint {
+            let scan = tree.columnar_scan(
+                &[crate::table::columnar::COL_USER_KEY][..],
+                None,
+                crate::MAX_SEQNO,
+                ..,
+            )?;
+            assert!(
+                scan.count() > 6,
+                "premise: the scan goes from table to table, a batch from each"
             );
+        }
+
+        for (lo, hi) in [(0, 200), (0, 9), (13, 57), (45, 45), (60, 119)] {
+            for snapshot in 0..=seqno {
+                let mut rows = Vec::new();
+                for row in tree.range(key(lo)..=key(hi), snapshot, None) {
+                    rows.push(row.key()?.to_vec());
+                }
+                assert_eq!(
+                    scanned_keys(&tree, snapshot, key(lo)..=key(hi))?,
+                    rows,
+                    "disjoint {disjoint}, {lo}..={hi} at {snapshot}"
+                );
+            }
         }
     }
     Ok(())

@@ -59,6 +59,25 @@ impl MergeOperator for CounterMerge {
     }
 }
 
+/// The same sum, saying that a fold of operands is an operand again, so a
+/// compaction that does not see the base folds them into one.
+struct ComposingCounterMerge;
+
+impl MergeOperator for ComposingCounterMerge {
+    fn merge(
+        &self,
+        key: &[u8],
+        base_value: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> lsm_tree::Result<UserValue> {
+        CounterMerge.merge(key, base_value, operands)
+    }
+
+    fn composes_operands(&self) -> bool {
+        true
+    }
+}
+
 /// Opens (or reopens) a tree at `folder` with the counter merge operator. The
 /// SAME operator must be configured on reopen, or merge resolution on read would
 /// fail.
@@ -917,7 +936,19 @@ fn reconcile_after_repair(
     w: u64,
     floor: Option<u64>,
 ) -> lsm_tree::Result<()> {
-    replay_lost(tree, records, report, w, floor)?;
+    reconcile_merging_by(&CounterMerge, tree, records, report, w, floor)
+}
+
+/// As [`reconcile_after_repair`], for a tree that merges by `operator`.
+fn reconcile_merging_by(
+    operator: &dyn MergeOperator,
+    tree: &AnyTree,
+    records: &[WalRecord],
+    report: &lsm_tree::RepairReport,
+    w: u64,
+    floor: Option<u64>,
+) -> lsm_tree::Result<()> {
+    replay_lost(operator, tree, records, report, w, floor)?;
     // At a watermark of 0, so that nothing is collected before the replayed
     // records and the survivors are in one order.
     tree.flush_active_memtable(0)?;
@@ -947,7 +978,9 @@ fn is_merged_whole(tree: &AnyTree) -> bool {
 /// An UNSCOPABLE loss (`unknowable_losses`) has no bounds, so the whole
 /// keyspace is reconciled in ONE pass — running the per-range passes on top
 /// of it would subtract the same survivors twice and double-fold merges.
+/// `operator` is the one the tree merges by.
 fn replay_lost(
+    operator: &dyn MergeOperator,
     tree: &AnyTree,
     records: &[WalRecord],
     report: &lsm_tree::RepairReport,
@@ -1131,6 +1164,9 @@ fn replay_lost(
                 }
             }
         }
+        // An operator that composes leaves one operand for several, at the
+        // seqno of the newest: those are in it, and no older one is.
+        let composed = composed_spans(operator, records, &survived, folded_through)?;
         // A zeroed value may be older than a lost record at or below
         // `folded_through`, or newer. The log decides: holding a write that
         // hides older history, it holds everything after it too, so replaying
@@ -1156,7 +1192,10 @@ fn replay_lost(
             stands_for_older.get(key).map_or_else(
                 || seqno <= folded_through && zeroed.contains(key),
                 |&survivor| seqno <= survivor,
-            ) || rt_covered(key, seqno)
+            ) || composed
+                .get(key)
+                .is_some_and(|spans| spans.iter().any(|span| span.contains(&seqno)))
+                || rt_covered(key, seqno)
         };
         // A POINT record TIED with the survivor replays: equal-seqno point
         // values resolve by SOURCE recency, not by seqno, so the seqno
@@ -1217,6 +1256,68 @@ fn events_since(
             .scan_since_seqno_in_range::<&[u8], _>(seqno, bounds)?
             .collect(),
     })
+}
+
+/// The seqnos of the logged operands that each composed operand among
+/// `survived` was made of, by key; none unless `operator` composes. A
+/// composition takes in the operands of a key without a gap, so they are the
+/// ones from its seqno down whose fold gives its bytes, or every one logged if
+/// the log was trimmed above the oldest.
+fn composed_spans(
+    operator: &dyn MergeOperator,
+    records: &[WalRecord],
+    survived: &SurvivingOperands,
+    folded_through: u64,
+) -> lsm_tree::Result<std::collections::HashMap<Vec<u8>, Vec<std::ops::RangeInclusive<u64>>>> {
+    let mut composed: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
+    if !operator.composes_operands() {
+        return Ok(composed);
+    }
+    for (key, seqno, bytes) in survived.keys().filter(|(_, at, _)| *at <= folded_through) {
+        // The chain it heads: the operands since the last write that hides
+        // what is older, oldest first.
+        let mut chain: Vec<(u64, &[u8])> = Vec::new();
+        for record in records.iter().filter(|record| record.seqno <= *seqno) {
+            for write in Write::all_of(&record.op) {
+                match write {
+                    Write::Operand { key: k, value } if k == key => {
+                        chain.push((record.seqno, value));
+                    }
+                    Write::Point { key: k } | Write::WeakDelete { key: k } if k == key => {
+                        chain.clear();
+                    }
+                    Write::Range { start, end }
+                        if key.as_slice() >= start && key.as_slice() < end =>
+                    {
+                        chain.clear();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Survived as it was logged.
+        if chain.contains(&(*seqno, bytes.as_slice())) {
+            continue;
+        }
+        let mut oldest = 0;
+        for first in (0..chain.len()).rev() {
+            let (at, _) = chain[first];
+            // The operands of one seqno are taken in together.
+            if first > 0 && chain[first - 1].0 == at {
+                continue;
+            }
+            let operands: Vec<&[u8]> = chain[first..].iter().map(|(_, value)| *value).collect();
+            if *operator.merge(key, None, &operands)? == **bytes {
+                oldest = at;
+                break;
+            }
+        }
+        composed
+            .entry(key.clone())
+            .or_default()
+            .push(oldest..=*seqno);
+    }
+    Ok(composed)
 }
 
 /// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
@@ -2287,6 +2388,11 @@ enum Step {
     /// tables it is split by key range, and a split compaction also drops the
     /// range tombstones it has applied in full.
     CompactSplit(u64),
+    /// Moves the tables of level 0 to this level as they are.
+    MoveTo(u8),
+    /// Merges level 0 into level 1 at this GC watermark: chains whose base lies
+    /// further down keep their operands, or are composed.
+    CompactAboveTheBase(u64),
 }
 
 impl Step {
@@ -2298,6 +2404,12 @@ impl Step {
             Self::FlushFolding(watermark) => tree.flush_active_memtable(*watermark),
             Self::Compact(watermark) => tree.major_compact(u64::MAX, *watermark).map(|_| ()),
             Self::CompactSplit(watermark) => tree.major_compact(1, *watermark).map(|_| ()),
+            Self::MoveTo(level) => tree
+                .compact(Arc::new(lsm_tree::compaction::MoveDown(0, *level)), 0)
+                .map(|_| ()),
+            Self::CompactAboveTheBase(watermark) => tree
+                .compact(Arc::new(lsm_tree::compaction::PullDown(0, 1)), *watermark)
+                .map(|_| ()),
         }
     }
 }
@@ -2358,6 +2470,7 @@ struct LossyStore {
     w: u64,
     /// The retention floor when the store went down.
     floor: u64,
+    operator: Arc<dyn MergeOperator>,
 }
 
 impl LossyStore {
@@ -2404,12 +2517,22 @@ impl LossyStore {
 
     /// As [`Self::new`], the compactions of the steps running under `filter`.
     fn new_filtered_by(steps: &[Step], filter: Option<Arc<dyn Factory>>) -> lsm_tree::Result<Self> {
+        Self::new_under(steps, Arc::new(CounterMerge), filter)
+    }
+
+    /// As [`Self::new_filtered_by`], the store merging by `operator`.
+    fn new_under(
+        steps: &[Step],
+        operator: Arc<dyn MergeOperator>,
+        filter: Option<Arc<dyn Factory>>,
+    ) -> lsm_tree::Result<Self> {
         let dir = tempfile::tempdir()?;
         let mut wal = ReferenceWal::create(dir.path().join("wal.log"))?;
         let mut w = 0u64;
         let mut lost = None;
         let floor = {
             let tree = Self::config(dir.path())
+                .with_merge_operator(Some(operator.clone()))
                 .with_compaction_filter_factory(filter)
                 .open()?;
             for step in steps {
@@ -2431,7 +2554,13 @@ impl LossyStore {
             *byte ^= 0xFF;
         }
         std::fs::write(&lost, bytes)?;
-        Ok(Self { dir, wal, w, floor })
+        Ok(Self {
+            dir,
+            wal,
+            w,
+            floor,
+            operator,
+        })
     }
 
     /// Loses the manifest too, repairs the store and replays its log over the
@@ -2486,7 +2615,8 @@ impl LossyStore {
         floor: Option<u64>,
         scope: lsm_tree::WalReplayScope,
     ) -> lsm_tree::Result<AnyTree> {
-        let mut config = Self::config(self.dir.path());
+        let mut config =
+            Self::config(self.dir.path()).with_merge_operator(Some(self.operator.clone()));
         if let Some(seed) = seed {
             config = config.repair_retention_floor(seed);
         }
@@ -2498,7 +2628,14 @@ impl LossyStore {
         );
         assert_eq!(report.wal_replay_scope(), scope, "{report:?}");
         let tree = config.open()?;
-        reconcile_after_repair(&tree, &self.wal.records()?, &report, self.w, floor)?;
+        reconcile_merging_by(
+            self.operator.as_ref(),
+            &tree,
+            &self.wal.records()?,
+            &report,
+            self.w,
+            floor,
+        )?;
         Ok(tree)
     }
 }
@@ -3139,6 +3276,94 @@ fn reconciled_replay_counts_an_operand_after_a_logged_weak_delete_once() -> lsm_
     Ok(())
 }
 
+/// Under an operator that composes, a compaction that does not see the base of
+/// a chain folds its operands into one, which survives with bytes no logged
+/// operand has. The log tells which it took in. Guards against those being
+/// added again beside it, and against a lost operand from below them being
+/// left out as one of them.
+#[test]
+fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Result<()> {
+    let counter = b"counter".as_slice();
+    let composed = |steps: &[Step]| -> lsm_tree::Result<Vec<(u64, i64)>> {
+        let dir = tempfile::tempdir()?;
+        let tree = LossyStore::config(dir.path())
+            .with_merge_operator(Some(Arc::new(ComposingCounterMerge)))
+            .open()?;
+        for step in steps {
+            step.run(&tree)?;
+        }
+        let bounds = (
+            std::ops::Bound::Included(counter),
+            std::ops::Bound::Included(counter),
+        );
+        Ok(events_since(&tree, 0, bounds)?
+            .into_iter()
+            .filter_map(|event| match event {
+                lsm_tree::ScanSinceEvent::MergeOperand { operand, seqno, .. } => Some((
+                    seqno,
+                    i64::from_le_bytes(operand.as_ref().try_into().expect("a counter")),
+                )),
+                _ => None,
+            })
+            .collect())
+    };
+    let whole = || {
+        vec![
+            set_counter(1, 1),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(2, 5),
+            Step::Flush,
+            add(3, 7),
+            Step::Flush,
+            Step::CompactAboveTheBase(5),
+            put(6, "other", "lost"),
+            Step::FlushLost,
+        ]
+    };
+    let beside_a_lost_one = || {
+        vec![
+            set_counter(1, 1),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(2, 5),
+            Step::FlushLost,
+            Step::MoveTo(5),
+            add(3, 7),
+            Step::Flush,
+            add(4, 9),
+            Step::Flush,
+            Step::CompactAboveTheBase(6),
+        ]
+    };
+    assert_eq!(composed(&whole())?, [(3, 12)], "premise: composed");
+    let mut both = composed(&beside_a_lost_one())?;
+    both.sort_unstable();
+    assert_eq!(both, [(2, 5), (4, 16)], "premise: the lost one was not");
+
+    for (steps, trimmed_through, value) in [
+        (whole(), 0, 1 + 5 + 7),
+        // The log no longer holds all it took in.
+        (whole(), 2, 1 + 5 + 7),
+        (beside_a_lost_one(), 0, 1 + 5 + 7 + 9),
+    ] {
+        let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
+        store.wal.trim_through(trimmed_through)?;
+        for floor in [Some(store.floor), None] {
+            // The recovery changes the store, so each has one of its own.
+            let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
+            store.wal.trim_through(trimmed_through)?;
+            let tree = store.recover_with(floor)?;
+            assert_eq!(
+                counter_at(&tree, MAX_SEQNO)?,
+                Some(value),
+                "trimmed through {trimmed_through}, floor {floor:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The base of a chain was lost and its operand survived: the replayed put is
 /// written after the operand, which still has to fold onto it.
 #[test]
@@ -3180,7 +3405,8 @@ fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::
         {
             let tree = config().open()?;
             let records = store.wal.records()?;
-            replay_lost(&tree, &records, &report, store.w, Some(store.floor))?;
+            let floor = Some(store.floor);
+            replay_lost(&CounterMerge, &tree, &records, &report, store.w, floor)?;
             tree.flush_active_memtable(0)?;
             if merged_before_the_crash {
                 tree.major_compact(u64::MAX, 0)?;

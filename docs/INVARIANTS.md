@@ -443,7 +443,10 @@ matching entry (and add one for a new subsystem).
   compaction cuts a tombstone at the next output's first key, or just past the
   last output's last key, and leaves the recorded range at the rows, so that
   outputs stay disjoint. None starts below the range, and a table of tombstones
-  alone takes its range from them. Every reader therefore finds a tombstone by its
+  alone takes its range from them. This is how compactions have written tables all
+  along, not a change of the format: a repair of 8.2.0 or older takes such a table
+  for damaged and leaves it out, its own tables included, so repair with a newer
+  release. Every reader finds a tombstone by its
   own span, whatever the table's key range, and a repair takes such a table for
   whole. Enforced in `src/table/multi_writer.rs` (`write_rts_to_writer`),
   `src/range.rs`, `src/tree/mod.rs` and `src/table/mod.rs`

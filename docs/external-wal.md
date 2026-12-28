@@ -355,7 +355,8 @@ take in operands only the log holds.
    order, each with its original operation, exactly as in section 3.
 5. **Leave out what a survivor stands for.** A compaction may have folded
    records into a surviving one: a merge chain becomes a plain value at the
-   chain head's seqno, or at seqno 0 on the bottom level, so absence from
+   chain head's seqno, or at seqno 0 on the bottom level, or one operand if the
+   operator composes, so absence from
    step 3's multiset does not prove an operand was lost. Folding, zeroing
    and collecting a record all raise the retention floor `F` to the record's
    seqno or above, so only a survivor AT OR BELOW `F` can stand for older
@@ -372,7 +373,8 @@ take in operands only the log holds.
    that stands for older records, and the range tombstones that do. Leave
    out of the replay:
    - an operand at or below that value or tombstone (the fold took in the
-     operands up to and including the chain head's seqno), unless step 3 has
+     operands up to and including the chain head's seqno), or taken into a
+     composed operand (below), unless step 3 has
      it go with a replayed put or delete;
    - a put or delete strictly below it. One TIED with it is replayed: point
      values of one seqno are told apart by the order they were applied in,
@@ -390,6 +392,21 @@ take in operands only the log holds.
    weak delete and the newer put may already have left together, and the older
    put, zeroed, reads again even without a repair. The log does not tell that
    from a weak delete that was lost, so the replay deletes the key.
+
+   A surviving merge operand stands for no other, with one exception.
+
+   **An operand composed of several.** If your operator sets
+   `MergeOperator::composes_operands`, a compaction that does not see the base
+   of a chain folds its operands into one, which stays an operand at the seqno
+   of the newest. A surviving operand at or below `F` whose bytes no logged
+   operand of its key and seqno has is such a one, and step 3 matches it with
+   none. It took in the operands of its key from its seqno down without a gap,
+   so the log tells which: merge them with your operator and no base, starting
+   from that seqno and adding the next older one each time, no further than the
+   last put or delete of the key, until the result has its bytes. Leave those
+   out and replay the older ones. If no result has them, the log was trimmed
+   above the oldest it took in: leave out every logged operand of the key at or
+   below its seqno.
 
    **A value at seqno 0**, unless `F` is known to be 0, was zeroed: it stands
    for a history that ended at an unknown seqno up to `F` (up to any, if `F`

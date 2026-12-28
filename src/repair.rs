@@ -5365,29 +5365,80 @@ fn open_whole(
     Ok(None)
 }
 
-/// Whether every blob file `table` refers to is on the disk. A list of them
-/// that does not read answers no.
+/// Whether every blob file `table` refers to yields something, so that the
+/// blob stage of the repair will not leave the table out for one of them. A
+/// list of them that does not read answers no.
 ///
 /// # Errors
 ///
 /// Propagates an environmental failure.
 #[cfg(feature = "std")]
-fn refers_only_to_present_blob_files(config: &Config, table: &Table) -> crate::Result<bool> {
+fn refers_only_to_usable_blob_files(config: &Config, table: &Table) -> crate::Result<bool> {
     let files = match table.list_blob_file_references() {
         Ok(files) => files,
         Err(e) if is_environmental(&e) => return Err(e),
         Err(_) => return Ok(false),
     };
-    let blobs = config.path.join(crate::file::BLOBS_FOLDER);
     for file in files.into_iter().flatten() {
-        if !config
-            .fs
-            .exists(&blobs.join(file.blob_file_id.to_string()))?
-        {
+        let yields = match blob_file_yields(config, file.blob_file_id) {
+            Err(e) if !is_environmental(&e) => false,
+            yields => yields?,
+        };
+        if !yields {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether blob file `id` is on the disk and has a record a salvage recovers,
+/// as a whole one does: what [`recover_blob_files`] keeps, asked before it
+/// runs. Reads up to the first such record and writes nothing.
+///
+/// # Errors
+///
+/// Propagates an environmental failure. Any other says the file yields nothing.
+#[cfg(feature = "std")]
+fn blob_file_yields(config: &Config, id: crate::vlog::BlobFileId) -> crate::Result<bool> {
+    let blobs = config.path.join(crate::file::BLOBS_FOLDER);
+    let path = blobs.join(id.to_string());
+    if !config.fs.exists(&path)? {
+        return Ok(false);
+    }
+    let meta = crate::vlog::read_blob_meta(&path, &*config.fs, id)?;
+    if meta.id != id {
+        return Ok(false);
+    }
+    #[cfg(zstd_any)]
+    let dictionary = match blob_file_dictionary(config, &path, &meta) {
+        // No damage: the blob stage stops the repair and names the dictionary.
+        Err(crate::Error::ZstdDictMismatch { .. }) => return Ok(true),
+        dictionary => dictionary?,
+    };
+    let scanner = crate::vlog::BlobFileScanner::open(
+        &path,
+        &*config.fs,
+        id,
+        crate::vlog::blob_file::scanner::ScanCodec {
+            compression: meta.compression,
+            #[cfg(zstd_any)]
+            dictionary,
+        },
+        match derive_blob_frontier(&config.fs, &path)? {
+            BlobFrontier::Punched(at) => Some(at),
+            // One consumed whole reads as zeros, without a record.
+            BlobFrontier::Whole | BlobFrontier::FullyConsumed => None,
+        },
+    )?;
+    for record in scanner {
+        match record {
+            // Past a resync no record is sure to be one, and none is salvaged.
+            Ok(record) => return Ok(!record.resynced),
+            Err(e) if is_environmental(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the table file at `source`, which no bound is known of, had blocks
@@ -5581,14 +5632,14 @@ fn fuller_replacement(
         },
     };
     // The values of a key-value separated tree lie in blob files. One the
-    // replacement refers to and that is gone was the earlier repair's own, and
-    // the source refers to the files it was rewritten from.
+    // replacement refers to, gone or damaged beyond any use, was the earlier
+    // repair's own, and the source refers to the files it was rewritten from.
     let is_fuller = if rows <= source_rows {
         Ok(false)
     } else if source.is_none() {
         Ok(true)
     } else {
-        refers_only_to_present_blob_files(config, &table)
+        refers_only_to_usable_blob_files(config, &table)
     };
     let Some(output) = output else {
         if matches!(is_fuller, Ok(true)) {
@@ -9492,15 +9543,19 @@ fn publish_repaired_manifest(
         .collect();
     let mut lost_coverage: Vec<(PathBuf, UserKey, UserKey, Option<SeqNo>)> = Vec::new();
     let mut unknowable_losses: Vec<PathBuf> = Vec::new();
-    let is_table_candidate = |path: &std::path::Path| {
-        path.parent()
-            .is_some_and(|parent| table_folders.iter().any(|f| f.as_path() == parent))
-            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                matches!(
-                    crate::file::TableDirEntry::classify(n),
-                    crate::file::TableDirEntry::Table(_)
-                )
-            })
+    // The table a left out file was: the file's own path, or for a replacement,
+    // built by this run or an earlier one, that of the table it stood for. Its
+    // coverage was captured under that name, if at all.
+    let table_left_out = |path: &std::path::Path| -> Option<PathBuf> {
+        let parent = path.parent()?;
+        if !table_folders.iter().any(|f| f.as_path() == parent) {
+            return None;
+        }
+        match crate::file::TableDirEntry::classify(path.file_name()?.to_str()?) {
+            crate::file::TableDirEntry::Table(_) => Some(path.to_path_buf()),
+            crate::file::TableDirEntry::RepairTmp(id) => Some(parent.join(id.to_string())),
+            _ => None,
+        }
     };
     // Redundant exclusions live in `excluded_files` and never reach this
     // loop: their content lives on in the kept tables, so they contribute
@@ -9512,12 +9567,14 @@ fn publish_repaired_manifest(
         if redundant_unreadable.contains(path) {
             continue;
         }
-        match coverage_by_path.get(path) {
+        let Some(table) = table_left_out(path) else {
+            continue;
+        };
+        match coverage_by_path.get(&table) {
             Some((lo, hi, seqno)) => {
-                lost_coverage.push((path.clone(), lo.clone(), hi.clone(), *seqno));
+                lost_coverage.push((table, lo.clone(), hi.clone(), *seqno));
             }
-            None if is_table_candidate(path) => unknowable_losses.push(path.clone()),
-            None => {}
+            None => unknowable_losses.push(table),
         }
     }
     lost_coverage.extend(salvaged_coverage);

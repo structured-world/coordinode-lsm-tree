@@ -609,7 +609,9 @@ pub(crate) enum ReconcileGate {
 pub(crate) struct MetaBoundsProbe {
     /// The disk-fresh meta whose bounds are on trial.
     meta: crate::table::meta::ParsedMeta,
-    /// The recorded range tombstones, whose spans the key range must cover.
+    /// The recorded range tombstones. The key range covers their starts; a
+    /// compaction has always let their ends reach past it (see
+    /// [`Table::finish_meta_bounds`]).
     tombstones: Option<Vec<crate::range_tombstone::RangeTombstone>>,
     /// `(start, seqno)` of the synthetic RT-only sentinel entry, excluded from
     /// the KV seqno maximum exactly once.
@@ -7167,8 +7169,11 @@ impl Table {
     /// Judges the recorded metadata BOUNDS against everything the walk
     /// accumulated. Checks, against the ON-DISK meta:
     /// - the recorded key range COVERS the decoded first/last data keys and
-    ///   every recorded range tombstone's bounds (covers, not equals: the
-    ///   writer legitimately widens the range over tombstone-only spans);
+    ///   every recorded range tombstone's start (covers, not equals: a flush
+    ///   widens the range over tombstone-only spans). It covers their ends
+    ///   only in a table of tombstones alone: compactions of every release
+    ///   that writes this format leave tables whose tombstones end past the
+    ///   range, and they are whole;
     /// - the recorded `item_count` equals the decoded entry count (the
     ///   tombstone sentinel is an on-disk entry counted on both sides);
     /// - the recorded `data_block_count` equals the indexed block count

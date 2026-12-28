@@ -209,6 +209,46 @@ fn scan_deletions_over_a_group_leaves_out_what_does_not_reach_it() {
     );
 }
 
+/// A table cut at a bound hands out its tombstones from the bound on: one that
+/// lies below it is left out, one that crosses it begins there. Rows below the
+/// bound are another table's, which the tombstone must not hide.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn scan_deletions_of_a_restricted_table_begin_at_its_bound() -> crate::Result<()> {
+    use crate::AbstractTree;
+
+    let folder = crate::get_tmp_folder();
+    let any = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .open()?;
+    for key in ["a", "f", "m"] {
+        any.insert(key, "v", 1);
+    }
+    any.remove_range("b", "c", 2);
+    any.remove_range("d", "h", 3);
+    any.remove_range("k", "l", 4);
+    any.flush_active_memtable(0)?;
+    let version = any.current_version();
+    let table = version.iter_tables().next().expect("a table");
+
+    let cmp = crate::comparator::default_comparator();
+    let group = Group {
+        segments: Vec::new(),
+        max: b"z".into(),
+    };
+    let mut source = DeletionSource::Table(table.with_restriction(b"f".into()), 0..3);
+    let mut over = Vec::new();
+    source.take_over(&group, 9, cmp.as_ref(), &mut over);
+    let expected: Vec<Deletion> =
+        alloc::vec![(b"f".into(), b"h".into(), 3), (b"k".into(), b"l".into(), 4),];
+    assert_eq!(expected, over);
+    assert!(source.next_start().is_none(), "none is left");
+    Ok(())
+}
+
 /// The sweep finds a row covered exactly when some tombstone over it is
 /// newer than the row, whatever the tombstones' overlap and the order of
 /// their seqnos: checked against every tombstone in turn, over keys that

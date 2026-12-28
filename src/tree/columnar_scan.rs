@@ -319,10 +319,10 @@ impl ScanDeletions {
                 ahead.push(DeletionSource::Table(table.clone(), near));
             }
         }
-        ahead.sort_by(|a, b| match (a.next_start(), b.next_start()) {
-            (Some(a), Some(b)) => cmp.compare(a, b),
-            // No source is without a tombstone left.
-            (a, b) => a.is_some().cmp(&b.is_some()),
+        // Every source has a tombstone left, so each has a start.
+        ahead.sort_by(|a, b| {
+            let starts = a.next_start().zip(b.next_start());
+            starts.map_or(core::cmp::Ordering::Equal, |(a, b)| cmp.compare(a, b))
         });
         Ok(Self {
             seqno,

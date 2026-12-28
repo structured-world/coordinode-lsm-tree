@@ -1240,6 +1240,7 @@ fn replay(repaired: &Repaired, caller: &Caller, floor: Option<u64>) -> lsm_tree:
         redo(&repaired.tree, caller)?;
     } else {
         replay_lost(
+            &CounterMerge,
             &repaired.tree,
             &caller.log,
             &repaired.report,

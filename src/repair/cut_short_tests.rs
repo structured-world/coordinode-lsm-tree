@@ -477,11 +477,40 @@ impl Run {
             .collect()
     }
 
+    /// Checks that the repaired tree still deletes the gaps between the keys:
+    /// each one the input with the tombstones yields, and each one behind a
+    /// key of the outputs kept. No row lies in a gap, so no read tells.
+    fn check_gaps(&self, case: Case, kept: &BTreeSet<u32>, tree: &crate::AnyTree) {
+        let version = tree.current_version();
+        let input_tells = self
+            .found(case)
+            .nth(1)
+            .is_some_and(|input| input.tombstones);
+        // The last output ends just past its last key, so the gap behind that
+        // is in none.
+        for i in 0..KEYS - 1 {
+            if !input_tells && !kept.contains(&i) {
+                continue;
+            }
+            let gap = format!("{}a", key(i));
+            assert!(
+                version.iter_tables().any(|table| table
+                    .visible_range_tombstones()
+                    .any(|rt| rt.contains_key(gap.as_bytes()))),
+                "{case:?}: the deletion of the gap behind {} is lost",
+                key(i),
+            );
+        }
+    }
+
     /// Checks what every key of the repaired tree reads. Returns the writes
     /// only a surviving output still held that no read shows.
     fn check(&self, flavour: Flavour, case: Case, fs: &MemFs) -> crate::Result<usize> {
         let tree = config(Arc::new(fs.clone()), flavour)?.open()?;
         let kept = self.kept_keys(case);
+        if flavour == Flavour::DeletesTheGaps {
+            self.check_gaps(case, &kept, &tree);
+        }
         let mut dropped = 0;
         for i in 0..KEYS {
             let read = tree.get(key(i), MAX_SEQNO)?;

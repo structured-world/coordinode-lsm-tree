@@ -13910,16 +13910,22 @@ fn a_repair_without_the_dictionary_never_discards_the_blob_file() -> crate::Resu
     let blobs = root.join(crate::file::BLOBS_FOLDER);
     let blob_count = memfs.read_dir(&blobs)?.len();
 
-    let result = Config::new(
-        &root,
-        SequenceNumberCounter::default(),
-        SequenceNumberCounter::default(),
-    )
-    .with_shared_fs(memfs.clone())
-    .with_kv_separation(Some(
-        KvSeparationOptions::default().separation_threshold(16),
-    ))
-    .repair_with_salvage(true);
+    let without_dict = || {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(memfs.clone())
+        .with_kv_separation(Some(
+            KvSeparationOptions::default().separation_threshold(16),
+        ))
+    };
+    assert!(
+        super::blob_file_yields(&without_dict(), 0)?,
+        "a table that refers to it is not to be given up: the file is whole",
+    );
+    let result = without_dict().repair_with_salvage(true);
     assert!(
         result.is_err(),
         "a repair without the dictionary must fail closed, not report success \
@@ -19205,6 +19211,223 @@ fn repair_keeps_the_fuller_copy_of_a_cut_repair_and_reports_its_loss() -> crate:
                 .map(|entry| entry.file_name)
                 .collect();
             assert_eq!(left, ["0"], "{what}");
+        }
+    }
+    Ok(())
+}
+
+/// A blob file yields something while a record of it is left that a salvage
+/// recovers, a punched prefix and a damaged frame notwithstanding. One that is
+/// gone, or has the name of another, yields nothing. A read that fails says
+/// neither. Guards against a table being given up for a file that can be read,
+/// or for one the disk did not hand out just then.
+#[test]
+fn a_blob_file_yields_while_a_record_of_it_can_be_recovered() -> crate::Result<()> {
+    use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, MemFs};
+    use crate::{Config, SequenceNumberCounter};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    let memfs = Arc::new(MemFs::new());
+    let root = std::path::absolute("/db")?;
+    blob_tree_without_manifest(&memfs, &root)?;
+    let blobs = root.join(crate::file::BLOBS_FOLDER);
+    let config = |fs: Arc<dyn Fs>| {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(fs)
+        .with_kv_separation(Some(frame_per_value()))
+    };
+    let mut whole = Vec::new();
+    memfs
+        .open(&blobs.join("0"), &FsOpenOptions::new().read(true))?
+        .read_to_end(&mut whole)?;
+    memfs
+        .open(
+            &blobs.join("5"),
+            &FsOpenOptions::new().write(true).create_new(true),
+        )?
+        .write_all(&whole)?;
+
+    assert!(super::blob_file_yields(&config(memfs.clone()), 0)?);
+    assert!(!super::blob_file_yields(&config(memfs.clone()), 5)?, "0's");
+    assert!(!super::blob_file_yields(&config(memfs.clone()), 7)?, "gone");
+
+    let mut failed = 0;
+    for skip in 0.. {
+        let failing = FaultFs::new((*memfs).clone());
+        let injector = failing.injector();
+        injector.arm(
+            FaultRule::new(
+                FaultOp::Read,
+                Fault::Error(crate::io::ErrorKind::PermissionDenied),
+            )
+            .skip(skip)
+            .once(),
+        );
+        let yields = super::blob_file_yields(&config(Arc::new(failing)), 0);
+        if injector.exhausted_rules() == 0 {
+            assert!(yields?);
+            break;
+        }
+        assert!(
+            yields.is_err_and(|e| super::is_environmental(&e)),
+            "read {skip} failed"
+        );
+        failed += 1;
+    }
+    assert!(failed > 0, "self-check: the file was read");
+
+    punch_and_corrupt_blob(&memfs, &blobs.join("0"))?;
+    assert!(super::blob_file_yields(&config(memfs.clone()), 0)?);
+    Ok(())
+}
+
+/// The replacement an earlier repair built refers to a blob file of that
+/// repair's own, which can be damaged since beyond any use while it is still
+/// there. The replacement's rows are then gone whatever their number, and what
+/// the damaged source still yields is read through the blob files it refers to.
+/// With the source gone too, the report names the table. Guards against a
+/// replacement preferred for rows no read can return, whose source is dropped
+/// with them, and against that loss passing without a word.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn repair_does_not_prefer_a_replacement_whose_blob_file_yields_nothing() -> crate::Result<()> {
+    use crate::fs::{Fault, FaultFs, FaultOp, FaultRule, Fs, FsOpenOptions, MemFs};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::{Read, Write};
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    let blobs = root.join(crate::file::BLOBS_FOLDER);
+    let config = |fs: Arc<dyn Fs>| {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(fs)
+        .data_block_size_policy(crate::config::BlockSizePolicy::all(1))
+        .with_kv_separation(Some(frame_per_value()))
+    };
+    let bytes_of = |fs: &MemFs, path: &std::path::Path| -> crate::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        fs.open(path, &FsOpenOptions::new().read(true))?
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let put = |fs: &MemFs, path: &std::path::Path, bytes: &[u8]| -> crate::Result<()> {
+        if fs.exists(path)? {
+            fs.remove_file(path)?;
+        }
+        fs.open(path, &FsOpenOptions::new().write(true).create_new(true))?
+            .write_all(bytes)?;
+        Ok(())
+    };
+    let flip = |bytes: &mut [u8], range: Range<u64>| {
+        let range = usize::try_from(range.start).expect("a small file")
+            ..usize::try_from(range.end).expect("a small file");
+        for byte in bytes.get_mut(range).expect("within the file") {
+            *byte ^= 0xFF;
+        }
+    };
+    let frame_ends = |fs: &MemFs, id: u64| -> crate::Result<Vec<u64>> {
+        crate::vlog::BlobFileScanner::new(blobs.join(id.to_string()), fs, id)?
+            .map(|entry| Ok(entry?.frame_end))
+            .collect()
+    };
+
+    // Of the replacement's blob file, every frame is damaged, or its metadata
+    // too.
+    for (source_is_there, metadata_reads) in [(true, true), (true, false), (false, true)] {
+        let memfs = MemFs::new();
+        {
+            let tree = config(Arc::new(memfs.clone())).open()?;
+            for i in 0..8u8 {
+                tree.insert(format!("k{i}"), vec![b'a' + i; 64], u64::from(i) + 1);
+            }
+            tree.flush_active_memtable(0)?;
+        }
+        remove_manifest(&memfs, &root)?;
+        let source = bytes_of(&memfs, &sst)?;
+        let blocks: Vec<u64> = Table::recover(super::repair_recover_params(
+            &config(Arc::new(memfs.clone())),
+            sst.clone(),
+            crate::Checksum::from_raw(super::compute_table_checksum(&memfs, &sst)?),
+            0,
+            Arc::new(memfs.clone()),
+            None,
+        ))?
+        .data_block_handles()
+        .map(|handle| Ok(*handle?.as_ref().offset()))
+        .collect::<crate::Result<_>>()?;
+        assert_eq!(blocks.len(), 8, "a block per row");
+
+        // The earlier repair: the last value does not read, so the others are
+        // moved to a blob file of its own, and it dies before its swap.
+        let mut first_blob = bytes_of(&memfs, &blobs.join("0"))?;
+        let ends = frame_ends(&memfs, 0)?;
+        let last = *ends.last().expect("eight frames");
+        flip(&mut first_blob, last - 8..last - 7);
+        put(&memfs, &blobs.join("0"), &first_blob)?;
+        let dying = FaultFs::new(memfs.clone());
+        dying.injector().arm(
+            FaultRule::new(
+                FaultOp::Rename,
+                Fault::Error(crate::io::ErrorKind::PermissionDenied),
+            )
+            .on_path(sst.to_string_lossy().into_owned()),
+        );
+        assert!(config(Arc::new(dying)).repair().is_err());
+        let replacement = super::repair_tmp_path(&sst);
+        assert!(
+            memfs.exists(&replacement)?,
+            "premise: it left a replacement"
+        );
+        remove_manifest(&memfs, &root)?;
+
+        // Since then the source lost its first rows, and the blob file of the
+        // replacement every frame.
+        if source_is_there {
+            let mut damaged = source;
+            for at in blocks.iter().take(4) {
+                flip(&mut damaged, at + 16..at + 17);
+            }
+            put(&memfs, &sst, &damaged)?;
+        } else if memfs.exists(&sst)? {
+            memfs.remove_file(&sst)?;
+        }
+        put(&memfs, &blobs.join("0"), &first_blob)?;
+        let mut second_blob = bytes_of(&memfs, &blobs.join("1"))?;
+        let ends = frame_ends(&memfs, 1)?;
+        assert_eq!(ends.len(), 7, "premise: the values that read moved");
+        let damaged_to = if metadata_reads {
+            *ends.last().expect("seven frames")
+        } else {
+            second_blob.len() as u64
+        };
+        flip(&mut second_blob, 0..damaged_to);
+        put(&memfs, &blobs.join("1"), &second_blob)?;
+
+        let report = config(Arc::new(memfs.clone())).repair_with_salvage(true)?;
+        assert!(
+            report.unknowable_losses.contains(&sst)
+                || report.lost_coverage.iter().any(|(path, ..)| *path == sst),
+            "the loss is reported, source there: {source_is_there}: {report:?}"
+        );
+        let tree = config(Arc::new(memfs)).open()?;
+        // A damaged block header takes the block behind it along.
+        for i in 5..7u8 {
+            assert_eq!(
+                tree.get(format!("k{i}"), u64::MAX)?.as_deref(),
+                source_is_there.then(|| vec![b'a' + i; 64]).as_deref(),
+                "k{i}: {report:?}"
+            );
         }
     }
     Ok(())

@@ -1436,14 +1436,16 @@ impl Fs for CrashFs {
         let from_durable = state.durable.remove(from);
         let from_link = state.links.remove(from);
         let from_touched = state.touched.remove(from);
-        let from_group = state.link_group.remove(from);
         state.pending_entries.remove(from);
         // The destination is replaced on disk, as a removal of that name: its
         // durable image and write-tracking go (so a replaced, previously
         // synced destination is not resurrected to its stale content on
         // crash), and what its file went through stays with the file's other
-        // hard links.
+        // hard links. The source is still one of them here: a queued sync may
+        // have been through the destination's name while it was the source's
+        // file too.
         state.forget_name(to);
+        let from_group = state.link_group.remove(from);
         // An ordered sync of the source's content follows its file; one of
         // its entry does not, since the new entry is pending until its own
         // directory is synced.

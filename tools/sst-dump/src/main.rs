@@ -611,14 +611,18 @@ fn print_wal_replay_obligation(report: &lsm_tree::RepairReport) {
         println!(
             "               merge operands are NOT blindly replayable: subtract the survivors \
              from Tree::scan_since_seqno_in_range first, and leave out the older records a \
-             survivor of their key stands for:",
+             surviving value or tombstone of their key stands for:",
         );
         println!(
-            "                 floor known and above 0: a survivor at or below it stands for \
-             them, one above it does not",
+            "                 floor known and above 0: a value or tombstone at or below it \
+             stands for them, one above it does not",
         );
-        println!("                 floor known to be 0: no survivor stands for any");
-        println!("                 floor not known: every survivor stands for them");
+        println!("                 floor known to be 0: none stands for any");
+        println!("                 floor not known: every value or tombstone stands for them");
+        println!(
+            "                 a surviving merge operand stands for no older one, unless the \
+             merge operator composes operands: the full procedure tells which it took in",
+        );
     }
     // The tail above the watermark W, whatever was lost: an earlier replay
     // that died before it was acknowledged may have flushed a part of it.
