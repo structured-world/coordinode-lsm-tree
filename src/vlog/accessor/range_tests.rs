@@ -616,20 +616,23 @@ fn the_first_chunk_that_waits_asks_for_the_rest_of_its_run() -> crate::Result<()
         let (start, end) = chunks_span(blob_file, 0, &(0..9 + held_of_run))?;
         file.read_exact_at(&mut vec![0; (end - start) as usize], start)?;
 
-        let run = |at: usize| -> crate::Result<Vec<(u64, u64)>> {
+        // A read of what is held, tried before one that waits, goes past the
+        // injector: it counts the chunks read without that try, or in vain.
+        let run = |at: usize, counted: usize| -> crate::Result<Vec<(u64, u64)>> {
             injector.clear();
             let (from, to) = (at * CHUNK, (at + 3) * CHUNK);
             let got = injector.lending_descriptors(|| part(&tree, from, to))?;
             assert_eq!(*got, value[from..to]);
-            assert_eq!(injector.read_count(), 3, "each chunk once");
+            assert_eq!(injector.read_count(), counted, "chunks from {at}");
             Ok(injector.prefetches_for("blobs"))
         };
-        for at in [0, 3, 6] {
-            assert!(run(at)?.is_empty(), "held at {at}");
+        // Known to be held from the second read on, which looks that up.
+        for (at, counted) in [(0, 3), (3, 3), (6, 0)] {
+            assert!(run(at, counted)?.is_empty(), "held at {at}");
         }
-        let asked = run(9)?;
+        let asked = run(9, 3 - held_of_run as usize)?;
         let (_, run_end) = chunks_span(blob_file, 0, &(9..12))?;
-        let first = u32::try_from(9 + held_of_run).expect("fits");
+        let first = 9 + held_of_run;
         let (waits, _) = chunks_span(blob_file, 0, &(first..first + 1))?;
         // The run's last chunk is asked for by its own read.
         if held_of_run < 2 {
