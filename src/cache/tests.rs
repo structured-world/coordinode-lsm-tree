@@ -471,6 +471,76 @@ fn reads_waiting_on_one_record_share_it_unless_they_lead_a_batch() {
     assert_eq!(&*shared, b"record");
 }
 
+/// Reads of one chunk behind another read of it take the chunk that read hands
+/// over, or read it alone where that read fails; a read that leads another
+/// chunk already does not wait, as others may be waiting on it.
+#[test]
+fn reads_waiting_on_one_chunk_share_it_unless_they_lead_another() {
+    use super::BlobClaim;
+    use crate::vlog::blob_file::frame::decoded_frame;
+    use std::sync::Arc;
+
+    let cache = Arc::new(
+        Cache::with_capacity_bytes(1024 * 1024)
+            .with_load_coalescing_after(core::time::Duration::ZERO),
+    );
+    let at = |frame| super::BlobFrameAt {
+        blob_file_id: 3,
+        frame,
+    };
+    let lead = || {
+        let BlobClaim::Lead(lead) = cache.claim_chunk(0, at(1)) else {
+            panic!("no other read loads the chunk");
+        };
+        lead
+    };
+    let waiter = || {
+        let reader = std::thread::spawn({
+            let cache = Arc::clone(&cache);
+            move || match cache.claim_chunk(0, at(1)) {
+                BlobClaim::Shared(chunk) => Some(chunk),
+                BlobClaim::Alone => None,
+                BlobClaim::Lead(_) => panic!("another read leads the chunk"),
+            }
+        });
+        while cache.load_waiters() < 1 {
+            std::thread::yield_now();
+        }
+        reader
+    };
+
+    let first = lead();
+    let alone = std::thread::spawn({
+        let cache = Arc::clone(&cache);
+        move || {
+            let BlobClaim::Lead(other) = cache.claim_chunk(0, at(2)) else {
+                panic!("no other read loads this chunk");
+            };
+            let claim = cache.claim_chunk(0, at(1));
+            drop(other);
+            matches!(claim, BlobClaim::Alone)
+        }
+    })
+    .join()
+    .expect("the reader returns instead of waiting");
+    assert!(alone, "told to read the chunk alone");
+
+    let reader = waiter();
+    let chunk = Arc::new(decoded_frame(&[(b"k", b"value")]));
+    first.publish(&cache, 0, at(1), &chunk, false);
+    let shared = reader.join().expect("reader").expect("shared");
+    assert!(Arc::ptr_eq(&shared, &chunk));
+
+    let failing = lead();
+    let reader = waiter();
+    drop(failing);
+    assert!(
+        reader.join().expect("reader").is_none(),
+        "left to read alone"
+    );
+    assert_eq!(cache.loads_in_flight(), 0);
+}
+
 /// A read that caches what it reads publishes its frame into the cache as it
 /// hands it to its waiters, so a miss after it finds the frame there.
 #[test]

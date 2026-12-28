@@ -107,6 +107,25 @@ fn read_exact_short_read_returns_error() -> crate::Result<()> {
     Ok(())
 }
 
+/// A read that tells before it waits fails past the file's end as any read
+/// does, however much of it the page cache held, and tells once.
+#[test]
+fn a_read_that_tells_before_it_waits_is_short_past_the_end() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("short.bin");
+    File::create(&path)?.write_all(b"hello")?;
+
+    let file = File::open(&path)?;
+    for offset in [0, 2, 5, 9] {
+        let mut told = 0;
+        let err = read_exact_or(&file, offset, 10, || told += 1).unwrap_err();
+        assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof, "{offset}");
+        assert_eq!(told, 1, "{offset}");
+    }
+    assert_eq!(&*read_exact_or(&file, 1, 4, || {})?, b"ello");
+    Ok(())
+}
+
 #[test]
 fn atomic_rewrite() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
