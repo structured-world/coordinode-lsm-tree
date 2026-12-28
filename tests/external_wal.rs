@@ -3335,3 +3335,79 @@ fn reconciled_replay_of_a_range_deletion_keeps_a_newer_zeroed_value_outside_the_
     assert_eq!(text_at(&tree, "l", MAX_SEQNO)?.as_deref(), Some("x"));
     Ok(())
 }
+
+/// A store rebuilt from its whole log answers the snapshots from the first
+/// record after the last clear on, and refuses the older ones, as it did
+/// before: the rows they saw are not in it, whether the log begins at the clear
+/// or reaches back past it. Guards against a floor lowered to 0, under which
+/// they read as if those rows had never been.
+#[test]
+fn rebuild_from_the_whole_log_refuses_snapshots_from_before_the_last_clear() -> lsm_tree::Result<()>
+{
+    const FIRST: u64 = 20;
+    let new_records = |tree: &AnyTree| {
+        tree.insert("k", "new", FIRST);
+        tree.insert("k", "newer", FIRST + 1);
+    };
+    for log_begins_at_clear in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let old_history = |tree: &AnyTree| -> lsm_tree::Result<()> {
+            tree.insert("k", "old", 5);
+            tree.flush_active_memtable(0)?;
+            Ok(())
+        };
+        {
+            let tree = LossyStore::config(dir.path()).open()?;
+            old_history(&tree)?;
+            tree.clear()?;
+            assert!(tree.get("k", 6).is_err(), "premise: the clear refuses it");
+            new_records(&tree);
+            tree.flush_active_memtable(0)?;
+        }
+        for entry in std::fs::read_dir(dir.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_string_lossy()
+                .strip_prefix('v')
+                .is_some_and(|rest| rest.parse::<u64>().is_ok())
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+
+        let config = LossyStore::config(dir.path());
+        let report = config.repair()?;
+        assert!(
+            !report.unknowable_losses.is_empty(),
+            "premise: the manifest is lost"
+        );
+        let tree = config.open()?;
+        tree.clear()?;
+        if !log_begins_at_clear {
+            old_history(&tree)?;
+            tree.clear()?;
+        }
+        new_records(&tree);
+        tree.flush_active_memtable(0)?;
+        tree.persist_flushes()?;
+        tree.lower_retention_floor(FIRST - 1)?;
+        assert!(tree.acknowledge_repair_report(report.id)?);
+        drop(tree);
+
+        let tree = LossyStore::config(dir.path()).open()?;
+        for older in [6, FIRST - 1] {
+            assert!(
+                matches!(
+                    tree.get("k", older),
+                    Err(lsm_tree::Error::SnapshotBelowRetention { .. })
+                ),
+                "snapshot {older}, log begins at the clear: {log_begins_at_clear}"
+            );
+        }
+        assert_eq!(text_at(&tree, "k", FIRST)?, None);
+        assert_eq!(text_at(&tree, "k", FIRST + 1)?.as_deref(), Some("new"));
+        assert_eq!(text_at(&tree, "k", FIRST + 2)?.as_deref(), Some("newer"));
+    }
+    Ok(())
+}

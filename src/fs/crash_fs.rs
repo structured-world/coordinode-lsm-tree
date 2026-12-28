@@ -1389,9 +1389,13 @@ impl Fs for CrashFs {
             let bytes = state.synced_image(from).cloned();
             let to_pending = state.pending_entries.contains(to);
             let from_pending = state.pending_entries.contains(from);
+            // A name alone in its group still shares its file with the names
+            // queued removals took: a lost rename puts it back among them.
+            let from_group = state.link_group.get(from).copied();
+            let to_group = state.link_group.get(to).copied();
             state.ordered.push(Ordered::Renamed {
-                from: Taken::new(from, from_pending, None),
-                to: Taken::new(to, to_pending, None),
+                from: Taken::new(from, from_pending, from_group),
+                to: Taken::new(to, to_pending, to_group),
                 bytes,
             });
             state.touched.insert(from.to_path_buf());

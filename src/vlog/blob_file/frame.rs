@@ -1227,8 +1227,9 @@ fn decompress(
             // SAFETY: a known exception, not a proof. A `&mut [u8]` must cover
             // initialized bytes, and this one does not until the decoder has
             // filled it; the decoder takes no `MaybeUninit` output that would
-            // avoid it. Accepted because zeroing the buffer first makes scans
-            // of 16 KiB blobs about 9% slower and random reads of them 4%.
+            // avoid it. Kept so deliberately: zeroing the buffer first makes
+            // scans of 16 KiB blobs about 9% slower and random reads of them
+            // 4%, so it stays unzeroed as long as what follows holds.
             // It rests on what this one decoder does, so check it again when
             // the decoder changes: it copies a short match in blocks of a fixed
             // size, which may take in unwritten bytes past the match, but only

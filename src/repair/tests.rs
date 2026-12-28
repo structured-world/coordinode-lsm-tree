@@ -757,6 +757,121 @@ fn finish_published_swaps_makes_a_found_record_durable_before_the_swap() -> crat
     Ok(())
 }
 
+/// Under barrier syncs the record of a cut on one device is durable before a
+/// swap on another removes the damage, whether this run wrote the record or
+/// found it. Guards against a power loss that keeps the swap and loses the
+/// record: barriers order the writes of one device only.
+#[test]
+fn finish_published_swaps_on_another_device_keeps_the_record_of_a_cut() -> crate::Result<()> {
+    use crate::config::LevelRoute;
+    use crate::fs::{CrashFs, Fs, FsOpenOptions, MemFs, SyncMode};
+    use crate::restrict_bound::SidecarRead;
+    use crate::{Config, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    for found in [false, true] {
+        let (hot, cold) = (CrashFs::new(MemFs::new()), CrashFs::new(MemFs::new()));
+        let root = std::path::absolute("/db")?;
+        let cold_root = std::path::absolute("/cold")?;
+        let (tables, cold_tables) = (root.join("tables"), cold_root.join("tables"));
+        let cut = tables.join("1");
+        let damaged = cold_tables.join("2");
+        let replacement = repair_tmp_path(&damaged);
+        for (fs, folder, files) in [
+            (&hot, &tables, vec![&cut]),
+            (&cold, &cold_tables, vec![&damaged, &replacement]),
+        ] {
+            fs.create_dir_all(folder)?;
+            for path in files {
+                let mut file = fs.open(path, &FsOpenOptions::new().write(true).create_new(true))?;
+                file.write_all(b"table")?;
+                file.sync_all()?;
+            }
+            fs.sync_directory(folder)?;
+        }
+        if found {
+            crate::restrict_bound::write(&hot, &cut, None, 1, b"m", SyncMode::Barrier)?;
+        }
+
+        let config = Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::new(hot.clone()) as Arc<dyn Fs>)
+        .sync_mode(SyncMode::Barrier)
+        .level_routes(vec![LevelRoute {
+            levels: 0..2,
+            path: cold_root,
+            fs: Arc::new(cold.clone()),
+        }]);
+        let restrictions = core::iter::once((1, crate::UserKey::from("m"))).collect();
+        let swaps = [super::PublishedSwap {
+            fs: Arc::new(cold.clone()),
+            tmp_path: replacement.clone(),
+            table_path: damaged,
+            id: 2,
+        }];
+        super::finish_published_swaps(&config, &restrictions, &swaps)?;
+
+        // The first device loses every step still only ordered, the other none.
+        hot.crash_keeping(0);
+        cold.crash_keeping(cold.ordered_steps());
+        assert!(!cold.exists(&replacement)?, "self-check: the swap is kept");
+        assert!(
+            crate::restrict_bound::read(&hot, &cut, None)
+                .is_ok_and(|read| matches!(read, SidecarRead::Present(1, bound) if bound == b"m")),
+            "the record of the cut is lost, found {found}"
+        );
+    }
+    Ok(())
+}
+
+/// A repair whose folders lie on two devices leaves nothing of the manifest's
+/// device only ordered, though the tree syncs with barriers. Guards against a
+/// swap or a removal on the tables' device that outlives the manifest it
+/// follows.
+#[test]
+fn repair_over_two_devices_makes_its_manifest_durable() -> crate::Result<()> {
+    use crate::config::LevelRoute;
+    use crate::fs::{CrashFs, Fs, MemFs, SyncMode};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::sync::Arc;
+
+    let (hot, cold) = (CrashFs::new(MemFs::new()), CrashFs::new(MemFs::new()));
+    let root = std::path::absolute("/db")?;
+    let cold_root = std::path::absolute("/cold")?;
+    let config = |mode| {
+        Config::new(
+            &root,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::new(hot.clone()) as Arc<dyn Fs>)
+        .sync_mode(mode)
+        .level_routes(vec![LevelRoute {
+            levels: 0..2,
+            path: cold_root.clone(),
+            fs: Arc::new(cold.clone()),
+        }])
+    };
+    {
+        let tree = config(SyncMode::Full).open()?;
+        tree.insert("a", "1", 0);
+        tree.flush_active_memtable(0)?;
+    }
+    remove_manifest(&hot, &root)?;
+
+    let report = config(SyncMode::Barrier).repair()?;
+    assert_eq!(report.recovered, 1, "{report:?}");
+    hot.crash_keeping(0);
+    cold.crash_keeping(0);
+
+    let tree = config(SyncMode::Barrier).open()?;
+    assert_eq!(tree.get("a", 1)?.as_deref(), Some(&b"1"[..]));
+    Ok(())
+}
+
 #[test]
 fn compute_table_checksum_matches_oneshot_xxh3() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;

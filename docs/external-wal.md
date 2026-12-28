@@ -232,21 +232,33 @@ and lists the earlier id in `RepairReport::includes`.
 **With the whole log and no manifest, start over.** If `unknowable_losses` lists
 `manifest` and the log holds every record since the store was created or last
 cleared, do not reconcile: call `clear()`, replay the log from its beginning,
-flush, make the flush durable with `persist_flushes()`, call
-`lower_retention_floor(0)`, and only then acknowledge the report and publish your
-visible watermark. The `clear` raised the retention floor over every seqno
-written before it, and the replay writes at those same seqnos: until the floor is
-lowered the tree refuses each snapshot of the rebuilt history, the watermark you
-publish included. The log holds what a compaction filter took out as well, so
+flush, make the flush durable with `persist_flushes()`, lower the retention floor
+with `lower_retention_floor(..)` as far as the log reaches back (below), and only
+then acknowledge the report and publish your visible watermark. The `clear` raised
+the retention floor over every seqno written before it, and the replay writes at
+those same seqnos: until the floor is lowered the tree refuses each snapshot of
+the rebuilt history, the watermark you publish included.
+
+**How far to lower it.** The rebuilt tree can answer a snapshot only if the log
+holds all that snapshot saw. Take the lowest seqno logged after the last `clear`
+or replacing ingestion, or the lowest of the whole log if the store never had
+either, and lower the floor to one below it (to 0 if that seqno is 0). Such an
+operation removed rows older snapshots saw, so those snapshots stay refused, as
+they were before the repair, whether the log begins at the operation or reaches
+back past it. If nothing was logged after the operation, or you cannot tell where
+in the log it stood, do not lower the floor: publish a watermark above it, and let
+your next writes take their seqnos from there on.
+
+The log holds what a compaction filter took out as well, so
 where readers must not see that, the pass with the filter that ends step 6 is due
 here too, after the floor is lowered and before you publish, under the same rules.
 The log must then cover everything that
-changed what the store holds, not only the writes: a `drop_range`, an ingestion
-or a `clear` it has no record of is not repeated by the replay, so dropped keys
-come back and ingested ones are gone. With such a gap, go on with the steps below
+changed what the store holds, not only the writes: an ingestion or a `clear` it
+has no record of is not repeated by the replay, so cleared keys come back and
+ingested ones are gone. With such a gap, go on with the steps below
 instead. The tables add nothing to such a log, and they
 can mislead: without the manifest nothing says which of them the store still
-held. A `clear` or a `drop_range` removes tables whose files a power loss may
+held. A `clear` removes tables whose files a power loss may
 bring back, and what it dropped then reads as live. A compaction empties the
 tables it consumed, and a later one empties its output in turn; a power loss may
 keep the second and undo the first, and the operands of the older table are then

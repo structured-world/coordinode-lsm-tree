@@ -122,12 +122,10 @@ fn merge_read_tombstone_past_table_key_range_hides_the_base() -> crate::Result<(
 
     let one = tree.get("n", 7)?;
     assert_eq!(one.as_deref(), Some(&b"+"[..]), "a point read");
-    let batch = tree.multi_get(["n"], 7)?;
-    assert_eq!(
-        batch.first().and_then(|value| value.as_deref()),
-        Some(&b"+"[..]),
-        "a batched read"
-    );
+    // One or two keys are read one by one: a batch takes three.
+    let batch = tree.multi_get(["n", "y", "z"], 7)?;
+    let batch: Vec<Option<&[u8]>> = batch.iter().map(Option::as_deref).collect();
+    assert_eq!(batch, [Some(&b"+"[..]), None, None], "a batched read");
     // The deletion is not in the older snapshot, whose base stays.
     assert_eq!(tree.get("n", 5)?.as_deref(), Some(&b"base"[..]));
     Ok(())
@@ -231,11 +229,12 @@ fn merge_read_over_deletions_in_any_source_reads_the_history_at_every_seqno() ->
                 value.as_deref(),
                 "{history} at {snapshot}"
             );
+            // One or two keys are read one by one: a batch takes three.
+            let batch = tree.multi_get(["n", "y", "z"], snapshot)?;
+            let batch: Vec<Option<&[u8]>> = batch.iter().map(Option::as_deref).collect();
             assert_eq!(
-                tree.multi_get(["n"], snapshot)?
-                    .first()
-                    .and_then(|value| value.as_deref()),
-                value.as_deref(),
+                batch,
+                [value.as_deref(), None, None],
                 "{history} at {snapshot}, batched"
             );
         }

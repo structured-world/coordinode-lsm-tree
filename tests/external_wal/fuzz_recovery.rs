@@ -788,7 +788,11 @@ impl Run {
                 }
                 self.tree().flush_active_memtable(0)?;
                 self.tree().persist_flushes()?;
-                self.tree().lower_retention_floor(0)?;
+                // The log begins at the last clear, if there was one: the
+                // snapshots from before its first record stay refused.
+                if let Some(first) = self.caller.log.first() {
+                    self.tree().lower_retention_floor(first.seqno - 1)?;
+                }
             }
             Step::Ingest => {
                 let mut rows = BTreeMap::new();

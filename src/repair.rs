@@ -547,11 +547,43 @@ pub(crate) fn commit_repair_tmp(
     Ok(())
 }
 
+/// The mode a repair of the tree at `config` syncs with.
+///
+/// Every step of a repair rests on the ones before it: the manifest on the
+/// replacements it names, a swap on the manifest and on the records of cuts, a
+/// removal on them all. [`SyncMode::Barrier`](crate::fs::SyncMode::Barrier)
+/// orders the writes of one device only, so where the tree's folders are not
+/// provably on one, a repair syncs in full.
+fn repair_sync_mode(config: &Config) -> crate::fs::SyncMode {
+    use crate::fs::SyncMode;
+
+    if config.sync_mode != SyncMode::Barrier {
+        return config.sync_mode;
+    }
+    let device = config.fs.volume_id(&config.path);
+    let on_it = |fs: &dyn crate::fs::Fs, folder: &std::path::Path| {
+        device.is_some() && fs.volume_id(folder) == device
+    };
+    let one_device = config
+        .all_tables_folders()
+        .iter()
+        .all(|(folder, fs)| on_it(&**fs, folder))
+        && (config.kv_separation_opts.is_none()
+            || on_it(&*config.fs, &config.path.join(crate::file::BLOBS_FOLDER)));
+    if one_device {
+        SyncMode::Barrier
+    } else {
+        SyncMode::Full
+    }
+}
+
 /// Records the restrictions of a committed manifest beside its tables, ahead of
 /// the swaps that remove the damage telling them too.
 #[cfg(feature = "std")]
 struct RestrictionRecords<'a> {
     config: &'a Config,
+    /// See [`repair_sync_mode`].
+    sync_mode: crate::fs::SyncMode,
     /// The folders a record was found in rather than written: the run that
     /// wrote it may have ended before the record's name was durable.
     found_in: Vec<(Arc<dyn crate::fs::Fs>, PathBuf)>,
@@ -559,9 +591,10 @@ struct RestrictionRecords<'a> {
 
 #[cfg(feature = "std")]
 impl<'a> RestrictionRecords<'a> {
-    fn new(config: &'a Config) -> Self {
+    fn new(config: &'a Config, sync_mode: crate::fs::SyncMode) -> Self {
         Self {
             config,
+            sync_mode,
             found_in: Vec::new(),
         }
     }
@@ -595,7 +628,7 @@ impl<'a> RestrictionRecords<'a> {
             }
             return Ok(());
         }
-        crate::restrict_bound::write(&**fs, path, encryption, id, bound, self.config.sync_mode)
+        crate::restrict_bound::write(&**fs, path, encryption, id, bound, self.sync_mode)
     }
 
     /// Makes every record durable; those written already are. Before the first
@@ -607,7 +640,7 @@ impl<'a> RestrictionRecords<'a> {
     /// Propagates a failure to sync a folder.
     fn make_durable(self) -> crate::Result<()> {
         for (fs, folder) in self.found_in {
-            fs.sync_directory_with(&folder, self.config.sync_mode)?;
+            fs.sync_directory_with(&folder, self.sync_mode)?;
         }
         Ok(())
     }
@@ -649,7 +682,9 @@ pub(crate) fn finish_published_swaps(
     if swaps.is_empty() {
         return Ok(());
     }
-    let mut records = RestrictionRecords::new(config);
+    // An open gets here with the tree's own mode.
+    let sync_mode = repair_sync_mode(config);
+    let mut records = RestrictionRecords::new(config, sync_mode);
     for (folder, fs) in config.all_tables_folders() {
         if !fs.exists(&folder)? {
             continue;
@@ -688,7 +723,7 @@ pub(crate) fn finish_published_swaps(
             &*swap.fs,
             &swap.tmp_path,
             &swap.table_path,
-            config.sync_mode,
+            sync_mode,
             restrictions.contains_key(&swap.id),
         )?;
         log::info!(
@@ -4883,13 +4918,11 @@ fn repair_tree(
     // needs it then fails like one whose dictionary was never supplied, which
     // aborts rather than drops it, so a re-run with the right dictionary still
     // recovers it.
+    let mut owned_config = config.clone();
     #[cfg(zstd_any)]
-    let (owned_config, damaged_dictionaries) = {
-        let mut owned = config.clone();
-        let damaged = owned.install_own_zstd_dictionaries_skipping_damaged()?;
-        (owned, damaged)
-    };
-    #[cfg(zstd_any)]
+    let damaged_dictionaries = owned_config.install_own_zstd_dictionaries_skipping_damaged()?;
+    // On the copy too: the open that follows syncs in the caller's mode.
+    owned_config.sync_mode = repair_sync_mode(config);
     let config = &owned_config;
 
     // The tables the repair holds keep their files in the configured
@@ -9779,7 +9812,7 @@ fn publish_repaired_manifest(
     // next open writes the sidecar and finishes the swaps. With no swap to
     // come nothing that tells it goes away, and the next open writes it.
     if post_commit_error.is_none() {
-        let mut records = RestrictionRecords::new(config);
+        let mut records = RestrictionRecords::new(config, config.sync_mode);
         for table in version.iter_tables() {
             let Some(bound) = table.restrict_lower_bound() else {
                 continue;

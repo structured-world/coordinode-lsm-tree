@@ -2858,6 +2858,100 @@ fn an_untouched_file_linked_behind_a_lost_barrier_keeps_its_bytes() {
     assert_eq!(held(&fs, &c), None);
 }
 
+/// Two names of one file, one of them removed behind a barrier sync and the
+/// other then renamed away or replaced by a rename, are one file again when a
+/// power loss loses both steps: what is written through one is read through
+/// the other after a further loss. Guards against the lost rename bringing the
+/// name back without its group, so that the second loss tore the names apart.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_lost_rename_of_a_linked_name_restores_its_links() {
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let [a, link, c] = ["a", "link", "c"].map(|name| format!("{folder}/{name}"));
+        let fs = CrashFs::new(crate::fs::StdFs);
+        write_synced(&fs, folder, &a, b"A", SyncMode::Full);
+        write_synced(&fs, folder, &c, b"C", SyncMode::Full);
+        fs.hard_link(Path::new(&a), Path::new(&link)).unwrap();
+        fs.sync_directory(Path::new(folder)).unwrap();
+        write_synced(&fs, folder, &a, b"B", SyncMode::Barrier);
+        let kept = fs.ordered_steps();
+        fs.remove_file(Path::new(&link)).unwrap();
+        let (from, to) = if replaced { (&c, &a) } else { (&a, &c) };
+        fs.rename(Path::new(from), Path::new(to)).unwrap();
+
+        fs.crash_keeping(kept);
+        assert_eq!(held(&fs, &a).as_deref(), Some(&b"B"[..]), "{replaced}");
+        assert_eq!(held(&fs, &link).as_deref(), Some(&b"B"[..]), "{replaced}");
+        assert_eq!(held(&fs, &c).as_deref(), Some(&b"C"[..]), "{replaced}");
+        assert!(
+            fs.same_file(Path::new(&a), Path::new(&link)).unwrap(),
+            "{replaced}"
+        );
+
+        write_synced(&fs, folder, &link, b"D", SyncMode::Full);
+        fs.crash();
+        assert_eq!(held(&fs, &a).as_deref(), Some(&b"D"[..]), "{replaced}");
+    }
+}
+
+/// A linked name renamed behind a barrier sync, with the rename kept by the
+/// power loss, holds its file under the new name and is gone from the old one.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_kept_rename_of_a_linked_name_moves_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let [a, link, c] = ["a", "link", "c"].map(|name| format!("{folder}/{name}"));
+    let fs = CrashFs::new(crate::fs::StdFs);
+    write_synced(&fs, folder, &a, b"A", SyncMode::Full);
+    fs.hard_link(Path::new(&a), Path::new(&link)).unwrap();
+    fs.sync_directory(Path::new(folder)).unwrap();
+    write_synced(&fs, folder, &a, b"B", SyncMode::Barrier);
+    fs.remove_file(Path::new(&link)).unwrap();
+    fs.rename(Path::new(&a), Path::new(&c)).unwrap();
+    fs.sync_directory_with(Path::new(folder), SyncMode::Barrier)
+        .unwrap();
+
+    fs.crash_keeping(fs.ordered_steps());
+    assert_eq!(held(&fs, &a), None);
+    assert_eq!(held(&fs, &link), None);
+    assert_eq!(held(&fs, &c).as_deref(), Some(&b"B"[..]));
+}
+
+/// A linked name renamed over one that a barrier sync wrote, removed since or
+/// still there, holds the renamed file after a power loss that keeps every
+/// step: neither the queued removal of the old file nor its queued sync
+/// reaches the file that has the name now.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_linked_name_renamed_over_a_queued_one_keeps_its_file() {
+    for removed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let [a, link, over] = ["a", "link", "over"].map(|name| format!("{folder}/{name}"));
+        let fs = CrashFs::new(crate::fs::StdFs);
+        write_synced(&fs, folder, &a, b"A", SyncMode::Full);
+        fs.hard_link(Path::new(&a), Path::new(&link)).unwrap();
+        fs.sync_directory(Path::new(folder)).unwrap();
+        write_synced(&fs, folder, &over, b"old", SyncMode::Barrier);
+        if removed {
+            fs.remove_file(Path::new(&over)).unwrap();
+        }
+        fs.rename(Path::new(&a), Path::new(&over)).unwrap();
+        // The renamed file's bytes are then found under no other name of it.
+        fs.remove_file(Path::new(&link)).unwrap();
+        fs.sync_directory_with(Path::new(folder), SyncMode::Barrier)
+            .unwrap();
+
+        fs.crash_keeping(fs.ordered_steps());
+        assert_eq!(held(&fs, &over).as_deref(), Some(&b"A"[..]), "{removed}");
+        assert_eq!(held(&fs, &a), None, "{removed}");
+        assert_eq!(held(&fs, &link), None, "{removed}");
+    }
+}
+
 /// A power loss asked to keep more steps than were issued keeps them all.
 #[test]
 fn a_crash_keeping_more_steps_than_issued_keeps_every_one() {
