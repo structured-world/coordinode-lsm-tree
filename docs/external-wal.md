@@ -352,6 +352,19 @@ take in operands only the log holds.
    too, whatever this step and step 5 say of it: the replayed write is the
    newest entry of that seqno and hides the operand in the tables, folded or
    not.
+
+   **Operands of one key and seqno merge in the order they were applied.** One you
+   replay is applied after those that survived, also if it was logged before them.
+   If you never give one seqno to two records, this does not arise; nor does it
+   matter to an operator that gives the same in any order, as a sum does.
+   Otherwise put the order right once all else is replayed: where an operand was
+   replayed at a seqno `q` at which another of its key survived, merge the
+   operands of the key logged up to `q`, by seqno and then as they were logged,
+   onto what they fold onto, and insert the result as a put at `q`. The put hides
+   both, and a snapshot from before `q` does not see it. The log has to reach back
+   to the last put or delete of the key, or never have been trimmed. If it does
+   not, the order is lost: do not acknowledge the report until you have the value
+   from another source.
 4. **Replay order**: tail and lost-range records alike in increasing seqno
    order, each with its original operation, exactly as in section 3.
 5. **Leave out what a survivor stands for.** A compaction may have folded

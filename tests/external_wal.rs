@@ -986,8 +986,9 @@ fn is_merged_whole(tree: &AnyTree) -> bool {
 /// of it would subtract the same survivors twice and double-fold merges.
 /// `operator` is the one the tree merges by. `log_is_whole` says that `records`
 /// are all since the store was created, which only the caller can tell: no
-/// seqno does. It counts only under an operator that composes, `false` is the
-/// safe answer.
+/// seqno does. It counts only for a key with no base in the log, under an
+/// operator that composes or where operands share a seqno; `false` is the safe
+/// answer.
 fn replay_lost(
     operator: &dyn MergeOperator,
     tree: &AnyTree,
@@ -1040,20 +1041,31 @@ fn replay_lost(
             }
         }
     }
+    // The keys and seqnos at which an operand is replayed beside one that
+    // survived: which of the two came first is the log's to say.
+    let mut tied: std::collections::BTreeSet<(Vec<u8>, u64)> = std::collections::BTreeSet::new();
+    let survived_at = seqnos_of(&persisted);
     for record in records.iter().filter(|r| r.seqno > w) {
         let seqno = record.seqno;
         apply_where(tree, record, |write| match write {
             Write::Operand { key, value } => {
-                point_writes.contains(&(key, seqno))
-                    || weak_deletes.contains(&(key, seqno))
-                    || !take_survivor(&mut persisted, key, seqno, value)
+                if point_writes.contains(&(key, seqno)) || weak_deletes.contains(&(key, seqno)) {
+                    return true;
+                }
+                let is_lost = !take_survivor(&mut persisted, key, seqno, value);
+                if is_lost && survived_at.contains(&(key.to_vec(), seqno)) {
+                    tied.insert((key.to_vec(), seqno));
+                }
+                is_lost
             }
             Write::Point { .. } | Write::WeakDelete { .. } | Write::Range { .. } => true,
         })?;
     }
 
     let ceiling = match report.wal_replay_scope() {
-        WalReplayScope::TailOnly => return Ok(()),
+        WalReplayScope::TailOnly => {
+            return restore_order(operator, tree, records, log_is_whole, &tied);
+        }
         // The bound takes the floor of the repaired tree in. One that is not
         // the floor the tree had bounds nothing.
         WalReplayScope::LostUpTo(b) if floor.is_some() => b,
@@ -1234,6 +1246,7 @@ fn replay_lost(
         // is itself annihilated, the tree would expose the put the lost weak
         // delete had consumed at the source.
         let weak_superseded = |key: &[u8], seqno: u64| rt_covered(key, seqno);
+        let survived_at = seqnos_of(&survived);
 
         for record in records
             .iter()
@@ -1245,13 +1258,20 @@ fn replay_lost(
                     let hidden_by_a_replayed_write = (point_writes.contains(&(key, seqno))
                         && !point_superseded(key, seqno))
                         || (weak_deletes.contains(&(key, seqno)) && !weak_superseded(key, seqno));
+                    if !zone.covers_key(key) || is_settled(key, seqno) {
+                        return false;
+                    }
+                    if hidden_by_a_replayed_write {
+                        return true;
+                    }
                     // Left out if it survived, or is folded into (or hidden
                     // by) a surviving value or tombstone.
-                    zone.covers_key(key)
-                        && !is_settled(key, seqno)
-                        && (hidden_by_a_replayed_write
-                            || !(take_survivor(&mut survived, key, seqno, value)
-                                || operand_superseded(key, seqno)))
+                    let is_lost = !(take_survivor(&mut survived, key, seqno, value)
+                        || operand_superseded(key, seqno));
+                    if is_lost && survived_at.contains(&(key.to_vec(), seqno)) {
+                        tied.insert((key.to_vec(), seqno));
+                    }
+                    is_lost
                 }
                 Write::WeakDelete { key } => {
                     zone.covers_key(key) && !is_settled(key, seqno) && !weak_superseded(key, seqno)
@@ -1275,7 +1295,36 @@ fn replay_lost(
             }
         }
     }
+    restore_order(operator, tree, records, log_is_whole, &tied)
+}
+
+/// Where a replayed operand shares its seqno with one that survived, it is the
+/// newer of the two in the tree, whichever was logged first. The value the log
+/// gives the key at that seqno, put there, hides both; a snapshot from before
+/// it does not see the put. A log that does not reach the base of the key
+/// gives none, and the order stays as it is.
+fn restore_order(
+    operator: &dyn MergeOperator,
+    tree: &AnyTree,
+    records: &[WalRecord],
+    log_is_whole: bool,
+    tied: &std::collections::BTreeSet<(Vec<u8>, u64)>,
+) -> lsm_tree::Result<()> {
+    let history = in_seqno_order(records);
+    for (key, seqno) in tied {
+        if let Some(value) = value_at(operator, &history, log_is_whole, key, *seqno)? {
+            tree.insert(key.as_slice(), value, *seqno);
+        }
+    }
     Ok(())
+}
+
+/// The keys and seqnos of these operands.
+fn seqnos_of(operands: &SurvivingOperands) -> std::collections::HashSet<(Vec<u8>, u64)> {
+    operands
+        .keys()
+        .map(|(key, seqno, _)| (key.clone(), *seqno))
+        .collect()
 }
 
 /// Every record of `tree` within `bounds` at or above `seqno`.
@@ -1319,53 +1368,71 @@ fn settled_keys(
         let at = highest.entry(key).or_default();
         *at = (*at).max(*seqno);
     }
-    // A caller applies concurrent writes in any order, and a fold has one.
-    let mut history: Vec<&WalRecord> = records.iter().collect();
-    history.sort_by_key(|record| record.seqno);
-
+    let history = in_seqno_order(records);
     for (key, through) in highest {
         // A newer survivor hides the operand, and decides.
         if stands_for_older.get(key).is_some_and(|&at| at >= through) {
             continue;
         }
-        let mut reaches_base = log_is_whole;
-        let mut base: Option<(u64, &[u8])> = None;
-        let mut operands: Vec<(u64, &[u8])> = Vec::new();
-        for record in history.iter().filter(|record| record.seqno <= through) {
-            for write in Write::all_of(&record.op) {
-                match write {
-                    Write::Operand { key: k, value } if k == key => {
-                        operands.push((record.seqno, value));
-                    }
-                    Write::Point { key: k, value } if k == key => {
-                        reaches_base = true;
-                        base = value.map(|value| (record.seqno, value));
-                        operands.clear();
-                    }
-                    Write::WeakDelete { key: k } if k == key => {
-                        reaches_base = true;
-                        base = None;
-                        operands.clear();
-                    }
-                    // One tied with the deletion is not hidden by it.
-                    Write::Range { start, end } if key >= start && key < end => {
-                        reaches_base = true;
-                        base = base.filter(|(at, _)| *at >= record.seqno);
-                        operands.retain(|(at, _)| *at >= record.seqno);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let value = if reaches_base {
-            let operands: Vec<&[u8]> = operands.iter().map(|(_, value)| *value).collect();
-            Some(operator.merge(key, base.map(|(_, value)| value), &operands)?)
-        } else {
-            None
-        };
+        let value = value_at(operator, &history, log_is_whole, key, through)?;
         settled.insert(key.to_vec(), (through, value));
     }
     Ok(settled)
+}
+
+/// The records by seqno, those of one seqno as they were logged: a caller
+/// applies concurrent writes in any order, and a fold has one.
+fn in_seqno_order(records: &[WalRecord]) -> Vec<&WalRecord> {
+    let mut history: Vec<&WalRecord> = records.iter().collect();
+    history.sort_by_key(|record| record.seqno);
+    history
+}
+
+/// The value the operands of `key` in `history` give it at the seqno `through`,
+/// `None` when the log does not reach back to what they fold onto.
+fn value_at(
+    operator: &dyn MergeOperator,
+    history: &[&WalRecord],
+    log_is_whole: bool,
+    key: &[u8],
+    through: u64,
+) -> lsm_tree::Result<Option<UserValue>> {
+    let mut reaches_base = log_is_whole;
+    let mut base: Option<(u64, &[u8])> = None;
+    let mut operands: Vec<(u64, &[u8])> = Vec::new();
+    for record in history.iter().filter(|record| record.seqno <= through) {
+        for write in Write::all_of(&record.op) {
+            match write {
+                Write::Operand { key: k, value } if k == key => {
+                    operands.push((record.seqno, value));
+                }
+                Write::Point { key: k, value } if k == key => {
+                    reaches_base = true;
+                    base = value.map(|value| (record.seqno, value));
+                    operands.clear();
+                }
+                Write::WeakDelete { key: k } if k == key => {
+                    reaches_base = true;
+                    base = None;
+                    operands.clear();
+                }
+                // One tied with the deletion is not hidden by it.
+                Write::Range { start, end } if key >= start && key < end => {
+                    reaches_base = true;
+                    base = base.filter(|(at, _)| *at >= record.seqno);
+                    operands.retain(|(at, _)| *at >= record.seqno);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !reaches_base {
+        return Ok(None);
+    }
+    let operands: Vec<&[u8]> = operands.iter().map(|(_, value)| *value).collect();
+    operator
+        .merge(key, base.map(|(_, value)| value), &operands)
+        .map(Some)
 }
 
 /// By key, the seqno up to which the log decides it and the value it has there,
@@ -3615,6 +3682,88 @@ fn reconciled_replay_with_a_floor_known_to_be_zero_takes_no_operand_for_composed
             "log whole: {is_whole}"
         );
     }
+    Ok(())
+}
+
+/// Appends its operands to the base, so their order shows.
+struct AppendMerge;
+
+impl MergeOperator for AppendMerge {
+    fn merge(
+        &self,
+        _key: &[u8],
+        base_value: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> lsm_tree::Result<UserValue> {
+        let mut text = base_value.unwrap_or_default().to_vec();
+        for operand in operands {
+            text.extend_from_slice(operand);
+        }
+        Ok(text.into())
+    }
+}
+
+/// Of two operands with one seqno the first was lost. Replayed, it is newer in
+/// the tree than the one that survived, and a read merges the two the wrong way
+/// round. Guards against that, and against a snapshot from before that seqno
+/// losing the records under the value that puts them right.
+#[test]
+fn reconciled_replay_keeps_the_order_of_operands_of_one_seqno() -> lsm_tree::Result<()> {
+    let append = |seqno: u64, text: &str| {
+        Step::Write(WalRecord {
+            seqno,
+            op: WalOp::Merge {
+                key: b"k".to_vec(),
+                value: text.into(),
+            },
+        })
+    };
+    let onto_a_put = || {
+        vec![
+            put(1, "k", "base"),
+            Step::Flush,
+            append(2, "x"),
+            append(3, "a"),
+            Step::FlushLost,
+            append(3, "b"),
+            append(4, "c"),
+            Step::Flush,
+        ]
+    };
+    let never_put = || vec![append(0, "a"), Step::FlushLost, append(0, "b"), Step::Flush];
+    let mut wrong = Vec::new();
+    for (case, steps, noted_w, reads) in [
+        (
+            "onto a put",
+            onto_a_put(),
+            None,
+            vec![(2, "base"), (3, "basex"), (4, "basexab"), (5, "basexabc")],
+        ),
+        // The caller cannot vouch for more than the put, so all else is tail.
+        (
+            "in the tail",
+            onto_a_put(),
+            Some(1),
+            vec![(2, "base"), (3, "basex"), (4, "basexab"), (5, "basexabc")],
+        ),
+        ("never put", never_put(), None, vec![(1, "ab")]),
+    ] {
+        for is_floor_known in [true, false] {
+            let mut store = LossyStore::new_under(&steps, Arc::new(AppendMerge), None)?;
+            assert_eq!(store.floor, 0, "premise: nothing was folded");
+            store.w = noted_w.unwrap_or(store.w);
+            let tree = store.recover_with(is_floor_known.then_some(0))?;
+            // Without a known floor only the latest state is promised.
+            let promised = if is_floor_known { 0 } else { reads.len() - 1 };
+            for (at, expected) in &reads[promised..] {
+                let read = text_at(&tree, "k", *at)?;
+                if read.as_deref() != Some(*expected) {
+                    wrong.push((case, is_floor_known, *at, read, *expected));
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, [], "case, floor known, snapshot, read, expected");
     Ok(())
 }
 
