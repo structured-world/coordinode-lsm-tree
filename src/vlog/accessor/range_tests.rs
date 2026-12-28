@@ -591,6 +591,56 @@ fn a_cold_read_in_order_asks_only_for_what_is_not_held() -> crate::Result<()> {
     Ok(())
 }
 
+/// Cached chunks read in order that the page cache holds are asked for by their
+/// reads alone; the first of them it does not hold asks for the rest of its
+/// run and for the chunks after it before it waits, wherever in the run it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_chunk_that_waits_asks_for_the_rest_of_its_run() -> crate::Result<()> {
+    use crate::fs::FsFile as _;
+    use std::os::unix::fs::FileExt as _;
+
+    for held_of_run in 0..3 {
+        let folder = crate::table::tests::build_disk_folder()?;
+        let (tree, value, injector) =
+            tree_of_chunks(folder.path(), BlobCacheFill::Always, CompressionType::None)?;
+        let version = tree.current_version();
+        let blob_file = version.blob_files.iter().next().expect("one blob file");
+        let file = std::fs::File::open(&blob_file.0.path)?;
+        file.sync_all()?;
+        if !crate::table::tests::evicts(&file)? {
+            return Ok(());
+        }
+        // Read ahead by the kernel, more than what is read would be held.
+        file.hint(crate::fs::FileHint::Random)?;
+        let (start, end) = chunks_span(blob_file, 0, &(0..9 + held_of_run))?;
+        file.read_exact_at(&mut vec![0; (end - start) as usize], start)?;
+
+        let run = |at: usize| -> crate::Result<Vec<(u64, u64)>> {
+            injector.clear();
+            let (from, to) = (at * CHUNK, (at + 3) * CHUNK);
+            let got = injector.lending_descriptors(|| part(&tree, from, to))?;
+            assert_eq!(*got, value[from..to]);
+            assert_eq!(injector.read_count(), 3, "each chunk once");
+            Ok(injector.prefetches_for("blobs"))
+        };
+        for at in [0, 3, 6] {
+            assert!(run(at)?.is_empty(), "held at {at}");
+        }
+        let asked = run(9)?;
+        let (_, run_end) = chunks_span(blob_file, 0, &(9..12))?;
+        let first = u32::try_from(9 + held_of_run).expect("fits");
+        let (waits, _) = chunks_span(blob_file, 0, &(first..first + 1))?;
+        // The run's last chunk is asked for by its own read.
+        if held_of_run < 2 {
+            assert_eq!(asked[0], (waits, run_end - waits), "{held_of_run} held");
+        }
+        assert_eq!(asked.len(), if held_of_run < 2 { 2 } else { 1 });
+        assert_eq!(asked[asked.len() - 1].0, run_end, "the chunks after it");
+    }
+    Ok(())
+}
+
 /// A backend that refuses to be asked for a run of cold chunks at once fails
 /// no read of them: each is read by its own request.
 #[cfg(target_os = "linux")]

@@ -353,6 +353,10 @@ impl<'a> Accessor<'a> {
     /// processor still holds it: out of one read of them all each would be
     /// copied there. Large cold reads go in parts at once instead. What
     /// `ahead` names is asked for too, unless the run is not waited for.
+    ///
+    /// Where `ahead` names something the page cache held the read before this
+    /// one, and nothing is looked up: the chunks are read as held ones, and the
+    /// first that waits asks for the rest (see [`Self::read_held`]).
     fn by_chunk(
         &self,
         blob_file: &BlobFile,
@@ -361,25 +365,60 @@ impl<'a> Accessor<'a> {
         size: usize,
         ahead: &mut Option<AskAhead<'_>>,
     ) -> bool {
+        #[cfg(feature = "std")]
+        let splits = self.may_split(size);
+        #[cfg(not(feature = "std"))]
+        let splits = false;
+        if ahead.is_some() && !splits {
+            return true;
+        }
         let warm = crate::file::holds(file, offset, size as u64);
         if warm == Some(true) {
             return true;
         }
         #[cfg(feature = "std")]
         if warm == Some(false) {
-            if self.may_split(size) {
+            if splits {
                 return false;
             }
-            if let Err(e) = file.prefetch(offset, size as u64) {
-                log::debug!("read of cold chunks not asked for ahead: {e}");
-            }
+            Self::ask_run(file, offset, size as u64);
         }
-        #[cfg(not(feature = "std"))]
-        let _ = size;
         if let Some(ahead) = ahead.take() {
             Self::ask_ahead(blob_file, file, &ahead);
         }
         true
+    }
+
+    /// Asks the device for `size` bytes of `file` at `offset`, cold chunks
+    /// about to be read one after another. Best effort: the reads wait for what
+    /// was not asked for.
+    fn ask_run(file: &dyn crate::fs::FsFile, offset: u64, size: u64) {
+        if let Err(e) = file.prefetch(offset, size) {
+            log::debug!("read of cold chunks not asked for ahead: {e}");
+        }
+    }
+
+    /// The `size` bytes of `file` at `offset`, one chunk of a run up to
+    /// `run_end` that the page cache likely holds. If it does not, the rest of
+    /// the run is asked for before this read waits, and what `ahead` names,
+    /// which is then taken.
+    fn read_held(
+        blob_file: &BlobFile,
+        file: &dyn crate::fs::FsFile,
+        offset: u64,
+        size: usize,
+        run_end: u64,
+        ahead: &mut Option<AskAhead<'_>>,
+    ) -> crate::io::Result<crate::Slice> {
+        crate::file::read_exact_or(file, offset, size, || {
+            // The run's last chunk is asked for by its own read.
+            if offset + (size as u64) < run_end {
+                Self::ask_run(file, offset, run_end - offset);
+            }
+            if let Some(ahead) = ahead.take() {
+                Self::ask_ahead(blob_file, file, &ahead);
+            }
+        })
     }
 
     /// This accessor reading for a scan when `scan` is set (see
@@ -1590,7 +1629,11 @@ impl<'a> Accessor<'a> {
             } else {
                 let len = usize::try_from(to - from).map_err(|_| malformed())?;
                 self.count_request(len);
-                crate::file::read_exact(file.as_ref(), from, len)?
+                if ahead.is_some() {
+                    Self::read_held(blob_file, file.as_ref(), from, len, end, ahead)?
+                } else {
+                    crate::file::read_exact(file.as_ref(), from, len)?
+                }
             };
             let mut decoded = 0;
             let parsed = Reader::decode_chunk(blob_file, head, at, &stored, &mut decoded);
