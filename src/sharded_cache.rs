@@ -1848,7 +1848,8 @@ where
     /// it holds now that it is to stay: asked and replaced under one hold of the
     /// shard's lock, so a concurrent writer of the key cannot slip between the
     /// two. Only a large entry, which takes the locks of other shards, is asked
-    /// about before them.
+    /// about before them: a writer between the two then has its value replaced,
+    /// which costs a cache an entry to build again and no read its answer.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "`release_insert` takes the shard's lock and drops it, which the lint does not follow"
