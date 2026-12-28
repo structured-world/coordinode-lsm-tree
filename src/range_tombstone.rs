@@ -279,22 +279,27 @@ impl TableTombstones {
     ) -> core::ops::Range<usize> {
         use core::{cmp::Ordering, ops::Bound};
 
-        let to = self.sorted.partition_point(|rt| match bounds.end_bound() {
-            Bound::Included(hi) => comparator.compare(&rt.start, hi) != Ordering::Greater,
-            Bound::Excluded(hi) => comparator.compare(&rt.start, hi) == Ordering::Less,
-            Bound::Unbounded => true,
-        });
+        // A side without a bound is answered without a search: a scan of
+        // everything asks each table with tombstones.
+        let to = match bounds.end_bound() {
+            Bound::Included(hi) => self
+                .sorted
+                .partition_point(|rt| comparator.compare(&rt.start, hi) != Ordering::Greater),
+            Bound::Excluded(hi) => self
+                .sorted
+                .partition_point(|rt| comparator.compare(&rt.start, hi) == Ordering::Less),
+            Bound::Unbounded => self.sorted.len(),
+        };
         // The end furthest reached so far only grows, so those before the
         // first that reaches past the lower bound end below it all.
-        let from = self
-            .furthest
-            .partition_point(|&at| match bounds.start_bound() {
-                Bound::Included(lo) | Bound::Excluded(lo) => self
-                    .sorted
+        let from = match bounds.start_bound() {
+            Bound::Included(lo) | Bound::Excluded(lo) => self.furthest.partition_point(|&at| {
+                self.sorted
                     .get(at as usize)
-                    .is_some_and(|rt| comparator.compare(&rt.end, lo) != Ordering::Greater),
-                Bound::Unbounded => false,
-            });
+                    .is_some_and(|rt| comparator.compare(&rt.end, lo) != Ordering::Greater)
+            }),
+            Bound::Unbounded => 0,
+        };
         from..to
     }
 
