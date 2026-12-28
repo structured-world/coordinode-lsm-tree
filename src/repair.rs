@@ -9548,12 +9548,12 @@ fn publish_repaired_manifest(
     // coverage was captured under that name, if at all.
     let table_left_out = |path: &std::path::Path| -> Option<PathBuf> {
         let parent = path.parent()?;
-        if !table_folders.iter().any(|f| f.as_path() == parent) {
-            return None;
-        }
+        let of_tables = table_folders.iter().any(|f| f.as_path() == parent);
         match crate::file::TableDirEntry::classify(path.file_name()?.to_str()?) {
-            crate::file::TableDirEntry::Table(_) => Some(path.to_path_buf()),
-            crate::file::TableDirEntry::RepairTmp(id) => Some(parent.join(id.to_string())),
+            crate::file::TableDirEntry::Table(_) if of_tables => Some(path.to_path_buf()),
+            crate::file::TableDirEntry::RepairTmp(id) if of_tables => {
+                Some(parent.join(id.to_string()))
+            }
             _ => None,
         }
     };
