@@ -451,9 +451,11 @@ take in operands only the log holds.
    floor.
 
    The pass also asks the filter about rows it has already rewritten, and so
-   does one run again after a restart. Every ordinary compaction does the same,
-   so this puts no new demand on the filter: `CompactionFilter` requires a
-   verdict that leaves a value the filter itself wrote as it is.
+   does one run again after a restart. Every compaction that merges rows does the
+   same, so this puts no new demand on the filter: `CompactionFilter` requires
+   `Verdict::Keep` for a value the filter itself wrote. A pass that keeps every
+   row leaves the retention floor where it was; any other verdict raises it, a
+   replacement equal to the old value included.
 
    Its `Ok` says no more than that of the first one, and here the last level
    tells nothing: every table is in it already. Note the `table_id` of every

@@ -2546,11 +2546,14 @@ impl CompactionFilter for Redact {
         item: ItemAccessor<'_>,
         _ctx: &FilterContext,
     ) -> lsm_tree::Result<Verdict> {
-        Ok(if item.key().starts_with(b"secret") {
-            Verdict::ReplaceValue(b"redacted".into())
-        } else {
-            Verdict::Keep
-        })
+        // Its own output is kept: a replacement is a change, equal or not.
+        Ok(
+            if item.key().starts_with(b"secret") && *item.value()? != *b"redacted" {
+                Verdict::ReplaceValue(b"redacted".into())
+            } else {
+                Verdict::Keep
+            },
+        )
     }
 }
 
@@ -2636,6 +2639,17 @@ fn reconciled_replay_over_a_filtered_survivor_needs_the_filter_again() -> lsm_tr
     for key in ["a", "z"] {
         assert_eq!(text_at(&tree, key, floor + 1)?.as_deref(), Some("1"));
     }
+
+    // A caller that died before it noted the pass runs it again. The filter
+    // keeps what it wrote, so the watermark published above the floor holds.
+    let before = table_ids(&tree)?;
+    tree.major_compact(u64::MAX, 0)?;
+    assert!(before.is_disjoint(&table_ids(&tree)?), "every table is new");
+    assert_eq!(tree.retention_floor(), floor, "nothing was changed");
+    assert_eq!(
+        text_at(&tree, "secret", floor + 1)?.as_deref(),
+        Some("redacted")
+    );
     Ok(())
 }
 

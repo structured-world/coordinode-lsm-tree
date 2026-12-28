@@ -37,8 +37,9 @@ pub enum Verdict {
 
     /// Replaces the value of the item.
     ///
-    /// The next compaction of the item offers the new value to the filter
-    /// again, see [`CompactionFilter`](CompactionFilter#repeated-calls).
+    /// Counts as a change even if the new value equals the old one, and a later
+    /// compaction offers the new value to the filter again: see
+    /// [`CompactionFilter`](CompactionFilter#repeated-calls).
     ReplaceValue(UserValue),
 
     /// Destroys a value - does not leave behind a tombstone.
@@ -52,13 +53,21 @@ pub enum Verdict {
 ///
 /// # Repeated calls
 ///
-/// A filter is asked about an item in every compaction that rewrites it, not
-/// once in the item's life, and nothing marks an item it has already changed:
-/// after [`Verdict::ReplaceValue`] the next compaction offers the replacement.
-/// So a filter must give the same result however often it is asked: return
-/// [`Verdict::Keep`] for a value it wrote itself, or a replacement equal to it.
-/// One that derives the replacement from the value (encrypts it, adds to it)
-/// has to recognize its own output, by a marker in the value for example.
+/// A filter is asked about an item each time a compaction merges it, not once
+/// in the item's life, and nothing marks an item it has already changed: after
+/// [`Verdict::ReplaceValue`] a later compaction offers the replacement. So a
+/// filter must return [`Verdict::Keep`] for a value it wrote itself. One that
+/// derives the replacement from the value (encrypts it, adds to it) has to
+/// recognize its own output, by a marker in the value for example.
+///
+/// The engine does not compare values: a replacement equal to the old value is
+/// a change as any other verdict but `Keep` is, and raises the
+/// [retention floor](crate::AbstractTree::retention_floor), below which no
+/// snapshot is served, to the seqno of the compaction.
+///
+/// Not every compaction asks. One that runs in slices for want of disk space
+/// ([`tight_space_compaction`](crate::runtime_config::RuntimeConfig::tight_space_compaction))
+/// copies the items unasked, and the next merge asks about them.
 pub trait CompactionFilter: Send {
     /// Returns whether an item should be kept during compaction.
     ///
