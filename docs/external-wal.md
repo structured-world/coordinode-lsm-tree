@@ -400,13 +400,15 @@ take in operands only the log holds.
    of a chain folds its operands into one, which stays an operand at the seqno
    of the newest. Its bytes do not tell which it took in, nor that it took in
    any: `+5`, `-5` and `+7` compose into the bytes of the last. So under such an
-   operator step 3's match by bytes holds only for operands above `F`. Take each
-   key that has a surviving operand at or below `F`, and of those operands the
-   highest seqno `s`. If a surviving value or tombstone at `s` or above stands for older
-   records of the key, it decides, by the rules above. Otherwise the log does:
+   operator step 3's match by bytes holds only for operands above `F`, or for all
+   of them if `F` is known to be 0: then none was composed, and the rest of this
+   rule is not needed. Take each key that has a surviving operand at or below
+   `F`, and of those operands the highest seqno `s`. If a surviving value or point
+   tombstone at `s` or above stands for older records of the key, it decides, by
+   the rules above. Otherwise the log does:
    - The log holds a put, a delete (a weak one included) or a range deletion of
-     the key at or below `s`, or every record since the store was created: it
-     then holds all that made the key what it was at `s`. Merge, in seqno order,
+     the key at or below `s`, or was never trimmed (note durably when you first
+     trim it: the lowest seqno in it does not tell). It then holds all that made the key what it was at `s`. Merge, in seqno order,
      the operands logged from that write up to `s` onto its value, or onto no
      base after a delete, and insert the result as a put at `s`. As the newest
      entry of its seqno it hides the operand that survived there and all below

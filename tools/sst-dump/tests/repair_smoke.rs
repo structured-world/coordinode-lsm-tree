@@ -248,9 +248,10 @@ fn repair_prints_the_wal_replay_obligation_when_coverage_is_lost()
     // would replay records that a survivor has folded in. An operand is no such
     // survivor: taken for one, it would leave a lost older operand out.
     for rule in [
-        "floor known and above 0: a value or tombstone at or below it",
+        "floor known and above 0: a value, point tombstone or range tombstone at or below it",
         "floor known to be 0: none stands",
-        "floor not known: every value or tombstone",
+        "floor not known: every value, point tombstone or range tombstone",
+        "a surviving weak delete stands for none",
         "a surviving merge operand stands for no older one",
     ] {
         assert!(stdout.contains(rule), "{rule:?} is not printed: {stdout}");

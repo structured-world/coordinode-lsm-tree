@@ -940,19 +940,21 @@ fn reconcile_after_repair(
     w: u64,
     floor: Option<u64>,
 ) -> lsm_tree::Result<()> {
-    reconcile_merging_by(&CounterMerge, tree, records, report, w, floor)
+    reconcile_merging_by(&CounterMerge, tree, records, false, report, w, floor)
 }
 
-/// As [`reconcile_after_repair`], for a tree that merges by `operator`.
+/// As [`reconcile_after_repair`], for a tree that merges by `operator` and a
+/// log of which it is known whether it is whole.
 fn reconcile_merging_by(
     operator: &dyn MergeOperator,
     tree: &AnyTree,
     records: &[WalRecord],
+    log_is_whole: bool,
     report: &lsm_tree::RepairReport,
     w: u64,
     floor: Option<u64>,
 ) -> lsm_tree::Result<()> {
-    replay_lost(operator, tree, records, report, w, floor)?;
+    replay_lost(operator, tree, records, log_is_whole, report, w, floor)?;
     // At a watermark of 0, so that nothing is collected before the replayed
     // records and the survivors are in one order.
     tree.flush_active_memtable(0)?;
@@ -982,11 +984,15 @@ fn is_merged_whole(tree: &AnyTree) -> bool {
 /// An UNSCOPABLE loss (`unknowable_losses`) has no bounds, so the whole
 /// keyspace is reconciled in ONE pass — running the per-range passes on top
 /// of it would subtract the same survivors twice and double-fold merges.
-/// `operator` is the one the tree merges by.
+/// `operator` is the one the tree merges by. `log_is_whole` says that `records`
+/// are all since the store was created, which only the caller can tell: no
+/// seqno does. It counts only under an operator that composes, `false` is the
+/// safe answer.
 fn replay_lost(
     operator: &dyn MergeOperator,
     tree: &AnyTree,
     records: &[WalRecord],
+    log_is_whole: bool,
     report: &lsm_tree::RepairReport,
     w: u64,
     floor: Option<u64>,
@@ -1169,14 +1175,20 @@ fn replay_lost(
             }
         }
         // Under an operator that composes, a surviving operand may be several,
-        // and nothing tells which: the log decides these keys by itself.
-        let settled = settled_keys(
-            operator,
-            records,
-            &survived,
-            &stands_for_older,
-            folded_through.min(w),
-        )?;
+        // and nothing tells which: the log decides these keys by itself. With
+        // a floor known to be 0 none was composed.
+        let settled = if floor == Some(0) {
+            SettledKeys::new()
+        } else {
+            settled_keys(
+                operator,
+                records,
+                log_is_whole,
+                &survived,
+                &stands_for_older,
+                folded_through.min(w),
+            )?
+        };
         let is_settled = |key: &[u8], seqno: u64| {
             settled
                 .get(key)
@@ -1288,10 +1300,12 @@ fn events_since(
 /// bytes of the operand do not tell which it took in: others may give the same,
 /// and the operator may refuse in one fold what it composed in two. A key whose
 /// log does not reach back to its base has no value: any operand logged up to
-/// that seqno may be in the one that survived.
+/// that seqno may be in the one that survived. Without a base in it, a log
+/// reaches back only if it is whole.
 fn settled_keys(
     operator: &dyn MergeOperator,
     records: &[WalRecord],
+    log_is_whole: bool,
     survived: &SurvivingOperands,
     stands_for_older: &std::collections::HashMap<Vec<u8>, u64>,
     folded_through: u64,
@@ -1308,15 +1322,13 @@ fn settled_keys(
     // A caller applies concurrent writes in any order, and a fold has one.
     let mut history: Vec<&WalRecord> = records.iter().collect();
     history.sort_by_key(|record| record.seqno);
-    // These tests write from seqno 1 on, so a log that has it was not trimmed.
-    let is_whole = history.first().is_some_and(|record| record.seqno == 1);
 
     for (key, through) in highest {
         // A newer survivor hides the operand, and decides.
         if stands_for_older.get(key).is_some_and(|&at| at >= through) {
             continue;
         }
-        let mut reaches_base = is_whole;
+        let mut reaches_base = log_is_whole;
         let mut base: Option<(u64, &[u8])> = None;
         let mut operands: Vec<(u64, &[u8])> = Vec::new();
         for record in history.iter().filter(|record| record.seqno <= through) {
@@ -2522,9 +2534,19 @@ struct LossyStore {
     /// The retention floor when the store went down.
     floor: u64,
     operator: Arc<dyn MergeOperator>,
+    /// Whether the log holds every record since the store was created.
+    log_is_whole: bool,
 }
 
 impl LossyStore {
+    /// Trims the log, and notes whether that took a record from it.
+    fn trim_through(&mut self, seqno: u64) -> lsm_tree::Result<()> {
+        let logged = self.wal.records()?.len();
+        self.wal.trim_through(seqno)?;
+        self.log_is_whole &= self.wal.records()?.len() == logged;
+        Ok(())
+    }
+
     /// The floor covers everything the steps fold only while install seqnos
     /// lie above the writes, so the counter starts past them all.
     const FIRST_INSTALL_SEQNO: u64 = 1_000;
@@ -2611,6 +2633,7 @@ impl LossyStore {
             w,
             floor,
             operator,
+            log_is_whole: true,
         })
     }
 
@@ -2683,6 +2706,7 @@ impl LossyStore {
             self.operator.as_ref(),
             &tree,
             &self.wal.records()?,
+            self.log_is_whole,
             &report,
             self.w,
             floor,
@@ -3156,7 +3180,7 @@ fn reconciled_replay_counts_a_zeroed_chain_with_its_put_logged_once() -> lsm_tre
 #[test]
 fn reconciled_replay_counts_a_zeroed_chain_with_its_put_trimmed_once() -> lsm_tree::Result<()> {
     let mut store = LossyStore::new(&zeroed_chain_steps()?)?;
-    store.wal.trim_through(1)?;
+    store.trim_through(1)?;
 
     let tree = store.recover()?;
     assert_eq!(counter_at(&tree, 7)?, Some(1 + 5 + 7));
@@ -3204,7 +3228,7 @@ fn reconciled_replay_with_a_floor_known_to_be_zero_replays_every_lost_record()
     let mut lost_operand =
         LossyStore::new(&[set_counter(0, 1), Step::Flush, add(2, 5), Step::FlushLost])?;
     // Without the put in the log, a zeroed value would stand for the operand.
-    lost_operand.wal.trim_through(0)?;
+    lost_operand.trim_through(0)?;
     let tree = lost_operand.recover()?;
     assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5));
     Ok(())
@@ -3229,7 +3253,7 @@ fn reconciled_replay_without_a_known_floor_restores_the_latest_state() -> lsm_tr
             put(9, "k", "new"),
             Step::Flush,
         ])?;
-        store.wal.trim_through(trimmed_through)?;
+        store.trim_through(trimmed_through)?;
 
         let tree = store.recover_with(None)?;
         assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(1 + 5 + 7));
@@ -3336,7 +3360,7 @@ fn reconciled_replay_counts_an_operand_after_a_logged_weak_delete_once() -> lsm_
         let mut store = LossyStore::new(&steps)?;
         assert_eq!(store.floor, 9, "premise: the floor covers both, {case}");
         // The put the zeroed value may stand for is no longer logged.
-        store.wal.trim_through(1)?;
+        store.trim_through(1)?;
 
         let tree = store.recover()?;
         assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(7), "{case}");
@@ -3475,6 +3499,43 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
             Step::CompactAboveTheBase(6),
         ]
     };
+    // Seqno 0 is one as any other: the first seqno does not tell a whole log
+    // from a trimmed one.
+    let never_put_from_zero = || {
+        vec![
+            add(0, 5),
+            Step::FlushLost,
+            Step::MoveTo(5),
+            add(1, 7),
+            Step::Flush,
+            add(2, 9),
+            Step::Flush,
+            Step::CompactAboveTheBase(4),
+        ]
+    };
+    let put_at_zero = || {
+        vec![
+            set_counter(0, 100),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(1, 5),
+            Step::FlushLost,
+            Step::MoveTo(5),
+            add(2, 7),
+            Step::Flush,
+            add(3, 9),
+            Step::Flush,
+            Step::CompactAboveTheBase(5),
+        ]
+    };
+    for (steps, expected) in [
+        (never_put_from_zero(), [(0, 5), (2, 16)]),
+        (put_at_zero(), [(1, 5), (3, 16)]),
+    ] {
+        let mut parts = composed(&steps)?;
+        parts.sort_unstable();
+        assert_eq!(parts, expected, "premise");
+    }
     let mut parts = composed(&regrouped())?;
     parts.sort_unstable();
     assert_eq!(parts, [(2, 5), (5, i64::MAX)], "premise");
@@ -3490,25 +3551,34 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
 
     let mut wrong = Vec::new();
     for (case, steps, trimmed_through, value) in [
-        ("whole", whole(), 0, 1 + 5 + 7),
+        ("whole", whole(), None, 1 + 5 + 7),
         // The log no longer holds all it took in.
-        ("whole", whole(), 2, 1 + 5 + 7),
-        ("beside a lost one", beside_a_lost_one(), 0, 1 + 5 + 7 + 9),
+        ("whole", whole(), Some(2), 1 + 5 + 7),
+        (
+            "beside a lost one",
+            beside_a_lost_one(),
+            None,
+            1 + 5 + 7 + 9,
+        ),
         // Without the base in the log the lost one looks like one taken in, and
         // is not added: it stays lost, and nothing is counted twice.
-        ("beside a lost one", beside_a_lost_one(), 1, 1 + 7 + 9),
-        ("refused in part", refused_in_part(), 0, i64::MAX - 10),
-        ("regrouped", regrouped(), 0, i64::MAX - 5),
-        ("offsetting", offsetting(), 0, 1 + 7),
-        ("offsetting", offsetting(), 2, 1 + 7),
-        ("never put", never_put(), 0, 5 + 7 + 9),
+        ("beside a lost one", beside_a_lost_one(), Some(1), 1 + 7 + 9),
+        ("refused in part", refused_in_part(), None, i64::MAX - 10),
+        ("regrouped", regrouped(), None, i64::MAX - 5),
+        ("offsetting", offsetting(), None, 1 + 7),
+        ("offsetting", offsetting(), Some(2), 1 + 7),
+        ("never put", never_put(), None, 5 + 7 + 9),
+        ("never put, from 0", never_put_from_zero(), None, 5 + 7 + 9),
+        ("put at 0", put_at_zero(), None, 100 + 5 + 7 + 9),
+        ("put at 0", put_at_zero(), Some(0), 100 + 7 + 9),
     ] {
-        let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
-        store.wal.trim_through(trimmed_through)?;
-        for floor in [Some(store.floor), None] {
+        for is_floor_known in [true, false] {
             // The recovery changes the store, so each has one of its own.
             let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
-            store.wal.trim_through(trimmed_through)?;
+            if let Some(through) = trimmed_through {
+                store.trim_through(through)?;
+            }
+            let floor = is_floor_known.then_some(store.floor);
             let tree = store.recover_with(floor)?;
             let read = counter_at(&tree, MAX_SEQNO)?;
             if read != Some(value) {
@@ -3517,6 +3587,34 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
         }
     }
     assert_eq!(wrong, [], "case, trimmed through, floor, read, expected");
+    Ok(())
+}
+
+/// A floor known to be 0 says that nothing was folded, so no surviving operand
+/// is a composed one, not even at seqno 0. Guards against one lost at that
+/// seqno being left out as taken in, whether or not the log is whole.
+#[test]
+fn reconciled_replay_with_a_floor_known_to_be_zero_takes_no_operand_for_composed()
+-> lsm_tree::Result<()> {
+    let steps = [
+        add(0, 5),
+        Step::FlushLost,
+        add(0, 7),
+        Step::Flush,
+        put(1, "other", "x"),
+        Step::Flush,
+    ];
+    for is_whole in [true, false] {
+        let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
+        assert_eq!(store.floor, 0, "premise: nothing was folded");
+        store.log_is_whole = is_whole;
+        let tree = store.recover()?;
+        assert_eq!(
+            counter_at(&tree, MAX_SEQNO)?,
+            Some(5 + 7),
+            "log whole: {is_whole}"
+        );
+    }
     Ok(())
 }
 
@@ -3562,7 +3660,15 @@ fn reconciled_replay_repeated_after_a_crash_counts_the_tail_once() -> lsm_tree::
             let tree = config().open()?;
             let records = store.wal.records()?;
             let floor = Some(store.floor);
-            replay_lost(&CounterMerge, &tree, &records, &report, store.w, floor)?;
+            replay_lost(
+                &CounterMerge,
+                &tree,
+                &records,
+                store.log_is_whole,
+                &report,
+                store.w,
+                floor,
+            )?;
             tree.flush_active_memtable(0)?;
             if merged_before_the_crash {
                 tree.major_compact(u64::MAX, 0)?;

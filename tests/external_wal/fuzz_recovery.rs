@@ -1243,6 +1243,7 @@ fn replay(repaired: &Repaired, caller: &Caller, floor: Option<u64>) -> lsm_tree:
             &CounterMerge,
             &repaired.tree,
             &caller.log,
+            false,
             &repaired.report,
             repaired.w,
             floor,
