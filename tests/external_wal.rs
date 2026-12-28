@@ -1295,8 +1295,8 @@ fn settled_keys(
     survived: &SurvivingOperands,
     stands_for_older: &std::collections::HashMap<Vec<u8>, u64>,
     folded_through: u64,
-) -> lsm_tree::Result<std::collections::HashMap<Vec<u8>, (u64, Option<UserValue>)>> {
-    let mut settled = std::collections::HashMap::new();
+) -> lsm_tree::Result<SettledKeys> {
+    let mut settled = SettledKeys::new();
     if !operator.composes_operands() {
         return Ok(settled);
     }
@@ -1355,6 +1355,10 @@ fn settled_keys(
     }
     Ok(settled)
 }
+
+/// By key, the seqno up to which the log decides it and the value it has there,
+/// `None` when the log does not tell.
+type SettledKeys = std::collections::HashMap<Vec<u8>, (u64, Option<UserValue>)>;
 
 /// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
 type SurvivingOperands = std::collections::HashMap<(Vec<u8>, u64, Vec<u8>), usize>;
