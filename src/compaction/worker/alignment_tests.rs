@@ -536,6 +536,7 @@ fn a_tight_slice_covers_the_tombstone_only_outputs_of_its_merge() -> crate::Resu
             tombstones,
             cut_keys: &cut_keys,
             domains: None,
+            end_bytes: 0,
         },
         None,
         &tree.config.comparator,
@@ -621,6 +622,7 @@ fn a_tight_slice_covers_outputs_stored_without_the_inputs_codec() -> crate::Resu
             tombstones: crate::table::writer::RewriteLoad::default(),
             cut_keys: &[],
             domains: None,
+            end_bytes: 0,
         },
         None,
         &tree.config.comparator,
@@ -716,6 +718,7 @@ fn tight_space_slices_end_their_outputs_on_the_level_below() -> crate::Result<()
         tombstones: crate::table::writer::RewriteLoad::default(),
         cut_keys: &cut_keys,
         domains: None,
+        end_bytes: 0,
     };
     let mut slice_ends: Vec<u32> = Vec::new();
     let mut from: Option<crate::UserKey> = None;

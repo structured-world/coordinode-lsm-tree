@@ -3,15 +3,15 @@
 
 //! Merge resolution of one key, read source by source.
 //!
-//! The memtables and the tables that may hold a version of the key are read
-//! newest first, by the highest seqno each holds, as `RocksDB`'s
-//! `Version::Get` collects operands in its `MergeContext`. Once a base is
-//! found (a value, a point tombstone, or a range tombstone holding the key),
-//! a source whose highest seqno is below it holds only versions the base
-//! hides and tombstones too old to hide anything the merge reads, so it is
-//! not opened. Ordering by seqno rather than by level keeps the stop right
-//! where a deeper table holds newer data, as an ingestion with caller-chosen
-//! seqnos can place it.
+//! The memtables are read first, then the tables that may hold a version of
+//! the key or a range tombstone over it, newest first, by the highest seqno
+//! each holds, as `RocksDB`'s `Version::Get` collects operands in its
+//! `MergeContext`. Once a base is found (a value, a point tombstone, or a range
+//! tombstone holding the key), a source whose highest seqno is below it holds
+//! only versions the base hides and tombstones too old to hide anything the
+//! merge reads, so neither is looked at. Ordering by seqno rather than by level
+//! keeps the stop right where a deeper table holds newer data, as an ingestion
+//! with caller-chosen seqnos can place it.
 //!
 //! [`MergeWalk`] holds that walk; a reader drives it table by table. A point
 //! read does so on the calling thread ([`resolve_point_merge`]); a batched
@@ -34,38 +34,46 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-/// A place a version of the key may be held.
+/// A table to look at. A read holds one for every table that may matter to its
+/// key, so the level and the run are kept as narrow as a version stores them.
 #[derive(Clone, Copy)]
-enum Source<'a> {
-    Memtable(&'a Memtable),
-    /// A table, with its level, its run in the level and its place in the run.
-    Table(&'a Table, (usize, usize, usize)),
+struct TableSource<'v> {
+    highest_seqno: SeqNo,
+    table: &'v Table,
+    /// Its position in the run.
+    pos: usize,
+    /// Its run in the level.
+    run: u32,
+    /// Its place in the point read's order, memtables newest first, then the
+    /// levels top down. Two sources holding the key at one seqno are ordered
+    /// by it, which the highest seqno, taken over every key, cannot stand for.
+    rank: u32,
+    level: u8,
+    /// Whether the key lies in its key range. Outside of it the table can only
+    /// hold a range tombstone over the key: one reaching past that range.
+    may_hold_key: bool,
 }
 
-/// The merge of one key, read source by source: [`Self::next_table`] reads
-/// the memtables up to the next table and hands that table out,
-/// [`Self::take_table`] takes its versions of the key, and once no table is
-/// left [`Self::finish`] resolves them.
+/// The merge of one key, read source by source: [`Self::next_table`] hands
+/// the next table out, [`Self::take_table`] takes its versions of the key, and
+/// once no table is left [`Self::finish`] resolves them.
 pub(crate) struct MergeWalk<'v> {
     super_version: &'v SuperVersion,
     key: UserKey,
     seqno: SeqNo,
-    /// Each source with its highest seqno and its recency rank: its place in
-    /// the point read's order, memtables newest first, then the levels top
-    /// down. Two sources holding the key at one seqno are ordered by the
-    /// rank, which the highest seqno, taken over every key, cannot stand for.
-    sources: Vec<(SeqNo, usize, Source<'v>)>,
-    /// The next source to read.
+    /// The tables to look at, the highest seqno first.
+    tables: Vec<TableSource<'v>>,
+    /// The next table to look at.
     next: usize,
     /// Each version with the rank of the source it was read from.
-    entries: Vec<(usize, InternalValue)>,
+    entries: Vec<(u32, InternalValue)>,
     /// The seqno of the newest range tombstone over the key the read sees.
     hiding: Option<SeqNo>,
     /// The seqno of the newest base found: what is below it is hidden.
     floor: Option<SeqNo>,
     /// The table handed out and not taken back: where its versions start, and
     /// its rank.
-    pending: Option<(usize, usize)>,
+    pending: Option<(usize, u32)>,
 }
 
 /// A table [`MergeWalk::next_table`] hands out, and its place in the version:
@@ -76,132 +84,155 @@ pub(crate) struct MergeTable<'v> {
 }
 
 impl<'v> MergeWalk<'v> {
-    /// The merge of `key` at `seqno` in `super_version`, its sources found
-    /// and ordered, none read yet.
+    /// The merge of `key` at `seqno` in `super_version`: the memtables are
+    /// read, and the tables the base found there does not rule out are found
+    /// and ordered, none looked at yet.
     pub(crate) fn new(super_version: &'v SuperVersion, key: &[u8], seqno: SeqNo) -> Self {
-        let comparator = super_version.active_memtable.comparator.as_ref();
-        let mut sources: Vec<(SeqNo, usize, Source<'v>)> = Vec::new();
-        for memtable in core::iter::once(&super_version.active_memtable)
-            .chain(super_version.sealed_memtables.iter().rev())
-        {
-            if let Some(highest) = memtable.get_highest_seqno() {
-                sources.push((highest, sources.len(), Source::Memtable(memtable)));
-            }
-        }
-        let bounds = (Bound::Included(key), Bound::Included(key));
-        for (level_idx, level) in super_version.version.iter_levels().enumerate() {
-            for (run_idx, run) in level.iter().enumerate() {
-                let Some((lo, hi)) =
-                    run.range_overlap_indexes_cmp::<&[u8], _, _>(&bounds, comparator)
-                else {
-                    continue;
-                };
-                for (pos, table) in run
-                    .get(lo..=hi)
-                    .unwrap_or_default()
-                    .iter()
-                    .enumerate()
-                    .map(|(at, table)| (lo + at, table))
-                {
-                    if table.check_key_range_overlap_cmp(&bounds, comparator) {
-                        sources.push((
-                            table.get_highest_seqno(),
-                            sources.len(),
-                            Source::Table(table, (level_idx, run_idx, pos)),
-                        ));
-                    }
-                }
-            }
-        }
-        sources.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        Self {
+        let mut walk = Self {
             super_version,
             key: UserKey::from(key),
             seqno,
-            sources,
+            tables: Vec::new(),
             next: 0,
             entries: Vec::new(),
             hiding: None,
             floor: None,
             pending: None,
+        };
+        let mut rank = 0;
+        for memtable in core::iter::once(&super_version.active_memtable)
+            .chain(super_version.sealed_memtables.iter().rev())
+        {
+            if let Some(highest) = memtable.get_highest_seqno()
+                && !walk.is_below_floor(highest)
+            {
+                walk.take_memtable(memtable, rank);
+            }
+            rank += 1;
         }
+        walk.find_tables(key, rank);
+        walk
     }
 
-    /// Reads the memtables up to the next table and hands that table out,
-    /// the range tombstones of it that hold the key taken already; `None` once
-    /// no source left can hold a version the base found so far does not hide.
-    ///
-    /// # Errors
-    ///
-    /// A memtable's versions fail to read.
-    pub(crate) fn next_table(&mut self) -> crate::Result<Option<MergeTable<'v>>> {
+    /// Whether a source of this highest seqno holds only what the base found
+    /// so far hides.
+    fn is_below_floor(&self, highest_seqno: SeqNo) -> bool {
+        self.floor.is_some_and(|floor| highest_seqno < floor)
+    }
+
+    /// Takes the versions of the key `memtable` holds, and its range
+    /// tombstones over it.
+    fn take_memtable(&mut self, memtable: &Memtable, rank: u32) {
+        let seqno = self.seqno;
+        let entries_before = self.entries.len();
+        let mut hiding = self.hiding;
+        memtable.for_each_range_tombstone_containing(&self.key, |rt| {
+            if rt.visible_at(seqno) {
+                hiding = hiding.max(Some(rt.seqno));
+            }
+        });
+        self.hiding = hiding;
+        let range = (
+            Bound::Included(InternalKey::bound(
+                self.key.clone(),
+                SeqNo::MAX,
+                ValueType::Tombstone,
+            )),
+            Bound::Included(InternalKey::bound(self.key.clone(), 0, ValueType::Value)),
+        );
+        let Ok(()) = take_versions::<core::convert::Infallible>(
+            memtable
+                .range_internal(range)
+                .filter(|item| seqno_filter(item.key.seqno, seqno))
+                .map(Ok),
+            rank,
+            &mut self.entries,
+        );
+        self.raise_floor(entries_before);
+    }
+
+    /// Finds the tables to look at for `key`, ranked from `rank` on.
+    fn find_tables(&mut self, key: &[u8], mut rank: u32) {
+        let comparator = self.super_version.active_memtable.comparator.as_ref();
+        let bounds = (Bound::Included(key), Bound::Included(key));
+        // A version stores a level as a u8 and a run as a u32, so they fit.
+        for (level_idx, level) in (0_u8..).zip(self.super_version.version.iter_levels()) {
+            for (run_idx, run) in (0_u32..).zip(level.iter()) {
+                let (lo, holding) = run
+                    .range_overlap_indexes_cmp::<&[u8], _, _>(&bounds, comparator)
+                    .and_then(|(lo, hi)| Some((lo, run.get(lo..=hi)?)))
+                    .unwrap_or_default();
+                let holding_at = lo..lo + holding.len();
+                // A tombstone can reach past the key range of its table, so
+                // the other tables of the run are found by what their
+                // tombstones span.
+                let (first, tables) = if run.holds_range_tombstones() {
+                    (0, run.get(..).unwrap_or_default())
+                } else {
+                    (lo, holding)
+                };
+                for (pos, table) in (first..).zip(tables) {
+                    let highest_seqno = table.get_highest_seqno();
+                    if self.is_below_floor(highest_seqno) {
+                        continue;
+                    }
+                    let may_hold_key = holding_at.contains(&pos)
+                        && table.check_key_range_overlap_cmp(&bounds, comparator);
+                    if !may_hold_key && !table.tombstones().may_hold(key, comparator) {
+                        continue;
+                    }
+                    self.tables.push(TableSource {
+                        highest_seqno,
+                        table,
+                        pos,
+                        run: run_idx,
+                        rank,
+                        level: level_idx,
+                        may_hold_key,
+                    });
+                    rank += 1;
+                }
+            }
+        }
+        self.tables.sort_unstable_by(|a, b| {
+            b.highest_seqno
+                .cmp(&a.highest_seqno)
+                .then(a.rank.cmp(&b.rank))
+        });
+    }
+
+    /// Hands the next table out, its range tombstones over the key taken
+    /// already; `None` once no table left can hold a version the base found so
+    /// far does not hide.
+    pub(crate) fn next_table(&mut self) -> Option<MergeTable<'v>> {
         debug_assert!(
             self.pending.is_none(),
             "a table handed out was not taken back"
         );
-        let super_version = self.super_version;
-        let comparator = super_version.active_memtable.comparator.as_ref();
-        // A handle on the key, so the walk's state can be updated while it is
-        // read.
-        let owned_key = self.key.clone();
-        let key = &owned_key[..];
-        while let Some(&(highest, rank, source)) = self.sources.get(self.next) {
-            if self.floor.is_some_and(|floor| highest < floor) {
-                // Every source left holds a highest seqno at most this one's.
-                self.next = self.sources.len();
+        let comparator = self.super_version.active_memtable.comparator.as_ref();
+        while let Some(&source) = self.tables.get(self.next) {
+            if self.is_below_floor(source.highest_seqno) {
+                // Every table left holds a highest seqno at most this one's.
+                self.next = self.tables.len();
                 break;
             }
             self.next += 1;
-            let entries_before = self.entries.len();
-            match source {
-                Source::Memtable(memtable) => {
-                    let seqno = self.seqno;
-                    memtable.for_each_range_tombstone_containing(key, |rt| {
-                        if rt.visible_at(seqno) {
-                            self.hiding = self.hiding.max(Some(rt.seqno));
-                        }
-                    });
-                    let range = (
-                        Bound::Included(InternalKey::bound(
-                            self.key.clone(),
-                            SeqNo::MAX,
-                            ValueType::Tombstone,
-                        )),
-                        Bound::Included(InternalKey::bound(self.key.clone(), 0, ValueType::Value)),
-                    );
-                    take_versions(
-                        memtable
-                            .range_internal(range)
-                            .filter(|item| seqno_filter(item.key.seqno, seqno))
-                            .map(Ok),
-                        rank,
-                        &mut self.entries,
-                    )?;
-                    self.raise_floor(entries_before);
-                }
-                Source::Table(table, at) => {
-                    // A table's tombstones are sorted by start: those starting
-                    // past the key cannot hold it.
-                    let starting = table.range_tombstones().partition_point(|rt| {
-                        comparator.compare(&rt.start, key) != core::cmp::Ordering::Greater
-                    });
-                    let seqno = self.seqno;
-                    self.hiding = self.hiding.max(
-                        table
-                            .range_tombstones()
-                            .iter()
-                            .take(starting)
-                            .filter(|rt| rt.visible_at(seqno))
-                            .filter(|rt| rt.contains_key_with(key, comparator))
-                            .map(|rt| rt.seqno)
-                            .max(),
-                    );
-                    self.pending = Some((entries_before, rank));
-                    return Ok(Some(MergeTable { table, at }));
-                }
+            self.hiding = self.hiding.max(
+                source
+                    .table
+                    .tombstones()
+                    .newest_over(&self.key, self.floor, self.seqno, comparator),
+            );
+            self.floor = self.floor.max(self.hiding);
+            if source.may_hold_key {
+                self.pending = Some((self.entries.len(), source.rank));
+                return Some(MergeTable {
+                    table: source.table,
+                    at: (usize::from(source.level), source.run as usize, source.pos),
+                });
             }
         }
-        Ok(None)
+        None
     }
 
     /// Takes `versions`, the versions of the key the table handed out last
@@ -266,7 +297,7 @@ impl<'v> MergeWalk<'v> {
 /// The versions and tombstones a [`MergeWalk`] read of one key, holding no
 /// borrow of the version it read them from.
 pub(crate) struct MergeRead {
-    entries: Vec<(usize, InternalValue)>,
+    entries: Vec<(u32, InternalValue)>,
     hiding: Option<SeqNo>,
 }
 
@@ -403,7 +434,7 @@ pub(crate) fn resolve_point_merge(
     blob_source: Option<&BlobSource>,
 ) -> crate::Result<Option<InternalValue>> {
     let mut walk = MergeWalk::new(super_version, key, seqno);
-    while let Some(next) = walk.next_table()? {
+    while let Some(next) = walk.next_table() {
         let filter = TableFilter::of(next.table, key);
         walk.take_table(filter.versions(next.table, key, seqno))?;
     }
@@ -421,7 +452,7 @@ pub(crate) fn resolve_point_merge_cells(
     blob_source: &BlobSource,
 ) -> crate::Result<Option<InternalValue>> {
     let mut walk = MergeWalk::new(super_version, key, seqno);
-    while let Some(next) = walk.next_table()? {
+    while let Some(next) = walk.next_table() {
         let filter = TableFilter::of(next.table, key);
         walk.take_table(filter.versions(next.table, key, seqno))?;
     }
@@ -438,11 +469,11 @@ pub(crate) fn resolve_point_merge_cells(
 /// Takes one source's versions of the key, newest first, down to its first
 /// base: the source's older versions are hidden by it. Each is kept with the
 /// source's recency `rank`.
-fn take_versions(
-    versions: impl Iterator<Item = crate::Result<InternalValue>>,
-    rank: usize,
-    entries: &mut Vec<(usize, InternalValue)>,
-) -> crate::Result<()> {
+fn take_versions<E>(
+    versions: impl Iterator<Item = Result<InternalValue, E>>,
+    rank: u32,
+    entries: &mut Vec<(u32, InternalValue)>,
+) -> Result<(), E> {
     for version in versions {
         let version = version?;
         let base = !version.key.value_type.is_merge_operand();

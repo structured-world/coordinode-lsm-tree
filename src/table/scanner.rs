@@ -567,9 +567,12 @@ impl Scanner {
     /// directory disagree about where the next block starts, and every block
     /// read after that point would be misframed.
     #[cfg(feature = "columnar")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "per-group read threads each SST-level read parameter through, as `fetch_next_block` does"
+    #[cfg_attr(
+        zstd_any,
+        expect(
+            clippy::too_many_arguments,
+            reason = "per-group read threads each SST-level read parameter through, as `fetch_next_block` does"
+        )
     )]
     fn fetch_next_row_group(
         reader: &mut BlockStream,

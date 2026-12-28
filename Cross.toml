@@ -1,0 +1,5 @@
+# The image of the last cross release has glibc 2.23, whose 32-bit x86
+# `socketpair` goes through `socketcall`. The default seccomp profile of current
+# Docker versions denies that call, and std's `Command::spawn` fails with ENOSYS.
+[target.i686-unknown-linux-gnu]
+image = "ghcr.io/cross-rs/i686-unknown-linux-gnu:main"

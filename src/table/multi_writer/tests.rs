@@ -402,6 +402,16 @@ fn clipped_tables(
     keys: &[&[u8]],
     outside: Option<Answered<'_>>,
 ) -> crate::Result<Vec<crate::Table>> {
+    clipped_tables_ending(keys, outside, None)
+}
+
+/// [`clipped_tables`] of a writer told, once the rows are written, to end
+/// before `end`.
+fn clipped_tables_ending(
+    keys: &[&[u8]],
+    outside: Option<Answered<'_>>,
+    end: Option<&[u8]>,
+) -> crate::Result<Vec<crate::Table>> {
     use crate::range_tombstone::RangeTombstone;
     use crate::{InternalValue, UserKey, fs::StdFs};
     use std::sync::Arc;
@@ -442,6 +452,9 @@ fn clipped_tables(
             crate::ValueType::Value,
         ))?;
     }
+    if let Some(end) = end {
+        mw.answer_below(UserKey::from(end));
+    }
 
     let cache = Arc::new(crate::Cache::with_capacity_bytes(64 * 1_024));
     let comparator: crate::SharedComparator = Arc::new(crate::DefaultUserComparator);
@@ -459,6 +472,35 @@ fn clipped_tables(
             ))
         })
         .collect()
+}
+
+/// A pass that ends its slice early keeps no piece of a tombstone past that
+/// end, and an end past the one it answers for widens nothing. Guards against a
+/// slice deleting keys that the next one answers for.
+#[test]
+fn a_slice_ended_early_keeps_tombstones_up_to_its_end_only() -> crate::Result<()> {
+    let greatest_end = |answered: Answered<'_>, end: &[u8]| -> crate::Result<Option<Vec<u8>>> {
+        let tables = clipped_tables_ending(&[b"e", b"f"], Some(answered), Some(end))?;
+        Ok(tables
+            .iter()
+            .flat_map(crate::Table::range_tombstones)
+            .map(|rt| rt.end.to_vec())
+            .max())
+    };
+    // The tombstone ends at `k`.
+    assert_eq!(
+        greatest_end((None, None), b"h")?.as_deref(),
+        Some(&b"h"[..])
+    );
+    assert_eq!(
+        greatest_end((None, Some(b"j")), b"h")?.as_deref(),
+        Some(&b"h"[..])
+    );
+    assert_eq!(
+        greatest_end((None, Some(b"h")), b"j")?.as_deref(),
+        Some(&b"h"[..])
+    );
+    Ok(())
 }
 
 /// The outputs' lineage chain follows key order with pieces kept both below

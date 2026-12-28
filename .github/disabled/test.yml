@@ -16,9 +16,6 @@ jobs:
     timeout-minutes: 20
     strategy:
       matrix:
-        rust_version:
-          - stable
-          - "1.92.0" # MSRV
         os:
           - ubuntu-latest
           - windows-latest
@@ -28,8 +25,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ matrix.rust_version }}
       - name: Add cargo-all-features
         run: cargo install cargo-all-features
       - name: Add rustfmt
