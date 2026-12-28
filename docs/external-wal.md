@@ -391,9 +391,11 @@ take in operands only the log holds.
    for a history that ended at an unknown seqno up to `F` (up to any, if `F`
    is not known). A record in that span may be part of it, or newer and lost.
    The log decides, key by key:
-   - The log holds a put, a delete or a range deletion of the key at or below
-     `F`: it then holds everything after that too. Ignore the zeroed value
-     and replay the key by the rules above; the result hides it.
+   - The log holds a put, a delete (a weak one included) or a range deletion of
+     the key at or below `F`: it then holds everything after that too. Ignore
+     the zeroed value and replay the key by the rules above; the result hides
+     it. An operand after a weak delete folds onto nothing, and the replayed
+     delete hides the zeroed value, so the operand has to be replayed as well.
    - The log holds only operands of the key there: they fold onto a base that
      is no longer logged. Leave out every operand up to `F`, unless a survivor
      above seqno 0 stands for older records of the key and so decides. An
@@ -447,6 +449,11 @@ take in operands only the log holds.
    due before you acknowledge: afterwards the report no longer reminds you. As
    any compaction with a filter that removes or rewrites, it raises the retention
    floor.
+
+   The pass also asks the filter about rows it has already rewritten, and so
+   does one run again after a restart. Every ordinary compaction does the same,
+   so this puts no new demand on the filter: `CompactionFilter` requires a
+   verdict that leaves a value the filter itself wrote as it is.
 
    Its `Ok` says no more than that of the first one, and here the last level
    tells nothing: every table is in it already. Note the `table_id` of every

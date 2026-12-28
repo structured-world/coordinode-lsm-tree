@@ -888,7 +888,8 @@ impl LostZone<'_> {
 }
 
 /// Whether `op` is a write of `key` that hides everything older of it: any but
-/// a merge operand.
+/// a merge operand. A weak delete is one: until it is collected with its put it
+/// hides the key as any delete does, and an operand after it folds onto nothing.
 fn hides_older_history(op: &WalOp, key: &[u8]) -> bool {
     match op {
         WalOp::Insert { key: k, .. } | WalOp::Remove { key: k } | WalOp::RemoveWeak { key: k } => {
@@ -3071,6 +3072,46 @@ fn reconciled_replay_pairs_a_lost_weak_delete_with_a_zeroed_put() -> lsm_tree::R
     assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
     tree.major_compact(u64::MAX, 30)?;
     assert_eq!(text_at(&tree, "k", MAX_SEQNO)?, None);
+    Ok(())
+}
+
+/// A weak delete ends the history of its key for the operands after it, so a
+/// logged one decides beside a zeroed value as any delete does. Replayed, it
+/// hides that value: an operand left out as folded into it would be gone. The
+/// operand is lost in one case, and folded into the zeroed value in the other.
+#[test]
+fn reconciled_replay_counts_an_operand_after_a_logged_weak_delete_once() -> lsm_tree::Result<()> {
+    let lost = vec![
+        set_counter(1, 1),
+        Step::Flush,
+        Step::Compact(3),
+        remove_weak(5, "counter"),
+        add(6, 7),
+        Step::FlushLost,
+        put(7, "other", "a"),
+        put(8, "other", "b"),
+        Step::FlushFolding(10),
+    ];
+    let folded = vec![
+        set_counter(1, 1),
+        remove_weak(5, "counter"),
+        add(6, 7),
+        Step::Flush,
+        Step::Compact(10),
+        put(11, "other", "lost"),
+        Step::FlushLost,
+    ];
+    for (case, steps) in [("lost", lost), ("folded", folded)] {
+        let mut store = LossyStore::new(&steps)?;
+        assert_eq!(store.floor, 9, "premise: the floor covers both, {case}");
+        // The put the zeroed value may stand for is no longer logged.
+        store.wal.trim_through(1)?;
+
+        let tree = store.recover()?;
+        assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(7), "{case}");
+        tree.major_compact(u64::MAX, 30)?;
+        assert_eq!(counter_at(&tree, MAX_SEQNO)?, Some(7), "collected, {case}");
+    }
     Ok(())
 }
 

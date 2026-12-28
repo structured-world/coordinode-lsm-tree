@@ -36,6 +36,9 @@ pub enum Verdict {
     RemoveWeak,
 
     /// Replaces the value of the item.
+    ///
+    /// The next compaction of the item offers the new value to the filter
+    /// again, see [`CompactionFilter`](CompactionFilter#repeated-calls).
     ReplaceValue(UserValue),
 
     /// Destroys a value - does not leave behind a tombstone.
@@ -46,6 +49,16 @@ pub enum Verdict {
 }
 
 /// Trait to implement custom compaction filters
+///
+/// # Repeated calls
+///
+/// A filter is asked about an item in every compaction that rewrites it, not
+/// once in the item's life, and nothing marks an item it has already changed:
+/// after [`Verdict::ReplaceValue`] the next compaction offers the replacement.
+/// So a filter must give the same result however often it is asked: return
+/// [`Verdict::Keep`] for a value it wrote itself, or a replacement equal to it.
+/// One that derives the replacement from the value (encrypts it, adds to it)
+/// has to recognize its own output, by a marker in the value for example.
 pub trait CompactionFilter: Send {
     /// Returns whether an item should be kept during compaction.
     ///

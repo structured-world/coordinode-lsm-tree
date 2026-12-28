@@ -60,8 +60,9 @@
 //! reuse where the system allocator of glibc returns the heap to the kernel
 //! and faults it in again, which a process holding large values pays on every
 //! pass: on a Linux host, sixteen 4 MiB values read in about a fifth of the
-//! time, at about a third more peak memory. A binary that sets its own
-//! `#[global_allocator]` leaves the feature off: a program links only one.
+//! time, at 13% more peak memory; a store of small rows took about a third
+//! more. A binary that sets its own `#[global_allocator]` leaves the feature
+//! off: a program links only one.
 //!
 //! ## Quick start
 //!
