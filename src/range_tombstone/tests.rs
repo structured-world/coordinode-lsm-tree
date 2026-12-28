@@ -328,7 +328,12 @@ fn table_tombstones_near_any_range_leaves_out_none_over_it() {
                             .collect()
                     };
                     assert_eq!(
-                        over(table.near(range, &comparator)),
+                        over(
+                            table
+                                .as_slice()
+                                .get(table.near(range, &comparator))
+                                .unwrap_or_default()
+                        ),
                         over(table.as_slice()),
                         "{:?} over {range:?}",
                         table.as_slice()

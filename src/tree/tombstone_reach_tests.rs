@@ -300,6 +300,131 @@ fn columnar_scan_tombstones_across_groups_hide_the_rows_of_each() -> crate::Resu
     Ok(())
 }
 
+/// Orders keys by their bytes and counts how often it is asked.
+#[cfg(feature = "columnar")]
+#[derive(Default)]
+struct Counting(core::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "columnar")]
+impl crate::UserComparator for Counting {
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+
+    fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        a.cmp(b)
+    }
+}
+
+/// A columnar scan takes the deletions of a table when it comes to the keys
+/// they cover: a caller who stops at the first batch does not pay for those of
+/// every table in the range. Guards against all of them being gathered and
+/// sorted as the scan is made.
+#[cfg(feature = "columnar")]
+#[test]
+fn columnar_scan_stopped_at_its_first_batch_leaves_later_tombstones_alone() -> crate::Result<()> {
+    use core::sync::atomic::Ordering::Relaxed;
+
+    const TABLES: u32 = 32;
+    const TOMBSTONES: u32 = 256;
+
+    let folder = tempfile::tempdir()?;
+    let comparator = Arc::new(Counting::default());
+    let AnyTree::Standard(tree) = Config::new(
+        &folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .comparator(comparator.clone())
+    .open()?
+    else {
+        panic!("a standard tree");
+    };
+    tree.update_runtime_config(|cfg| cfg.columnar = true)?;
+    // Disjoint tables, each with a row at both ends and its deletions between.
+    for table in 0..TABLES {
+        let key = |at: u32| (table * 10_000 + at).to_be_bytes();
+        tree.insert(key(0), "v", 1);
+        tree.insert(key(9_999), "v", 1);
+        for i in 1..=TOMBSTONES {
+            tree.remove_range(key(i * 4), key(i * 4 + 1), 2);
+        }
+        tree.flush_active_memtable(0)?;
+    }
+
+    comparator.0.store(0, Relaxed);
+    let mut scan = tree.columnar_scan(
+        &[crate::table::columnar::COL_USER_KEY][..],
+        None,
+        crate::MAX_SEQNO,
+        ..,
+    )?;
+    let first = scan.next().expect("a batch")?;
+    assert_eq!(first.row_count, 2);
+    let compared = comparator.0.load(Relaxed);
+    assert!(
+        compared < (TABLES * TOMBSTONES / 4) as usize,
+        "{compared} comparisons before the second table"
+    );
+    let rest: u32 = scan
+        .map(|batch| batch.map(|batch| batch.row_count))
+        .sum::<crate::Result<_>>()?;
+    assert_eq!(rest, 2 * (TABLES - 1));
+    Ok(())
+}
+
+/// A columnar scan returns the keys a row scan does, at every snapshot and
+/// over any range, where deletions of each table lie in its own keys, in those
+/// of tables after it and in those of tables before it. Guards against one
+/// lost, or left over, as the scan goes from table to table.
+#[cfg(feature = "columnar")]
+#[test]
+fn columnar_scan_over_tables_with_their_own_tombstones_returns_what_a_row_scan_does()
+-> crate::Result<()> {
+    use crate::Guard;
+
+    let folder = tempfile::tempdir()?;
+    let tree = open(folder.path(), None)?;
+    tree.update_runtime_config(|cfg| cfg.columnar = true)?;
+    let key = |at: u32| crate::UserKey::from(at.to_be_bytes());
+    // Rows of table `t` lie in `t * 10..t * 10 + 10`; a deletion starts at a
+    // place and has a length spread over all of them, so some stay inside, some
+    // reach over the next tables and some lie wholly in other tables.
+    let mut seqno = 1;
+    for table in 0_u32..12 {
+        for at in 0..10 {
+            tree.insert(key(table * 10 + at), "v", seqno);
+            seqno += 1;
+        }
+        for i in 0..4 {
+            let start = (table * 37 + i * 29) % 118;
+            let len = [1, 3, 14, 35][(i as usize + table as usize) % 4];
+            tree.remove_range(key(start), key(start + len), seqno);
+            seqno += 1;
+        }
+        // The last deletions stay in the memtable.
+        if table < 11 {
+            tree.flush_active_memtable(0)?;
+        }
+    }
+
+    for (lo, hi) in [(0, 200), (0, 9), (13, 57), (45, 45), (60, 119)] {
+        for snapshot in 0..=seqno {
+            let mut rows = Vec::new();
+            for row in tree.range(key(lo)..=key(hi), snapshot, None) {
+                rows.push(row.key()?.to_vec());
+            }
+            assert_eq!(
+                scanned_keys(&tree, snapshot, key(lo)..=key(hi))?,
+                rows,
+                "{lo}..={hi} at {snapshot}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A columnar scan drops the rows a deletion covers although the table holding
 /// it has no row in the scanned range. Guards against a scan that takes the
 /// deletions of the tables it reads rows from only, and returns deleted rows:

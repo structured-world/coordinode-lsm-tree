@@ -261,31 +261,41 @@ impl TableTombstones {
         &self.sorted
     }
 
-    /// Those that may hold a key of `bounds`, found by two searches: every one
-    /// left out holds none, one in the slice may still end below the bounds.
+    /// The highest seqno of any of them, `None` without tombstones.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn highest_seqno(&self) -> Option<SeqNo> {
+        self.highest_seqno
+    }
+
+    /// Where in [`Self::as_slice`] those lie that may hold a key of `bounds`,
+    /// found by two searches: every one outside holds none, one inside may
+    /// still end below the bounds. Empty, also with its start past its end,
+    /// when none does.
     #[cfg(feature = "columnar")]
     pub(crate) fn near(
         &self,
-        bounds: &(core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
+        bounds: &impl core::ops::RangeBounds<UserKey>,
         comparator: &dyn UserComparator,
-    ) -> &[RangeTombstone] {
+    ) -> core::ops::Range<usize> {
         use core::{cmp::Ordering, ops::Bound};
 
-        let to = self.sorted.partition_point(|rt| match &bounds.1 {
+        let to = self.sorted.partition_point(|rt| match bounds.end_bound() {
             Bound::Included(hi) => comparator.compare(&rt.start, hi) != Ordering::Greater,
             Bound::Excluded(hi) => comparator.compare(&rt.start, hi) == Ordering::Less,
             Bound::Unbounded => true,
         });
         // The end furthest reached so far only grows, so those before the
         // first that reaches past the lower bound end below it all.
-        let from = self.furthest.partition_point(|&at| match &bounds.0 {
-            Bound::Included(lo) | Bound::Excluded(lo) => self
-                .sorted
-                .get(at as usize)
-                .is_some_and(|rt| comparator.compare(&rt.end, lo) != Ordering::Greater),
-            Bound::Unbounded => false,
-        });
-        self.sorted.get(from..to).unwrap_or_default()
+        let from = self
+            .furthest
+            .partition_point(|&at| match bounds.start_bound() {
+                Bound::Included(lo) | Bound::Excluded(lo) => self
+                    .sorted
+                    .get(at as usize)
+                    .is_some_and(|rt| comparator.compare(&rt.end, lo) != Ordering::Greater),
+                Bound::Unbounded => false,
+            });
+        from..to
     }
 
     /// Whether `key` lies in the stretch from the first start to the greatest

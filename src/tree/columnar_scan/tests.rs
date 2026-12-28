@@ -163,12 +163,11 @@ fn a_row_after_a_held_batch_is_written_after_it() -> crate::Result<()> {
     Ok(())
 }
 
-/// The last group of a scan is handed the collected tombstones themselves,
-/// not a copy of them, which a scan under many range deletions would pay for
-/// before its first batch; those starting past the group are left out, and a
-/// list where none reaches the group comes out empty.
+/// A group is handed the tombstones of a memtable that reach it, without a copy
+/// of their keys being kept when no group follows; those starting past the
+/// group are left out, and none comes out where each ends below the group.
 #[test]
-fn scan_deletions_over_the_last_group_hands_out_the_list_itself() {
+fn scan_deletions_over_a_group_leaves_out_what_does_not_reach_it() {
     let cmp = crate::comparator::default_comparator();
     let cmp = cmp.as_ref();
     let group = |min: &[u8], max: &[u8]| Group {
@@ -194,19 +193,16 @@ fn scan_deletions_over_the_last_group_hands_out_the_list_itself() {
         (b"x".into(), b"z".into(), 3),
     ];
     let expected: Vec<Deletion> = found.iter().take(2).cloned().collect();
-    let at = found.as_ptr();
-    let mut deletions = ScanDeletions {
-        ahead: found.into(),
+    let of = |found: Vec<Deletion>| ScanDeletions {
+        seqno: 9,
+        ahead: alloc::vec![DeletionSource::Memtable(found.into())].into(),
         entered: Vec::new(),
     };
-    let over = deletions.over(&group(b"m", b"q"), None, cmp);
-    assert_eq!(expected, over);
-    assert_eq!(at, over.as_ptr(), "the list is moved, not copied");
+    let mut deletions = of(found);
+    assert_eq!(expected, deletions.over(&group(b"m", b"q"), None, cmp));
+    assert!(deletions.entered.is_empty(), "no group follows");
 
-    let mut below = ScanDeletions {
-        ahead: alloc::vec![(b"c".into(), b"m".into(), 1)].into(),
-        entered: Vec::new(),
-    };
+    let mut below = of(alloc::vec![(b"c".into(), b"m".into(), 1)]);
     assert!(
         below.over(&group(b"m", b"q"), None, cmp).is_empty(),
         "an end is exclusive, so the only tombstone holds no key of the group"

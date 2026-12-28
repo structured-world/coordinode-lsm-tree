@@ -12340,19 +12340,18 @@ impl Table {
             .filter_map(|rt| self.clamped_to_view(rt))
     }
 
-    /// Those of [`Self::visible_range_tombstones`] that hold a key of
-    /// `bounds`, without looking at every one of the table.
+    /// Those of [`Self::visible_range_tombstones`] stored at `at`, a stretch
+    /// of [`Self::range_tombstones`].
     #[cfg(feature = "columnar")]
-    pub(crate) fn visible_range_tombstones_over<'t>(
-        &'t self,
-        bounds: &'t (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
-    ) -> impl Iterator<Item = alloc::borrow::Cow<'t, RangeTombstone>> + 't {
-        let comparator = self.comparator.as_ref();
-        self.tombstones()
-            .near(bounds, comparator)
+    pub(crate) fn visible_range_tombstones_at(
+        &self,
+        at: core::ops::Range<usize>,
+    ) -> impl Iterator<Item = alloc::borrow::Cow<'_, RangeTombstone>> + '_ {
+        self.range_tombstones()
+            .get(at)
+            .unwrap_or_default()
             .iter()
             .filter_map(|rt| self.clamped_to_view(rt))
-            .filter(move |rt| crate::range::range_tombstone_overlaps_bounds(rt, bounds, comparator))
     }
 
     /// `rt` as this view shows it, `None` when it lies wholly below the

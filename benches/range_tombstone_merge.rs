@@ -22,8 +22,10 @@
 //!
 //! With the `columnar` feature, a columnar scan of the same rows as well, in
 //! one table or cut into disjoint ones, each a group the scan reads on its
-//! own, under tombstones that each lie in one group or reach from the first to
-//! the last. Their keys are too long to be stored inline, as real ones are.
+//! own, under tombstones of the first table that each lie in one group
+//! (`narrow`) or reach from the first to the last (`reaching`), or that lie in
+//! the table of the rows around them (`own`). Their keys are too long to be
+//! stored inline, as real ones are.
 //! `RT_MERGE_ONLY=columnar` runs these alone.
 //!
 //! And point reads over many tables that each hold tombstones across the whole
@@ -171,15 +173,26 @@ fn timed(
     Ok(percentiles(samples))
 }
 
+/// Where the tombstones of [`columnar_scans`] lie.
+#[cfg(feature = "columnar")]
+#[derive(Clone, Copy, PartialEq)]
+enum Spread {
+    /// In the first table, narrow, spread between the keys of all tables.
+    Narrow,
+    /// In the first table, each over the keys of all tables.
+    Reaching,
+    /// Narrow, each in the table of the rows around it.
+    Own,
+}
+
 /// Columnar scans to their first batch and whole, over `tables` disjoint
-/// tables under `tombstones` tombstones older than every row. `reaching` ones
-/// span all the tables; the others are narrow, spread between the keys.
+/// tables under `tombstones` tombstones.
 #[cfg(feature = "columnar")]
 fn columnar_scans(
     passes: usize,
     tables: u32,
     tombstones: u32,
-    reaching: bool,
+    spread: Spread,
 ) -> lsm_tree::Result<()> {
     use lsm_tree::table::columnar::COL_USER_KEY;
 
@@ -205,19 +218,29 @@ fn columnar_scans(
     tree.update_runtime_config(|config| config.columnar = true)?;
 
     let mut seqno = 1;
-    for i in 0..tombstones {
-        let (start, end) = if reaching {
-            (i, KEYS * 2 + i)
-        } else {
-            let at = (u64::from(i) * u64::from(KEYS) / u64::from(tombstones)) as u32 * 2 + 1;
-            (at, at + 1)
-        };
-        tree.remove_range(long_key(start), long_key(end), seqno);
-        seqno += 1;
+    // The narrow tombstone `i` begins at the odd key after row `after(i)`.
+    let after = |i: u32| (u64::from(i) * u64::from(KEYS) / u64::from(tombstones)) as u32;
+    let mut written = 0;
+    if spread != Spread::Own {
+        for i in 0..tombstones {
+            let (start, end) = if spread == Spread::Reaching {
+                (i, KEYS * 2 + i)
+            } else {
+                (after(i) * 2 + 1, after(i) * 2 + 2)
+            };
+            tree.remove_range(long_key(start), long_key(end), seqno);
+            seqno += 1;
+        }
+        written = tombstones;
     }
     for i in 0..KEYS {
         tree.insert(long_key(i * 2), [0_u8; 8], seqno);
         seqno += 1;
+        while written < tombstones && after(written) == i {
+            tree.remove_range(long_key(i * 2 + 1), long_key(i * 2 + 2), seqno);
+            seqno += 1;
+            written += 1;
+        }
         if (i + 1) % (KEYS / tables) == 0 {
             tree.flush_active_memtable(0)?;
         }
@@ -247,7 +270,11 @@ fn columnar_scans(
     let allocations = ALLOCATIONS.load(Relaxed) - allocations_before;
     let peak = PEAK.load(Relaxed) - before;
 
-    let reach = if reaching { "reaching" } else { "narrow" };
+    let reach = match spread {
+        Spread::Narrow => "narrow",
+        Spread::Reaching => "reaching",
+        Spread::Own => "own",
+    };
     println!(
         "columnar tables {tables} tombstones {tombstones} {reach}: \
          first_batch {first_batch} ns, scan {scan} ns/row, \
@@ -369,8 +396,8 @@ fn main() -> lsm_tree::Result<()> {
     if runs("columnar") {
         for tables in [1, 32] {
             for tombstones in [0, 64, 1_000, 10_000] {
-                for reaching in [false, true] {
-                    columnar_scans(passes, tables, tombstones, reaching)?;
+                for spread in [Spread::Narrow, Spread::Reaching, Spread::Own] {
+                    columnar_scans(passes, tables, tombstones, spread)?;
                 }
             }
         }
