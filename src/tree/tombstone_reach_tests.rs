@@ -399,7 +399,7 @@ fn columnar_scan_over_tables_with_their_own_tombstones_returns_what_a_row_scan_d
         }
         for i in 0..4 {
             let start = (table * 37 + i * 29) % 118;
-            let len = [1, 3, 14, 35][(i as usize + table as usize) % 4];
+            let len = 1 + (table + i) % 4 * 11;
             tree.remove_range(key(start), key(start + len), seqno);
             seqno += 1;
         }
