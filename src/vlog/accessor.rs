@@ -56,10 +56,9 @@ impl core::borrow::Borrow<DecodedFrame> for HeldFrame {
 /// place for a value of up to eight.
 type HeldChunks = smallvec::SmallVec<[Option<Arc<DecodedFrame>>; 8]>;
 
-/// The leads of the loads of a run of chunks, each with its chunk's number.
-/// Not in place: a lead is given only where loads were measured slow, beside
-/// which one allocation is nothing, and without one the list allocates none.
-type ChunkLeads<'c> = Vec<(u32, crate::cache::BlobLead<'c>)>;
+/// The leads of the loads of a run of chunks, each with its chunk's number:
+/// those of a short run allocate nothing.
+type ChunkLeads<'c> = smallvec::SmallVec<[(u32, crate::cache::BlobLead<'c>); 8]>;
 
 /// Chunks of a value read in order to ask for once the read before them waits.
 struct AskAhead<'c> {
