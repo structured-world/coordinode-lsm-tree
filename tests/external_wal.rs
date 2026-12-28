@@ -53,7 +53,11 @@ impl MergeOperator for CounterMerge {
             if operand.len() != 8 {
                 return Err(lsm_tree::Error::MergeOperator);
             }
-            counter += i64::from_le_bytes((*operand).try_into().expect("checked length"));
+            counter = counter
+                .checked_add(i64::from_le_bytes(
+                    (*operand).try_into().expect("checked length"),
+                ))
+                .ok_or(lsm_tree::Error::MergeOperator)?;
         }
         Ok(counter.to_le_bytes().to_vec().into())
     }
@@ -1307,7 +1311,12 @@ fn composed_spans(
                 continue;
             }
             let operands: Vec<&[u8]> = chain[first..].iter().map(|(_, value)| *value).collect();
-            if *operator.merge(key, None, &operands)? == **bytes {
+            // A refusal is no match: the operator may refuse a part of a chain
+            // and take the whole of it.
+            if operator
+                .merge(key, None, &operands)
+                .is_ok_and(|fold| *fold == **bytes)
+            {
                 oldest = at;
                 break;
             }
@@ -3336,6 +3345,25 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
             Step::CompactAboveTheBase(6),
         ]
     };
+    // The operator refuses the last two of the chain, whose sum overflows, and
+    // not the whole of it.
+    let refused_in_part = || {
+        vec![
+            set_counter(1, -10),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(2, -1),
+            Step::Flush,
+            add(3, i64::MAX),
+            Step::Flush,
+            add(4, 1),
+            Step::Flush,
+            Step::CompactAboveTheBase(6),
+            put(7, "other", "lost"),
+            Step::FlushLost,
+        ]
+    };
+    assert_eq!(composed(&refused_in_part())?, [(4, i64::MAX)], "premise");
     assert_eq!(composed(&whole())?, [(3, 12)], "premise: composed");
     let mut both = composed(&beside_a_lost_one())?;
     both.sort_unstable();
@@ -3346,6 +3374,7 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
         // The log no longer holds all it took in.
         (whole(), 2, 1 + 5 + 7),
         (beside_a_lost_one(), 0, 1 + 5 + 7 + 9),
+        (refused_in_part(), 0, i64::MAX - 10),
     ] {
         let mut store = LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
         store.wal.trim_through(trimmed_through)?;

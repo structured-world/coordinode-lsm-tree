@@ -95,15 +95,17 @@ windows are both safe:
   installed output covers the dropped prefix); the punch is pure reclaim and its
   absence loses nothing.
 - *Committed, crash before the sidecar is written.* No sidecar and an unpunched
-  input, so recovery keeps the whole input unrestricted. This is safe because a
-  slice output is a **superset** of its consumed inputs: tight-space slices run
-  their merges *without bottommost GC* (no tombstone drop, no seqno zeroing, no
-  range-tombstone application), even when the destination is the last level. So
-  the committed output shadows the unrestricted input's prefix by sequence number
-  for every key — including keys whose tombstone lived in a *different*,
-  fully-consumed input, which ordinary last-level GC would have dropped along with
-  the rows it covered. Nothing is resurrected and nothing is lost; only the
-  redundant prefix waits for a later compaction to reclaim it. No punch was armed
+  input, so its prefix is on the disk beside the slice output. Tight-space slices
+  run their merges *without bottommost GC* (no tombstone drop, no seqno zeroing,
+  no range-tombstone application), even when the destination is the last level. So
+  the committed output shadows that prefix by sequence number, including keys
+  whose tombstone lived in a *different*, fully-consumed input, which ordinary
+  last-level GC would have dropped along with the rows it covered. The one
+  exception is a weak delete that meets its put: as in every compaction, both go.
+  The slice records that it dropped rows and the key it ended before, and recovery
+  cuts the input there, also where the output holds no row. Releases up to 8.2.0
+  drop such pairs too without recording that key, and their repair can read the
+  put again. Nothing else is resurrected and nothing is lost. No punch was armed
   in this window (the punch follows the sidecar write), so this slice reclaims
   nothing from that input; a later compaction reclaims it.
 
@@ -158,8 +160,8 @@ file).
 - **Correctness**: identical to an ordinary merge. Every key is preserved, the
   latest version wins, and the result round-trips through a reopen.
 - **GC is deferred, not performed here.** Slice merges run without bottommost GC
-  (tombstones and superseded versions are retained) so every output is a superset
-  that stays crash-safe under manifest repair (see *Crash safety*). Tight-space
+  (tombstones are retained, only a weak delete leaves with its put), so every
+  output stays crash-safe under manifest repair (see *Crash safety*). Tight-space
   reclaims space through the hole punch; a later normal last-level compaction does
   the tombstone / seqno GC.
 

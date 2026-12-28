@@ -403,7 +403,9 @@ take in operands only the log holds.
    none. It took in the operands of its key from its seqno down without a gap,
    so the log tells which: merge them with your operator and no base, starting
    from that seqno and adding the next older one each time, no further than the
-   last put or delete of the key, until the result has its bytes. Leave those
+   last put or delete of the key, until the result has its bytes. Where your
+   operator refuses a merge, go on with the next one: it may refuse a part of a
+   chain and take the whole. Leave those
    out and replay the older ones. If no result has them, the log was trimmed
    above the oldest it took in: leave out every logged operand of the key at or
    below its seqno.
