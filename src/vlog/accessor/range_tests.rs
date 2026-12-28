@@ -190,6 +190,33 @@ fn a_value_read_out_of_order_is_not_read_ahead() -> crate::Result<()> {
     Ok(())
 }
 
+/// A read that lands inside the chunk after the one read last does not go on
+/// from it: it left out the bytes before it, and is by chance where scattered
+/// reads of a value of a hundred chunks are once in a hundred. Nothing is asked
+/// for ahead of it. One that starts where that chunk does goes on.
+#[test]
+fn a_read_inside_the_next_chunk_is_not_read_ahead() -> crate::Result<()> {
+    for fill in FILLS {
+        for (skipped, goes_on) in [(1, false), (CHUNK / 2, false), (0, true)] {
+            for len in [100, 2 * CHUNK] {
+                let folder = tempfile::tempdir()?;
+                let (tree, value, injector) =
+                    tree_of_chunks(folder.path(), fill, CompressionType::None)?;
+                part(&tree, 4 * CHUNK, 4 * CHUNK + 100)?;
+                let from = 5 * CHUNK + skipped;
+                assert_eq!(*part(&tree, from, from + len)?, value[from..from + len]);
+                let asked = injector.prefetches_for("blobs");
+                assert_eq!(
+                    !asked.is_empty(),
+                    goes_on,
+                    "{fill:?}, {skipped} skipped, {len} read: {asked:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Chunks that are cached and out of the page cache are asked of the device as
 /// a whole before the first is read, so they do not wait for it one after
 /// another; chunks the page cache holds are asked for by their reads alone.

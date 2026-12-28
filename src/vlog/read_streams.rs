@@ -110,10 +110,16 @@ impl ReadStreams {
     /// from the file, and returns the chunks to ask for ahead of that read, if
     /// it goes on where the last one ended and there is room for a request of
     /// them within the bound. Those asked for are told to [`Self::asked`].
+    ///
+    /// `from_start` says that the bytes read start where the first of those
+    /// chunks does. A reader in order comes into a chunk there, or out of the one
+    /// before it; a read that starts inside the next chunk is a scattered one
+    /// that landed there.
     pub(crate) fn note(
         &self,
         value: u64,
         read: &Range<u32>,
+        from_start: bool,
         count: u32,
         chunk_size: u32,
     ) -> Option<Ahead> {
@@ -134,8 +140,9 @@ impl ReadStreams {
             return None;
         }
         // A range that starts inside the last chunk read goes on from it too.
-        let goes_on =
-            known && last > was.last && (read.start == was.last || read.start == was.last + 1);
+        let goes_on = known
+            && last > was.last
+            && (read.start == was.last || (from_start && read.start == was.last + 1));
         if !goes_on {
             let fresh = Stream {
                 tag,

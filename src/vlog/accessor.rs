@@ -60,6 +60,14 @@ type HeldChunks = smallvec::SmallVec<[Option<Arc<DecodedFrame>>; 8]>;
 /// those of a short run allocate nothing.
 type ChunkLeads<'c> = smallvec::SmallVec<[(u32, crate::cache::BlobLead<'c>); 8]>;
 
+/// What follows the reads of a value's ranges, for one of them.
+#[derive(Clone, Copy)]
+struct Followed<'c> {
+    streams: &'c Cache,
+    /// Whether the range starts where the first chunk it covers does.
+    from_start: bool,
+}
+
 /// Chunks of a value read in order to ask for once the read before them waits.
 struct AskAhead<'c> {
     /// What follows the value's reads.
@@ -517,7 +525,7 @@ impl<'a> Accessor<'a> {
         head_frame: u32,
         at: u32,
         cache: Option<&Cache>,
-        streams: Option<&Cache>,
+        streams: Option<Followed<'_>>,
     ) -> crate::Result<HeldFrame> {
         let frame = chunk_frame(head_frame, at)?;
         let ahead = self.read_ahead(tree_id, blob_file, head, head_frame, &(at..at + 1), streams);
@@ -538,15 +546,18 @@ impl<'a> Accessor<'a> {
         head: &DecodedFrame,
         head_frame: u32,
         read: &Range<u32>,
-        streams: Option<&'c Cache>,
+        streams: Option<Followed<'c>>,
     ) -> Option<AskAhead<'c>> {
-        let streams = streams?;
+        let Followed {
+            streams,
+            from_start,
+        } = streams?;
         let (size, count) = head.chunk_table().ok()?;
         let head = BlobFrameAt {
             blob_file_id: blob_file.id(),
             frame: head_frame,
         };
-        let ahead = streams.note_chunks_read(tree_id, head, read, count, size)?;
+        let ahead = streams.note_chunks_read(tree_id, head, read, from_start, count, size)?;
         let ask = AskAhead {
             streams,
             tree_id,
@@ -1379,6 +1390,10 @@ impl<'a> Accessor<'a> {
     ) -> crate::Result<UserValue> {
         let table = head.chunk_table()?;
         let (covered, skip) = covering_chunks(table.0, &range);
+        let streams = streams.map(|streams| Followed {
+            streams,
+            from_start: skip == 0,
+        });
         // A range within one chunk is a view into it, with no list to gather.
         if covered.end - covered.start == 1 {
             let place = BlobFrameAt {
@@ -1437,7 +1452,7 @@ impl<'a> Accessor<'a> {
         head_frame: u32,
         covered: &Range<u32>,
         cache: Option<&Cache>,
-        streams: Option<&Cache>,
+        streams: Option<Followed<'_>>,
     ) -> crate::Result<(Vec<HeldFrame>, Option<crate::Slice>)> {
         // The run is bounded by the head's table before a buffer is sized by
         // it.

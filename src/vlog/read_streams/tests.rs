@@ -15,7 +15,7 @@ fn asked_of(
     count: u32,
     size: u32,
 ) -> Option<Range<u32>> {
-    let ahead = streams.note(value, &read, count, size)?;
+    let ahead = streams.note(value, &read, true, count, size)?;
     streams.asked(value, read.end - 1, ahead.chunks.end);
     Some(ahead.chunks)
 }
@@ -81,10 +81,10 @@ fn a_request_ahead_is_little_more_than_the_reader_took() {
 #[test]
 fn a_reader_that_never_waits_is_asked_for_nothing() {
     let streams = ReadStreams::new();
-    assert_eq!(streams.note(7, &(0..1), 100, CHUNK), None);
+    assert_eq!(streams.note(7, &(0..1), true, 100, CHUNK), None);
     let when = |at: u32| {
         streams
-            .note(7, &(at..at + 1), 100, CHUNK)
+            .note(7, &(at..at + 1), true, 100, CHUNK)
             .map(|ahead| ahead.when)
     };
     assert_eq!(when(1), Some(AskWhen::UnlessHeld));
@@ -153,7 +153,7 @@ fn what_a_slot_cannot_hold_is_not_followed() {
     assert_eq!(asked(&streams, 7, far - 1..far, u32::MAX), None);
     assert_eq!(asked(&streams, 7, u32::MAX - 1..u32::MAX, u32::MAX), None);
     for size in [0, u32::MAX] {
-        assert_eq!(streams.note(9, &(0..1), 9, size), None);
-        assert!(streams.note(9, &(1..2), 9, size).is_some());
+        assert_eq!(streams.note(9, &(0..1), true, 9, size), None);
+        assert!(streams.note(9, &(1..2), true, 9, size).is_some());
     }
 }

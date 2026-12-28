@@ -593,18 +593,25 @@ impl Cache {
 
     /// Notes that chunks `read` of the `count` chunks of `chunk_size` bytes
     /// of the value whose head lies at `head` are about to be read from the
-    /// file; returns the chunks to ask for ahead (see
+    /// file, from the first one's start if `from_start`; returns the chunks to
+    /// ask for ahead (see
     /// [`crate::vlog::read_streams::ReadStreams::note`]).
     pub(crate) fn note_chunks_read(
         &self,
         vlog_id: crate::TreeId,
         head: BlobFrameAt,
         read: &core::ops::Range<u32>,
+        from_start: bool,
         count: u32,
         chunk_size: u32,
     ) -> Option<crate::vlog::read_streams::Ahead> {
-        self.streams
-            .note(stream_of(vlog_id, head), read, count, chunk_size)
+        self.streams.note(
+            stream_of(vlog_id, head),
+            read,
+            from_start,
+            count,
+            chunk_size,
+        )
     }
 
     /// Records that the chunks up to `to` of the value whose head lies at
