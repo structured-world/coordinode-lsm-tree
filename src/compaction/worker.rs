@@ -2975,11 +2975,12 @@ fn run_tight_space_compaction(
     // unrestricted (sidecar not yet written, prefix not yet punched) would then
     // let manifest repair re-expose the removed rows. Retaining the tombstones
     // makes the slice output shadow any surviving prefix in every crash window; a
-    // later normal last-level compaction reclaims the deferred GC. The one pair
-    // still dropped is a weak delete with its put: the output is marked
-    // `lineage_transformed` and records the key the slice ended before, where
-    // repair cuts the survivor, not behind the output's last key. Space is still
-    // reclaimed here via the hole punch, which is what tight-space is for.
+    // later normal last-level compaction reclaims the deferred GC. The stream
+    // itself drops one pair in every merge, a slice's too: a weak delete below
+    // the watermark with its put. Such an output is marked `lineage_transformed`
+    // and records the key the slice ended before, where repair cuts the
+    // survivor, not behind the output's last key. Space is still reclaimed here
+    // via the hole punch, which is what tight-space is for.
     let bottommost_gc = false;
     let blobs_folder = opts.config.path.join(BLOBS_FOLDER);
     // Canonicalize range tombstones across all inputs (a boundary-spanning RT is
@@ -3609,9 +3610,10 @@ fn run_subcompaction(
     dst_lvl: usize,
     is_last_level: bool,
     // Whether the user compaction filter runs in this merge. `false` on
-    // tight-space slices, which apply NO removal semantics (bottommost GC is
-    // deferred the same way): a slice's output must be a SUPERSET that shadows
-    // any surviving input prefix in every crash window — a post-commit sidecar
+    // tight-space slices, which defer it as they defer bottommost GC: a slice's
+    // output must shadow any surviving input prefix in every crash window (a weak
+    // delete that leaves with its put is settled by the slice's recorded end
+    // instead) — a post-commit sidecar
     // write failure deliberately leaves the input unpunched, and a
     // manifest-loss repair then republishes that prefix whole, so a record the
     // filter removed here would survive nowhere else and resurrect. The

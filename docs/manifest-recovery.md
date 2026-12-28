@@ -273,8 +273,9 @@ compaction). Merge operands it may fold into one record, at the sequence number
 of the newest. So the output has even a tombstone whose deleted key also lived in
 a surviving input's prefix but whose tombstone-bearing sibling was fully
 consumed; an input can give up its prefix to it without a deleted key coming
-back. The exception is a weak delete that meets its put: both go, and the slice
-says in its metadata that it dropped rows. Until the put's input is cut, the put
+back. The exception is a weak delete that meets its put: both go, as in every
+compaction of every 8.x release, and the slice says in its metadata that it
+dropped rows. Until the put's input is cut, the put
 reads as live again beside such a slice, so a repair has to cut it even at a key
 the slice does not hold ([below](#compaction-outputs-beside-their-inputs)). Space
 is reclaimed by the hole punch, and a later normal compaction does the deferred

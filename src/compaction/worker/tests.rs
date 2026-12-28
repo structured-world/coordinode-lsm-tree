@@ -1398,10 +1398,10 @@ fn tight_space_sidecar_write_fault_is_nonfatal_and_recovers() -> crate::Result<(
     Ok(())
 }
 
-/// A tight-space slice must apply NO removal semantics: its output must be a
-/// SUPERSET that shadows any surviving input prefix in every crash window (a
-/// sidecar write that fails post-commit deliberately leaves the input
-/// unpunched, and a manifest-loss repair then republishes that prefix whole).
+/// A tight-space slice must not run the compaction filter: its output must
+/// shadow any surviving input prefix in every crash window (a sidecar write
+/// that fails post-commit deliberately leaves the input unpunched, and a
+/// manifest-loss repair then finds that prefix whole).
 /// Bottommost GC is already deferred for this reason; the user compaction
 /// filter must be deferred the same way — a record the filter removed from the
 /// slice output survives nowhere else, so the crash window would resurrect it.
@@ -1477,7 +1477,7 @@ fn tight_space_slice_defers_the_compaction_filter() -> crate::Result<()> {
     assert!(
         tree.get(victim.as_bytes(), crate::MAX_SEQNO)?.is_some(),
         "the tight-space slice must DEFER the compaction filter (its output \
-         must be a superset shadowing any surviving input prefix); the filter \
+         must shadow any surviving input prefix); the filter \
          applies on the next normal compaction instead",
     );
     Ok(())
@@ -1572,9 +1572,10 @@ fn tight_space_slice_keeps_merged_values_inline() -> crate::Result<()> {
 }
 
 /// A last-level tight-space slice defers bottommost GC (tombstone drop, RT
-/// application, seqno zeroing), so its output is a SUPERSET of every input's
-/// consumed prefix. Pins the resurrection-safety consequence end to end: a
-/// post-commit sidecar write failure leaves an input unpunched with no
+/// application, seqno zeroing), so its output keeps the tombstones of every
+/// input's consumed prefix (a weak delete that met its put is the exception:
+/// `a_tight_space_slice_that_dropped_keys_records_where_it_ended`).
+/// Pins the resurrection-safety consequence end to end: a post-commit sidecar write failure leaves an input unpunched with no
 /// sidecar, a manifest-loss repair then republishes that input WHOLE — and a
 /// key whose tombstone lived in a fully-consumed (deleted) sibling input must
 /// still read as deleted, because the deferred-GC output retains the
