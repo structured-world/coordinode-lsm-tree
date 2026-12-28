@@ -397,11 +397,12 @@ impl Wanted<'_> {
         let row_page_count = directory.row_pages().len();
         // Each column is one part, so a projection wants no more parts than it
         // names columns.
-        let parts = directory.entries().len() / row_page_count.max(1);
+        let parts = directory.part_count();
         let wanted = self
             .columns
             .map_or(parts, |columns| columns.len().min(parts));
         let mut slots = PageSlots::with_capacity(wanted * self.row_pages.len());
+        let slot = |index| PageSlot { index, block: None };
         for (part, first) in directory
             .entries()
             .iter()
@@ -415,10 +416,18 @@ impl Wanted<'_> {
                 continue;
             }
             let base = part * row_page_count;
-            slots.extend(self.row_pages.iter().map(|row_page| PageSlot {
-                index: base + usize::from(row_page),
-                block: None,
-            }));
+            match &self.row_pages {
+                RowPageSet::Range(range) => {
+                    for row_page in range.clone() {
+                        slots.push(slot(base + usize::from(row_page)));
+                    }
+                }
+                RowPageSet::Listed(listed) => {
+                    for &row_page in listed {
+                        slots.push(slot(base + usize::from(row_page)));
+                    }
+                }
+            }
         }
         slots
     }

@@ -1027,6 +1027,12 @@ impl PageDirectory {
         &self.entries
     }
 
+    /// How many column parts the pages hold, each with one page per row page.
+    #[must_use]
+    pub(crate) fn part_count(&self) -> usize {
+        self.sorted_parts.len()
+    }
+
     /// The zones of the head zone block, once [`Self::with_head_zones`] kept
     /// them on this directory; empty until then.
     #[must_use]
