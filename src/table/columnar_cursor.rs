@@ -445,7 +445,7 @@ impl ColumnarCursor {
             .table
             .group_read(handle, ReadCharge::Foreground, &read)
             .load(&PageWant {
-                columns: Some(&self.decode_projection),
+                columns: crate::table::row_group::ColumnSelect::Only(&self.decode_projection),
                 row_pages: select(),
                 whole: self.expect_whole,
             })?;

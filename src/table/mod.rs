@@ -2523,7 +2523,7 @@ impl Table {
         use crate::table::columnar::{
             COL_USER_KEY, DecodeBudget, PointPage, TypeTag, key_rows, point_version,
         };
-        use crate::table::row_group::{PageWant, PerRowPage, RowPageSelect};
+        use crate::table::row_group::{ColumnSelect, PageWant, PerRowPage, RowPageSelect};
 
         /// Each hit page's run of a key's rows. Held inline: a key's
         /// versions seldom cross more than one row page boundary.
@@ -2673,11 +2673,11 @@ impl Table {
                 };
                 // The rest of the row's columns on those row pages, through
                 // the directory and key pages already in hand. The key search
-                // placed the key's rows, so the key pages are not read again.
+                // placed the key's rows, so the key pages are not taken again.
                 let blocks = group.load_after(
                     whole.map_or(&key_blocks, |(whole, _)| whole),
                     &PageWant {
-                        columns: None,
+                        columns: ColumnSelect::AllBut(COL_USER_KEY),
                         row_pages: RowPageSelect::Range(row_pages.clone()),
                         whole: false,
                     },
@@ -2689,7 +2689,7 @@ impl Table {
                 // write order, so the first column opens each page and the
                 // ones after it are added to the page in place.
                 blocks.each_page_column(
-                    |column_id| column_id != COL_USER_KEY,
+                    |_| true,
                     &mut row_budget,
                     |at, column, budget| {
                         if at.place == pages.len() {
@@ -3021,7 +3021,7 @@ impl Table {
         self.load_row_group(
             handle,
             &crate::table::row_group::PageWant {
-                columns: Some(projection),
+                columns: crate::table::row_group::ColumnSelect::Only(projection),
                 row_pages,
                 whole,
             },

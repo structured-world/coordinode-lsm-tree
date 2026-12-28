@@ -9740,7 +9740,7 @@ fn a_projection_decodes_the_same_columns_as_a_full_read() -> crate::Result<()> {
             .load_row_group(
                 &group,
                 &PageWant {
-                    columns: Some(projection),
+                    columns: crate::table::row_group::ColumnSelect::Only(projection),
                     ..PageWant::ALL
                 },
                 ReadCharge::Foreground,
@@ -9758,6 +9758,26 @@ fn a_projection_decodes_the_same_columns_as_a_full_read() -> crate::Result<()> {
             "projection {projection:?} must decode what the full read decodes",
         );
     }
+    // The second read of a point lookup, which holds the key page already:
+    // every column but that one, none of the others missing.
+    let rest = fresh()?
+        .load_row_group(
+            &group,
+            &PageWant {
+                columns: crate::table::row_group::ColumnSelect::AllBut(COL_USER_KEY),
+                ..PageWant::ALL
+            },
+            ReadCharge::Foreground,
+        )?
+        .into_batch()?;
+    let expected: Vec<_> = full
+        .columns
+        .iter()
+        .filter(|c| c.column_id != COL_USER_KEY)
+        .cloned()
+        .collect();
+    assert_eq!(rest.row_count, full.row_count);
+    assert_eq!(rest.columns, expected);
     Ok(())
 }
 

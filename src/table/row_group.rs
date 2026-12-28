@@ -183,12 +183,45 @@ pub(crate) enum RowPageSelect<'a> {
     },
 }
 
+/// Which columns of a group a read wants.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ColumnSelect<'a> {
+    /// Every column.
+    #[default]
+    All,
+    /// The columns with these ids.
+    Only(&'a [u16]),
+    /// Every column but the one with this id, which the read already has.
+    AllBut(u16),
+}
+
+impl ColumnSelect<'_> {
+    /// Whether the read wants the column `column_id`.
+    fn wants(&self, column_id: u16) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(columns) => columns.contains(&column_id),
+            Self::AllBut(held) => *held != column_id,
+        }
+    }
+
+    /// How many of a group's `parts` column parts the read wants, each column
+    /// being one part.
+    fn count_of(&self, parts: usize) -> usize {
+        match self {
+            Self::All => parts,
+            Self::Only(columns) => columns.len().min(parts),
+            Self::AllBut(_) => parts.max(1) - 1,
+        }
+    }
+}
+
 /// The pages a read of a row group wants: the columns it projects, times the
 /// row pages that hold the rows it asks for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageWant<'a> {
-    /// The column ids read, or every column when `None`.
-    pub columns: Option<&'a [u16]>,
+    /// The columns read.
+    pub columns: ColumnSelect<'a>,
     /// The row pages read.
     pub row_pages: RowPageSelect<'a>,
     /// Whether the read expects to want every page: a group that fits the
@@ -200,7 +233,7 @@ pub(crate) struct PageWant<'a> {
 impl<'a> PageWant<'a> {
     /// Every page of the group.
     pub(crate) const ALL: Self = Self {
-        columns: None,
+        columns: ColumnSelect::All,
         row_pages: RowPageSelect::All,
         whole: true,
     };
@@ -210,7 +243,7 @@ impl<'a> PageWant<'a> {
     #[must_use]
     pub(crate) const fn projected(columns: &'a [u16], row_pages: RowPageSelect<'a>) -> Self {
         Self {
-            columns: Some(columns),
+            columns: ColumnSelect::Only(columns),
             row_pages,
             whole: false,
         }
@@ -382,7 +415,7 @@ fn zone_may_match(
 
 /// A [`PageWant`] resolved against a group's directory.
 struct Wanted<'a> {
-    columns: Option<&'a [u16]>,
+    columns: ColumnSelect<'a>,
     row_pages: RowPageSet,
 }
 
@@ -395,12 +428,7 @@ impl Wanted<'_> {
     /// page count plus its row page, and only the parts are looked at.
     fn slots(&self, directory: &PageDirectory) -> PageSlots {
         let row_page_count = directory.row_pages().len();
-        // Each column is one part, so a projection wants no more parts than it
-        // names columns.
-        let parts = directory.part_count();
-        let wanted = self
-            .columns
-            .map_or(parts, |columns| columns.len().min(parts));
+        let wanted = self.columns.count_of(directory.part_count());
         let mut slots = PageSlots::with_capacity(wanted * self.row_pages.len());
         let slot = |index| PageSlot { index, block: None };
         for (part, first) in directory
@@ -409,10 +437,7 @@ impl Wanted<'_> {
             .step_by(row_page_count.max(1))
             .enumerate()
         {
-            if self
-                .columns
-                .is_some_and(|columns| !columns.contains(&first.id.column_id))
-            {
+            if !self.columns.wants(first.id.column_id) {
                 continue;
             }
             let base = part * row_page_count;
