@@ -632,6 +632,12 @@ impl Cache {
         self.streams.found_held(stream_of(vlog_id, head), last);
     }
 
+    /// Records that a file refused a read that does not wait (see
+    /// [`crate::vlog::read_streams::ReadStreams::refused`]).
+    pub(crate) fn held_reads_refused(&self) {
+        self.streams.refused();
+    }
+
     /// Claims the cold load of the block at `offset` after a cache miss.
     ///
     /// Blocks while a compatible load of the block runs on another thread,

@@ -972,20 +972,26 @@ pub(crate) fn is_cached(fd: i32, offset: u64) -> Option<bool> {
 /// a range likely held whole: a page it misses is read by a request of its own
 /// (see [`is_cached`]).
 ///
-/// Leaves `buf` as it was where the file system does not say or the read
-/// fails: the plain read that follows reports it.
+/// Leaves `buf` as it was where the file system refuses such reads or this one
+/// fails: the plain read that follows reports it. Returns whether they are
+/// refused, as every later one of the file will be.
 #[cfg(target_os = "linux")]
-pub(crate) fn read_cached(fd: i32, buf: &mut super::ReadBuf<'_>, offset: u64) {
+pub(crate) fn read_cached(fd: i32, buf: &mut super::ReadBuf<'_>, offset: u64) -> bool {
+    let mut refused = false;
     // SAFETY: the kernel writes the memory alone, within its length, and
     // returns how many bytes from its start it wrote.
     #[expect(unsafe_code, reason = "see safety")]
     let read = unsafe {
         buf.fill_with(|memory| {
             let got = read_nowait(fd, memory.as_mut_ptr().cast(), memory.len(), offset);
-            Ok(got.unwrap_or(0))
+            Ok(got.unwrap_or_else(|error| {
+                refused = matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS));
+                0
+            }))
         })
     };
     debug_assert!(read.is_ok(), "the closure returns no error");
+    refused
 }
 
 /// `preadv2(2)` with `RWF_NOWAIT`: reads up to `len` bytes of `fd` at

@@ -13,7 +13,7 @@ use crate::{
     vlog::{
         ValueHandle,
         blob_file::{
-            frame::{DecodedFrame, FrameKind},
+            frame::{DecodedFrame, FRAME_HEADER_LEN, FrameKind},
             packed,
             reader::{
                 Reader, assemble, assemble_stored, check_key, chunk_frames, covering_chunks,
@@ -333,8 +333,8 @@ impl<'a> Accessor<'a> {
         }
         match ahead {
             None => crate::file::read_exact(file, offset, size),
-            Some(ahead) => crate::file::read_exact_or(file, offset, size, || {
-                Self::ask_ahead(blob_file, file, &ahead);
+            Some(ahead) => crate::file::read_exact_or(file, offset, size, |refused| {
+                Self::ask_waiting(blob_file, file, &ahead, refused);
             }),
         }
     }
@@ -410,15 +410,29 @@ impl<'a> Accessor<'a> {
         run_end: u64,
         ahead: &mut Option<AskAhead<'_>>,
     ) -> crate::io::Result<crate::Slice> {
-        crate::file::read_exact_or(file, offset, size, || {
+        crate::file::read_exact_or(file, offset, size, |refused| {
             // The run's last chunk is asked for by its own read.
             if offset + (size as u64) < run_end {
                 Self::ask_run(file, offset, run_end - offset);
             }
             if let Some(ahead) = ahead.take() {
-                Self::ask_ahead(blob_file, file, &ahead);
+                Self::ask_waiting(blob_file, file, &ahead, refused);
             }
         })
+    }
+
+    /// [`Self::ask_ahead`] of a read tried first without waiting, which waits
+    /// or was `refused`: no read is to be tried so again then.
+    fn ask_waiting(
+        blob_file: &BlobFile,
+        file: &dyn crate::fs::FsFile,
+        ahead: &AskAhead<'_>,
+        refused: bool,
+    ) {
+        if refused {
+            ahead.streams.held_reads_refused();
+        }
+        Self::ask_ahead(blob_file, file, ahead);
     }
 
     /// This accessor reading for a scan when `scan` is set (see
@@ -801,8 +815,8 @@ impl<'a> Accessor<'a> {
         self.count_request(len);
         let bytes = match ahead {
             None => crate::file::read_exact(file.as_ref(), start, len)?,
-            Some(ahead) => crate::file::read_exact_or(file.as_ref(), start, len, || {
-                Self::ask_ahead(blob_file, file.as_ref(), &ahead);
+            Some(ahead) => crate::file::read_exact_or(file.as_ref(), start, len, |refused| {
+                Self::ask_waiting(blob_file, file.as_ref(), &ahead, refused);
             })?,
         };
         // Charged before the result is judged, like the read above: a frame
@@ -1046,7 +1060,10 @@ impl<'a> Accessor<'a> {
         if held.iter().all(Option::is_none) {
             cache.record_blob_loads(tree_id, at.blob_file_id, chunks, timer);
         }
-        Ok(head.clone().whole(value))
+        let mut whole = head.clone().whole(value);
+        // Not the head's read, table and all, for the entries' sake.
+        whole.entries = crate::Slice::new(&whole.entries);
+        Ok(whole)
     }
 
     /// The chunked value at `at`, held whole, its head and chunks one read of
@@ -1107,11 +1124,14 @@ impl<'a> Accessor<'a> {
     ) -> crate::Result<(DecodedFrame, Range<u32>)> {
         let chunks = chunk_frames(&head, at.frame, blob_file.frame_count())?;
         let value = self.stored_chunks(blob_file, &head, &bytes.slice(head_len..))?;
-        let whole = head.whole(value);
+        let mut whole = head.whole(value);
         // A value handed out of the read as it lies keeps the read, which is
         // the value but for its head; a decoded one must not keep the stored
         // bytes for its entries' sake.
         if views(&whole.payload, bytes) {
+            // The chunk table lies right after the entries: held with them, it
+            // is weighed with the memory it keeps.
+            whole.entries = bytes.slice(FRAME_HEADER_LEN..head_len);
             return Ok((whole, chunks));
         }
         let (whole, copied) = own_frame(whole, bytes, true);
@@ -1701,6 +1721,9 @@ impl<'a> Accessor<'a> {
     ) -> crate::Result<UserValue> {
         let malformed = super::blob_file::reader::invalid_blob;
         let frames = chunk_frames(head, at.frame, blob_file.frame_count())?;
+        // On the heap for a value of few chunks too: each of them is allocated
+        // twice below, its bytes and its place in the cache, and the frames are
+        // too large to move about on the stack for one allocation less.
         let mut held = Vec::with_capacity((frames.end - frames.start) as usize);
         let mut from = 0;
         for (nth, frame) in (0..).zip(frames) {

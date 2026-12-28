@@ -320,24 +320,24 @@ fn a_value_found_too_heavy_once_read_is_not_read_again() -> lsm_tree::Result<()>
     Ok(())
 }
 
-/// A value that fits an entry, though not together with its head as stored,
-/// is cached whole by its first read.
+/// A value that fits an entry together with the table of chunks it keeps in
+/// memory is cached whole by its first read; one that fits only without the
+/// table is not, the entry would hold more than it may weigh.
 #[test]
 fn a_value_that_just_fits_an_entry_is_cached_whole_at_once() -> lsm_tree::Result<()> {
-    // The most an entry may weigh is half of the cache: the value and its key
-    // are under it, the value and its table of chunks past it.
-    let value = random(9, 8 * CHUNK - 100);
-    let folder = get_tmp_folder();
-    let tree = tree_with(
-        folder.path(),
-        CompressionType::None,
-        &cache_of(16 * CHUNK as u64),
-        &value,
-    )?;
-    let first = tree.get("large", SeqNo::MAX)?.expect("present");
-    assert_eq!(&*first, &*value);
-    let again = tree.get("large", SeqNo::MAX)?.expect("present");
-    assert_eq!(again.as_ptr(), first.as_ptr());
+    // The most an entry may weigh is half of the cache. The table of eight
+    // chunks and the entry beside it take between 100 and 300 bytes.
+    for (short_by, whole) in [(300, true), (100, false)] {
+        let value = random(9, 8 * CHUNK - short_by);
+        let folder = get_tmp_folder();
+        let cache = cache_of(16 * CHUNK as u64);
+        let tree = tree_with(folder.path(), CompressionType::None, &cache, &value)?;
+        let first = tree.get("large", SeqNo::MAX)?.expect("present");
+        assert_eq!(&*first, &*value);
+        let again = tree.get("large", SeqNo::MAX)?.expect("present");
+        assert_eq!(&*again, &*value);
+        assert_eq!(again.as_ptr() == first.as_ptr(), whole, "{short_by}");
+    }
     Ok(())
 }
 

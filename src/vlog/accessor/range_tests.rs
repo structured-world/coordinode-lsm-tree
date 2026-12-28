@@ -3,7 +3,7 @@
 
 //! What reads of byte ranges of a chunked value ask of the file.
 
-use super::{Accessor, chunks_span};
+use super::{Accessor, Reader, chunks_span};
 use crate::cache::{BlobClaim, BlobFrameAt};
 use crate::config::BlobCacheFill;
 use crate::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
@@ -142,6 +142,46 @@ fn a_whole_read_asks_once_for_each_run_of_chunks_it_lacks() -> crate::Result<()>
         assert_eq!(*tree.get("k", SeqNo::MAX)?.expect("present"), value[..]);
         assert_eq!(injector.read_count(), 2, "{compression:?}");
     }
+    Ok(())
+}
+
+/// A value cached whole weighs what it keeps in memory: read at once and
+/// handed out as it lies it keeps its head's table too, and put together out of
+/// its chunks it keeps nothing of the head's read but a copy of its entries.
+#[test]
+fn a_value_cached_whole_weighs_the_table_it_keeps() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let fill = BlobCacheFill::Always;
+    let (tree, value, _) = tree_of_chunks(folder.path(), fill, CompressionType::None)?;
+    let cache = &tree.index.config.cache;
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("one blob file");
+    let id = tree.index.id();
+    let at = BlobFrameAt {
+        blob_file_id: blob_file.id(),
+        frame: 0,
+    };
+    let head = cache.get_blob_frame(id, at).expect("read before");
+    let (offset, head_len) = Reader::frame_span(blob_file, 0)?;
+    let (_, end) = chunks_span(blob_file, 0, &(0..32))?;
+    let stored = u32::try_from(end - offset).expect("fits");
+
+    let (at_once, ..) = accessor(&version, fill)
+        .whole_at_once(id, blob_file, at, offset, head_len, stored, cache)?;
+    assert_eq!(at_once.header.kind, FrameKind::Single);
+    assert_eq!(*at_once.payload, value[..]);
+    assert_eq!(at_once.key(0), Some(&b"k"[..]));
+    let kept = head.entries.len() + head.payload.len() + LEN;
+    let weight = at_once.weight();
+    assert!(weight >= kept as u64, "{weight} of {kept}");
+
+    assert_eq!(*tree.get("k", SeqNo::MAX)?.expect("present"), value[..]);
+    let gathered = cache.get_blob_frame(id, at).expect("cached whole");
+    assert_eq!(gathered.header.kind, FrameKind::Single);
+    assert_eq!(*gathered.entries, *head.entries);
+
+    // Neither weighs more than what it was admitted by.
+    assert!(weight.max(gathered.weight()) <= head.whole_weight());
     Ok(())
 }
 
@@ -618,6 +658,10 @@ fn the_first_chunk_that_waits_asks_for_the_rest_of_its_run() -> crate::Result<()
 
         // A read of what is held, tried before one that waits, goes past the
         // injector: it counts the chunks read without that try, or in vain.
+        if crate::table::tests::refuses_nowait(&file) {
+            eprintln!("the file system under the build refuses such reads: none to test");
+            return Ok(());
+        }
         let run = |at: usize, counted: usize| -> crate::Result<Vec<(u64, u64)>> {
             injector.clear();
             let (from, to) = (at * CHUNK, (at + 3) * CHUNK);

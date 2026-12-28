@@ -429,10 +429,11 @@ pub(crate) fn view_of_read<C: core::borrow::Borrow<DecodedFrame>>(
     if read.len() as u64 > 2 * len {
         return Ok(None);
     }
-    for at in covered.clone() {
-        if !head.chunk(at)?.is_stored_as_is(compression) {
-            return Ok(None);
-        }
+    if !chunks
+        .iter()
+        .all(|chunk| chunk.borrow().header.is_stored_as_is(compression))
+    {
+        return Ok(None);
     }
     let fits = chunks.len() == (covered.end - covered.start) as usize
         && covered

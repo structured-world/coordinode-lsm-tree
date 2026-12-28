@@ -441,7 +441,9 @@ pub(crate) fn holds(file: &dyn FsFile, offset: u64, size: u64) -> Option<bool> {
 /// [`read_exact`] that calls `waits` before it waits for the device, or may:
 /// not at all where the page cache holds every byte and the backend can tell,
 /// which costs that read no call beyond its own. For a range likely held: one
-/// that is not costs the device a small request more.
+/// that is not costs the device a small request more. `waits` is told whether
+/// the file's system refuses to say, and will at every such read: the page
+/// cache may hold the bytes then.
 ///
 /// # Errors
 ///
@@ -450,17 +452,19 @@ pub(crate) fn read_exact_or(
     file: &dyn FsFile,
     offset: u64,
     size: usize,
-    waits: impl FnOnce(),
+    waits: impl FnOnce(bool),
 ) -> crate::io::Result<Slice> {
     let mut slice = UnfilledSlice::new(size);
     let mut target = slice.target();
     #[cfg(all(feature = "std", target_os = "linux"))]
-    if let Some(fd) = file.backing_fd() {
-        crate::fs::read_cached(fd, &mut target, offset);
-    }
+    let refused = file
+        .backing_fd()
+        .is_some_and(|fd| crate::fs::read_cached(fd, &mut target, offset));
+    #[cfg(not(all(feature = "std", target_os = "linux")))]
+    let refused = false;
     let held = target.filled();
     if held != size {
-        waits();
+        waits(refused);
         let mut rest = target.portion(held, size - held);
         // No overflow: bytes were read up to there.
         file.read_at_buf(&mut rest, offset + held as u64)?;

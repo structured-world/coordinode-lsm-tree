@@ -15,7 +15,7 @@
 //! bytes a moment twice. No read depends on what it says.
 
 use core::ops::Range;
-use portable_atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Values followed at once. More readers than that share slots and are read
 /// ahead of less.
@@ -96,13 +96,24 @@ pub(crate) enum AskWhen {
 /// The values read in order of late, by the hash of their place.
 pub(crate) struct ReadStreams {
     slots: [AtomicU64; SLOTS],
+    /// Whether a file refused a read that does not wait: to try one there costs
+    /// a call and tells nothing. One for all files: those that do not refuse
+    /// are looked up instead of tried, one call for none.
+    refused: AtomicBool,
 }
 
 impl ReadStreams {
     pub(crate) const fn new() -> Self {
         Self {
             slots: [const { AtomicU64::new(0) }; SLOTS],
+            refused: AtomicBool::new(false),
         }
+    }
+
+    /// Records that a file refused a read that does not wait: no more reads
+    /// are to find out by one ([`AskWhen::OnceItWaits`]).
+    pub(crate) fn refused(&self) {
+        self.refused.store(true, Ordering::Relaxed);
     }
 
     /// Notes that chunks `read`, not empty, of the `count` chunks of
@@ -154,8 +165,8 @@ impl ReadStreams {
         }
         let step = last - was.last;
         let (ahead, when) = match was.ahead {
-            HELD => (0, AskWhen::OnceItWaits),
-            0 => (0, AskWhen::UnlessHeld),
+            HELD if !self.refused.load(Ordering::Relaxed) => (0, AskWhen::OnceItWaits),
+            0 | HELD => (0, AskWhen::UnlessHeld),
             // A read past all that was asked for ahead has none of it left.
             n => (n.saturating_sub(step), AskWhen::Now),
         };

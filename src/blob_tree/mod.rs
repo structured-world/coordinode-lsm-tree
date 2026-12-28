@@ -1091,6 +1091,11 @@ impl BlobTree {
     /// that does not go on from the one before it asks for nothing beyond its
     /// own chunks.
     ///
+    /// The bytes returned may be a view of the chunk they lie in, or of the
+    /// whole value where the cache holds it whole, and keep that in memory
+    /// while they are held, evicted from the cache or not. A caller that holds
+    /// many small ranges for long copies them out.
+    ///
     /// What a reader of part of an object wants (a file system reading one
     /// extent of a file, a client resuming a download): a whole-value read of
     /// a value split into chunks reads every chunk.

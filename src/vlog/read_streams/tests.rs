@@ -103,6 +103,27 @@ fn a_reader_that_never_waits_is_asked_for_nothing() {
     assert_eq!(when(52), Some(AskWhen::UnlessHeld), "none is left ahead");
 }
 
+/// Where a file refuses the reads that tell whether they wait, trying one tells
+/// nothing: from then on it is looked up, for a value found held before too.
+#[test]
+fn a_reader_whose_file_refuses_to_say_is_looked_up() {
+    let streams = ReadStreams::new();
+    let when = |value, at| {
+        streams
+            .note(value, &(at..at + 1), true, 99, 256 << 10)
+            .map(|ahead| ahead.when)
+    };
+    assert_eq!(when(7, 0), None);
+    assert_eq!(when(7, 1), Some(AskWhen::UnlessHeld));
+    streams.found_held(7, 1);
+    assert_eq!(when(7, 2), Some(AskWhen::OnceItWaits));
+    streams.refused();
+    for at in 3..9 {
+        assert_eq!(when(7, at), Some(AskWhen::UnlessHeld), "{at}");
+        streams.found_held(7, at);
+    }
+}
+
 /// A read of the chunk read last changes nothing: small ranges of one chunk
 /// neither end the run nor ask again.
 #[test]
