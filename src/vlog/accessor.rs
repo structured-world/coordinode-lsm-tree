@@ -54,11 +54,11 @@ impl core::borrow::Borrow<DecodedFrame> for HeldFrame {
 
 /// The chunks of one value by their place in it, those the cache holds: in
 /// place for a value of up to eight.
-type HeldChunks = smallvec::SmallVec<[Option<Arc<DecodedFrame>>; 8]>;
+type HeldChunks = smallvec::SmallVec<Option<Arc<DecodedFrame>>, 8>;
 
 /// The leads of the loads of a run of chunks, each with its chunk's number:
 /// those of a short run allocate nothing.
-type ChunkLeads<'c> = smallvec::SmallVec<[(u32, crate::cache::BlobLead<'c>); 8]>;
+type ChunkLeads<'c> = smallvec::SmallVec<(u32, crate::cache::BlobLead<'c>), 8>;
 
 /// What follows the reads of a value's ranges, for one of them.
 #[derive(Clone, Copy)]
