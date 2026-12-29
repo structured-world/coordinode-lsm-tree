@@ -2272,7 +2272,9 @@ fn a_waiting_read_decodes_what_a_multi_get_offers(
     match offered {
         Offered::Cold => {}
         Offered::Damaged(key) => {
-            damage_in_blob_files(&fs, &value(key))?;
+            // The tree's own path: opened absolute, on Windows with a drive.
+            let blobs = tree.tree_config().path.join(crate::file::BLOBS_FOLDER);
+            damage_in_blob_files(&fs, &blobs, &value(key))?;
             damaged = Some(key);
         }
         Offered::HeadsCached => {
@@ -2353,11 +2355,11 @@ fn a_waiting_read_decodes_what_a_multi_get_offers(
     Ok(())
 }
 
-/// Changes one byte in the middle of `value` where a blob file of `/tree`
-/// holds it as it is, or the start of it where it is stored in chunks.
-fn damage_in_blob_files(fs: &DescriptorFs, value: &[u8]) -> crate::Result<()> {
+/// Changes one byte in the middle of `value` where a file of `blobs` holds it
+/// as it is, or the start of it where it is stored in chunks.
+fn damage_in_blob_files(fs: &DescriptorFs, blobs: &Path, value: &[u8]) -> crate::Result<()> {
     let start = value.get(..4_096).unwrap_or(value);
-    for entry in fs.read_dir(Path::new("/tree/blobs"))? {
+    for entry in fs.read_dir(blobs)? {
         let file = fs.open(&entry.path, &FsOpenOptions::new().read(true))?;
         let mut bytes = vec![0; usize::try_from(file.metadata()?.len).expect("fits")];
         assert_eq!(file.read_at(&mut bytes, 0)?, bytes.len());
