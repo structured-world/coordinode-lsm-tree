@@ -4525,6 +4525,21 @@ impl Tree {
         false
     }
 
+    /// Whether any memtable or table of `super_version` holds a range
+    /// tombstone: without one no key is suppressed, whatever it is.
+    pub(crate) fn holds_range_tombstones(super_version: &SuperVersion) -> bool {
+        super_version.active_memtable.range_tombstone_count() > 0
+            || super_version
+                .sealed_memtables
+                .iter()
+                .any(|mt| mt.range_tombstone_count() > 0)
+            || super_version
+                .version
+                .iter_levels()
+                .flat_map(|lvl| lvl.iter())
+                .any(|run| run.holds_range_tombstones())
+    }
+
     /// De-duplicates equal query keys in a comparator-sorted `remaining` index
     /// list, returning the `(key_index, bloom_hash)` pairs for the batched
     /// on-disk resolver (which requires strictly-sorted-unique input) and a
@@ -4858,6 +4873,9 @@ impl Tree {
             // seen by the sleep below.
             #[cfg(feature = "std")]
             let seen = wake.generation.load(core::sync::atomic::Ordering::SeqCst);
+            // Timed as a wait is: a ring copies a large read the page cache
+            // holds right here, and its decode follows, which no wait sees.
+            let timer = crate::cache::Cache::time_load();
             let mut handed = 0usize;
             for q in queues.iter_mut() {
                 q.queue.wait(0, &mut |done| {
@@ -4866,6 +4884,9 @@ impl Tree {
                 });
             }
             if handed > 0 {
+                if let Some(cache) = cache {
+                    cache.record_batch_poll(timer, handed);
+                }
                 continue;
             }
             // Nothing is back. One backend still reading is waited on itself.

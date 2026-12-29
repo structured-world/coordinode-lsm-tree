@@ -89,10 +89,10 @@ pub use queued_buf::QueuedBuf;
 pub use read_buf::{ReadBuf, ReadResult};
 #[cfg(feature = "std")]
 pub use std_fs::StdFs;
-#[cfg(all(feature = "std", target_os = "linux"))]
-pub(crate) use std_fs::is_cached;
 #[cfg(feature = "std")]
 pub(crate) use std_fs::is_cross_device;
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) use std_fs::{is_cached, read_cached};
 
 #[cfg(io_uring_fs)]
 pub use io_uring_fs::{IoUringFs, is_io_uring_available};
@@ -1032,6 +1032,11 @@ pub trait FsFile: Read + Write + Seek + Send + Sync {
     /// several files to one shared `io_uring` ring, and [`Fs::sync_many`] to
     /// sync handles kept open since their writes through one; a handle
     /// returning `None` is read and synced through its own calls instead.
+    ///
+    /// A single read may go through the descriptor as well, for the bytes the
+    /// page cache holds, and then [`read_at`](Self::read_at) is not called for
+    /// them. A backend whose reads do more than return the file's bytes (a
+    /// check, a count, a transformation) returns `None`.
     fn backing_fd(&self) -> Option<i32> {
         None
     }

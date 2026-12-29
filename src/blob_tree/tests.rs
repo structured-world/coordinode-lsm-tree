@@ -974,9 +974,82 @@ fn item_of(indirection: &BlobIndirection) -> InternalValue {
     )
 }
 
+/// A value whose load is offered by another read, but whose entry is malformed
+/// or names a blob file the version does not hold, is reported as a single
+/// read reports it: the read neither waits on the offer for good nor leaves
+/// the load to anyone.
+#[cfg(feature = "std")]
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn a_damaged_reference_to_an_offered_value_is_an_error() -> crate::Result<()> {
+    use crate::cache::{BatchedBlobClaim, LoadIdentity};
+    let folder = crate::get_tmp_folder();
+    let crate::AnyTree::Blob(tree) = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(crate::KvSeparationOptions::default()))
+    .use_cache(Arc::new(
+        crate::Cache::with_capacity_bytes(1 << 20)
+            .with_load_coalescing_after(core::time::Duration::ZERO),
+    ))
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    let dangling = BlobIndirection {
+        vhandle: ValueHandle {
+            blob_file_id: 999,
+            frame: 0,
+            index: 0,
+        },
+        size: 10,
+        stored: crate::blob_tree::handle::Stored::Frames(10),
+    };
+    let mut malformed = dangling.encode_into_vec();
+    // The two low bits name the kind, and there is no fourth.
+    *malformed.last_mut().expect("encoded") |= 3;
+    let malformed =
+        InternalValue::from_components("k", malformed, 0, crate::ValueType::Indirection);
+
+    for item in [item_of(&dangling), malformed] {
+        let source = tree.blob_source();
+        let at = dangling.vhandle.frame_at();
+        let claim = || {
+            source
+                .cache
+                .claim_batched_blob(source.tree_id, at, None, LoadIdentity::BlobFrame)
+        };
+        let BatchedBlobClaim::Lead(lead) = claim() else {
+            panic!("nothing else reads the value");
+        };
+        let BatchedBlobClaim::Elsewhere(shared) = claim() else {
+            panic!("the value is being read");
+        };
+        let offer = lead.offer(crate::Slice::from(&b"bytes"[..]));
+        // On a thread that leads no load, as a batch takes what it waits for.
+        let (done, answer) = std::sync::mpsc::channel();
+        let (source, version) = (tree.blob_source(), tree.current_version());
+        std::thread::spawn(move || {
+            done.send(source.take_shared(&version, vec![(7, item, shared)]))
+        });
+        let taken = answer
+            .recv_timeout(core::time::Duration::from_secs(10))
+            .expect("the read ends");
+        assert!(
+            matches!(&taken[..], [(7, Err(crate::Error::InvalidHeader(_)))]),
+            "{taken:?}"
+        );
+        drop(offer);
+        assert_eq!(tree.blob_source().cache.loads_in_flight(), 0);
+    }
+    Ok(())
+}
+
 /// A batched read plans a chunked value's read through its head: a head the
 /// cache holds with every chunk sends the value on its own path, which
-/// assembles it from them; a read that reaches the head alone hands back no
+/// assembles it from them; a value cached whole is ready; a read that reaches the head alone hands back no
 /// value for that path to read the chunks; a read shorter than the head's
 /// frame is refused.
 #[test]
@@ -1025,15 +1098,19 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
     let file = std::fs::read(&read.blob_file.0.path)?;
     let at = usize::try_from(read.offset).expect("fits");
     let head = crate::Slice::from(&file[at..at + read.len]);
-    let (value, frame) = source.finish_value(&version, b"k", &read, &head)?;
+    let (value, frame) = source.finish_value(&version, b"k", read.value_at(), &head, None)?;
     assert!(
         value.is_none() && frame.is_none(),
         "the chunks are read on the value's own path"
     );
     let short = crate::Slice::from(&file[at..at + read.len - 1]);
-    assert!(source.finish_value(&version, b"k", &read, &short).is_err());
+    assert!(
+        source
+            .finish_value(&version, b"k", read.value_at(), &short, None)
+            .is_err()
+    );
 
-    // A point read caching what it reads leaves the head and every chunk
+    // A range read caching what it reads leaves the head and every chunk
     // cached: the value's own path assembles it from them, with no read.
     // The version and the blob source hold the tree open, and with it the
     // folder's lock, until they go too.
@@ -1041,15 +1118,19 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
     let crate::AnyTree::Blob(tree) = open(crate::config::BlobCacheFill::Always)? else {
         panic!("a tree with kv separation opens as a blob tree");
     };
-    assert_eq!(
-        tree.get("k", crate::SeqNo::MAX)?.map(|v| v.len()),
-        Some(1024 * 1024)
-    );
+    tree.get_range("k", 1..1024 * 1024 - 1, crate::SeqNo::MAX)?
+        .expect("the value");
     let version = tree.current_version();
+    let source = tree.blob_source();
     assert!(matches!(
-        tree.blob_source()
-            .plan_value(&version, &item_of(&indirection)),
+        source.plan_value(&version, &item_of(&indirection)),
         ValuePlan::Alone
     ));
+    // Read whole, it is cached whole, and a batched read takes it from there.
+    let whole = tree.get("k", crate::SeqNo::MAX)?.expect("the value");
+    let ValuePlan::Ready(ready) = source.plan_value(&version, &item_of(&indirection)) else {
+        panic!("a value cached whole needs no read");
+    };
+    assert_eq!(ready.as_ptr(), whole.as_ptr());
     Ok(())
 }

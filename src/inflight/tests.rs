@@ -340,6 +340,110 @@ fn a_batched_wait_feeds_every_shard_its_share_per_read() {
     .expect("sampling thread");
 }
 
+/// The lead of `key`, claimed when nothing loads it.
+fn lead_of(
+    loads: &Loads,
+    key: u64,
+) -> super::Lead<'_, u64, Arc<Vec<u8>>, u32, rustc_hash::FxBuildHasher> {
+    match loads.claim(key, 0) {
+        Claim::Lead(lead) => lead,
+        Claim::Join(_) | Claim::Alone => panic!("nothing loads the key"),
+    }
+}
+
+/// A hold on the load of `key` that is in flight.
+fn join_of(loads: &Loads, key: u64) -> super::Join<Arc<Vec<u8>>, u32> {
+    match loads.claim(key, 0) {
+        Claim::Join(join) => join,
+        Claim::Lead(_) | Claim::Alone => panic!("the key is being loaded"),
+    }
+}
+
+/// What a lead offers goes to one of its waiters, which leads the load from
+/// there: the others, the one that offered it among them, get what it
+/// publishes, and the load closes.
+#[test]
+fn an_offered_load_taken_by_a_waiter_reaches_every_other_one() {
+    let loads: Loads = InflightLoads::new(1, 8, Duration::ZERO, rustc_hash::FxBuildHasher);
+    let lead = lead_of(&loads, 7);
+    let (taker, other) = (join_of(&loads, 7), join_of(&loads, 7));
+    assert!(!taker.is_offered());
+
+    std::thread::scope(|scope| {
+        // Parked on the load before anything is offered, or about to be.
+        let waiting = scope.spawn(move || other.wait());
+        let taking = scope.spawn(|| {
+            taker.wait_for_offer();
+            let Ok((lead, bytes)) = loads.lead_offered(7, taker) else {
+                panic!("nobody else takes it");
+            };
+            assert_eq!(&*bytes, b"raw");
+            lead.publish(Arc::new(vec![42]));
+        });
+        let offer = lead.offer(crate::Slice::from(b"raw"));
+        taking.join().unwrap();
+        let Err(back) = offer.take_back() else {
+            panic!("the waiter took it");
+        };
+        assert!(back.is_settled());
+        assert_eq!(back.wait().as_deref(), Some(&vec![42]));
+        assert_eq!(waiting.join().unwrap().as_deref(), Some(&vec![42]));
+    });
+    assert_eq!(loads.len(), 0);
+}
+
+/// An offer nobody took comes back to its lead whole, and one dropped, as by
+/// an unwind, abandons the load, so its waiters load on their own.
+#[test]
+fn an_offer_nobody_took_comes_back_or_abandons_the_load_when_dropped() {
+    let loads: Loads = InflightLoads::new(1, 8, Duration::ZERO, rustc_hash::FxBuildHasher);
+    let lead = lead_of(&loads, 7);
+    let waiter = join_of(&loads, 7);
+    let Ok((lead, bytes)) = lead.offer(crate::Slice::from(b"raw")).take_back() else {
+        panic!("nobody took it");
+    };
+    assert_eq!(&*bytes, b"raw");
+    assert!(!waiter.is_offered() && !waiter.is_settled());
+    let Err(waiter) = loads.lead_offered(7, waiter) else {
+        panic!("nothing is offered any more");
+    };
+
+    drop(lead.offer(bytes));
+    assert!(waiter.is_settled() && !waiter.is_offered());
+    assert_eq!(waiter.wait(), None);
+    assert_eq!(loads.len(), 0);
+}
+
+/// A look at what is back without waiting sees at least part of what its
+/// reads took, so it raises the estimates and never lowers them: quick looks
+/// between the waits of a slow device leave sharing on.
+#[test]
+fn a_batched_poll_raises_the_estimates_and_never_lowers_them() {
+    std::thread::spawn(|| {
+        super::override_load_sampling_on_this_thread(Some(true));
+        let loads: Loads =
+            InflightLoads::new(8, 8, Duration::from_micros(100), rustc_hash::FxBuildHasher);
+        let timed = LoadTimer::start();
+        std::thread::sleep(Duration::from_millis(20));
+        loads.record_batch_poll(timed, 4);
+        let raised: Vec<u64> = (0..64u64).map(|key| loads.estimate(&key)).collect();
+        assert!(raised.iter().all(|&estimate| estimate >= 5_000_000 / 8));
+
+        // Next to nothing over many reads: far below the estimate.
+        loads.record_batch_poll(LoadTimer::start(), 1_000_000);
+        for (key, &was) in (0..64u64).zip(&raised) {
+            assert_eq!(loads.estimate(&key), was, "key {key}");
+        }
+        // A wait of the same length does lower it.
+        loads.record_batch_wait(LoadTimer::start(), 1_000_000);
+        for (key, &was) in (0..64u64).zip(&raised) {
+            assert!(loads.estimate(&key) < was, "key {key}");
+        }
+    })
+    .join()
+    .expect("sampling thread");
+}
+
 /// About one load in `LOAD_SAMPLE_EVERY` of a thread is timed, and a timed
 /// one feeds the estimate when recorded.
 #[test]

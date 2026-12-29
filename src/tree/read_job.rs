@@ -132,6 +132,11 @@ pub(super) enum Job {
     /// Reads the value the indirection `item`, the newest version of the key
     /// at `idx`, points to in the value log.
     Blob { idx: usize, item: InternalValue },
+    /// Takes the values other reads are loading, as they come: for each, its
+    /// key's index, its indirection and its hold on that read.
+    BlobsShared {
+        later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
+    },
     /// Opens the blob file `blob_file` for the value read tagged `tag`.
     OpenBlob {
         tag: usize,
@@ -193,6 +198,10 @@ pub(super) enum JobDone {
     Value {
         idx: usize,
         value: crate::Result<Option<UserValue>>,
+    },
+    /// The values [`Job::BlobsShared`] took, each with its key's index.
+    BlobsShared {
+        taken: Vec<(usize, crate::Result<UserValue>)>,
     },
     /// A table of the merge tagged `tag`, located.
     MergeLocated {
@@ -284,6 +293,12 @@ impl Job {
                 value: match &ctx.values {
                     Values::Blob(source) => source.value(version, item).map(Some),
                     Values::Inline => Ok(Some(item.value)),
+                },
+            },
+            Self::BlobsShared { later } => JobDone::BlobsShared {
+                taken: match &ctx.values {
+                    Values::Blob(source) => source.take_shared(version, later),
+                    Values::Inline => Vec::new(),
                 },
             },
             Self::OpenBlob { tag, blob_file } => JobDone::Opened {

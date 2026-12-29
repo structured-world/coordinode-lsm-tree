@@ -107,6 +107,49 @@ fn read_exact_short_read_returns_error() -> crate::Result<()> {
     Ok(())
 }
 
+/// A read that tells before it waits fails past the file's end as any read
+/// does, however much of it the page cache held, and tells once.
+#[test]
+fn a_read_that_tells_before_it_waits_is_short_past_the_end() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("short.bin");
+    File::create(&path)?.write_all(b"hello")?;
+
+    let file = File::open(&path)?;
+    for offset in [0, 2, 5, 9] {
+        let mut told = 0;
+        let err = read_exact_or(&file, offset, 10, |_| told += 1).unwrap_err();
+        assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof, "{offset}");
+        assert_eq!(told, 1, "{offset}");
+    }
+    assert_eq!(&*read_exact_or(&file, 1, 4, |_| {})?, b"ello");
+    Ok(())
+}
+
+/// A file whose system refuses reads that do not wait, as procfs does, says so
+/// and is read as any other.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_refuses_reads_that_do_not_wait_is_told_apart() -> crate::Result<()> {
+    let whole = std::fs::read("/proc/version")?;
+    let file = File::open("/proc/version")?;
+    let mut told = None;
+    let read = read_exact_or(&file, 0, whole.len(), |refused| told = Some(refused))?;
+    assert_eq!(*read, whole[..]);
+    assert_eq!(told, Some(true));
+
+    // Past the end of a file that does not refuse them, nothing is said.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("short.bin");
+    std::fs::write(&path, b"hello")?;
+    let file = File::open(&path)?;
+    if !crate::table::tests::refuses_nowait(&file)? {
+        read_exact_or(&file, 0, 10, |refused| told = Some(refused)).unwrap_err();
+        assert_eq!(told, Some(false));
+    }
+    Ok(())
+}
+
 #[test]
 fn atomic_rewrite() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;

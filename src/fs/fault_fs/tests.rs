@@ -475,6 +475,8 @@ struct DescriptorFs {
     /// issue them, as the ring's does when its channel has no room.
     keeping_waits: core::sync::atomic::AtomicUsize,
     paths: spin::Mutex<Vec<(i32, PathBuf)>>,
+    /// Called with the length of each batched read before it is carried out.
+    before_read: std::sync::OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl DescriptorFs {
@@ -485,6 +487,7 @@ impl DescriptorFs {
             eager_queue: false,
             keeping_waits: core::sync::atomic::AtomicUsize::new(0),
             paths: spin::Mutex::new(Vec::new()),
+            before_read: std::sync::OnceLock::new(),
         }
     }
 
@@ -504,6 +507,9 @@ impl DescriptorFs {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "offset overflows"))?;
         let dst = req.buf.unfilled_mut();
         let want = dst.len();
+        if let Some(before_read) = self.before_read.get() {
+            before_read(want);
+        }
         let n = match req.file.backing_fd().filter(|_| self.by_descriptor) {
             Some(fd) => {
                 let path = self
@@ -2112,6 +2118,351 @@ fn identity_probes_forward_to_inner_backend() {
         inner_caps,
         "capabilities must reflect the wrapped backend, not a wrapper default"
     );
+}
+
+/// A multi-get whose queue hands back every read at a wait for none, as the
+/// ring does with large reads the page cache holds, still tells the cache what
+/// its loads took: untimed, they never came to be shared between threads.
+#[test]
+fn a_multi_get_whose_reads_are_back_without_a_wait_times_them() -> crate::Result<()> {
+    use crate::{AbstractTree, SeqNo, SequenceNumberCounter};
+
+    let fs: Arc<dyn Fs> = Arc::new(DescriptorFs::eager());
+    let cache = Arc::new(crate::Cache::with_capacity_bytes(16 << 20).with_row_cache(false));
+    let open = || {
+        crate::Config::new(
+            "/tree",
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::clone(&fs))
+        .use_cache(Arc::clone(&cache))
+        .with_directory_lock(false)
+        .open()
+    };
+    {
+        let tree = open()?;
+        for key in 0..64_u8 {
+            tree.insert([key], [key; 1_024], u64::from(key));
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    let tree = open()?;
+    assert_eq!(cache.load_estimates_total(), 0, "nothing timed yet");
+    std::thread::spawn(move || -> crate::Result<()> {
+        crate::inflight::override_load_sampling_on_this_thread(Some(true));
+        let values = tree.multi_get((0..64_u8).map(|key| [key]), SeqNo::MAX)?;
+        for (key, got) in (0..64_u8).zip(values) {
+            assert_eq!(got.as_deref(), Some(&[key; 1_024][..]), "key {key}");
+        }
+        Ok(())
+    })
+    .join()
+    .expect("reader")?;
+    assert!(cache.load_estimates_total() > 0, "the reads were timed");
+    Ok(())
+}
+
+/// Two multi-gets of the same two values at once: the one that reads them
+/// hands the first over undecoded while its second is still being read, and
+/// the one waiting decodes it. Decoded by the reading thread alone, a batch
+/// kept every waiting thread for as long as all its values took together.
+#[test]
+fn a_multi_get_decodes_a_value_another_one_read_and_has_yet_to_decode() -> crate::Result<()> {
+    for len in OFFERED_LENS {
+        a_waiting_read_decodes_what_a_multi_get_offers(len, Offered::Cold, WAITING_BATCH)?;
+    }
+    Ok(())
+}
+
+/// As above, with point reads waiting.
+#[test]
+fn a_point_read_decodes_a_value_a_multi_get_read_and_has_yet_to_decode() -> crate::Result<()> {
+    for len in OFFERED_LENS {
+        a_waiting_read_decodes_what_a_multi_get_offers(len, Offered::Cold, WAITING_POINT_READS)?;
+    }
+    Ok(())
+}
+
+/// A value that does not check out is refused to the read that decodes it for
+/// the others and to the one that read it alike, whichever of the batch's two
+/// it is, and the other value still reaches both.
+#[test]
+fn a_damaged_value_is_refused_by_every_read_sharing_its_load() -> crate::Result<()> {
+    for len in OFFERED_LENS {
+        for (key, waiting) in [
+            (0, WAITING_BATCH),
+            (1, WAITING_BATCH),
+            (1, WAITING_POINT_READS),
+        ] {
+            a_waiting_read_decodes_what_a_multi_get_offers(len, Offered::Damaged(key), waiting)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the two values are when a multi-get and another read ask for them.
+#[derive(Clone, Copy)]
+enum Offered {
+    Cold,
+    /// Cold, the value of this key changed in its file.
+    Damaged(u8),
+    /// Cold but for the heads of both and their first chunks.
+    HeadsCached,
+}
+
+/// A value in chunks, one in a frame of its own, and a packed record.
+const OFFERED_LENS: [u32; 3] = [1_000_000, 100_000, 5_000];
+
+type ReadThree = fn(&crate::AnyTree) -> crate::Result<Vec<Option<crate::UserValue>>>;
+
+/// How many loads a read of the keys 0 to 2 waits on at once, and that read.
+const WAITING_BATCH: (usize, ReadThree) = (2, |tree| {
+    crate::AbstractTree::multi_get(tree, [[0_u8], [1], [2]], crate::SeqNo::MAX)
+});
+const WAITING_POINT_READS: (usize, ReadThree) = (1, |tree| {
+    // All of them read before the first failure is looked at.
+    let got = [0_u8, 1, 2].map(|key| crate::AbstractTree::get(tree, [key], crate::SeqNo::MAX));
+    got.into_iter().collect()
+});
+
+/// Holds a multi-get's read of the first of two values of `len` bytes until
+/// the read `waiting` waits for it, and its read of the second until the first
+/// is decoded and the second waited for.
+fn a_waiting_read_decodes_what_a_multi_get_offers(
+    len: u32,
+    offered: Offered,
+    (waits, waiting): (usize, ReadThree),
+) -> crate::Result<()> {
+    use crate::inflight::override_load_sampling_on_this_thread as sample_loads;
+    use crate::{AbstractTree, SeqNo, SequenceNumberCounter};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let value = |key: u8| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8 ^ key).collect() };
+    let fs = Arc::new(DescriptorFs::eager());
+    let cache = Arc::new(
+        crate::Cache::with_capacity_bytes(64 << 20)
+            .with_row_cache(false)
+            .with_load_coalescing_after(Duration::ZERO),
+    );
+    let tree = crate::Config::new(
+        "/tree",
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::<DescriptorFs>::clone(&fs))
+    .use_cache(Arc::clone(&cache))
+    .with_directory_lock(false)
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .blob_compression(crate::CompressionType::None)
+    .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    .open()?;
+    for key in [0_u8, 1] {
+        tree.insert([key], value(key), u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+    // Only the waiting thread times its loads, and it reads nothing: what is
+    // timed is a value it decoded.
+    sample_loads(Some(false));
+    assert!(tree.contains_key([0], SeqNo::MAX)? && tree.contains_key([1], SeqNo::MAX)?);
+    let mut damaged = None;
+    match offered {
+        Offered::Cold => {}
+        Offered::Damaged(key) => {
+            // The tree's own path: opened absolute, on Windows with a drive.
+            let blobs = tree.tree_config().path.join(crate::file::BLOBS_FOLDER);
+            damage_in_blob_files(&fs, &blobs, &value(key))?;
+            damaged = Some(key);
+        }
+        Offered::HeadsCached => {
+            let crate::AnyTree::Blob(tree) = &tree else {
+                panic!("opened with separated values");
+            };
+            for key in [0_u8, 1] {
+                assert_eq!(
+                    tree.get_range([key], 0..9, SeqNo::MAX)?.as_deref(),
+                    value(key).get(..9)
+                );
+            }
+        }
+    }
+    let before = cache.load_estimates_total();
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let reads = Arc::new(AtomicUsize::new(0));
+    {
+        let (entered, reads, cache) =
+            (Arc::clone(&entered), Arc::clone(&reads), Arc::clone(&cache));
+        let hooked = fs.before_read.set(Box::new(move |read| {
+            if read < len as usize {
+                return;
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.wait();
+                while cache.load_waiters() < waits {
+                    assert!(Instant::now() < deadline, "nobody waits for the values");
+                    std::thread::yield_now();
+                }
+            } else {
+                while cache.load_estimates_total() == before || cache.load_waiters() == 0 {
+                    assert!(Instant::now() < deadline, "nobody decoded the first value");
+                    std::thread::yield_now();
+                }
+            }
+        }));
+        assert!(hooked.is_ok(), "hooked once");
+    }
+    let reading = std::thread::spawn({
+        let tree = tree.clone();
+        move || {
+            sample_loads(Some(false));
+            tree.multi_get([[0_u8], [1], [2]], SeqNo::MAX)
+        }
+    });
+    entered.wait();
+    let waiting = std::thread::spawn(move || {
+        sample_loads(Some(true));
+        (waiting(&tree), tree)
+    });
+    let reading = reading.join().expect("reader");
+    let (waiting, tree) = waiting.join().expect("reader");
+    for got in [reading, waiting] {
+        if damaged.is_some() {
+            assert!(
+                matches!(got, Err(crate::Error::ChecksumMismatch { .. })),
+                "{got:?}"
+            );
+            continue;
+        }
+        assert_eq!(
+            got?.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [Some(&*value(0)), Some(&*value(1)), None]
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "one read of each value");
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    if let Some(key) = damaged {
+        let intact = 1 - key;
+        assert_eq!(
+            tree.get([intact], SeqNo::MAX)?.as_deref(),
+            Some(&*value(intact))
+        );
+    }
+    Ok(())
+}
+
+/// Changes one byte in the middle of `value` where a file of `blobs` holds it
+/// as it is, or the start of it where it is stored in chunks.
+fn damage_in_blob_files(fs: &DescriptorFs, blobs: &Path, value: &[u8]) -> crate::Result<()> {
+    let start = value.get(..4_096).unwrap_or(value);
+    for entry in fs.read_dir(blobs)? {
+        let file = fs.open(&entry.path, &FsOpenOptions::new().read(true))?;
+        let mut bytes = vec![0; usize::try_from(file.metadata()?.len).expect("fits")];
+        assert_eq!(file.read_at(&mut bytes, 0)?, bytes.len());
+        let Some(at) = bytes.windows(start.len()).position(|part| part == start) else {
+            continue;
+        };
+        *bytes.get_mut(at + start.len() / 2).expect("in the value") ^= 0xFF;
+        let mut file = fs.open(
+            &entry.path,
+            &FsOpenOptions::new().write(true).truncate(true),
+        )?;
+        file.write_all(&bytes)?;
+        return Ok(());
+    }
+    panic!("no blob file holds the value");
+}
+
+/// A multi-get of two values that lie in one block waits for the one read
+/// another multi-get makes of it, and takes both out of what that read.
+#[cfg(feature = "lz4")]
+#[test]
+fn a_multi_get_takes_every_value_of_a_block_another_one_reads() -> crate::Result<()> {
+    use crate::{AbstractTree, SeqNo, SequenceNumberCounter};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let fs = Arc::new(DescriptorFs::eager());
+    let cache = Arc::new(
+        crate::Cache::with_capacity_bytes(64 << 20)
+            .with_row_cache(false)
+            .with_load_coalescing_after(Duration::ZERO),
+    );
+    let tree = crate::Config::new(
+        "/tree",
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::<DescriptorFs>::clone(&fs))
+    .use_cache(Arc::clone(&cache))
+    .with_directory_lock(false)
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .blob_compression(crate::CompressionType::Lz4)
+    .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    .open()?;
+    for key in [0_u8, 1] {
+        tree.insert([key], vec![key; 1_000], u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+    assert!(tree.contains_key([0], SeqNo::MAX)? && tree.contains_key([1], SeqNo::MAX)?);
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let reads = Arc::new(AtomicUsize::new(0));
+    {
+        let (entered, reads, cache) =
+            (Arc::clone(&entered), Arc::clone(&reads), Arc::clone(&cache));
+        let hooked = fs.before_read.set(Box::new(move |_| {
+            if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                return;
+            }
+            entered.wait();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // Both values of the waiting batch hold the one load.
+            while cache.load_waiters() < 2 {
+                assert!(Instant::now() < deadline, "nobody waits for the block");
+                std::thread::yield_now();
+            }
+        }));
+        assert!(hooked.is_ok(), "hooked once");
+    }
+    let batch = || {
+        let tree = tree.clone();
+        std::thread::spawn(move || tree.multi_get([[0_u8], [1], [2]], SeqNo::MAX))
+    };
+    let reading = batch();
+    entered.wait();
+    let waiting = batch();
+    for got in [reading, waiting] {
+        assert_eq!(
+            got.join()
+                .expect("reader")?
+                .iter()
+                .map(Option::as_deref)
+                .collect::<Vec<_>>(),
+            [Some(&[0; 1_000][..]), Some(&[1; 1_000][..]), None]
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read of the block");
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    Ok(())
+}
+
+/// A point read of a value whose head a range read has cached waits for the
+/// multi-get that reads it whole, and decodes what that one offers.
+#[test]
+fn a_point_read_of_a_value_with_a_cached_head_decodes_what_a_multi_get_offers() -> crate::Result<()>
+{
+    a_waiting_read_decodes_what_a_multi_get_offers(
+        1_000_000,
+        Offered::HeadsCached,
+        WAITING_POINT_READS,
+    )
 }
 
 /// A read into a buffer already filled by an earlier one reads the whole

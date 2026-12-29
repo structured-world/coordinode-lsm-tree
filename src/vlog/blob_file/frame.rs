@@ -182,6 +182,19 @@ impl FrameHeader {
     pub(crate) fn is_raw(&self) -> bool {
         self.flags & FLAG_RAW != 0
     }
+
+    /// Whether a chunk of this header is stored as it is under a file of
+    /// `compression`.
+    #[must_use]
+    pub(crate) fn is_stored_as_is(&self, compression: CompressionType) -> bool {
+        is_stored_as_is(self.flags, compression)
+    }
+}
+
+/// Whether a payload of `flags` is stored as it is under a file of
+/// `compression`.
+fn is_stored_as_is(flags: u8, compression: CompressionType) -> bool {
+    flags & FLAG_RAW != 0 || compression == CompressionType::None
 }
 
 /// The CRC of a header's fixed fields: a truncated xxh3 of them.
@@ -547,6 +560,33 @@ impl DecodedFrame {
         Ok(specs)
     }
 
+    /// The value this head names, held whole: a frame of that one value, as a
+    /// value of one frame is held, so a read of it is a view and a range of it
+    /// too. `value` is the chunks decoded back to back; the frame lies on no
+    /// disk, and its checksums stay the head's.
+    #[must_use]
+    pub(crate) fn whole(self, value: Slice) -> Self {
+        debug_assert_eq!(self.header.kind, FrameKind::Head);
+        // An entry places its value from the payload's start, a head's too.
+        Self {
+            header: FrameHeader {
+                kind: FrameKind::Single,
+                raw_len: self.list.first().map_or(0, |e| e.value_len),
+                ..self.header
+            },
+            payload: value,
+            ..self
+        }
+    }
+
+    /// The most [`Self::whole`] of this head weighs, before its value is
+    /// built: a value that is a view of its read keeps the head's table too.
+    #[must_use]
+    pub(crate) fn whole_weight(&self) -> u64 {
+        let value = self.list.first().map_or(0, |e| u64::from(e.value_len));
+        self.weight() + value
+    }
+
     /// Bytes this frame takes in a cache: what it decoded, its entries and
     /// their list.
     #[must_use]
@@ -584,7 +624,7 @@ impl ChunkSpec {
     /// Whether the chunk is stored as it is under a file of `compression`.
     #[must_use]
     pub(crate) fn is_stored_as_is(&self, compression: CompressionType) -> bool {
-        self.flags & FLAG_RAW != 0 || compression == CompressionType::None
+        is_stored_as_is(self.flags, compression)
     }
 
     /// Whether the row is one a file of `compression` can hold: a chunk

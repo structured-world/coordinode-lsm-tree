@@ -256,6 +256,41 @@ fn a_cached_frame_serves_a_value_only_to_the_key_it_lists() {
     );
 }
 
+/// A chunked value's head and the value held whole share a place in the cache.
+/// The whole value takes the head's, and a head cached after it, by a read
+/// that looked before the value came, leaves it: put in its place it would
+/// have the value read again.
+#[test]
+fn a_head_cached_after_its_whole_value_leaves_the_value() {
+    use crate::vlog::blob_file::frame::{DecodedFrame, FrameHeader, FrameKind, decoded_frame};
+    use std::sync::Arc;
+
+    let at = super::BlobFrameAt {
+        blob_file_id: 7,
+        frame: 40,
+    };
+    // An entry of one shard, and one that takes bytes of them all.
+    for len in [100, 3 << 20] {
+        let cache = Cache::with_capacity_bytes(64 << 20);
+        let whole = decoded_frame(&[(b"k", &vec![1; len])]);
+        let head = DecodedFrame {
+            header: FrameHeader {
+                kind: FrameKind::Head,
+                ..whole.header
+            },
+            payload: crate::Slice::from(&[0_u8; 21][..]),
+            ..whole.clone()
+        };
+        let kind = || cache.get_blob_frame(0, at).map(|frame| frame.header.kind);
+        cache.insert_blob_frame(0, at, Arc::new(head.clone()));
+        assert_eq!(kind(), Some(FrameKind::Head));
+        cache.insert_blob_frame(0, at, Arc::new(whole));
+        assert_eq!(kind(), Some(FrameKind::Single), "{len} bytes");
+        cache.insert_blob_frame(0, at, Arc::new(head));
+        assert_eq!(kind(), Some(FrameKind::Single), "{len} bytes");
+    }
+}
+
 /// A thread that leads a batched read's load waits on no other load: with
 /// another thread leading a block it needs, it is told to read the block
 /// alone at once instead of blocking. Two batched reads each waiting on a
@@ -338,14 +373,17 @@ fn reads_waiting_on_one_frame_share_it() {
         blob_file_id: 3,
         frame: 0,
     };
-    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at) else {
+    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at, super::LoadIdentity::BlobFrame)
+    else {
         panic!("the first read leads");
     };
     let waiter = |key: &'static [u8]| {
         let cache = Arc::clone(&cache);
-        std::thread::spawn(move || match cache.claim_blob_frame(0, at) {
-            BlobClaim::Shared(frame) => Some(value_in(&frame, 0, key).ok()),
-            _ => None,
+        std::thread::spawn(move || {
+            match cache.claim_blob_frame(0, at, super::LoadIdentity::BlobFrame) {
+                BlobClaim::Shared(frame) => Some(value_in(&frame, 0, key).ok()),
+                _ => None,
+            }
         })
     };
     let owner = waiter(b"owner");
@@ -433,6 +471,76 @@ fn reads_waiting_on_one_record_share_it_unless_they_lead_a_batch() {
     assert_eq!(&*shared, b"record");
 }
 
+/// Reads of one chunk behind another read of it take the chunk that read hands
+/// over, or read it alone where that read fails; a read that leads another
+/// chunk already does not wait, as others may be waiting on it.
+#[test]
+fn reads_waiting_on_one_chunk_share_it_unless_they_lead_another() {
+    use super::ChunkClaim;
+    use crate::vlog::blob_file::frame::decoded_frame;
+    use std::sync::Arc;
+
+    let cache = Arc::new(
+        Cache::with_capacity_bytes(1024 * 1024)
+            .with_load_coalescing_after(core::time::Duration::ZERO),
+    );
+    let at = |frame| super::BlobFrameAt {
+        blob_file_id: 3,
+        frame,
+    };
+    let lead = || {
+        let ChunkClaim::Lead(lead) = cache.claim_chunk(0, at(1)) else {
+            panic!("no other read loads the chunk");
+        };
+        lead
+    };
+    let waiter = || {
+        let reader = std::thread::spawn({
+            let cache = Arc::clone(&cache);
+            move || match cache.claim_chunk(0, at(1)) {
+                ChunkClaim::Shared(chunk) => Some(chunk),
+                ChunkClaim::Alone => None,
+                ChunkClaim::Lead(_) => panic!("another read leads the chunk"),
+            }
+        });
+        while cache.load_waiters() < 1 {
+            std::thread::yield_now();
+        }
+        reader
+    };
+
+    let first = lead();
+    let alone = std::thread::spawn({
+        let cache = Arc::clone(&cache);
+        move || {
+            let ChunkClaim::Lead(other) = cache.claim_chunk(0, at(2)) else {
+                panic!("no other read loads this chunk");
+            };
+            let claim = cache.claim_chunk(0, at(1));
+            drop(other);
+            matches!(claim, ChunkClaim::Alone)
+        }
+    })
+    .join()
+    .expect("the reader returns instead of waiting");
+    assert!(alone, "told to read the chunk alone");
+
+    let reader = waiter();
+    let chunk = Arc::new(decoded_frame(&[(b"k", b"value")]));
+    first.publish(&cache, 0, at(1), &chunk, false);
+    let shared = reader.join().expect("reader").expect("shared");
+    assert!(Arc::ptr_eq(&shared, &chunk));
+
+    let failing = lead();
+    let reader = waiter();
+    drop(failing);
+    assert!(
+        reader.join().expect("reader").is_none(),
+        "left to read alone"
+    );
+    assert_eq!(cache.loads_in_flight(), 0);
+}
+
 /// A read that caches what it reads publishes its frame into the cache as it
 /// hands it to its waiters, so a miss after it finds the frame there.
 #[test]
@@ -447,7 +555,8 @@ fn a_lead_that_fills_caches_the_frame_it_publishes() {
         blob_file_id: 3,
         frame: 0,
     };
-    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at) else {
+    let BlobClaim::Lead(lead) = cache.claim_blob_frame(0, at, super::LoadIdentity::BlobFrame)
+    else {
         panic!("the first read leads");
     };
     lead.publish(

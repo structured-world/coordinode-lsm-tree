@@ -139,17 +139,19 @@ fn a_seed_derives_its_own_secret_and_zero_keeps_the_default() {
     assert_eq!(super::secret_for(7), super::secret_for(7));
 }
 
-/// The secret the long paths read for the default seed, the one every caller
-/// hashes under, starts a cache line wherever the build places it, through
-/// the one-shot paths and an unseeded hasher alike. Guards the rate of the
-/// long paths, whose 32-byte reads of the secret start every 8 bytes: at an
-/// address the build chose, a change elsewhere moved it and a warm read of a
-/// 1 MiB value slowed from 0.76 to 1.00 of `RocksDB`'s time.
+/// A [`super::Secret`] starts a cache line and lies within one page wherever
+/// the build or a stack frame places it: the default the one-shot paths and an
+/// unseeded hasher read, and by its type the one the wide path derives. Guards
+/// the rate of the long paths, whose 32-byte reads of the secret start every
+/// 8 bytes: six reads a KiB of input span the two pages of a secret laid
+/// across them, and which build lays it so is chance.
 #[test]
-fn the_default_long_path_secret_starts_a_cache_line() {
-    let line = |secret: &[u8; super::SECRET_LEN]| secret.as_ptr().addr() % 64;
-    assert_eq!(line(&super::ALIGNED_SECRET.0), 0, "the default");
-    assert_eq!(line(Hasher::new().secret()), 0, "an unseeded hasher's");
+fn a_secret_wherever_placed_lies_within_one_page() {
+    let align = align_of::<super::Secret>();
+    assert!(align >= super::SECRET_LEN, "aligned to {align} bytes");
+    let place = |secret: &[u8; super::SECRET_LEN]| secret.as_ptr().addr() % align;
+    assert_eq!(place(&super::ALIGNED_SECRET.0), 0, "the default");
+    assert_eq!(place(Hasher::new().secret()), 0, "an unseeded hasher's");
 }
 
 /// Hashing input in parts gives the digest of the parts joined, whatever the

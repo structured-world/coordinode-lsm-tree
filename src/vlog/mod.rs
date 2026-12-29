@@ -5,6 +5,7 @@
 pub(crate) mod accessor;
 pub(crate) mod blob_file;
 mod handle;
+pub(crate) mod read_streams;
 
 pub use blob_file::BlobFile;
 

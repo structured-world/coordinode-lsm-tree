@@ -200,8 +200,8 @@ parking_lot_core = { version = "0.10", optional = true }
 # alone. The crate forbids unsafe code, which verify and salvage rely on: they
 # decompress SST bytes that may be damaged. It takes its output as `&mut [u8]`,
 # and the engine hands it an unzeroed one on purpose, because zeroing slows blob
-# reads; a new major version needs the safety comments at both `decompress_into`
-# calls checked again.
+# reads; a new major version needs the safety comment at every `decompress_into`
+# call checked again.
 lz4_flex = { version = "1", optional = true, default-features = false, features = ["alloc"] }
 # The codec's default features less `dict-builder`: the runtime-dispatched
 # SIMD kernels (dropping them leaves the scalar path), long-distance matching
@@ -411,6 +411,12 @@ required-features = ["std"]
 name = "blob_chunked_reads"
 harness = false
 path = "benches/blob_chunked_reads.rs"
+required-features = ["std"]
+
+[[bench]]
+name = "blob_range_reads"
+harness = false
+path = "benches/blob_range_reads.rs"
 required-features = ["std"]
 
 [[bench]]

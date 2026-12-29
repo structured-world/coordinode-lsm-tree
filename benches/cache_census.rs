@@ -22,6 +22,9 @@
 //! values are cached for this bench, which is not the default.
 //!
 //! `cargo test` runs a small data set and a few reads, `cargo bench` all of it.
+//! `CENSUS_WORKLOADS`, as `blobs,columnar`, runs only the workloads whose name
+//! contains one of those; an argument may be the value of a test runner's
+//! option, so none is taken for a name.
 
 use lsm_tree::{
     AbstractTree, AdmissionCensus, AnyTree, Cache, CompressionType, Config, KvSeparationOptions,
@@ -188,6 +191,12 @@ fn p999(samples: &[u64]) -> String {
     samples[samples.len() * 999 / 1_000].to_string()
 }
 
+/// The mean of `samples`, never empty: where about half of the reads hit, the
+/// median is the border between a hit and a miss and says little alone.
+fn mean(samples: &[u64]) -> u64 {
+    samples.iter().sum::<u64>() / samples.len() as u64
+}
+
 fn main() -> lsm_tree::Result<()> {
     // `cargo test` runs a bench target too: a small data set then.
     let measuring = std::env::args().any(|a| a == "--bench");
@@ -196,7 +205,14 @@ fn main() -> lsm_tree::Result<()> {
     } else {
         (DATA_BYTES / 64, 50)
     };
+    let named = std::env::var("CENSUS_WORKLOADS").ok();
     for workload in &WORKLOADS {
+        if named
+            .as_ref()
+            .is_some_and(|named| !named.split(',').any(|n| workload.name.contains(n)))
+        {
+            continue;
+        }
         let keys = data_bytes / workload.value_len as u64;
         // Blobs copy their value on every read: fewer of them.
         // At least one read, or the small run of 1 MiB values reads none.
@@ -213,12 +229,13 @@ fn main() -> lsm_tree::Result<()> {
             let samples = pass(&tree, keys, reads)?;
             let census = cache.admission_census();
             println!(
-                "{} cache {} MiB: p50 {} p99 {} p999 {} ns; refused {:.1}% of entries, {:.1}% of bytes, commonest {}; large {} KiB, shard {} KiB, occupancy skew {:.2}",
+                "{} cache {} MiB: p50 {} p99 {} p999 {} mean {} ns; refused {:.1}% of entries, {:.1}% of bytes, commonest {}; large {} KiB, shard {} KiB, occupancy skew {:.2}",
                 workload.name,
                 capacity >> 20,
                 samples[samples.len() / 2],
                 samples[samples.len() * 99 / 100],
                 p999(&samples),
+                mean(&samples),
                 census.refused_ratio() * 100.0,
                 census.refused_bytes_ratio() * 100.0,
                 commonest_refusal(&census),
@@ -233,12 +250,13 @@ fn main() -> lsm_tree::Result<()> {
             let hot = pass(&tree, hot_keys, hot_reads)?;
             let after = cache.admission_census();
             println!(
-                "{} cache {} MiB hot: p50 {} p99 {} p999 {} ns; refused {} of {} offered",
+                "{} cache {} MiB hot: p50 {} p99 {} p999 {} mean {} ns; refused {} of {} offered",
                 workload.name,
                 capacity >> 20,
                 hot[hot.len() / 2],
                 hot[hot.len() * 99 / 100],
                 p999(&hot),
+                mean(&hot),
                 after.refused - census.refused,
                 after.offered - census.offered,
             );
