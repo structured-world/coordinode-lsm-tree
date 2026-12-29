@@ -439,7 +439,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     /// `idx`, stands for: with the read of the same frame another value of
     /// the batch asked for, or as one of its own once its file is open.
     // Out of line: inlined into the loop over the keys it cost a batch whose
-    // values are all in memory 25 instructions a key.
+    // values are all in memory 12 instructions a key.
     #[inline(never)]
     fn queue_blob(&mut self, idx: usize, item: InternalValue, read: ValueRead<'a>) {
         self.jobs += 1;
