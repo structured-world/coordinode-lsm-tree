@@ -1857,10 +1857,13 @@ impl<'a> Accessor<'a> {
         let mut held = Vec::with_capacity((frames.end - frames.start) as usize);
         let mut from = 0;
         for (nth, frame) in (0..).zip(frames) {
-            let to = from + Reader::frame_span(blob_file, frame)?.1;
-            if to > area.len() {
+            let (_, span) = Reader::frame_span(blob_file, frame)?;
+            // `from` never passes the area's end; adding first could overflow
+            // 32 bits.
+            if span > area.len() - from {
                 return Err(malformed());
             }
+            let to = from + span;
             let place = BlobFrameAt { frame, ..at };
             // A range read may have left it.
             held.push(if let Some(cached) = cache.get_blob_frame(tree_id, place) {
@@ -1963,7 +1966,12 @@ impl<'a> Accessor<'a> {
                 .map_or(placed.len(), |(n, _)| n);
             let run = placed.get(at..run_end).unwrap_or_default();
             if !as_is {
-                let stored_len: usize = run.iter().map(|(spec, _)| spec.stored_len as usize).sum();
+                // Up to where the last one ends: 32 bits need not hold the
+                // length a head and its index claim.
+                let end = run
+                    .last()
+                    .map_or(start, |(spec, from)| from + u64::from(spec.stored_len));
+                let stored_len = usize::try_from(end - start).map_err(|_| malformed())?;
                 self.count_request(stored_len);
                 let bytes = crate::file::read_exact(file.as_ref(), start, stored_len)?;
                 let mut from = 0;
