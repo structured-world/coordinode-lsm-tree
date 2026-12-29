@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798243695953,
+  "lastUpdate": 1798539766231,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -107614,6 +107614,102 @@ window.BENCHMARK_DATA = {
             "value": 368338.5392737035,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.6us | P99.9: 47.7us\nthreads: 1 | elapsed: 0.54s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d97997b7cf19833ccff6c1ba65bed772aeb41871",
+          "message": "fix(recovery): replay lost records above the retention floor after a repair (#1192)\n\n## Summary\n\n- The replay after a repair no longer leaves out records above the\nretention floor. No compaction folds there, so such a record is lost,\nnot folded, and a snapshot that is still served read a wrong value\nwithout it.\n- A repair keeps the retention floor the store records, and its report\nsays when the floor is not known, which the caller notes before it\nacknowledges the report. Writes, flushes and compactions write and sync\nnothing more than before.\n- Defects that recovery ran into are fixed, and a fuzzer that kills a\nreal process and damages any file of the store checks the whole\nprocedure.\n- Dependencies move to their latest major versions, and the crate\nsupports the current stable Rust instead of a numbered version.\n\n## Changes\n\nRepair and open:\n\n- A repair takes the highest floor that still reads: from the manifest,\nfrom the readable part of a damaged one, and from the tables of synced\nflushes that collected history. `Config::repair_retention_floor` only\nraises it.\n- A missing edit log fails the open with `Error::TornManifestEditLog {\nkind: \"missing\" }`, unless an install cut short explains it. It was read\nas empty, and the open served the older state of the snapshot.\n- A compaction cut short whose inputs are all there gives way to them;\nthe repair failed with `Error::Unrecoverable`. A compaction that was\ninstalled, lost an output and still has all its inputs looks the same as\none cut short: no row is lost while every input is whole, but rows its\ncompaction filter removed can be read again until the next compaction\nasks the filter. The report says so for that output, and `sst-dump\nrepair` prints the files left out with the reasons. Refusing instead\nwould leave a store no repair can open.\n- Where an input is damaged or gone, the first outputs of the\ncompaction, up to the first one missing, are kept and the inputs are cut\nbehind their last key: rows only the outputs still held are no longer\nlost, and no operand is applied twice. A later repair reads the same\ndecision off the tables, wherever the first one was stopped and also\nwhen the manifest it wrote is lost. `Error::Unrecoverable` remains where\nthe outputs cannot be shown to start the compaction.\n- A damaged output of a compaction that was installed and has all its\noutputs is salvaged, and the inputs the tree was still removing are left\nout; the repair refused such a store.\n- Flushes named only by a table an earlier open set aside count as\ncovered. The next open refused the store the repair had just rebuilt.\n- With the manifest lost, the slices a tight-space compaction has\ninstalled are kept, for they hold the only copy of what their inputs\ngave up. The repair took them for outputs of a compaction cut short and\nleft them out. Restrictions a crash recorded on some inputs only, and\nremovals that reached some inputs only, are completed, so no merge\noperand is applied twice or lost. An input gives up nothing a damaged\nslice may have lost, unless a slice dropped keys to a weak delete. Where\nthe two then overlap, a tree with a merge operator is refused with\n`Error::Unrecoverable` and nothing is removed; any other keeps both.\nSlices drop a weak delete together with its put, as they do in every 8.x\nrelease. Now such a slice records in its table metadata the key it ended\nbefore, an optional property older files lack, and the inputs are cut\nthere; a repair of 8.2.0 or older can read the put again, for its own\nslices too. If that slice is damaged too, a key it lacks was either lost\nor deleted and nothing on the disk tells which: it is not read from the\ninput, so no deleted key comes back, and the lost ranges are in\n`lost_coverage` for the replay. A repair with the manifest ends the\nsame.\n- The whole set of outputs of an installed compaction supersedes every\ninput, also one an earlier compaction wrote; the repair refused such a\nstore.\n- A restriction that cannot be recorded beside its table ends the repair\nwith `Error::RepairedButUnopened` before a damaged file is replaced. A\nretry or the next open finishes it in the same order: every restriction\nfirst, durable also where an earlier run wrote it, then the\nreplacements.\n- With resurrection allowed, a replacement is opened and compared whole,\nas its salvaged source is. A copy that ends below its bound counts as\nempty; it failed the repair.\n- A replacement table left by a repair that was itself cut short is\ncompared with its source by the rows each yields above the restriction\nbound, as are damaged copies of one table in two folders. The fuller one\nis kept, a replacement only if its blob files still yield something, and\na kept or left out replacement is reported as a loss of its table. It\nkeeps the bound below which its rows are gone from the tree, wherever\nthe repair is cut and also when only the record of the bound is left of\nits source, and the retention floor its source records.\n- An output cut short below a table that has to be salvaged is no longer\nreported as a lost table, which called for a replay of the whole log.\n- A repair of a tree whose folders are not provably on one device syncs\nin full. `SyncMode::Barrier` orders the writes of one device only, so a\npower loss could keep a replacement or a removal without the manifest or\nthe record of a cut it rested on, and the tree refused to open.\n- An edit log that does not open is repaired as a lost manifest; the\nrepair failed on it.\n- A compacted table whose range tombstone ends past its last key is\naccepted. Compactions of every 8.x release write such tables, and this\nPR does not change how; a repair of 8.2.0 or older leaves them out, its\nown included.\n\nFlush:\n\n- Merge operands are not folded across a range deletion of the same\nmemtables. The fold brought back what the deletion removed, under the\nseqno of a newer operand.\n\nReads:\n\n- A range tombstone that reaches past the key range of its table hides\nwhat it covers from every reader. A point read resolving merge operands\nand a columnar scan returned such rows.\n- A point read looks at the range tombstones only of tables that are not\nwhole below the row or the merge base it has found. In a table it\nsearches the tombstones by start and stops once none of the earlier ones\nreaches the key, instead of looking at every one that starts before it.\n- A columnar scan copies range tombstones only when it comes to the\ntables whose keys they cover, so one stopped early does not pay for the\nrest of its range, and builds the column lists of its row pages once, in\nplace.\n- A columnar scan whose comparator, projector or merge operator panicked\nreturns an error to a caller that catches the panic and asks for the\nnext batch.\n- A point read of a columnar table takes its key page once; fetching the\nrest of the row took it again and skipped it.\n\nReplay (`docs/external-wal.md` § 4):\n\n- Only a surviving record at or below the floor stands for older lost\nones. None does when the floor is known to be 0; all do when it is not\nknown, and then only the latest state is recovered.\n- The floor is known when `RepairReport::unknowable_losses` is empty.\nThe bounds in `RepairReport::lost_coverage` and\n`WalReplayScope::LostUpTo` are never below it, also in a report handed\nout again after the floor has risen, so a caller that replays up to the\nbound covers it.\n- That the floor is not known outlasts the acknowledged report, so the\ncaller keeps a durable note of it until the floor has passed the seqnos\nwritten before the repair.\n- With the manifest lost and the whole log kept, the caller starts over:\n`clear()`, replay, a durable flush, `lower_retention_floor(..)`, and the\ncompaction with the filter where readers depend on it, then the\nacknowledgement. The floor goes down to just below the first record\nafter the last `clear` or replacing ingestion, so the snapshots that\noperation refused stay refused.\n- `get_highest_persisted_seqno()` can fall, so the caller keeps the\nhighest value it has read, and gives no compaction a GC watermark more\nthan 1 above it. A caller whose applies can leave gaps goes by its own\ngap-free prefix instead.\n- For a value zeroed to seqno 0 the log decides: a logged put, delete (a\nweak one included) or range deletion of the key at or below the floor\nhas the key replayed from the log. The rules for weak deletes hold for\nkeys written once, which `remove_weak` requires; the guide says so.\n- An operator that sets `composes_operands` leaves one operand for\nseveral, and its bytes do not tell which. Where the log reaches back to\nthe base of the key, the replay writes what the log gives the key at the\nseqno of that operand: its value as a put, or a point delete where the\nlog ends in a delete. Where it does not, the logged operands up to there\nare left out, so none counts twice.\n- An operand replayed beside a surviving one of the same key and seqno\nwould merge after it, whichever was logged first. For an operator to\nwhich the order matters, the replay puts the value the log gives the key\nat that seqno.\n- The replay ends with a flush and a major compaction, both at GC\nwatermark 0 and without a compaction filter, before the first read. It\nis done once every table is in the last level. The log undoes what a\nfilter removed or rewrote, so a store whose readers must not see that\nruns one compaction with the filter before it is published; that one is\ndone once none of the tables from before it is left, with the\ntight-space mode off, and the watermark published after it lies above\nthe retention floor it left. It asks the filter again about rows the\nfilter has already rewritten, as every merge does; `CompactionFilter`\nnow documents that a filter must return `Keep` for its own output, since\nany replacement, an equal one too, raises the floor. With deferred\ndurability each of the two needs a successful `persist_flushes()`. The\ncaller acknowledges the report only after both, so a crash before that\nhands the report out again and no note of the caller's own is needed for\nthe pass with the filter.\n- The procedure can be repeated after a crash in the middle of it.\n- `sst-dump repair` prints the rules for the tail and for the end of the\nreplay with every report, also when nothing was lost, and which\nsurvivors stand for older records for each state of the floor.\n- Limitation, documented: a lost merge operand of a key whose last put\nis no longer in the log cannot be told from a folded one, so the log has\nto be kept back to that put.\n\nDependencies: `lz4_flex` 1, `smallvec` 2, `mimalloc` 3. `rust-version`\nand the MSRV badge are gone.\n\n## Testing\n\n- The fixed defects and the replay rules have regression tests.\n- The recovery fuzzer (`tests/external_wal/fuzz_recovery.rs`) kills a\nchild process by a signal or as a power loss, with writes torn at any\nbyte and any part of the unsynced data kept, damages files of every\nkind, kills the recovery too, and compares the recovered store with the\nlog. A fixed set of cases runs in the suite on every platform, random\nones in the `fuzz-heal` job. `Cross.toml` picks an i686 image in which\nit can start its child processes.\n- CI runs formatting, lints, the full suite, doc tests and the `no_std`\ncheck, on Linux, macOS and Windows where the platform matters.\n- The `cross` job runs the tests that build many trees in a process\neach: the emulator keeps the memory of a finished test until its process\nends, and one process for all ran the host out of memory. A failed job\nprints the kernel log, the memory of the host and the events of the\ncontainer engine.\n- Time per call on Linux, `main` → this PR, medians:\n\n| Benchmark | System allocator (default) | `mimalloc` feature (opt-in) |\n|---|---|---|\n| `columnar/point_lookup/row` | 609 → 585 ns | 610 → 676 ns |\n| `columnar/point_lookup/columnar` | 612 → 592 ns | 563 → 646 ns |\n| `columnar/point_lookup/columnar+zonemap` | 612 → 601 ns | 585 → 645 ns\n|\n| `columnar/warm_multi_get/row/keys_256_stride_1` | 175.8 → 175.9 µs |\n173.8 → 179.8 µs |\n| `columnar/filter_batch/keep_1pct` | 4.82 → 4.72 µs | 4.80 → 4.32 µs |\n\nThe first four `mimalloc` rows are medians over six links of the same\ncode with its functions in another order; the rest comes from one build\nof each side.\n\n- `db_bench` with LZ4 and the system allocator, throughput of this PR\nagainst `main`: `readrandom` 3.8%, `readseq` 4.4% and `seekrandom` 2.8%\nhigher, `fillrandom` and `overwrite` within noise. With 16 KiB values in\na blob tree, `blob_readrandom` is 2.3% and `blob_readseq` 1.6% lower.\n- Point reads over tables of range tombstones (`range_tombstone_merge`),\ntime per read of this PR against `main`: over 64 tables of 1,000\ntombstones each, 86.5 → 0.68 µs for a value in the memtable and 97.6 →\n7.1 µs for one in a table; with four merge operands, 94.8 → 4.6 µs in\nthe memtable and 588 → 39 µs split across the tables. No case is slower\nbeyond noise, and none takes more memory.\n- Columnar scans (`range_tombstone_merge` with the `columnar` feature),\nthis PR against `main`, on Linux: with 10,000 tombstones the first batch\ntakes 0.81 → 0.42 ms over one table and 1.06 → 0.65 ms over 32 disjoint\nones whose first holds them all, and the peak heap falls from 2.3 MB to\n0.57 to 1.05 MB. Without tombstones it takes 5 to 15% less time. Where\neach of the 32 tables holds its own, it takes 89 → 80 µs with 10,000 in\nall, but 20.1 → 20.8 µs with 1,000 and 17.6 → 19.2 µs with 64: the scan\nnow asks every table with tombstones where they begin, since they can\ncover rows of other tables, which `main` returned. Whole scans take 2 to\n20% less time in every case.\n- Point reads of a cached columnar table, this PR against `main`, system\nallocator: 1.3 to 1.5% fewer instructions for values of 32 bytes and of\n1 KiB, and 2 to 3% fewer cycles in the release profile. Built as one\nunit with full LTO, the cycles are the same within noise: 0.8% fewer for\n32 bytes and 0.3% more for 1 KiB, medians over eight links of the same\ncode with its functions in another order. That order alone moves either\nside by 5 to 6%, so a single full-LTO build of each can show a\ndifference of that size either way.\n- Known cost of mimalloc 3, for the opt-in feature only: both sources\nbuilt with both versions of the allocator show that version 3 instead of\n0.1 makes `columnar/point_lookup` take 7 to 12% more time and batch\nreads of 64 and 256 consecutive keys 3 to 4% more, on `main` as well as\nhere. The code of this PR moves the same benchmarks by -1 to +7%\ndepending on the case and the allocator, within what the order of\nfunctions alone does. The variants ran interleaved; the host was not\nconfirmed idle throughout the run. In return version 3 holds less\nmemory: with 4 MiB values the peak is 13% above that of the system\nallocator, against 29% for 0.1.\n- `lz4_flex` 1 against 0.14, 16 KiB values on Linux. On the values\n`db_bench` writes (50 random bytes, each run twice) the decoder takes\n1.3% more time, about 0.03 µs per value, and the compressed size is the\nsame. This PR built with the 0.14 decoder reads such values 1.3%\n(`blob_readseq`) and 1.4% (`blob_readrandom`) faster, less than the\nspread between rounds. On generated JSON records, compressed and decoded\nby the same version, decoding takes 34% less time and the compressed\ndata is 2.0% larger.\n- LZ4 blocks are decoded into an unzeroed buffer, knowingly: the decoder\nhas no `MaybeUninit` output. Zeroing it lowers the throughput of\n`blob_readseq` by 9.1% and of `blob_readrandom` by 3.6% (16 KiB values,\nLinux) and leaves block reads within noise.\n\nReplaces #1189.\n\nCloses #1180\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Improved store repair and crash recovery, including handling\ninterrupted writes, missing or damaged recovery records, and partially\nsalvaged data.\n* Improved point reads and scans involving range deletions, including\ndeletions that extend beyond a table’s key range.\n* Fixed recovery and compaction cases involving merge operands,\nretention boundaries, and deleted rows.\n  * Failed flushes can be retried while preserving readable data.\n\n* **Documentation**\n* Expanded guidance on repair limits, recovery outcomes, and reconciling\nexternal write-ahead logs.\n\n* **Performance**\n* Added benchmarks for columnar scans and point reads with range\ndeletions.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-29T10:33:47+02:00",
+          "tree_id": "fdf3ce69184b6bab6bc15235512b10012eee4920",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/d97997b7cf19833ccff6c1ba65bed772aeb41871"
+        },
+        "date": 1798539764992,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 148611.73505296855,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.4us | P99.9: 29.6us\nthreads: 1 | elapsed: 3.60s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3116033.370536175,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 1.0us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 908253.7880881336,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 12.5us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 443297.6295364104,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 7.1us | P99.9: 39.3us\nthreads: 1 | elapsed: 0.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3614554.270246162,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 331834.10904091387,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.3us | P99.9: 14.9us\nthreads: 1 | elapsed: 0.60s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 210348.57390156147,
+            "unit": "ops/sec",
+            "extra": "P50: 4.0us | P99: 9.9us | P99.9: 20.6us\nthreads: 1 | elapsed: 0.95s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 640145.4512888601,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.8us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.31s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 505094.9585088231,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 2.2us | P99.9: 12.9us\nthreads: 1 | elapsed: 0.40s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 951820.9689100578,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.7us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1056058.9013895283,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.6us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 386108.3139923313,
+            "unit": "ops/sec",
+            "extra": "P50: 2.3us | P99: 7.7us | P99.9: 53.7us\nthreads: 1 | elapsed: 0.52s | num: 200000 | iterations: 3"
           }
         ]
       }
