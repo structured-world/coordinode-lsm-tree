@@ -1594,6 +1594,49 @@ fn a_point_read_waits_for_the_frame_or_record_a_multi_get_reads() -> crate::Resu
     Ok(())
 }
 
+/// What a batch holds of a value it does not read itself never blocks the
+/// thread while that thread leads a load others may wait on, answers once the
+/// other read has ended, and offers nothing to decode when it is the cache's.
+#[test]
+fn a_value_held_from_another_read_neither_blocks_a_leading_thread_nor_is_decoded_again() {
+    use crate::cache::{BatchedBlobClaim, BlobFrameAt, LoadIdentity, SharedBlob, TakenBlob};
+    let cache = sharing_cache(1 << 20);
+    let at = BlobFrameAt {
+        blob_file_id: 1,
+        frame: 0,
+    };
+    let record = crate::Slice::from(&b"the record"[..]);
+    let claim = |index| cache.claim_batched_blob(0, at, Some(index), LoadIdentity::BlobFrame);
+    let taken = |shared: SharedBlob| match shared.take() {
+        Some(TakenBlob::Record(record)) => Some(record),
+        Some(TakenBlob::Frame { .. }) => panic!("a frame in a record's place"),
+        None => None,
+    };
+
+    let BatchedBlobClaim::Lead(lead) = claim(0) else {
+        panic!("nothing else reads the record");
+    };
+    let BatchedBlobClaim::Elsewhere(shared) = claim(0) else {
+        panic!("the record is being read");
+    };
+    assert!(shared.is_ready(), "a leading thread is never to wait");
+    assert_eq!(taken(shared.clone()), None, "not read yet");
+    lead.hand_over(record.clone());
+    assert_eq!(taken(shared), Some(record.clone()), "read since");
+
+    cache.fill_blob_record(0, at, 1, record.clone());
+    let BatchedBlobClaim::Elsewhere(shared) = claim(1) else {
+        panic!("the record is cached");
+    };
+    assert!(shared.is_ready() && !shared.is_offered());
+    shared.wait_for_offer();
+    let Err(shared) = cache.lead_offered_blob(0, at, Some(1), shared) else {
+        panic!("a cached record is not to be decoded");
+    };
+    assert_eq!(taken(shared), Some(record));
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+}
+
 /// Two multi-gets whose values overlap, each reading first what the other
 /// reads last, both answer right and leave no load registered: a batch waits
 /// on another's load only once it leads none of its own.
