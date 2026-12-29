@@ -468,13 +468,44 @@ pub(crate) struct ValueRead<'v> {
     pub(crate) offset: u64,
     pub(crate) len: usize,
     pub(crate) record: bool,
+    /// What a read of the value on its own claims its load as; `None` where
+    /// it claims none, and this read then has nobody to share with.
+    pub(crate) shared_as: Option<crate::cache::LoadIdentity>,
+}
+
+/// What a batched read does with a value whose read it is about to issue: see
+/// [`BlobSource::claim_read`].
+pub(crate) enum ValueTurn<'c> {
+    /// Issue it, leading its load where there is a lead.
+    Read(Option<crate::cache::BlobLead<'c>>),
+    /// Another read has the value or is reading it: take it from there, by
+    /// [`BlobSource::value_shared`], once the batch leads no load.
+    Later(crate::cache::SharedBlob),
 }
 
 /// What one batched read reads: a frame of a blob file, or one record of
 /// its packed block, which no other value of the block shares.
 pub(crate) type ReadOf = (crate::vlog::BlobFileId, u32, Option<u16>);
 
-impl ValueRead<'_> {
+/// The value a batched read's bytes hold: where it lies, and whether they are
+/// its packed record alone.
+#[derive(Clone, Copy)]
+pub(crate) struct ValueAt<'v> {
+    pub(crate) blob_file: &'v BlobFile,
+    pub(crate) vhandle: crate::vlog::ValueHandle,
+    pub(crate) record: bool,
+}
+
+impl<'v> ValueRead<'v> {
+    /// The value this read is for.
+    pub(crate) fn value_at(&self) -> ValueAt<'v> {
+        ValueAt {
+            blob_file: self.blob_file,
+            vhandle: self.vhandle,
+            record: self.record,
+        }
+    }
+
     /// What this read reads, for values of the same frame to share it.
     pub(crate) fn reads(&self) -> ReadOf {
         (
@@ -568,15 +599,14 @@ impl BlobSource {
     /// one), which also reports what is wrong with it. Nothing here blocks on
     /// I/O.
     ///
-    /// Each value plans a read of its own frame: values of one batch that
-    /// share a block each read and decode that block, the cache sparing only
-    /// reads issued after the first is back. Known cost, kept in this layout
-    /// step; a multi-get of many small values from few blocks pays it.
+    /// Each value plans a read of its own frame; the batch issues one for all
+    /// its values of a frame (see [`ValueRead::reads`]).
     pub(crate) fn plan_value<'v>(
         &self,
         version: &'v Version,
         item: &InternalValue,
     ) -> ValuePlan<'v> {
+        use crate::cache::LoadIdentity;
         use crate::vlog::blob_file::{frame::FrameKind, reader};
 
         if !item.key.value_type.is_indirection() {
@@ -633,9 +663,11 @@ impl BlobSource {
                 offset,
                 len: len as usize,
                 record: true,
+                shared_as: Some(LoadIdentity::BlobFrame),
             });
         }
-        // A cached head holds none of its value. Its chunks all cached, the
+        // A cached head holds none of its value: a range read left it, or the
+        // value is too heavy to be cached whole. Its chunks all cached, the
         // value's own path assembles it from them with no read; one missing
         // any is read whole, head and chunks, in the one queued read below,
         // not chunk by chunk on that path.
@@ -668,13 +700,187 @@ impl BlobSource {
             }
             _ => frame_len,
         };
+        let shared_as = if own && !self.fill.fills() {
+            None
+        } else if len == frame_len {
+            Some(LoadIdentity::BlobFrame)
+        } else {
+            // One too heavy to be cached whole is read chunk by chunk on its
+            // own, each its own load.
+            ((len - frame_len) as u64 <= self.cache.max_entry_weight())
+                .then_some(LoadIdentity::BlobValue)
+        };
         ValuePlan::Read(ValueRead {
             blob_file,
             vhandle,
             offset,
             len,
             record: false,
+            shared_as,
         })
+    }
+
+    /// Claims the load of what `read` is about to read, so a read missing it
+    /// meanwhile waits for it instead of reading it again. Never waits: a
+    /// value another read has in flight is left for [`ValueTurn::Later`].
+    pub(crate) fn claim_read(&self, read: &ValueRead<'_>) -> ValueTurn<'_> {
+        use crate::cache::BatchedBlobClaim;
+
+        let Some(identity) = read.shared_as else {
+            return ValueTurn::Read(None);
+        };
+        let record = read.record.then_some(read.vhandle.index);
+        let at = read.vhandle.frame_at();
+        match self
+            .cache
+            .claim_batched_blob(self.tree_id, at, record, identity)
+        {
+            BatchedBlobClaim::Lead(lead) => ValueTurn::Read(Some(lead)),
+            BatchedBlobClaim::Elsewhere(shared) => ValueTurn::Later(shared),
+            BatchedBlobClaim::Alone => ValueTurn::Read(None),
+        }
+    }
+
+    /// Takes one value out of `later`, values other reads are loading (see
+    /// [`Self::claim_read`]), and returns the key index it is for and the
+    /// value: one whose read offers what it read, decoded here for every read
+    /// waiting on it, or else one whose read has ended, which stays there to
+    /// take. With neither, it waits for the first. `None` when `later` is
+    /// empty.
+    pub(crate) fn next_shared(
+        &self,
+        version: &Version,
+        later: &mut Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
+    ) -> Option<(usize, crate::Result<UserValue>)> {
+        loop {
+            let mut at = 0;
+            while let Some((_, _, shared)) = later.get(at) {
+                if shared.is_offered() {
+                    let (idx, item, shared) = later.swap_remove(at);
+                    match self.decode_offered(version, &item, shared) {
+                        Ok(value) => {
+                            let value = match value {
+                                Some(value) => Ok(value),
+                                None => self.value(version, item),
+                            };
+                            return Some((idx, value));
+                        }
+                        // Another read took it first: back to its place.
+                        Err(shared) => {
+                            later.push((idx, item, shared));
+                            let last = later.len() - 1;
+                            later.swap(at, last);
+                        }
+                    }
+                }
+                at += 1;
+            }
+            if let Some(at) = later.iter().position(|(_, _, shared)| shared.is_ready()) {
+                let (idx, item, shared) = later.swap_remove(at);
+                return Some((idx, self.value_shared(version, item, shared)));
+            }
+            let (_, _, first) = later.first()?;
+            first.wait_for_offer();
+        }
+    }
+
+    /// The value `item`, an indirection, stands for in `version`, decoded
+    /// from the bytes the read `shared` waits on offers, and handed on to the
+    /// other reads waiting on it: `None` when they do not check out, and the
+    /// value is then read on its own path. `shared` back when nothing is
+    /// offered any more.
+    fn decode_offered(
+        &self,
+        version: &Version,
+        item: &InternalValue,
+        shared: crate::cache::SharedBlob,
+    ) -> Result<Option<UserValue>, crate::cache::SharedBlob> {
+        let Ok(indirection) =
+            BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))
+        else {
+            return Err(shared);
+        };
+        let vhandle = indirection.vhandle;
+        let record = matches!(
+            indirection.stored,
+            crate::blob_tree::handle::Stored::Packed(_)
+        );
+        let (lead, bytes) = self.cache.lead_offered_blob(
+            self.tree_id,
+            vhandle.frame_at(),
+            record.then_some(vhandle.index),
+            shared,
+        )?;
+        let Some(blob_file) = version.blob_files.get(vhandle.blob_file_id) else {
+            return Ok(None);
+        };
+        let read = ValueAt {
+            blob_file,
+            vhandle,
+            record,
+        };
+        Ok(self
+            .finish_offered(version, &item.key.user_key, read, &bytes, lead)
+            .0)
+    }
+
+    /// As [`Self::finish_value`], for bytes that were offered: decoded apart
+    /// from the read that brought them, so the decode is timed here for the
+    /// estimate that decides whether misses share loads. Bytes that do not
+    /// check out give no value.
+    pub(crate) fn finish_offered(
+        &self,
+        version: &Version,
+        key: &[u8],
+        read: ValueAt<'_>,
+        bytes: &crate::Slice,
+        lead: crate::cache::BlobLead<'_>,
+    ) -> (Option<UserValue>, Option<crate::vlog::accessor::HeldFrame>) {
+        let timer = crate::Cache::time_load();
+        let finished = self
+            .finish_value(version, key, read, bytes, Some(lead))
+            .unwrap_or((None, None));
+        let at = read.vhandle.frame_at();
+        if read.record {
+            self.cache
+                .record_blob_record_load(self.tree_id, at, read.vhandle.index, timer);
+        } else {
+            self.cache.record_blob_load(self.tree_id, at, timer);
+        }
+        finished
+    }
+
+    /// The value `item`, an indirection, stands for in `version`, out of
+    /// `shared`, another read of it (see [`Self::claim_read`]), waited for if
+    /// it has not ended; read as [`Self::value`] reads it when that one failed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::value`].
+    fn value_shared(
+        &self,
+        version: &Version,
+        item: InternalValue,
+        shared: crate::cache::SharedBlob,
+    ) -> crate::Result<UserValue> {
+        let vhandle =
+            BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))?.vhandle;
+        let accessor = Accessor::new(
+            &version.blob_files,
+            self.fill,
+            #[cfg(feature = "metrics")]
+            Some(&self.metrics),
+        );
+        match accessor.value_shared(
+            self.tree_id,
+            &item.key.user_key,
+            &vhandle,
+            &self.cache,
+            shared,
+        )? {
+            Some(value) => Ok(value),
+            None => self.value(version, item),
+        }
     }
 
     /// `blob_file` open for a batched lookup, from the descriptor cache or
@@ -698,6 +904,7 @@ impl BlobSource {
     /// whose chunks are read on the value's own path, which finds the head
     /// cached. The frame comes back beside the value when it holds values of
     /// its own (a block or a single), for the other values of the batch in it.
+    /// `lead` hands what was read to the reads waiting on it.
     ///
     /// # Errors
     ///
@@ -708,13 +915,11 @@ impl BlobSource {
         &self,
         version: &Version,
         key: &[u8],
-        read: &ValueRead<'_>,
+        read: ValueAt<'_>,
         bytes: &crate::Slice,
+        lead: Option<crate::cache::BlobLead<'_>>,
     ) -> crate::Result<(Option<UserValue>, Option<crate::vlog::accessor::HeldFrame>)> {
-        use crate::vlog::{
-            accessor::HeldFrame,
-            blob_file::{frame::FrameKind, reader},
-        };
+        use crate::vlog::blob_file::{frame::FrameKind, reader};
 
         let accessor = Accessor::new(
             &version.blob_files,
@@ -730,6 +935,7 @@ impl BlobSource {
                 &read.vhandle,
                 bytes,
                 &self.cache,
+                lead,
             )?;
             return Ok((Some(value), None));
         }
@@ -751,51 +957,59 @@ impl BlobSource {
             reader::Reader::decode(read.blob_file, &frame_bytes(start, end)?, &mut decoded);
         accessor.count_decoded(decoded);
         let frame = parsed?;
-        // Shared only with the cache: the batch's other values in the frame
-        // are taken out of it here, by reference.
+        let head_len = usize::try_from(end - start).map_err(|_| malformed())?;
+        // A chunked value read whole is cached whole, as a single read caches
+        // it, unless it is heavier than the cache keeps an entry of.
+        if self.fill.fills()
+            && frame.header.kind == FrameKind::Head
+            && bytes.len() > head_len
+            && frame.whole_weight() <= self.cache.max_entry_weight()
+        {
+            reader::check_key(&frame, read.vhandle.index, key)?;
+            let at = read.vhandle.frame_at();
+            let (whole, chunks) =
+                accessor.whole_read(read.blob_file, frame, at, bytes, head_len)?;
+            let value = whole.payload.clone();
+            Accessor::keep_read(self.tree_id, at, &self.cache, lead, whole, true);
+            self.cache.evict_chunks_of_whole(self.tree_id, at, chunks);
+            return Ok((Some(value), None));
+        }
+        // Shared only with the cache and the reads waiting on it: the batch's
+        // other values in the frame are taken out of it here, by reference.
         let at = read.vhandle.frame_at();
-        let frame =
-            if crate::vlog::accessor::caches(self.fill, &self.cache, self.tree_id, at, &frame) {
-                // Read with the chunks after it, a head decoded as a view
-                // would keep the whole value's read alive in the cache, which
-                // charges it only its own bytes: it is cached detached. A
-                // frame read alone is the whole read and is cached as it is.
-                let frame = if bytes.len() as u64 == end - start {
-                    frame
-                } else {
-                    let (owned, copied) = crate::vlog::accessor::own_frame(frame, bytes, true);
-                    accessor.count_gather(copied);
-                    owned
-                };
-                let frame = Arc::new(frame);
-                self.cache
-                    .insert_blob_frame(self.tree_id, at, Arc::clone(&frame));
-                HeldFrame::Shared(frame)
-            } else {
-                HeldFrame::Own(frame)
-            };
+        let fills = crate::vlog::accessor::caches(self.fill, &self.cache, self.tree_id, at, &frame);
+        // Read with the chunks after it, a head decoded as a view would keep
+        // the whole value's read alive in the cache, which charges it only its
+        // own bytes: it is cached detached. A frame read alone is the whole
+        // read and is shared as it is; a head is not the value the reads
+        // waiting on a chunked one asked for, and they read it themselves.
+        let alone = bytes.len() == head_len;
+        let frame = if alone || !fills {
+            frame
+        } else {
+            let (owned, copied) = crate::vlog::accessor::own_frame(frame, bytes, true);
+            accessor.count_gather(copied);
+            owned
+        };
+        let lead = lead.filter(|_| alone);
+        let frame = Accessor::keep_read(self.tree_id, at, &self.cache, lead, frame, fills);
         if frame.header.kind != FrameKind::Head {
             let value = reader::value_in(&frame, read.vhandle.index, key)?;
             return Ok((Some(value), Some(frame)));
         }
         reader::check_key(&frame, read.vhandle.index, key)?;
-        if bytes.len() as u64 == end - start {
+        if bytes.len() == head_len {
             return Ok((None, None));
         }
+        let area = frame_bytes(end, start + bytes.len() as u64)?;
         // The chunks follow the head back to back: a value stored as it is
         // is handed out of the read as it lies, any other decoded into place.
-        let area = frame_bytes(end, start + bytes.len() as u64)?;
-        let mut decoded = 0;
-        let value = reader::assemble_stored(
-            &frame,
-            &area,
-            read.blob_file.0.meta.compression,
-            #[cfg(zstd_any)]
-            read.blob_file.0.zstd_dictionary.as_deref(),
-            &mut decoded,
-        );
-        accessor.count_decoded(decoded);
-        Ok((Some(value?), None))
+        // Those of one too heavy to be cached whole are not cached apart, as a
+        // read of it alone caches them: each would take a copy of its own,
+        // measured at 40% more time for a value of 10 MiB whose chunks are gone
+        // before it is read again, against 27% less where they are not.
+        let value = accessor.stored_chunks(read.blob_file, &frame, &area)?;
+        Ok((Some(value), None))
     }
 
     /// The value of `key` at `index` of `frame`, which a batch read for
@@ -1074,6 +1288,17 @@ impl BlobTree {
     /// the rest of it: of a large value kept in the value log, only the
     /// chunks the range covers are read and decompressed. `None` when the key
     /// has no value.
+    ///
+    /// Ranges of one value read in order are read ahead of: the filesystem is
+    /// asked to bring in the chunks that follow, up to 1 MiB of them or one
+    /// chunk where that is more, and the call does not wait for them. A range
+    /// that does not go on from the one before it asks for nothing beyond its
+    /// own chunks.
+    ///
+    /// The bytes returned may be a view of the chunk they lie in, or of the
+    /// whole value where the cache holds it whole, and keep that in memory
+    /// while they are held, evicted from the cache or not. A caller that holds
+    /// many small ranges for long copies them out.
     ///
     /// What a reader of part of an object wants (a file system reading one
     /// extent of a file, a client resuming a download): a whole-value read of

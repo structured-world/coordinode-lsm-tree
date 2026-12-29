@@ -1547,7 +1547,8 @@ fn a_point_read_of_a_split_value_counts_the_value_it_frames_and_the_cached_row()
 fn a_multi_get_caching_a_chunked_head_detaches_it_from_the_whole_value_read() {
     // A cold multi-get reads a chunked value's head and chunks in one buffer.
     // Cached as a view of that buffer, the head would keep the whole value's
-    // read alive while the cache charges it a few bytes, so a multi-get that
+    // read alive while the cache charges it a few bytes. The cache here is too
+    // small to keep a value whole, so it keeps the head, and a multi-get that
     // caches what it reads copies the head out: a copy the gather counter
     // shows beside the value it assembles, which a multi-get caching nothing
     // makes too.
@@ -1570,6 +1571,9 @@ fn a_multi_get_caching_a_chunked_head_detaches_it_from_the_whole_value_read() {
                     .chunk_size(core::num::NonZeroU32::new(256 * 1024).expect("non-zero")),
             ))
             .blob_cache_fill(fill)
+            .use_cache(std::sync::Arc::new(lsm_tree::Cache::with_capacity_bytes(
+                512 * 1024,
+            )))
         };
         {
             let tree = config().open().expect("open");

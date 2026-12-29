@@ -308,7 +308,7 @@ fn a_blob_tree_multi_get_caching_its_values_reads_them_once() -> lsm_tree::Resul
     Ok(())
 }
 
-/// A chunked value whose head a first multi-get cached, its chunks not, is
+/// A chunked value whose head a range read cached, its chunks not, is
 /// read again head and chunks in one queued read with the others, not left to
 /// its own path, which reads the chunks one at a time.
 #[test]
@@ -345,7 +345,13 @@ fn a_multi_get_reads_chunked_values_whose_head_is_cached_in_one_batch() -> lsm_t
     }
     let tree = config().open()?;
     let keys: Vec<String> = (0..VALUES).map(key_for).collect();
-    tree.multi_get(&keys, SeqNo::MAX)?;
+    let AnyTree::Blob(blob) = &tree else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    for key in &keys {
+        // An empty range reads the head alone.
+        blob.get_range(key, 0..0, SeqNo::MAX)?.expect("present");
+    }
     fs.take();
 
     let values = tree.multi_get(&keys, SeqNo::MAX)?;
@@ -361,9 +367,8 @@ fn a_multi_get_reads_chunked_values_whose_head_is_cached_in_one_batch() -> lsm_t
     Ok(())
 }
 
-/// A chunked value whose head and chunks the cache all holds, as a point read
-/// caching what it reads leaves it, is answered from them: a multi-get reads
-/// nothing of it again.
+/// A chunked value the cache holds, as a point read caching what it reads
+/// leaves it, is answered from there: a multi-get reads nothing of it again.
 #[test]
 fn a_multi_get_answers_fully_cached_chunked_values_from_the_cache() -> lsm_tree::Result<()> {
     const VALUES: usize = 4;
@@ -412,6 +417,71 @@ fn a_multi_get_answers_fully_cached_chunked_values_from_the_cache() -> lsm_tree:
         calls.is_empty(),
         "the values come from the cache: {calls:?}"
     );
+    Ok(())
+}
+
+/// A value too heavy to be cached whole is handed out of the one read a
+/// multi-get makes of it, with the others of the batch, and none of its chunks
+/// is copied to be cached, however often it is read so.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_multi_get_copies_no_chunk_of_a_value_too_heavy_to_cache_whole() -> lsm_tree::Result<()> {
+    const CHUNK: usize = 256 * 1_024;
+    let codecs = [
+        lsm_tree::CompressionType::None,
+        #[cfg(feature = "lz4")]
+        lsm_tree::CompressionType::Lz4,
+    ];
+    let value: Vec<u8> = (0..10 * CHUNK).map(|b| (b % 251) as u8).collect();
+    for compression in codecs {
+        let dir = tempfile::tempdir()?;
+        let fs = BatchCountFs::default();
+        // Half of it, the most an entry may weigh, is under the value.
+        let cache = Arc::new(Cache::with_capacity_bytes(4 << 20).with_row_cache(false));
+        let AnyTree::Blob(tree) = Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::new(fs.clone()))
+        .use_cache(Arc::clone(&cache))
+        .blob_compression(compression)
+        .blob_cache_fill(lsm_tree::config::BlobCacheFill::Always)
+        .with_kv_separation(Some(
+            KvSeparationOptions::default()
+                .separation_threshold(1)
+                // A frame a value: the light ones share no read.
+                .block_size(0),
+        ))
+        .open()?
+        else {
+            panic!("a tree with kv separation opens as a blob tree");
+        };
+        tree.insert("heavy", &*value, 0);
+        for i in 0..2 {
+            tree.insert(key_for(i), value_for(i), 0);
+        }
+        tree.flush_active_memtable(0)?;
+        // Two keys are read one by one, three are a batch.
+        let keys = ["heavy".to_owned(), key_for(0), key_for(1)];
+        let copied = tree.metrics().bytes_copied();
+        fs.take();
+        // The table's block first, then the values together, a read each; the
+        // light ones are cached from then on, the heavy one's head alone.
+        for reads in [&[1, 3][..], &[1]] {
+            let got = tree.multi_get(&keys, SeqNo::MAX)?;
+            assert_eq!(got[0].as_deref(), Some(&*value), "{compression:?}");
+            for i in 0..2 {
+                assert_eq!(got[i + 1].as_deref(), Some(&*value_for(i)));
+            }
+            assert_eq!(fs.take(), reads, "{compression:?}");
+        }
+        // The head is, a table of its chunks: cached as a view it would keep
+        // the whole read in memory.
+        let copied = tree.metrics().bytes_copied() - copied;
+        assert!(copied < 1_024, "{compression:?}: {copied} bytes copied");
+        assert!(cache.size() < CHUNK as u64, "{compression:?}");
+    }
     Ok(())
 }
 

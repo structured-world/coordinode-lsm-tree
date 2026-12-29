@@ -976,7 +976,7 @@ fn item_of(indirection: &BlobIndirection) -> InternalValue {
 
 /// A batched read plans a chunked value's read through its head: a head the
 /// cache holds with every chunk sends the value on its own path, which
-/// assembles it from them; a read that reaches the head alone hands back no
+/// assembles it from them; a value cached whole is ready; a read that reaches the head alone hands back no
 /// value for that path to read the chunks; a read shorter than the head's
 /// frame is refused.
 #[test]
@@ -1025,15 +1025,19 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
     let file = std::fs::read(&read.blob_file.0.path)?;
     let at = usize::try_from(read.offset).expect("fits");
     let head = crate::Slice::from(&file[at..at + read.len]);
-    let (value, frame) = source.finish_value(&version, b"k", &read, &head)?;
+    let (value, frame) = source.finish_value(&version, b"k", read.value_at(), &head, None)?;
     assert!(
         value.is_none() && frame.is_none(),
         "the chunks are read on the value's own path"
     );
     let short = crate::Slice::from(&file[at..at + read.len - 1]);
-    assert!(source.finish_value(&version, b"k", &read, &short).is_err());
+    assert!(
+        source
+            .finish_value(&version, b"k", read.value_at(), &short, None)
+            .is_err()
+    );
 
-    // A point read caching what it reads leaves the head and every chunk
+    // A range read caching what it reads leaves the head and every chunk
     // cached: the value's own path assembles it from them, with no read.
     // The version and the blob source hold the tree open, and with it the
     // folder's lock, until they go too.
@@ -1041,15 +1045,19 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
     let crate::AnyTree::Blob(tree) = open(crate::config::BlobCacheFill::Always)? else {
         panic!("a tree with kv separation opens as a blob tree");
     };
-    assert_eq!(
-        tree.get("k", crate::SeqNo::MAX)?.map(|v| v.len()),
-        Some(1024 * 1024)
-    );
+    tree.get_range("k", 1..1024 * 1024 - 1, crate::SeqNo::MAX)?
+        .expect("the value");
     let version = tree.current_version();
+    let source = tree.blob_source();
     assert!(matches!(
-        tree.blob_source()
-            .plan_value(&version, &item_of(&indirection)),
+        source.plan_value(&version, &item_of(&indirection)),
         ValuePlan::Alone
     ));
+    // Read whole, it is cached whole, and a batched read takes it from there.
+    let whole = tree.get("k", crate::SeqNo::MAX)?.expect("the value");
+    let ValuePlan::Ready(ready) = source.plan_value(&version, &item_of(&indirection)) else {
+        panic!("a value cached whole needs no read");
+    };
+    assert_eq!(ready.as_ptr(), whole.as_ptr());
     Ok(())
 }
