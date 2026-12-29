@@ -421,12 +421,14 @@ take in operands only the log holds.
    the rules above. Otherwise the log does:
    - The log holds a put, a delete (a weak one included) or a range deletion of
      the key at or below `s`, or was never trimmed (note durably when you first
-     trim it: the lowest seqno in it does not tell). It then holds all that made the key what it was at `s`. Merge, in seqno order,
-     the operands logged from that write up to `s` onto its value, or onto no
-     base after a delete, and insert the result as a put at `s`. As the newest
-     entry of its seqno it hides the operand that survived there and all below
-     it. Leave out every other record of the key at or below `s`, except a range
-     deletion. If your operator refuses this merge, stop: the log does not
+     trim it: the lowest seqno in it does not tell). It then holds all that made
+     the key what it was at `s`. Merge, in seqno order, the operands logged from
+     that write up to `s` onto its value, or onto no base after a delete, and
+     insert the result as a put at `s`. With no operand after that write there is
+     nothing to merge: insert the put's own value, or a point delete at `s` if it
+     deleted the key. As the newest entry of its seqno it hides the operand that
+     survived there and all below it. Leave out every other record of the key at
+     or below `s`, except a range deletion. If your operator refuses this merge, stop: the log does not
      give the key a value, so do not acknowledge the report until you have one
      from another source.
    - The log does not reach back that far: any operand it holds at or below `s`

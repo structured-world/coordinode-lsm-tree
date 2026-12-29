@@ -92,11 +92,21 @@ fn token(input: u32) -> String {
     format!("{input}{};", ".".repeat(998))
 }
 
-/// The inputs a read joined, in its order.
+/// The inputs a read joined, in its order. A value that is not made of whole
+/// writes is a wrong read, whatever inputs its pieces name.
+#[expect(clippy::expect_used, reason = "a read of anything else fails the test")]
 fn joined(value: Option<&[u8]>) -> Vec<u32> {
-    String::from_utf8_lossy(value.unwrap_or_default())
-        .split_terminator(';')
-        .filter_map(|token| token.get(..1)?.parse().ok())
+    let value = core::str::from_utf8(value.unwrap_or_default()).expect("the writes are text");
+    value
+        .split_inclusive(';')
+        .map(|written| {
+            let input = written
+                .get(..1)
+                .and_then(|input| input.parse().ok())
+                .expect("a write starts with its input");
+            assert_eq!(written, token(input), "a write is read as it was written");
+            input
+        })
         .collect()
 }
 

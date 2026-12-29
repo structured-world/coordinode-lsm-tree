@@ -24,6 +24,7 @@ fn empty_scan(metrics: alloc::sync::Arc<crate::Metrics>) -> ColumnarScan {
         budget: crate::config::DEFAULT_COLUMNAR_SCAN_BUDGET,
         peak_payload: core::cell::Cell::new(0),
         oversized: core::cell::Cell::new(0),
+        stepping: false,
         metrics,
     }
 }

@@ -5518,7 +5518,9 @@ fn lost_its_punch_bound(
 
 /// The replacement an earlier repair left at `replacement`, opened to keep, if
 /// it yields more rows than its `source` does now; `None` when the source is
-/// the one to keep, or the replacement yields nothing.
+/// the one to keep, or the replacement yields nothing. A source that is gone,
+/// not `source_exists`, yields none, but the record of its bound may be left
+/// under its name, and binds the replacement as it bound the source.
 ///
 /// A replacement holds what its source yielded when it was built, so an intact
 /// source always wins, and an equal one does. Rows are counted by reading, and
@@ -5538,7 +5540,8 @@ fn fuller_replacement(
     config: &Config,
     fs: &Arc<dyn crate::fs::Fs>,
     replacement: &std::path::Path,
-    source: Option<&std::path::Path>,
+    source: &std::path::Path,
+    source_exists: bool,
     id: TableId,
     position: Option<ManifestPosition>,
     restriction: &ManifestRestriction,
@@ -5547,7 +5550,7 @@ fn fuller_replacement(
 ) -> crate::Result<Option<Table>> {
     // The bound is the source's; its replacement carries a copy of it.
     let mut bound = None;
-    for path in source.into_iter().chain([replacement]) {
+    for path in [source, replacement] {
         if bound.is_none() {
             bound = trustworthy_restriction_bound(config, &**fs, path, id, restriction)?;
         }
@@ -5597,7 +5600,7 @@ fn fuller_replacement(
     };
 
     let mut source_rows = 0;
-    if let Some(source) = source {
+    if source_exists {
         // Punched, with nothing left to say up to where: a replacement built
         // of it with resurrection on holds rows this run must not bring back.
         if bound.is_none()
@@ -5636,7 +5639,7 @@ fn fuller_replacement(
     // repair's own, and the source refers to the files it was rewritten from.
     let is_fuller = if rows <= source_rows {
         Ok(false)
-    } else if source.is_none() {
+    } else if !source_exists {
         Ok(true)
     } else {
         refers_only_to_usable_blob_files(config, &table)
@@ -5944,7 +5947,8 @@ fn scan_table_folders(
                         config,
                         &folder_fs,
                         &table_path,
-                        source_exists.then_some(&*source),
+                        &source,
+                        source_exists,
                         id,
                         position,
                         &restriction,
@@ -8532,8 +8536,9 @@ fn rebuild_from_scan(
     // closure below must reason about tables the first pass already dropped
     // (an excluded intermediate output still stands between a retained
     // descendant and its ultimate inputs). A restricted table's range starts
-    // at its bound: it no longer holds what lies below.
-    let all_ranges: crate::HashMap<TableId, (UserKey, UserKey, SeqNo)> = recovered_tables
+    // at its bound: it no longer holds what lies below. One cut further on
+    // moves with its bound.
+    let mut all_ranges: crate::HashMap<TableId, (UserKey, UserKey, SeqNo)> = recovered_tables
         .iter()
         .map(|(t, ..)| {
             (
@@ -8896,6 +8901,9 @@ fn rebuild_from_scan(
                 }
                 InputCut::Below(bound) => {
                     *table = table.reopen_restricted_with(bound, held_descriptors(config))?;
+                    if let Some((lowest, ..)) = all_ranges.get_mut(&table.id()) {
+                        *lowest = lowest_served(table, config.comparator.as_ref()).clone();
+                    }
                 }
             }
         }

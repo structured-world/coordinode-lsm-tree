@@ -867,7 +867,13 @@ fn repair_over_two_devices_makes_its_manifest_durable() -> crate::Result<()> {
     hot.crash_keeping(0);
     cold.crash_keeping(0);
 
-    let tree = config(SyncMode::Barrier).open()?;
+    // The manifest from before the repair reads `a` too, but owes no report.
+    let (tree, owed) = config(SyncMode::Barrier).open_or_repair(crate::RepairPolicy::default())?;
+    assert_eq!(
+        owed.map(|owed| owed.id),
+        Some(report.id),
+        "the manifest is the one the repair installed"
+    );
     assert_eq!(tree.get("a", 1)?.as_deref(), Some(&b"1"[..]));
     Ok(())
 }
@@ -12236,6 +12242,60 @@ fn repair_finishes_a_slice_restricted_on_some_of_its_inputs() -> crate::Result<(
     Ok(())
 }
 
+/// An input cut behind the output that took its start in still holds the rest,
+/// though a later generation carries that output's content on. Guards against
+/// the input being judged by where it began before the cut, and left out with
+/// the only copy of its last rows.
+#[test]
+fn repair_keeps_the_rest_of_an_input_cut_behind_a_superseded_output() -> crate::Result<()> {
+    use crate::ValueType::{MergeOperand, Value};
+
+    // Tables 2 and 6 are gone. Table 5 gives way to its inputs, and 7, which
+    // has its content, takes the place of 5, and so of 3 and 4.
+    let (reads, mut left_out) = repair_reads_after(
+        &[
+            (1, &[], None, &[("b", "1", 1, Value), ("z", "1", 2, Value)]),
+            (
+                3,
+                &[1, 2],
+                None,
+                &[
+                    ("a", "2", 3, Value),
+                    ("b", "12", 4, Value),
+                    ("m", "2", 5, Value),
+                ],
+            ),
+            (4, &[], None, &[("b", "4", 6, MergeOperand)]),
+            (
+                5,
+                &[3, 4],
+                None,
+                &[
+                    ("a", "2", 3, Value),
+                    ("b", "124", 6, Value),
+                    ("m", "2", 5, Value),
+                ],
+            ),
+            (
+                7,
+                &[5, 6],
+                None,
+                &[
+                    ("a", "2", 3, Value),
+                    ("b", "1246", 7, Value),
+                    ("m", "2", 5, Value),
+                ],
+            ),
+        ],
+        None,
+        &["a", "b", "m", "z"],
+    )?;
+    left_out.sort_unstable();
+    assert_eq!(reads, ["2", "1246", "2", "1"], "left out: {left_out:?}");
+    assert_eq!(left_out, [3, 4, 5]);
+    Ok(())
+}
+
 /// A slice drops a weak delete with the write it meets, so it lacks a key its
 /// inputs held. The input the pass had restricted no longer has the delete,
 /// and the write must not come back from the other one.
@@ -19552,6 +19612,53 @@ fn repair_cut_while_rebuilding_a_replacement_keeps_its_bound() -> crate::Result<
         }
     }
     assert!(whole_run, "self-check: every cut was tried");
+    Ok(())
+}
+
+/// The file of a restricted table is gone, and the record of its bound is not.
+/// Guards against a replacement an earlier repair left being taken in its place
+/// with the rows below the bound showing, now or once the manifest the repair
+/// writes is lost in turn.
+#[test]
+fn repair_keeping_a_replacement_takes_the_bound_of_a_source_that_is_gone() -> crate::Result<()> {
+    use crate::fs::{Fs, FsOpenOptions, SyncMode};
+    use crate::{AbstractTree, Config, SequenceNumberCounter};
+    use std::io::Write;
+
+    let root = std::path::absolute("/db")?;
+    let sst = root.join("tables").join("0");
+    for damaged in [false, true] {
+        let (fs, mut bytes, _) = lone_table(&root, 0)?;
+        if damaged {
+            damage_row(&mut bytes, 300);
+        }
+        let tmp = super::repair_tmp_path(&sst);
+        fs.open(&tmp, &FsOpenOptions::new().write(true).create_new(true))?
+            .write_all(&bytes)?;
+        crate::restrict_bound::write(&fs, &sst, None, 0, b"k0200", SyncMode::Normal)?;
+
+        let config = || {
+            Config::new(
+                &root,
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .with_fs(fs.clone())
+        };
+        for manifest_lost_again in [false, true] {
+            if manifest_lost_again {
+                remove_manifest(&fs, &root)?;
+            }
+            let report = config().repair_with_salvage(true)?;
+            let tree = config().open()?;
+            let shown = (0..400u32)
+                .map(|i| Ok(tree.get(format!("k{i:04}"), u64::MAX)?.map(|_| i)))
+                .collect::<crate::Result<Vec<_>>>()?;
+            let case = format!("damaged: {damaged}, again: {manifest_lost_again}: {report:?}");
+            assert_eq!(shown.iter().flatten().min(), Some(&200), "{case}");
+            assert_eq!(shown.iter().flatten().max(), Some(&399), "{case}");
+        }
+    }
     Ok(())
 }
 

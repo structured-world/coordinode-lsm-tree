@@ -1287,12 +1287,10 @@ fn replay_lost(
                 Write::Range { start, end } => zone.overlaps_span(start, end),
             })?;
         }
-        // The newest entry of its seqno, such a value hides the operand that
-        // survived there and all below it.
-        for (key, (seqno, value)) in settled {
-            if let Some(value) = value {
-                tree.insert(key, value, seqno);
-            }
+        // The newest entry of its seqno, such a value or delete hides the
+        // operand that survived there and all below it.
+        for (key, (seqno, logged)) in settled {
+            logged.write_to(tree, &key, seqno);
         }
     }
     restore_order(operator, tree, records, log_is_whole, &tied)
@@ -1312,9 +1310,7 @@ fn restore_order(
 ) -> lsm_tree::Result<()> {
     let history = in_seqno_order(records);
     for (key, seqno) in tied {
-        if let Some(value) = value_at(operator, &history, log_is_whole, key, *seqno)? {
-            tree.insert(key.as_slice(), value, *seqno);
-        }
+        logged_at(operator, &history, log_is_whole, key, *seqno)?.write_to(tree, key, *seqno);
     }
     Ok(())
 }
@@ -1344,8 +1340,8 @@ fn events_since(
 }
 
 /// The keys whose highest operand among `survived`, at or below
-/// `folded_through`, may be several composed into one, with its seqno and the
-/// value the log gives the key there; none unless `operator` composes. The
+/// `folded_through`, may be several composed into one, with its seqno and what
+/// the log says of the key there; none unless `operator` composes. The
 /// bytes of the operand do not tell which it took in: others may give the same,
 /// and the operator may refuse in one fold what it composed in two. A key whose
 /// log does not reach back to its base has no value: any operand logged up to
@@ -1374,8 +1370,8 @@ fn settled_keys(
         if stands_for_older.get(key).is_some_and(|&at| at >= through) {
             continue;
         }
-        let value = value_at(operator, &history, log_is_whole, key, through)?;
-        settled.insert(key.to_vec(), (through, value));
+        let logged = logged_at(operator, &history, log_is_whole, key, through)?;
+        settled.insert(key.to_vec(), (through, logged));
     }
     Ok(settled)
 }
@@ -1388,15 +1384,40 @@ fn in_seqno_order(records: &[WalRecord]) -> Vec<&WalRecord> {
     history
 }
 
-/// The value the operands of `key` in `history` give it at the seqno `through`,
-/// `None` when the log does not reach back to what they fold onto.
-fn value_at(
+/// What a log says of a key at one seqno.
+enum Logged {
+    /// Nothing: it does not reach back to what the operands fold onto.
+    Unknown,
+    /// The key has no value: a delete, with no operand after it.
+    Deleted,
+    Value(UserValue),
+}
+
+impl Logged {
+    /// Puts it into the tree as the newest entry of `key` at `seqno`.
+    fn write_to(self, tree: &AnyTree, key: &[u8], seqno: u64) {
+        match self {
+            Self::Unknown => {}
+            Self::Deleted => {
+                tree.remove(key, seqno);
+            }
+            Self::Value(value) => {
+                tree.insert(key, value, seqno);
+            }
+        }
+    }
+}
+
+/// What `history` says of `key` at the seqno `through`. An operator is asked
+/// only where there is an operand, as in a read: with none, the last put has
+/// its own value and a deleted key has none.
+fn logged_at(
     operator: &dyn MergeOperator,
     history: &[&WalRecord],
     log_is_whole: bool,
     key: &[u8],
     through: u64,
-) -> lsm_tree::Result<Option<UserValue>> {
+) -> lsm_tree::Result<Logged> {
     let mut reaches_base = log_is_whole;
     let mut base: Option<(u64, &[u8])> = None;
     let mut operands: Vec<(u64, &[u8])> = Vec::new();
@@ -1427,17 +1448,18 @@ fn value_at(
         }
     }
     if !reaches_base {
-        return Ok(None);
+        return Ok(Logged::Unknown);
+    }
+    let base = base.map(|(_, value)| value);
+    if operands.is_empty() {
+        return Ok(base.map_or(Logged::Deleted, |value| Logged::Value(value.into())));
     }
     let operands: Vec<&[u8]> = operands.iter().map(|(_, value)| *value).collect();
-    operator
-        .merge(key, base.map(|(_, value)| value), &operands)
-        .map(Some)
+    operator.merge(key, base, &operands).map(Logged::Value)
 }
 
-/// By key, the seqno up to which the log decides it and the value it has there,
-/// `None` when the log does not tell.
-type SettledKeys = std::collections::HashMap<Vec<u8>, (u64, Option<UserValue>)>;
+/// By key, the seqno up to which the log decides it and what it says there.
+type SettledKeys = std::collections::HashMap<Vec<u8>, (u64, Logged)>;
 
 /// Merge operands the tree holds, as a multiset of `(key, seqno, operand)`.
 type SurvivingOperands = std::collections::HashMap<(Vec<u8>, u64, Vec<u8>), usize>;
@@ -3654,6 +3676,63 @@ fn reconciled_replay_counts_operands_composed_into_one_once() -> lsm_tree::Resul
         }
     }
     assert_eq!(wrong, [], "case, trimmed through, floor, read, expected");
+    Ok(())
+}
+
+/// A delete with the seqno of the newest composed operand, logged after it, ends
+/// the history of the key, and it is the record that was lost. Guards against
+/// the key coming back with what the operator makes of no operands at all.
+#[test]
+fn reconciled_replay_deletes_a_key_whose_logged_history_ends_in_a_delete() -> lsm_tree::Result<()> {
+    let remove = || {
+        Step::Write(WalRecord {
+            seqno: 3,
+            op: WalOp::Remove {
+                key: b"counter".to_vec(),
+            },
+        })
+    };
+    let ending_in = |last: Step| {
+        vec![
+            set_counter(1, 1),
+            Step::Flush,
+            Step::MoveTo(6),
+            add(2, 5),
+            Step::Flush,
+            add(3, 7),
+            Step::Flush,
+            Step::CompactAboveTheBase(5),
+            last,
+            Step::FlushLost,
+        ]
+    };
+    let mut wrong = Vec::new();
+    for (case, last, value) in [
+        ("a delete", remove as fn() -> Step, None),
+        ("a weak delete", || remove_weak(3, "counter"), None),
+        // As new as the operand, a range deletion does not hide it, and a put
+        // is the value by itself.
+        ("a range deletion", || remove_range(3, "c", "d"), Some(7)),
+        ("a put", || set_counter(3, 100), Some(100)),
+    ] {
+        for trimmed_through in [None, Some(1)] {
+            for is_floor_known in [true, false] {
+                let steps = ending_in(last());
+                let mut store =
+                    LossyStore::new_under(&steps, Arc::new(ComposingCounterMerge), None)?;
+                assert_eq!(store.floor, 4, "premise: the operands were composed");
+                if let Some(through) = trimmed_through {
+                    store.trim_through(through)?;
+                }
+                let tree = store.recover_with(is_floor_known.then_some(store.floor))?;
+                let read = counter_at(&tree, MAX_SEQNO)?;
+                if read != value {
+                    wrong.push((case, trimmed_through, is_floor_known, read, value));
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, [], "case, trimmed, floor known, read, expected");
     Ok(())
 }
 

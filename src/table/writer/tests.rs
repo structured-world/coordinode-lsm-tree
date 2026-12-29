@@ -2307,6 +2307,64 @@ fn a_forming_block_past_the_slot_width_still_holds_its_locators() -> crate::Resu
     Ok(())
 }
 
+/// The meta block names its entries by two-byte offsets while the last fits one,
+/// and by four-byte offsets past that. Keys long enough to push it over come
+/// after the payload is measured without them, so the measure has to count the
+/// wider offsets: a room taken by it is otherwise too small for the table.
+#[test]
+fn the_meta_bound_holds_when_long_keys_widen_its_offsets() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut writer = Writer::new(dir.path().join("1"), 1, 0, Arc::new(StdFs))?
+        .use_lineage(Some(vec![0]))
+        .use_lineage_last(true);
+    let without_keys = writer.meta_payload_len_without_keys()?;
+    let frame = |payload| {
+        crate::table::block::framed_len_bound(
+            payload,
+            crate::table::block::BlockType::Meta,
+            CompressionType::None,
+            None,
+            None,
+        )
+    };
+    let encoded = |writer: &Writer, first: &[u8], last: &[u8]| -> crate::Result<u64> {
+        let params = writer.meta_section_params(first, last, (0, 0), 0, (0, 0), 0);
+        let mut payload = Vec::new();
+        encode_meta_payload(None, &params, &mut payload)?;
+        Ok(payload.len() as u64)
+    };
+
+    let (mut narrow, mut wide) = (0, 0);
+    for key_len in (30_000..=u16::MAX as usize).step_by(501) {
+        // The key bounds of the table, each half of what they take.
+        let key = vec![b'k'; key_len / 2];
+        let payload = encoded(&writer, &key, &key)?;
+        let bound = without_keys + 2 * key.len() as u64 + 4;
+        assert!(payload <= bound, "keys of {key_len}: {payload} > {bound}");
+
+        // The end of a slice, counted on top of a payload of short keys.
+        writer.mark_lineage_end(vec![b'k'; key_len].into());
+        let payload = encoded(&writer, b"k", b"k")?;
+        writer.lineage_end = None;
+        let bound = 2 * frame(without_keys + 6) + writer.lineage_end_bound(key_len as u64);
+        assert!(
+            2 * frame(payload) <= bound,
+            "an end of {key_len}: 2 * {} > {bound}",
+            frame(payload)
+        );
+        if payload > u64::from(u16::MAX) {
+            wide += 1;
+        } else {
+            narrow += 1;
+        }
+    }
+    assert!(
+        narrow > 0 && wide > 0,
+        "premise: both widths are met, {narrow} and {wide}"
+    );
+    Ok(())
+}
+
 /// The meta block of a table of cells records every field column its groups
 /// hold, and later groups open more of them: the meta payload the estimates
 /// count grows with them, so it is what the table writes at `finish`.

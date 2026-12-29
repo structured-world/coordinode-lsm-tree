@@ -155,9 +155,10 @@ impl<'v> MergeWalk<'v> {
     fn find_tables(&mut self, key: &[u8], mut rank: u32) {
         let comparator = self.super_version.active_memtable.comparator.as_ref();
         let bounds = (Bound::Included(key), Bound::Included(key));
-        // A version stores a level as a u8 and a run as a u32, so they fit.
-        for (level_idx, level) in (0_u8..).zip(self.super_version.version.iter_levels()) {
-            for (run_idx, run) in (0_u32..).zip(level.iter()) {
+        // A version stores a level as a u8 and a run as a u32, so they fit. The
+        // counter comes second: first, it is counted once past the last level.
+        for (level, level_idx) in self.super_version.version.iter_levels().zip(0_u8..) {
+            for (run, run_idx) in level.iter().zip(0_u32..) {
                 let (lo, holding) = run
                     .range_overlap_indexes_cmp::<&[u8], _, _>(&bounds, comparator)
                     .and_then(|(lo, hi)| Some((lo, run.get(lo..=hi)?)))

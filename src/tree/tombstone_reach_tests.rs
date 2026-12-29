@@ -374,6 +374,98 @@ fn columnar_scan_stopped_at_its_first_batch_leaves_later_tombstones_alone() -> c
     Ok(())
 }
 
+/// Orders keys by their bytes, and panics once when its countdown runs out.
+#[cfg(feature = "columnar")]
+#[derive(Default)]
+struct PanicsOnce(core::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "columnar")]
+impl crate::UserComparator for PanicsOnce {
+    fn name(&self) -> &'static str {
+        "panics-once"
+    }
+
+    fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+        use core::sync::atomic::Ordering::Relaxed;
+
+        // Zero is not armed.
+        let left = self.0.load(Relaxed);
+        if left > 0 {
+            self.0.store(left - 1, Relaxed);
+            assert!(left > 1, "the comparator panics");
+        }
+        a.cmp(b)
+    }
+}
+
+/// A columnar scan asked on after a panic of the comparator was caught refuses,
+/// wherever in it the panic came. Guards against a scan going on without the
+/// deletions or the rows the step had taken out: rows shown that are deleted,
+/// or an end with rows left.
+#[cfg(feature = "columnar")]
+#[test]
+fn columnar_scan_resumed_after_a_comparator_panic_returns_an_error() -> crate::Result<()> {
+    use core::sync::atomic::Ordering::Relaxed;
+
+    let folder = tempfile::tempdir()?;
+    let comparator = Arc::new(PanicsOnce::default());
+    let AnyTree::Standard(tree) = Config::new(
+        &folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .comparator(comparator.clone())
+    .open()?
+    else {
+        panic!("a standard tree");
+    };
+    tree.update_runtime_config(|cfg| cfg.columnar = true)?;
+    // Disjoint tables, and two that overlap and are merged.
+    for keys in ["abc", "ghi", "mno", "np"] {
+        for key in keys.chars() {
+            tree.insert(key.to_string(), "v", 1);
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    // One deletion reaching over all groups, and one of its own in the last.
+    tree.remove_range("b", "o", 2);
+    tree.remove_range("p", "q", 3);
+
+    let mut panics = 0;
+    for countdown in 1.. {
+        let mut scan = tree.columnar_scan(
+            &[crate::table::columnar::COL_USER_KEY][..],
+            None,
+            crate::MAX_SEQNO,
+            ..,
+        )?;
+        comparator.0.store(countdown, Relaxed);
+        let mut rows = 0;
+        let panicked = loop {
+            match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| scan.next())) {
+                Ok(Some(batch)) => rows += batch?.row_count,
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
+        };
+        comparator.0.store(0, Relaxed);
+        if !panicked {
+            assert_eq!(rows, 2, "`a` and `o` are left");
+            break;
+        }
+        panics += 1;
+        for _ in 0..2 {
+            let resumed = scan.next();
+            assert!(
+                matches!(resumed, Some(Err(crate::Error::Io(_)))),
+                "panicked at comparison {countdown}, then: {resumed:?}"
+            );
+        }
+    }
+    assert!(panics > 10, "premise: the scan compares keys: {panics}");
+    Ok(())
+}
+
 /// A columnar scan returns the keys a row scan does, at every snapshot and
 /// over any range, where each table has deletions of its own and the memtable
 /// has some over all of them. Guards against one lost, or left over, as the

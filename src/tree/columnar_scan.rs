@@ -694,6 +694,7 @@ impl Tree {
             budget: self.config.columnar_scan_budget,
             peak_payload: core::cell::Cell::new(0),
             oversized: core::cell::Cell::new(0),
+            stepping: false,
             #[cfg(feature = "metrics")]
             metrics: self.0.metrics.clone(),
         })
@@ -1050,6 +1051,10 @@ struct Resolver {
 /// segment streams its table as it yields, one row group at a time, so a
 /// caller that stops early reads nothing more; a group of overlapping
 /// segments is merged when the scan reaches it.
+///
+/// A panic of the comparator, the projector or the merge operator leaves the
+/// scan refusing: a caller that catches it and asks again gets an error, never
+/// batches with deleted rows in them or an end with rows left.
 pub struct ColumnarScan {
     groups: alloc::collections::VecDeque<Group>,
     /// The range tombstones over the groups left.
@@ -1093,6 +1098,12 @@ pub struct ColumnarScan {
     peak_payload: core::cell::Cell<u64>,
     /// Reads past a segment's share, as [`Self::oversized_reads`] counts them.
     oversized: core::cell::Cell<u64>,
+
+    /// Whether a step is under way. A step takes the current group, or the
+    /// next one and its deletions, out of the scan while it runs the user's
+    /// comparator, projector and merge operator; one that panics leaves this
+    /// set, and a scan that finds it set refuses to go on without them.
+    stepping: bool,
 
     /// Where this scan's gather cost is recorded. Held rather than reached
     /// for through the tree because the scan outlives the call that built it.
@@ -2343,6 +2354,22 @@ impl Iterator for ColumnarScan {
     type Item = crate::Result<ColumnBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.stepping {
+            return Some(Err(Error::Io(crate::io::Error::new(
+                crate::io::ErrorKind::Other,
+                "an earlier step of this scan panicked",
+            ))));
+        }
+        self.stepping = true;
+        let batch = self.step();
+        self.stepping = false;
+        batch
+    }
+}
+
+impl ColumnarScan {
+    /// The next batch, from the current group or the ones after it.
+    fn step(&mut self) -> Option<crate::Result<ColumnBatch>> {
         loop {
             let mut support = self.support;
             if let Some(mut stream) = self.current.take() {

@@ -2834,6 +2834,49 @@ fn a_name_replaced_behind_a_barrier_is_never_half_replaced() {
     });
 }
 
+/// The entry of a file made durable by a barrier says nothing of a file linked
+/// under its name since: with every step kept, the name is gone until a sync
+/// covers the new entry. Guards against the first entry's sync being taken for
+/// the second one's.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_synced_entry_does_not_make_a_later_link_of_its_name_durable() {
+    with_copied_and_shared_links(|new, folder| {
+        let [a, b] = ["a", "b"].map(|name| format!("{folder}/{name}"));
+        for synced in [false, true] {
+            for kept in 0.. {
+                let fs = new();
+                fs.create_dir_all(Path::new(folder)).unwrap();
+                write_synced(&fs, folder, &b, b"B", SyncMode::Full);
+                write_synced(&fs, folder, &a, b"A", SyncMode::Barrier);
+                let first_synced = fs.ordered_steps();
+                fs.remove_file(Path::new(&a)).unwrap();
+                fs.hard_link(Path::new(&b), Path::new(&a)).unwrap();
+                if synced {
+                    fs.sync_directory_with(Path::new(folder), SyncMode::Barrier)
+                        .unwrap();
+                }
+                let steps = fs.ordered_steps();
+
+                fs.crash_keeping(kept);
+                let expected = if kept == first_synced {
+                    Some(&b"A"[..])
+                } else if synced && kept == steps {
+                    Some(&b"B"[..])
+                } else {
+                    None
+                };
+                let case = format!("{folder}, entry synced: {synced}, {kept} of {steps} kept");
+                assert_eq!(held(&fs, &a).as_deref(), expected, "{case}");
+                assert_eq!(held(&fs, &b).as_deref(), Some(&b"B"[..]), "{case}");
+                if kept == steps {
+                    break;
+                }
+            }
+        }
+    });
+}
+
 /// A name replaced behind a barrier and then renamed away leaves its new file
 /// under the last name, and a power loss that loses it all brings back the
 /// file removed first. Guards against the rename moving the removed file's

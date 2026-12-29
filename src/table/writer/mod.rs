@@ -1784,7 +1784,8 @@ impl Writer {
     ///
     /// Every other value it holds is fixed-width or fixed for the table once
     /// writing starts, so the payload of the finished table is this plus its
-    /// key bounds. The lineage markers `finish` may still add are counted.
+    /// key bounds. The lineage markers `finish` may still add are counted, and
+    /// so are the wider offsets of its entries that long keys bring.
     fn meta_payload_len_without_keys(&self) -> crate::Result<u64> {
         let mut params = self.meta_section_params(&[], &[], (0, 0), 0, (0, 0), 0);
         // From above: a filter this writer builds is not built yet, so its
@@ -1812,8 +1813,11 @@ impl Writer {
                 alloc::vec![TableId::MAX; crate::table::file_pool::WRITING_BELOW_CAP];
         }
         let mut payload = Vec::new();
-        encode_meta_payload(self.ecc, &params, &mut payload)?;
-        Ok(payload.len() as u64)
+        let entries = encode_meta_payload(self.ecc, &params, &mut payload)?;
+        // Every entry has an offset, of two bytes while the last one fits them
+        // and of four past that.
+        let widening = core::mem::size_of::<u32>() - core::mem::size_of::<u16>();
+        Ok((payload.len() + entries * widening) as u64)
     }
 
     /// Refreshes the held-state and finish-metadata estimates.
@@ -2838,10 +2842,12 @@ impl Writer {
     }
 
     /// Bytes [`Self::mark_lineage_end`] adds to the table for a key of
-    /// `key_len` bytes, from above: the property in both meta copies.
+    /// `key_len` bytes, from above: the property in both meta copies. That the
+    /// other entries' offsets widen with it is in [`Self::meta_payload_len`],
+    /// which the bound of any table starts from.
     #[cfg(feature = "std")]
     pub(crate) fn lineage_end_bound(&self, key_len: u64) -> u64 {
-        // The property's name, and its lengths, seqno and type.
+        // The property's name, and its lengths, seqno, type and offset.
         const ENTRY: u64 = b"lineage_end".len() as u64 + 32;
         2 * crate::table::block::framed_len_bound(
             ENTRY + key_len,
@@ -5973,12 +5979,13 @@ fn write_meta_section<W: crate::io::Write + crate::io::Seek>(
     write_meta_block(file_writer, block_buffer, encryption, ecc, table_id)
 }
 
-/// Encodes the meta block payload for `p` into `block_buffer`.
+/// Encodes the meta block payload for `p` into `block_buffer`, and returns how
+/// many entries it has.
 fn encode_meta_payload(
     ecc: Option<crate::table::block::EccParams>,
     p: &MetaSectionParams<'_>,
     block_buffer: &mut Vec<u8>,
-) -> crate::Result<()> {
+) -> crate::Result<usize> {
     // Record the EFFECTIVE Page-ECC scheme, not the requested one. On
     // builds without the `page_ecc` cargo feature, `with_ecc()` compiles to
     // the identity and no parity trailer is ever emitted, so the descriptor
@@ -6286,7 +6293,7 @@ fn encode_meta_payload(
 
     block_buffer.clear();
     DataBlock::encode_into(block_buffer, &meta_items, 1, 0.0)?;
-    Ok(())
+    Ok(meta_items.len())
 }
 
 /// Writes the meta block payload in `block_buffer` as the open section.

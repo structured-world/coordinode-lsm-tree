@@ -218,7 +218,7 @@ impl CrashState {
             self.pending_entries.remove(to);
         }
         let mut ordered = ordered.into_iter();
-        for _ in 0..count {
+        for kept_after in (0..count).rev() {
             let Some(sync) = ordered.next() else {
                 break;
             };
@@ -227,7 +227,7 @@ impl CrashState {
                 Ordered::Image(path, bytes) => self.set_durable_before(&path, bytes, later),
                 Ordered::Entries(entries) => {
                     for (entry, file) in &entries {
-                        self.entry_made_durable(entry, *file, later);
+                        self.entry_made_durable(entry, *file, later, kept_after);
                     }
                 }
                 // Kept, in its place: the file is gone from here on, and an
@@ -296,9 +296,14 @@ impl CrashState {
     /// loss, empty: the file was made with its entry, and the bytes written
     /// since are what no sync covered. One synced through another of its names
     /// has the bytes of that sync. `later` are the ordered steps issued after
-    /// the sync.
-    fn entry_made_durable(&mut self, path: &Path, file: bool, later: &[Ordered]) {
-        self.pending_entries.remove(path);
+    /// the sync, the first `kept` of which the power loss keeps: where one of
+    /// those takes the name, what holds it now is not what the sync covered,
+    /// and its entry waits for a sync of its own.
+    fn entry_made_durable(&mut self, path: &Path, file: bool, later: &[Ordered], kept: usize) {
+        let taken = |step: &Ordered| step.taking(path).is_some();
+        if !later.iter().take(kept).any(taken) {
+            self.pending_entries.remove(path);
+        }
         if file && !self.durable.contains_key(path) {
             let bytes = self
                 .names_before(path, later)
@@ -1118,7 +1123,7 @@ impl CrashFs {
         }
         state.settle_all();
         for (entry, file) in &covered {
-            state.entry_made_durable(entry, *file, &[]);
+            state.entry_made_durable(entry, *file, &[], 0);
         }
         Ok(())
     }
