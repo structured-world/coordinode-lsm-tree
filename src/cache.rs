@@ -452,12 +452,52 @@ pub(crate) enum RecordClaim<'a> {
 pub(crate) enum BatchedBlobClaim<'a> {
     /// Read it, then publish it.
     Lead(BlobLead<'a>),
-    /// Cached since the batch looked.
-    Cached,
-    /// Another read of it is in flight.
-    InFlight,
+    /// Another read has it in flight, or has cached it since the batch looked.
+    Elsewhere(SharedBlob),
     /// Read it without coordination.
     Alone,
+}
+
+/// A blob frame or packed record another read loads or has cached, held for a
+/// batched read to take once it leads no load. Held rather than looked up
+/// again: a full cache refuses a large value at first, and what it takes in
+/// may be gone by then.
+#[derive(Clone)]
+pub(crate) struct SharedBlob(SharedFrom);
+
+#[derive(Clone)]
+enum SharedFrom {
+    Load(crate::inflight::Join<Item, LoadIdentity>),
+    Cache(Item),
+}
+
+/// What a [`SharedBlob`] turned out to hold.
+pub(crate) enum TakenBlob {
+    /// A frame, `loaded` when it came from the other read itself.
+    Frame {
+        frame: alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>,
+        loaded: bool,
+    },
+    /// A packed record as the cache holds it.
+    Record(crate::Slice),
+}
+
+impl SharedBlob {
+    /// What the other read loaded, waiting for it while this thread leads no
+    /// load of a batch; `None` when that read failed, or has not ended and
+    /// cannot be waited for.
+    pub(crate) fn take(self) -> Option<TakenBlob> {
+        let (item, loaded) = match self.0 {
+            SharedFrom::Load(join) if crate::inflight::may_wait() => (join.wait()?, true),
+            SharedFrom::Load(join) => (join.try_take()?, true),
+            SharedFrom::Cache(item) => (item, false),
+        };
+        match item {
+            Item::BlobFrame(frame) => Some(TakenBlob::Frame { frame, loaded }),
+            Item::BlobRecord(record) => Some(TakenBlob::Record(record)),
+            _ => None,
+        }
+    }
 }
 
 /// The lead of a blob frame load, as [`BlockLead`] for a block.
@@ -875,21 +915,26 @@ impl Cache {
         );
         let lead = match self.loads.claim(key, identity) {
             crate::inflight::Claim::Lead(lead) => lead,
-            crate::inflight::Claim::Join(_) => return BatchedBlobClaim::InFlight,
+            crate::inflight::Claim::Join(join) => {
+                return BatchedBlobClaim::Elsewhere(SharedBlob(SharedFrom::Load(join)));
+            }
             crate::inflight::Claim::Alone => return BatchedBlobClaim::Alone,
         };
-        let cached = match (record, identity) {
-            (Some(index), _) => self.contains_blob_record(vlog_id, at, index),
-            // A cached head does not answer for the whole value.
-            (None, LoadIdentity::BlobValue) => {
-                self.get_blob_frame(vlog_id, at).is_some_and(|frame| {
-                    frame.header.kind != crate::vlog::blob_file::frame::FrameKind::Head
+        let cached = match record {
+            Some(index) => self
+                .get_blob_record(vlog_id, at, index)
+                .map(Item::BlobRecord),
+            None => self
+                .get_blob_frame(vlog_id, at)
+                // A cached head does not answer for the whole value.
+                .filter(|frame| {
+                    identity != LoadIdentity::BlobValue
+                        || frame.header.kind != crate::vlog::blob_file::frame::FrameKind::Head
                 })
-            }
-            (None, _) => self.contains_blob_frame(vlog_id, at),
+                .map(Item::BlobFrame),
         };
-        if cached {
-            return BatchedBlobClaim::Cached;
+        if let Some(cached) = cached {
+            return BatchedBlobClaim::Elsewhere(SharedBlob(SharedFrom::Cache(cached)));
         }
         BatchedBlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
     }

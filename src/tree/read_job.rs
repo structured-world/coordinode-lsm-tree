@@ -132,6 +132,12 @@ pub(super) enum Job {
     /// Reads the value the indirection `item`, the newest version of the key
     /// at `idx`, points to in the value log.
     Blob { idx: usize, item: InternalValue },
+    /// As [`Self::Blob`], out of `shared`, another read of the value.
+    BlobShared {
+        idx: usize,
+        item: InternalValue,
+        shared: crate::cache::SharedBlob,
+    },
     /// Opens the blob file `blob_file` for the value read tagged `tag`.
     OpenBlob {
         tag: usize,
@@ -283,6 +289,13 @@ impl Job {
                 idx,
                 value: match &ctx.values {
                     Values::Blob(source) => source.value(version, item).map(Some),
+                    Values::Inline => Ok(Some(item.value)),
+                },
+            },
+            Self::BlobShared { idx, item, shared } => JobDone::Value {
+                idx,
+                value: match &ctx.values {
+                    Values::Blob(source) => source.value_shared(version, item, shared).map(Some),
                     Values::Inline => Ok(Some(item.value)),
                 },
             },

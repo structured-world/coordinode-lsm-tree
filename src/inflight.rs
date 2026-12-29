@@ -432,8 +432,15 @@ where
     ticket: Option<Arc<Ticket<V, I>>>,
 }
 
-/// A waiter's hold on a load another request leads.
+/// A waiter's hold on a load another request leads. Held, it keeps the value
+/// the load publishes whether or not a cache does.
 pub(crate) struct Join<V, I>(Arc<Ticket<V, I>>);
+
+impl<V, I> Clone for Join<V, I> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 impl<V: Clone, I> Join<V, I> {
     /// Blocks until the leader settles, returning its value, or `None` when

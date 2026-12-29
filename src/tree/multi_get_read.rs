@@ -151,10 +151,10 @@ pub(super) struct MultiGetRead<'a, K> {
     /// path, which reports what is wrong as a single read would.
     alone: Vec<(usize, InternalValue)>,
     /// Values another read has in flight or has cached since they were
-    /// planned, to take on their own path, which waits for that read, once
-    /// nothing else of this one is out: a read waiting while it leads loads
-    /// could wait on one that waits on it.
-    later: Vec<(usize, InternalValue)>,
+    /// planned, each with its hold on that read, to take from it, waiting for
+    /// it if need be, once nothing else of this one is out: a read waiting
+    /// while it leads loads could wait on one that waits on it.
+    later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
     /// The merges walked, by slot; `None` once over.
     merges: Vec<Option<MergeKey<'a>>>,
     /// Merges whose block is back, to move on next.
@@ -297,9 +297,9 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             if leads {
                 match source.claim_read(&pending.read) {
                     ValueTurn::Read(lead) => pending.lead = lead,
-                    ValueTurn::Later => {
+                    ValueTurn::Later(shared) => {
                         self.blobs_ready.pop_front();
-                        self.leave_for_later(tag);
+                        self.leave_for_later(tag, shared);
                         continue;
                     }
                 }
@@ -319,20 +319,20 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     }
 
     /// Gives up the value read `tag`, not handed out, for its values to be
-    /// taken from the read that has them (see [`Self::later`]).
-    fn leave_for_later(&mut self, tag: usize) {
+    /// taken from `shared`, the read that has them (see [`Self::later`]).
+    fn leave_for_later(&mut self, tag: usize, shared: crate::cache::SharedBlob) {
         let Some(ValueReadOut::Blob(pending)) = self.reads.get_mut(tag).and_then(Option::take)
         else {
             debug_assert!(false, "only a value read is given up");
             return;
         };
         self.frames_out.remove(&pending.read.reads());
-        self.later.push((pending.idx, pending.item));
         let mut next = pending.waiters;
         while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
             next = waiter.next;
-            self.later.push((waiter.idx, waiter.item));
+            self.later.push((waiter.idx, waiter.item, shared.clone()));
         }
+        self.later.push((pending.idx, pending.item, shared));
         self.blob_file_read_over(pending.slot);
     }
 
@@ -968,8 +968,8 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
         // Counted among the jobs already too: with no other left, no load is
         // led here any more.
         if !self.later.is_empty() && self.jobs == self.later.len() {
-            for (idx, item) in self.later.drain(..) {
-                out.job(Job::Blob { idx, item });
+            for (idx, item, shared) in self.later.drain(..) {
+                out.job(Job::BlobShared { idx, item, shared });
             }
         }
         if self.jobs > 0 {

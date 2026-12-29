@@ -1417,6 +1417,112 @@ fn a_multi_get_repeating_a_key_another_read_is_loading_answers_each_from_it() ->
     Ok(())
 }
 
+/// A multi-get that found another read loading a value of its batch takes the
+/// value that read loaded, though the cache did not keep it: a full cache
+/// refuses a large value at first, and the batch comes back for the value only
+/// after its own reads.
+#[test]
+fn a_multi_get_takes_a_value_another_read_loaded_and_the_cache_did_not_keep() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let value =
+        |key: u8| -> Vec<u8> { (0..1_000_000_u32).map(|i| (i % 251) as u8 ^ key).collect() };
+    let config = || {
+        config(folder.path())
+            .with_kv_separation(Some(
+                crate::KvSeparationOptions::default().separation_threshold(1),
+            ))
+            .blob_compression(crate::CompressionType::None)
+            .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    };
+    {
+        // A blob file each, so each value is the first of its file.
+        let tree = config().open()?;
+        for key in [0_u8, 1] {
+            tree.insert([key], value(key), u64::from(key));
+            tree.flush_active_memtable(0)?;
+        }
+    }
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let cache = sharing_cache(64 << 20);
+    let tree = config().with_fs(fs).use_cache(Arc::clone(&cache)).open()?;
+    assert!(tree.contains_key([0], SeqNo::MAX)? && tree.contains_key([1], SeqNo::MAX)?);
+    let mut files: Vec<_> = tree
+        .current_version()
+        .blob_files
+        .iter()
+        .map(|file| (file.id(), file.0.path.to_string_lossy().into_owned()))
+        .collect();
+    files.sort_unstable();
+    let [(shared_file, shared_path), (_, own_path)] = &files[..] else {
+        panic!("one blob file per flush: {files:?}");
+    };
+
+    // The point read of key 0 is held until the batch, having passed key 0
+    // over, reads key 1; and that read until the point read is over and its
+    // value gone from the cache.
+    let (entered, passed, gone) = (
+        Arc::new(Barrier::new(2)),
+        Arc::new(Barrier::new(2)),
+        Arc::new(Barrier::new(2)),
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    {
+        let (passed, gone) = (Arc::clone(&passed), Arc::clone(&gone));
+        injector.hook_read_at(
+            own_path.clone(),
+            0,
+            Arc::new(move || {
+                passed.wait();
+                gone.wait();
+            }),
+        );
+    }
+    {
+        let (entered, reads) = (Arc::clone(&entered), Arc::clone(&reads));
+        injector.hook_read_at(
+            shared_path.clone(),
+            0,
+            Arc::new(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered.wait();
+                    passed.wait();
+                }
+            }),
+        );
+    }
+    let point = {
+        let tree = tree.clone();
+        std::thread::spawn(move || tree.get([0], SeqNo::MAX))
+    };
+    entered.wait();
+    let batch = {
+        let tree = tree.clone();
+        std::thread::spawn(move || tree.multi_get([[0_u8], [1], [2]], SeqNo::MAX))
+    };
+    let point = point.join().expect("reader")?.expect("key 0 is present");
+    let at = super::BlobFrameAt {
+        blob_file_id: *shared_file,
+        frame: 0,
+    };
+    let AnyTree::Blob(blob) = &tree else {
+        unreachable!("a separated tree opens as a blob tree");
+    };
+    assert!(cache.contains_blob_frame(blob.index.id, at), "self-check");
+    cache.data.remove(&super::blob_frame_key(blob.index.id, at));
+    gone.wait();
+
+    let batch = batch.join().expect("reader")?;
+    assert_eq!(*point, *value(0));
+    assert_eq!(
+        batch.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        [Some(&*value(0)), Some(&*value(1)), None]
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read of the value");
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    Ok(())
+}
+
 /// A head a range read left in the cache does not answer for its value: a
 /// multi-get reads the value whole, once, and leaves it cached whole.
 #[test]

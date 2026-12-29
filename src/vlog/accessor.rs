@@ -796,6 +796,59 @@ impl<'a> Accessor<'a> {
         }
     }
 
+    /// Caches `record`, the packed record `vhandle` names as another read of it
+    /// read it, when this read's policy says so and that read's did not, as
+    /// [`Self::take_shared`] does a frame.
+    fn take_shared_record(
+        &self,
+        tree_id: TreeId,
+        vhandle: &ValueHandle,
+        cache: &Cache,
+        record: &crate::Slice,
+    ) {
+        let at = vhandle.frame_at();
+        if !cache.contains_blob_record(tree_id, at, vhandle.index)
+            && (self.fill.fills()
+                || cache.admit_blob_record(tree_id, at, vhandle.index, record.len() as u64))
+        {
+            cache.fill_blob_record(tree_id, at, vhandle.index, record.clone());
+        }
+    }
+
+    /// The value of `key` that `vhandle` names, out of `shared`, another read
+    /// of it: `None` when that read failed or read no more than its head.
+    ///
+    /// # Errors
+    ///
+    /// What was read holds another key's value where `key`'s should be.
+    pub(crate) fn value_shared(
+        &self,
+        tree_id: TreeId,
+        key: &[u8],
+        vhandle: &ValueHandle,
+        cache: &Cache,
+        shared: crate::cache::SharedBlob,
+    ) -> crate::Result<Option<UserValue>> {
+        use crate::cache::TakenBlob;
+
+        match shared.take() {
+            Some(TakenBlob::Frame { frame, loaded }) => {
+                if loaded {
+                    self.take_shared(tree_id, vhandle.frame_at(), cache, &frame);
+                }
+                if frame.header.kind == FrameKind::Head {
+                    return Ok(None);
+                }
+                value_in(&frame, vhandle.index, key).map(Some)
+            }
+            Some(TakenBlob::Record(record)) => {
+                self.take_shared_record(tree_id, vhandle, cache, &record);
+                packed::cached_value(&record, key).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Frame `frame` of `blob_file`, read from the file and decoded by
     /// `decode`, counted as the read it is. What `ahead` names is asked for if
     /// it waits.
@@ -900,15 +953,7 @@ impl<'a> Accessor<'a> {
         // enough for waiting to pay: the others take the record it read.
         let lead = match cache.claim_blob_record(tree_id, at, vhandle.index) {
             crate::cache::RecordClaim::Shared(record) => {
-                // The read that led may not cache what it reads (its policy
-                // is its own, taken when it began): one whose policy does
-                // caches the shared record itself, as for a shared frame.
-                if !cache.contains_blob_record(tree_id, at, vhandle.index)
-                    && (self.fill.fills()
-                        || cache.admit_blob_record(tree_id, at, vhandle.index, record.len() as u64))
-                {
-                    cache.fill_blob_record(tree_id, at, vhandle.index, record.clone());
-                }
+                self.take_shared_record(tree_id, vhandle, cache, &record);
                 return packed::cached_value(&record, key).map(Some);
             }
             crate::cache::RecordClaim::Lead(lead) => {

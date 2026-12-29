@@ -478,9 +478,9 @@ pub(crate) struct ValueRead<'v> {
 pub(crate) enum ValueTurn<'c> {
     /// Issue it, leading its load where there is a lead.
     Read(Option<crate::cache::BlobLead<'c>>),
-    /// Another read has the value or is reading it: take it from there once
-    /// the batch leads no load.
-    Later,
+    /// Another read has the value or is reading it: take it from there, by
+    /// [`BlobSource::value_shared`], once the batch leads no load.
+    Later(crate::cache::SharedBlob),
 }
 
 /// What one batched read reads: a frame of a blob file, or one record of
@@ -704,8 +704,7 @@ impl BlobSource {
 
     /// Claims the load of what `read` is about to read, so a read missing it
     /// meanwhile waits for it instead of reading it again. Never waits: a
-    /// value another read has in flight is left for [`ValueTurn::Later`] where
-    /// that read caches it, and read here again where it may not.
+    /// value another read has in flight is left for [`ValueTurn::Later`].
     pub(crate) fn claim_read(&self, read: &ValueRead<'_>) -> ValueTurn<'_> {
         use crate::cache::BatchedBlobClaim;
 
@@ -719,9 +718,41 @@ impl BlobSource {
             .claim_batched_blob(self.tree_id, at, record, identity)
         {
             BatchedBlobClaim::Lead(lead) => ValueTurn::Read(Some(lead)),
-            BatchedBlobClaim::Cached => ValueTurn::Later,
-            BatchedBlobClaim::InFlight if self.fill.fills() => ValueTurn::Later,
-            BatchedBlobClaim::InFlight | BatchedBlobClaim::Alone => ValueTurn::Read(None),
+            BatchedBlobClaim::Elsewhere(shared) => ValueTurn::Later(shared),
+            BatchedBlobClaim::Alone => ValueTurn::Read(None),
+        }
+    }
+
+    /// The value `item`, an indirection, stands for in `version`, out of
+    /// `shared`, another read of it (see [`Self::claim_read`]), waited for if
+    /// it has not ended; read as [`Self::value`] reads it when that one failed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::value`].
+    pub(crate) fn value_shared(
+        &self,
+        version: &Version,
+        item: InternalValue,
+        shared: crate::cache::SharedBlob,
+    ) -> crate::Result<UserValue> {
+        let vhandle =
+            BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))?.vhandle;
+        let accessor = Accessor::new(
+            &version.blob_files,
+            self.fill,
+            #[cfg(feature = "metrics")]
+            Some(&self.metrics),
+        );
+        match accessor.value_shared(
+            self.tree_id,
+            &item.key.user_key,
+            &vhandle,
+            &self.cache,
+            shared,
+        )? {
+            Some(value) => Ok(value),
+            None => self.value(version, item),
         }
     }
 
