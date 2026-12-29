@@ -15,9 +15,11 @@
 //! | `pin` | `distinct` | entries of one key and seqno never repeat |
 //! | `pin` | `repeated` | every key written four times at one seqno |
 //!
-//! Every line is one JSON object with the median over the rounds, in
-//! nanoseconds per entry. `FLUSH_SEALED_ENTRIES` (default 100000) sets the
-//! entries per tree, `FLUSH_SEALED_ROUNDS` (default 7) the trees per case.
+//! Every line is one JSON object with the median, p99 and p999 over the
+//! rounds, in nanoseconds per entry. A round is one whole flush or walk, so
+//! p99 takes 100 rounds and p999 1000; with fewer it is `null`.
+//! `FLUSH_SEALED_ENTRIES` (default 100000) sets the entries per tree,
+//! `FLUSH_SEALED_ROUNDS` (default 7) the trees per case.
 
 #![expect(
     clippy::expect_used,
@@ -46,12 +48,39 @@ impl Layout {
     fn write(self, i: u64, entries: u64, per_memtable: u64) -> (u64, u64) {
         match self {
             Self::Ascending => (i, i),
-            // A prime above every entry count used, so no key repeats.
-            Self::Shuffled => (i * 15_485_863 % entries, i),
+            Self::Shuffled => (i * spread(entries) % entries, i),
             Self::Overwrite => (i % per_memtable, i),
             Self::Repeated => (i / REPEATS, i / REPEATS),
         }
     }
+}
+
+/// The factor that spreads `entries` shuffled keys: a prime that does not
+/// divide `entries`, or keys would repeat. A count both divide is far past
+/// what fits in memory.
+fn spread(entries: u64) -> u64 {
+    const FIRST: u64 = 15_485_863;
+    const SECOND: u64 = 15_485_867;
+    if entries.is_multiple_of(FIRST) {
+        SECOND
+    } else {
+        FIRST
+    }
+}
+
+/// The nanoseconds per entry below which `per_mille` of the sorted `samples`
+/// lie, or `null` where they are too few for a sample of its own.
+fn percentile(samples: &[Duration], per_mille: usize, written: u64) -> String {
+    if samples.len() * (1_000 - per_mille) < 1_000 {
+        return "null".to_owned();
+    }
+    samples
+        .get(samples.len() * per_mille / 1_000)
+        .map_or_else(|| "null".to_owned(), |s| per_entry(*s, written))
+}
+
+fn per_entry(elapsed: Duration, written: u64) -> String {
+    format!("{:.2}", elapsed.as_nanos() as f64 / written as f64)
 }
 
 /// A tree with `entries` writes in `memtables` sealed memtables, and the number
@@ -140,8 +169,10 @@ fn main() {
                 .get(samples.len() / 2)
                 .expect("at least one round ran");
             println!(
-                "{{\"case\":\"{arm}/{label}/m{memtables}\",\"ns_per_entry\":{:.2}}}",
-                median.as_nanos() as f64 / written as f64
+                "{{\"case\":\"{arm}/{label}/m{memtables}\",\"ns_per_entry\":{},\"p99\":{},\"p999\":{}}}",
+                per_entry(*median, written),
+                percentile(&samples, 990, written),
+                percentile(&samples, 999, written),
             );
         }
     }
