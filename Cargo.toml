@@ -632,6 +632,12 @@ path = "benches/flush_split.rs"
 required-features = ["zstd"]
 
 [[bench]]
+name = "flush_sealed"
+harness = false
+path = "benches/flush_sealed.rs"
+required-features = ["std"]
+
+[[bench]]
 name = "deferred_flush"
 harness = false
 path = "benches/deferred_flush.rs"
