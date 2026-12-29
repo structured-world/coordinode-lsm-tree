@@ -721,20 +721,26 @@ where
     #[inline(never)]
     fn claim_in(&self, shard: &Shard<K, V, I, S>, key: K, identity: I) -> Claim<'_, K, V, I, S> {
         let mut shard = shard.state.lock();
-        if let Some(ticket) = shard.loads.get(&key) {
-            return if ticket.identity == identity {
-                Claim::Join(Join(Arc::clone(ticket)))
-            } else {
-                Claim::Alone
-            };
-        }
-        if shard.loads.len() >= self.per_shard_limit {
+        let ShardState { loads, spare } = &mut *shard;
+        let in_flight = loads.len();
+        // Looked up once, for the load there and for the place of a new one.
+        let place = match loads.entry(key.clone()) {
+            hashbrown::hash_map::Entry::Occupied(load) => {
+                return if load.get().identity == identity {
+                    Claim::Join(Join(Arc::clone(load.get())))
+                } else {
+                    Claim::Alone
+                };
+            }
+            hashbrown::hash_map::Entry::Vacant(place) => place,
+        };
+        if in_flight >= self.per_shard_limit {
             return Claim::Alone;
         }
         // A spare ticket is held by nothing but the shard (and holds no value:
         // the close that kept it took it), so it is reset in place rather
         // than allocated anew.
-        let ticket = match shard.spare.pop() {
+        let ticket = match spare.pop() {
             Some(mut spare) => match Arc::get_mut(&mut spare) {
                 Some(unshared) => {
                     let previous = unshared.reset(identity);
@@ -745,7 +751,7 @@ where
             },
             None => Arc::new(Ticket::new(identity)),
         };
-        shard.loads.insert(key.clone(), Arc::clone(&ticket));
+        place.insert(Arc::clone(&ticket));
         drop(shard);
         Claim::Lead(Lead {
             loads: self,
@@ -970,12 +976,11 @@ where
     /// settled at all, and is kept for reuse.
     fn close(&self, key: &K, mut ticket: Arc<Ticket<V, I>>) -> Option<Arc<Ticket<V, I>>> {
         let mut shard = self.shard(key).state.lock();
-        if shard
-            .loads
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, &ticket))
+        // Looked up once, for the check and the removal.
+        if let hashbrown::hash_map::Entry::Occupied(load) = shard.loads.entry(key.clone())
+            && Arc::ptr_eq(load.get(), &ticket)
         {
-            shard.loads.remove(key);
+            load.remove();
         }
         // Out of the registry, the ticket gains no new holder, so a ticket
         // only the lead holds now has no waiter and never will.
