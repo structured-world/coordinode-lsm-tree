@@ -297,7 +297,8 @@ fn restored_blob_tree_reads_as_the_source_at_the_pin() -> lsm_tree::Result<()> {
     restore_matches_the_source(true)
 }
 
-/// Appends the operands to the base, so their order shows in the result.
+/// Appends each operand to the base behind a separator, so the operands' order
+/// and where one ends and the next begins show in the result.
 struct Concat;
 
 impl lsm_tree::MergeOperator for Concat {
@@ -309,6 +310,7 @@ impl lsm_tree::MergeOperator for Concat {
     ) -> lsm_tree::Result<lsm_tree::UserValue> {
         let mut merged = base_value.unwrap_or_default().to_vec();
         for operand in operands {
+            merged.push(b'|');
             merged.extend_from_slice(operand);
         }
         Ok(merged.into())
@@ -435,7 +437,7 @@ fn restore_of_merge_operands_at_one_seqno_keeps_order_and_count() -> lsm_tree::R
             }
         },
         2,
-        Some(b"base:xxyzxxw"),
+        Some(b"base:|x|x|y|z|x|x|w"),
     )
 }
 

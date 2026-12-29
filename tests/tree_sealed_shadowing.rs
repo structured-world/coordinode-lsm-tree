@@ -1,7 +1,8 @@
 use lsm_tree::{AbstractTree, Config, SeqNo, SequenceNumberCounter, get_tmp_folder};
 use test_log::test;
 
-/// Appends the operands to the base, so their order shows in the result.
+/// Appends each operand to the base behind a separator, so the operands' order
+/// and where one ends and the next begins show in the result.
 struct Concat;
 
 impl lsm_tree::MergeOperator for Concat {
@@ -13,6 +14,7 @@ impl lsm_tree::MergeOperator for Concat {
     ) -> lsm_tree::Result<lsm_tree::UserValue> {
         let mut merged = base_value.unwrap_or_default().to_vec();
         for operand in operands {
+            merged.push(b'|');
             merged.extend_from_slice(operand);
         }
         Ok(merged.into())
@@ -56,7 +58,7 @@ fn flush_of_equal_versions_in_two_memtables_keeps_the_last_write() -> lsm_tree::
             let check = |when: &str| -> lsm_tree::Result<()> {
                 for (key, expected) in [
                     ("deleted", None),
-                    ("merged", Some("base:xyz")),
+                    ("merged", Some("base:|x|y|z")),
                     ("overwritten", Some("new")),
                     ("written", Some("new")),
                 ] {

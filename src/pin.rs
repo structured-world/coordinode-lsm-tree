@@ -325,8 +325,12 @@ impl PinnedVersion {
         let seqno = self.seqno;
         self.sealed
             .iter()
-            .flat_map(|memtable| WriteOrder::new(memtable.iter()))
-            .filter(move |entry| entry.key.seqno < seqno)
+            .flat_map(move |memtable| {
+                // Before the runs are gathered: one run has one seqno, so it
+                // is left out whole and never held back for nothing.
+                let published = memtable.iter().filter(move |entry| entry.key.seqno < seqno);
+                WriteOrder::new(published)
+            })
             .map(|entry| PinnedEntry {
                 key: entry.key.user_key,
                 value: entry.value,
