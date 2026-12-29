@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798571815594,
+  "lastUpdate": 1798578170336,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -107806,6 +107806,102 @@ window.BENCHMARK_DATA = {
             "value": 385853.3252590695,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 8.3us | P99.9: 48.3us\nthreads: 1 | elapsed: 0.52s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5835425ea666b08ba7448cef45cd0acad46a764b",
+          "message": "ci(deps): bump codecov/codecov-action from 7.1.1 to 7.2.0 (#1198)\n\nBumps\n[codecov/codecov-action](https://github.com/codecov/codecov-action) from\n7.1.1 to 7.2.0.\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/codecov/codecov-action/releases\">codecov/codecov-action's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v7.2.0</h2>\n<h2>What's Changed</h2>\n<ul>\n<li>feat: report the action name and version to the CLI by <a\nhref=\"https://github.com/thomasrockhu-codecov\"><code>@​thomasrockhu-codecov</code></a>\nin <a\nhref=\"https://redirect.github.com/codecov/codecov-action/pull/1983\">codecov/codecov-action#1983</a></li>\n</ul>\n<p>Uploads now identify the action to Codecov (<code>--wrapper\ngithub-actions-7.2.0</code>) when the CLI is 11.4.0 or later. Workflows\nthat pin an older CLI <code>version</code> are unchanged. Bumps the\nCodecov Wrapper to 0.4.0.</p>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/codecov/codecov-action/compare/v7.1.1...v7.2.0\">https://github.com/codecov/codecov-action/compare/v7.1.1...v7.2.0</a></p>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/codecov/codecov-action/commit/84b928902c8a96b3233d9019a0c1384c2a593d32\"><code>84b9289</code></a>\nfeat: report the action name and version to the CLI (<a\nhref=\"https://redirect.github.com/codecov/codecov-action/issues/1983\">#1983</a>)</li>\n<li>See full diff in <a\nhref=\"https://github.com/codecov/codecov-action/compare/303a32d7a59b442fa8d48b6a1cc6825c09c847a5...84b928902c8a96b3233d9019a0c1384c2a593d32\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-29T19:04:49Z",
+          "tree_id": "01a9d4ce53b3dc886b2e013dc68e507291a86fb6",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/5835425ea666b08ba7448cef45cd0acad46a764b"
+        },
+        "date": 1798578169019,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 59880.2840434184,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 19.8us | P99.9: 46.4us\nthreads: 1 | elapsed: 8.94s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 2390959.600039322,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.08s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 814505.6085756624,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.3us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.25s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 415201.15278274944,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.1us | P99.9: 28.3us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3527129.960595257,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.6us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 288204.35860933445,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.2us | P99.9: 15.3us\nthreads: 1 | elapsed: 0.69s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 168219.75626732036,
+            "unit": "ops/sec",
+            "extra": "P50: 4.2us | P99: 10.1us | P99.9: 24.2us\nthreads: 1 | elapsed: 1.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 642440.6845838941,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.8us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.31s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 509452.5442573334,
+            "unit": "ops/sec",
+            "extra": "P50: 1.8us | P99: 2.2us | P99.9: 12.5us\nthreads: 1 | elapsed: 0.39s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 853711.1116553994,
+            "unit": "ops/sec",
+            "extra": "P50: 1.0us | P99: 2.6us | P99.9: 11.4us\nthreads: 1 | elapsed: 0.23s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 910771.5765805272,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 0.9us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 215552.5555310131,
+            "unit": "ops/sec",
+            "extra": "P50: 2.5us | P99: 17.1us | P99.9: 271.1us\nthreads: 1 | elapsed: 0.93s | num: 200000 | iterations: 3"
           }
         ]
       }
