@@ -15,11 +15,12 @@
 //! and the memtable contents.
 
 use crate::{
-    InternalValue, SeqNo, UserKey, UserValue, ValueType,
-    comparator::same_held_key,
+    SeqNo, UserKey, UserValue, ValueType,
+    comparator::same_user_key,
     deletion_pause::DeletionPause,
     encryption::EncryptionProvider,
     fs::{Fs, FsFile, FsOpenOptions, MemFs, SyncMode},
+    memtable::skiplist::Entry,
     path::{Path, PathBuf},
     runtime_config::RuntimeConfig,
     tree::sealed::SealedMemtables,
@@ -328,14 +329,20 @@ impl PinnedVersion {
             .flat_map(move |memtable| {
                 // Before the runs are gathered: one run has one seqno, so it
                 // is left out whole and never held back for nothing.
-                let published = memtable.iter().filter(move |entry| entry.key.seqno < seqno);
+                let published = memtable
+                    .items
+                    .iter()
+                    .filter(move |entry| entry.seqno() < seqno);
                 WriteOrder::new(published)
             })
-            .map(|entry| PinnedEntry {
-                key: entry.key.user_key,
-                value: entry.value,
-                seqno: entry.key.seqno,
-                value_type: entry.key.value_type,
+            .map(|entry| {
+                let entry = entry.internal_value();
+                PinnedEntry {
+                    key: entry.key.user_key,
+                    value: entry.value,
+                    seqno: entry.key.seqno,
+                    value_type: entry.key.value_type,
+                }
             })
     }
 
@@ -358,14 +365,16 @@ impl PinnedVersion {
 
 /// A memtable's entries with those of one key and seqno in the order they were
 /// written. The memtable lists such equal entries newest first; only a run of
-/// them is held back, everything else passes through.
-struct WriteOrder<I: Iterator<Item = InternalValue>> {
+/// them is held back, everything else passes through. The entries stay where
+/// they lie: looking ahead reads the next one's header, and its key only when
+/// the seqnos are equal.
+struct WriteOrder<'a, I: Iterator<Item = Entry<'a>>> {
     entries: Peekable<I>,
     /// What is left of the current run, the next entry to hand out last.
-    run: Vec<InternalValue>,
+    run: Vec<Entry<'a>>,
 }
 
-impl<I: Iterator<Item = InternalValue>> WriteOrder<I> {
+impl<'a, I: Iterator<Item = Entry<'a>>> WriteOrder<'a, I> {
     fn new(entries: I) -> Self {
         Self {
             entries: entries.peekable(),
@@ -374,17 +383,16 @@ impl<I: Iterator<Item = InternalValue>> WriteOrder<I> {
     }
 }
 
-impl<I: Iterator<Item = InternalValue>> Iterator for WriteOrder<I> {
-    type Item = InternalValue;
+impl<'a, I: Iterator<Item = Entry<'a>>> Iterator for WriteOrder<'a, I> {
+    type Item = Entry<'a>;
 
-    fn next(&mut self) -> Option<InternalValue> {
+    fn next(&mut self) -> Option<Entry<'a>> {
         if let Some(entry) = self.run.pop() {
             return Some(entry);
         }
         let mut oldest = self.entries.next()?;
         while let Some(older) = self.entries.next_if(|next| {
-            next.key.seqno == oldest.key.seqno
-                && same_held_key(&next.key.user_key, &oldest.key.user_key)
+            next.seqno() == oldest.seqno() && same_user_key(next.user_key(), oldest.user_key())
         }) {
             self.run.push(core::mem::replace(&mut oldest, older));
         }
