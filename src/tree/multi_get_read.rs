@@ -181,8 +181,13 @@ pub(super) struct MultiGetRead<'a, K> {
     /// The values waiting on another value's read, chained per read from
     /// [`BlobRead::waiters`]; `None` once taken.
     waiters: Vec<Option<Waiter>>,
-    /// The bytes of the value reads out.
+    /// The bytes of the value reads out, and of those back and not decoded.
     blob_bytes_out: usize,
+    /// The value reads handed out and not yet back.
+    blob_reads_out: usize,
+    /// Value reads back and not decoded, offered to the reads waiting on them
+    /// while this one decodes the next, latest last.
+    offered: Vec<(BlobRead<'a>, crate::cache::BlobOffer<'a>)>,
 }
 
 /// The most bytes of separated values out at once, one value always let out:
@@ -262,6 +267,8 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             frames_out: crate::HashMap::default(),
             waiters: Vec::new(),
             blob_bytes_out: 0,
+            blob_reads_out: 0,
+            offered: Vec::new(),
         }
     }
 
@@ -299,7 +306,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                     ValueTurn::Read(lead) => pending.lead = lead,
                     ValueTurn::Later(shared) => {
                         self.blobs_ready.pop_front();
-                        self.leave_for_later(tag, shared);
+                        self.leave_for_later(tag, &shared);
                         continue;
                     }
                 }
@@ -314,25 +321,32 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 buf: crate::fs::QueuedBuf::new(len),
             });
             self.blob_bytes_out += len;
+            self.blob_reads_out += 1;
             self.blobs_ready.pop_front();
         }
     }
 
     /// Gives up the value read `tag`, not handed out, for its values to be
     /// taken from `shared`, the read that has them (see [`Self::later`]).
-    fn leave_for_later(&mut self, tag: usize, shared: crate::cache::SharedBlob) {
+    fn leave_for_later(&mut self, tag: usize, shared: &crate::cache::SharedBlob) {
         let Some(ValueReadOut::Blob(pending)) = self.reads.get_mut(tag).and_then(Option::take)
         else {
             debug_assert!(false, "only a value read is given up");
             return;
         };
+        self.take_later(pending, shared);
+    }
+
+    /// Leaves the values of `pending`, whose read is not this one's to decode,
+    /// to be taken from `shared`, the read that has them.
+    fn take_later(&mut self, pending: BlobRead<'a>, shared: &crate::cache::SharedBlob) {
         self.frames_out.remove(&pending.read.reads());
         let mut next = pending.waiters;
         while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
             next = waiter.next;
             self.later.push((waiter.idx, waiter.item, shared.clone()));
         }
-        self.later.push((pending.idx, pending.item, shared));
+        self.later.push((pending.idx, pending.item, shared.clone()));
         self.blob_file_read_over(pending.slot);
     }
 
@@ -538,9 +552,12 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     }
 
     /// Takes back a value read: checked and taken as the key's value, or, when
-    /// it failed or does not check out, left to the value's own path.
+    /// it failed or does not check out, left to the value's own path. One that
+    /// other reads wait on, with more reads of this one still to come back, is
+    /// offered to them instead: they decode it while this one takes the next,
+    /// where they would otherwise wait for one thread to decode the batch.
     fn blob_read_done(&mut self, mut pending: BlobRead<'a>, done: crate::fs::ReadDone) {
-        self.blob_bytes_out -= pending.read.len;
+        self.blob_reads_out -= 1;
         // Handed on with the value, or, when there is none, let go here so the
         // reads waiting on it read for themselves.
         let lead = pending.lead.take();
@@ -550,18 +567,64 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             Ok(()) => done.buf.into_slice(),
             Err(_) => None,
         };
-        let (value, decoded) = match (&self.ctx.values, frame) {
+        let (lead, frame) = match (lead, frame) {
+            (Some(lead), Some(frame)) if self.blob_reads_out > 0 && lead.has_waiters() => {
+                self.offered.push((pending, lead.offer(frame)));
+                return;
+            }
+            read => read,
+        };
+        let finished = match (&self.ctx.values, frame) {
             (Values::Blob(source), Some(frame)) => source
                 .finish_value(
                     self.ctx.version(),
                     &pending.item.key.user_key,
-                    &pending.read,
+                    pending.read.value_at(),
                     &frame,
                     lead,
                 )
                 .unwrap_or((None, None)),
             _ => (None, None),
         };
+        self.blob_finished(pending, finished);
+    }
+
+    /// Takes back the value reads offered to others: one nobody took is
+    /// decoded here, one taken is left to be taken from the read that has it.
+    /// The latest first, as those waiting take the earliest first.
+    fn take_back_offered(&mut self) {
+        while let Some((pending, offer)) = self.offered.pop() {
+            match offer.take_back() {
+                Ok((lead, bytes)) => {
+                    let finished = match &self.ctx.values {
+                        Values::Blob(source) => source.finish_offered(
+                            self.ctx.version(),
+                            &pending.item.key.user_key,
+                            pending.read.value_at(),
+                            &bytes,
+                            lead,
+                        ),
+                        Values::Inline => (None, None),
+                    };
+                    self.blob_finished(pending, finished);
+                }
+                Err(shared) => {
+                    self.blob_bytes_out -= pending.read.len;
+                    self.take_later(pending, &shared);
+                }
+            }
+        }
+    }
+
+    /// Takes the value a read of this batch was decoded to, with the frame it
+    /// lies in when that holds other values; without one, the value goes on
+    /// its own path.
+    fn blob_finished(
+        &mut self,
+        pending: BlobRead<'a>,
+        (value, decoded): (Option<UserValue>, Option<crate::vlog::accessor::HeldFrame>),
+    ) {
+        self.blob_bytes_out -= pending.read.len;
         self.blob_file_read_over(pending.slot);
         self.frames_out.remove(&pending.read.reads());
         match value {
@@ -958,6 +1021,7 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
             self.resolved = true;
             self.resolve(out);
         }
+        self.take_back_offered();
         // Counted among the jobs already, as the reads they replace were.
         for (idx, item) in self.alone.drain(..) {
             out.job(Job::Blob { idx, item });
@@ -966,11 +1030,12 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
         self.open_files(out);
         self.issue_blobs(out);
         // Counted among the jobs already too: with no other left, no load is
-        // led here any more.
+        // led here any more. One value is taken per job, whichever is there
+        // first, and the rest come back with it.
         if !self.later.is_empty() && self.jobs == self.later.len() {
-            for (idx, item, shared) in self.later.drain(..) {
-                out.job(Job::BlobShared { idx, item, shared });
-            }
+            out.job(Job::BlobsShared {
+                later: core::mem::take(&mut self.later),
+            });
         }
         if self.jobs > 0 {
             return None;
@@ -986,6 +1051,13 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
     fn job_done<S: ReadSink<'a>>(&mut self, done: JobDone, out: &mut S) {
         match done {
             JobDone::Value { idx, value } => self.value_done(idx, value),
+            JobDone::BlobShared { taken, later } => {
+                debug_assert!(self.later.is_empty(), "handed out whole, with nothing out");
+                self.later = later;
+                if let Some((idx, value)) = taken {
+                    self.value_done(idx, value.map(Some));
+                }
+            }
             JobDone::MergeLocated { tag, located } => self.merge_located(tag, located, out),
             done => {
                 if let Some(tables) = &mut self.tables {

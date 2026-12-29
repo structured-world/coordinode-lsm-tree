@@ -16,6 +16,11 @@
 //! waiters then load on their own and meet the real outcome themselves, so an
 //! error is never cached and never handed to a reader that did not cause it.
 //!
+//! A leader that read several objects at once decodes them one after another.
+//! What it has yet to decode it offers to the requests waiting for it: one of
+//! them takes the lead with the bytes, decodes them and publishes for all, so
+//! waiters work beside the leader instead of sitting out its whole batch.
+//!
 //! Waiting blocks the thread. A load served from the page cache settles in
 //! microseconds, less than parking and waking a thread costs, so a waiter
 //! first spins and yields for about that long; only a slower load parks it,
@@ -59,6 +64,11 @@ struct Ticket<V, I> {
     identity: I,
     value: UnsafeCell<Option<V>>,
     is_settled: AtomicBool,
+    /// Whether `offer` holds something, so a waiter looks without the lock.
+    is_offered: AtomicBool,
+    /// What the load read and has yet to decode, while its lead offers it to
+    /// the waiters: whoever takes it out holds the lead (see [`Lead::offer`]).
+    offer: Mutex<Option<crate::Slice>>,
     /// Waiters that spun out and park on the ticket's address; the lead
     /// wakes them, all at once, only if any did.
     #[cfg(feature = "std")]
@@ -77,8 +87,53 @@ impl<V, I> Ticket<V, I> {
             identity,
             value: UnsafeCell::new(None),
             is_settled: AtomicBool::new(false),
+            is_offered: AtomicBool::new(false),
+            offer: Mutex::new(None),
             #[cfg(feature = "std")]
             parked: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Offers `bytes`, what the load read, to its waiters and wakes them.
+    fn put_offer(&self, bytes: crate::Slice) {
+        let mut offer = self.offer.lock();
+        *offer = Some(bytes);
+        // Under the lock, as taking it is, so the mark says what is there.
+        self.is_offered.store(true, Ordering::SeqCst);
+        drop(offer);
+        self.wake_parked();
+    }
+
+    /// Takes what is offered; whoever gets it leads the load from here on.
+    fn take_offer(&self) -> Option<crate::Slice> {
+        if !self.is_offered.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut offer = self.offer.lock();
+        let bytes = offer.take();
+        // Under the lock, so it never clears the mark of a later offer.
+        self.is_offered.store(false, Ordering::SeqCst);
+        drop(offer);
+        bytes
+    }
+
+    /// Wakes the waiters parked on the ticket, if any did. Called after a
+    /// sequentially consistent store of what they wait for: a waiter counts
+    /// itself parked, then checks for it under the parking lot's queue lock
+    /// before it sleeps, so either it sees the store and never sleeps, or this
+    /// sees it counted and wakes it, the queue lock ordering the wake after
+    /// its check.
+    fn wake_parked(&self) {
+        #[cfg(feature = "std")]
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            // SAFETY: the key is this ticket's address, which only its own
+            // waiters park on.
+            unsafe {
+                parking_lot_core::unpark_all(
+                    self.park_key(),
+                    parking_lot_core::DEFAULT_UNPARK_TOKEN,
+                );
+            }
         }
     }
 
@@ -102,22 +157,7 @@ impl<V, I> Ticket<V, I> {
             *self.value.get() = value;
         }
         self.is_settled.store(true, Ordering::SeqCst);
-        // A waiter counts itself parked, then checks `is_settled` under the
-        // parking lot's queue lock before it sleeps; both sides are
-        // sequentially consistent, so either it sees the ticket settled and
-        // never sleeps, or this sees it counted and wakes it, the queue lock
-        // ordering the wake after its check.
-        #[cfg(feature = "std")]
-        if self.parked.load(Ordering::SeqCst) > 0 {
-            // SAFETY: the key is this ticket's address, which only its own
-            // waiters park on.
-            unsafe {
-                parking_lot_core::unpark_all(
-                    self.park_key(),
-                    parking_lot_core::DEFAULT_UNPARK_TOKEN,
-                );
-            }
-        }
+        self.wake_parked();
     }
 
     /// The settled outcome, or `None` while the load runs.
@@ -136,6 +176,10 @@ impl<V, I> Ticket<V, I> {
     fn reset(&mut self, identity: I) -> Option<V> {
         self.identity = identity;
         *self.is_settled.get_mut() = false;
+        debug_assert!(
+            !*self.is_offered.get_mut(),
+            "an offer is taken before its load closes"
+        );
         #[cfg(feature = "std")]
         {
             *self.parked.get_mut() = 0;
@@ -147,10 +191,17 @@ impl<V, I> Ticket<V, I> {
 impl<V: Clone, I> Ticket<V, I> {
     /// Waits for the leader, returning its value, or `None` when it gave up.
     fn wait(&self) -> Option<V> {
+        self.wait_until(|ticket| ticket.is_settled.load(Ordering::SeqCst));
+        self.try_take()
+    }
+
+    /// Waits until `ready` holds, which only a settled or an offered load
+    /// makes true.
+    fn wait_until(&self, ready: impl Fn(&Self) -> bool) {
         let mut round = 0;
         loop {
-            if let Some(outcome) = self.outcome() {
-                return outcome.clone();
+            if ready(self) {
+                return;
             }
             // `round` stops counting at its last stage, so it stays at most
             // `SPIN_ROUNDS + YIELD_ROUNDS`.
@@ -163,7 +214,7 @@ impl<V: Clone, I> Ticket<V, I> {
                 #[cfg(feature = "std")]
                 {
                     if round >= SPIN_ROUNDS + YIELD_ROUNDS {
-                        return self.park();
+                        return self.park(ready);
                     }
                     std::thread::yield_now();
                     round += 1;
@@ -175,19 +226,19 @@ impl<V: Clone, I> Ticket<V, I> {
         }
     }
 
-    /// Sleeps until the lead settles the load.
+    /// Sleeps until `ready` holds.
     #[cfg(feature = "std")]
-    fn park(&self) -> Option<V> {
+    fn park(&self, ready: impl Fn(&Self) -> bool) {
         self.parked.fetch_add(1, Ordering::SeqCst);
-        while !self.is_settled.load(Ordering::SeqCst) {
+        while !ready(self) {
             // SAFETY: the key is this ticket's address, which only its own
             // waiters park on, and the callbacks neither panic nor call into
-            // the parking lot. A wake that finds the ticket still pending
-            // (a spurious one) parks again.
+            // the parking lot. A wake that finds nothing ready (a spurious
+            // one, or an offer somebody else took) parks again.
             unsafe {
                 parking_lot_core::park(
                     self.park_key(),
-                    || !self.is_settled.load(Ordering::SeqCst),
+                    || !ready(self),
                     || {},
                     |_, _| {},
                     parking_lot_core::DEFAULT_PARK_TOKEN,
@@ -195,7 +246,6 @@ impl<V: Clone, I> Ticket<V, I> {
                 );
             }
         }
-        self.outcome().and_then(Option::clone)
     }
 
     /// The leader's value if it has published one, without waiting.
@@ -458,6 +508,69 @@ impl<V: Clone, I> Join<V, I> {
     pub(crate) fn try_take(&self) -> Option<V> {
         self.0.try_take()
     }
+
+    /// Whether the load has ended, with a value or without one.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.0.is_settled.load(Ordering::Acquire)
+    }
+
+    /// Whether what the load read is offered now.
+    pub(crate) fn is_offered(&self) -> bool {
+        self.0.is_offered.load(Ordering::Acquire)
+    }
+
+    /// Blocks until the load has ended or what it read is offered. Another
+    /// waiter may take the offer first, so the caller looks again.
+    pub(crate) fn wait_for_offer(&self) {
+        self.0.wait_until(|ticket| {
+            ticket.is_settled.load(Ordering::SeqCst) || ticket.is_offered.load(Ordering::SeqCst)
+        });
+    }
+}
+
+/// The lead of a load and what the load read, still to be decoded.
+pub(crate) type LedBytes<'a, K, V, I, S> = (Lead<'a, K, V, I, S>, crate::Slice);
+
+/// What a lead read, offered to the requests waiting on its load for one of
+/// them to decode (see [`Lead::offer`]). Dropped, it takes the offer back and
+/// abandons the load, unless a waiter has it by then.
+pub(crate) struct Offer<'a, K, V, I, S>
+where
+    K: Eq + Hash + Clone,
+    S: BuildHasher,
+{
+    loads: &'a InflightLoads<K, V, I, S>,
+    key: K,
+    /// Present until the offer is taken back.
+    ticket: Option<Arc<Ticket<V, I>>>,
+}
+
+impl<'a, K, V, I, S> Offer<'a, K, V, I, S>
+where
+    K: Eq + Hash + Clone,
+    S: BuildHasher,
+{
+    /// Takes the offer back: the lead and what it read, or, when a waiter has
+    /// taken it, a hold on the load that waiter now leads.
+    pub(crate) fn take_back(mut self) -> Result<LedBytes<'a, K, V, I, S>, Join<V, I>> {
+        let Some(ticket) = self.ticket.take() else {
+            unreachable!("an offer holds its ticket until it is taken back or dropped");
+        };
+        self.loads.lead_offered(self.key.clone(), Join(ticket))
+    }
+}
+
+impl<K, V, I, S> Drop for Offer<'_, K, V, I, S>
+where
+    K: Eq + Hash + Clone,
+    S: BuildHasher,
+{
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            // The lead got back is dropped here, which abandons the load.
+            drop(self.loads.lead_offered(self.key.clone(), Join(ticket)));
+        }
+    }
 }
 
 impl<K, V, I, S> Lead<'_, K, V, I, S>
@@ -503,11 +616,27 @@ where
     }
 }
 
-impl<K, V, I, S> Lead<'_, K, V, I, S>
+impl<'a, K, V, I, S> Lead<'a, K, V, I, S>
 where
     K: Eq + Hash + Clone,
     S: BuildHasher,
 {
+    /// Offers `bytes`, what this load read and has yet to decode, to the
+    /// requests waiting on it: a lead with other loads to finish first has
+    /// one of them decode this one meanwhile. The one that takes the offer
+    /// leads the load; the offer handed back takes it back if none has.
+    pub(crate) fn offer(mut self, bytes: crate::Slice) -> Offer<'a, K, V, I, S> {
+        let ticket = self.ticket.take();
+        if let Some(ticket) = &ticket {
+            ticket.put_offer(bytes);
+        }
+        Offer {
+            loads: self.loads,
+            key: self.key.clone(),
+            ticket,
+        }
+    }
+
     /// Closes the load and settles it with the value `value` builds (`None`
     /// when it failed) for the requests waiting on it; a no-op once done.
     fn finish(&mut self, value: Option<impl FnOnce() -> V>) {
@@ -792,6 +921,26 @@ where
             .iter()
             .map(|shard| shard.0.load_nanos.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// Takes what the load `join` waits on, the load of `key`, offers: the
+    /// lead of it and what it read, or `join` back when it offers nothing.
+    pub(crate) fn lead_offered(
+        &self,
+        key: K,
+        join: Join<V, I>,
+    ) -> Result<LedBytes<'_, K, V, I, S>, Join<V, I>> {
+        match join.0.take_offer() {
+            Some(bytes) => Ok((
+                Lead {
+                    loads: self,
+                    key,
+                    ticket: Some(join.0),
+                },
+                bytes,
+            )),
+            None => Err(join),
+        }
     }
 
     fn shard(&self, key: &K) -> &Shard<K, V, I, S> {

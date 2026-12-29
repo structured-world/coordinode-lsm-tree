@@ -132,11 +132,10 @@ pub(super) enum Job {
     /// Reads the value the indirection `item`, the newest version of the key
     /// at `idx`, points to in the value log.
     Blob { idx: usize, item: InternalValue },
-    /// As [`Self::Blob`], out of `shared`, another read of the value.
-    BlobShared {
-        idx: usize,
-        item: InternalValue,
-        shared: crate::cache::SharedBlob,
+    /// Takes one of the values other reads are loading, whichever comes first:
+    /// for each, its key's index, its indirection and its hold on that read.
+    BlobsShared {
+        later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
     },
     /// Opens the blob file `blob_file` for the value read tagged `tag`.
     OpenBlob {
@@ -199,6 +198,12 @@ pub(super) enum JobDone {
     Value {
         idx: usize,
         value: crate::Result<Option<UserValue>>,
+    },
+    /// The value [`Job::BlobsShared`] took, `None` when it was asked for none,
+    /// and the values still to take.
+    BlobShared {
+        taken: Option<(usize, crate::Result<UserValue>)>,
+        later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
     },
     /// A table of the merge tagged `tag`, located.
     MergeLocated {
@@ -292,12 +297,12 @@ impl Job {
                     Values::Inline => Ok(Some(item.value)),
                 },
             },
-            Self::BlobShared { idx, item, shared } => JobDone::Value {
-                idx,
-                value: match &ctx.values {
-                    Values::Blob(source) => source.value_shared(version, item, shared).map(Some),
-                    Values::Inline => Ok(Some(item.value)),
+            Self::BlobsShared { mut later } => JobDone::BlobShared {
+                taken: match &ctx.values {
+                    Values::Blob(source) => source.next_shared(version, &mut later),
+                    Values::Inline => later.pop().map(|(idx, item, _)| (idx, Ok(item.value))),
                 },
+                later,
             },
             Self::OpenBlob { tag, blob_file } => JobDone::Opened {
                 tag,

@@ -483,6 +483,27 @@ pub(crate) enum TakenBlob {
 }
 
 impl SharedBlob {
+    /// Whether [`Self::take`] answers without waiting: the other read has
+    /// ended, or this thread may not wait for it.
+    pub(crate) fn is_ready(&self) -> bool {
+        match &self.0 {
+            SharedFrom::Load(join) => join.is_settled() || !crate::inflight::may_wait(),
+            SharedFrom::Cache(_) => true,
+        }
+    }
+
+    /// Whether the other read offers what it read, for this one to decode.
+    pub(crate) fn is_offered(&self) -> bool {
+        matches!(&self.0, SharedFrom::Load(join) if join.is_offered())
+    }
+
+    /// Waits until the other read has ended or offers what it read.
+    pub(crate) fn wait_for_offer(&self) {
+        if let SharedFrom::Load(join) = &self.0 {
+            join.wait_for_offer();
+        }
+    }
+
     /// What the other read loaded, waiting for it while this thread leads no
     /// load of a batch; `None` when that read failed, or has not ended and
     /// cannot be waited for.
@@ -500,10 +521,37 @@ impl SharedBlob {
     }
 }
 
+/// What a batched read of a blob read and has yet to decode, offered to the
+/// reads waiting on it (see [`BlobLead::offer`]). It still counts as a lead of
+/// the batch: a point read waits for the value, and never takes the offer.
+pub(crate) struct BlobOffer<'a>(
+    crate::inflight::Offer<'a, CacheKey, Item, LoadIdentity, rustc_hash::FxBuildHasher>,
+    Option<crate::inflight::BatchToken>,
+);
+
+impl<'a> BlobOffer<'a> {
+    /// Takes the offer back to decode it here, or, when another read has
+    /// taken it, returns the hold on that read's value.
+    pub(crate) fn take_back(self) -> Result<(BlobLead<'a>, crate::Slice), SharedBlob> {
+        let Self(offer, batch) = self;
+        match offer.take_back() {
+            Ok((lead, bytes)) => Ok((BlobLead(lead, batch), bytes)),
+            Err(join) => Err(SharedBlob(SharedFrom::Load(join))),
+        }
+    }
+}
+
 /// The lead of a blob frame load, as [`BlockLead`] for a block.
 pub(crate) struct BlobLead<'a>(LoadLead<'a>, Option<crate::inflight::BatchToken>);
 
-impl BlobLead<'_> {
+impl<'a> BlobLead<'a> {
+    /// Offers `bytes`, as read and not yet decoded, to the reads waiting on
+    /// this one, for one of them to decode while this one decodes another.
+    pub(crate) fn offer(self, bytes: crate::Slice) -> BlobOffer<'a> {
+        let Self(lead, batch) = self;
+        BlobOffer(lead.offer(bytes), batch)
+    }
+
     /// Hands the frame read to the waiters, caching it first when `fill` says
     /// so: a frame is cached at once, since the values beside the one read
     /// are read next and each would otherwise decode the frame again.
@@ -937,6 +985,29 @@ impl Cache {
             return BatchedBlobClaim::Elsewhere(SharedBlob(SharedFrom::Cache(cached)));
         }
         BatchedBlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
+    }
+
+    /// Takes what the read `shared` waits on, claimed under the same `at` and
+    /// `record`, offers: the lead of it and the bytes to decode, or `shared`
+    /// back when it offers nothing.
+    pub(crate) fn lead_offered_blob(
+        &self,
+        vlog_id: crate::TreeId,
+        at: BlobFrameAt,
+        record: Option<u16>,
+        shared: SharedBlob,
+    ) -> Result<(BlobLead<'_>, crate::Slice), SharedBlob> {
+        let SharedFrom::Load(join) = shared.0 else {
+            return Err(shared);
+        };
+        let key = record.map_or_else(
+            || blob_frame_key(vlog_id, at),
+            |index| blob_record_key(vlog_id, at, index),
+        );
+        match self.loads.lead_offered(key, join) {
+            Ok((lead, bytes)) => Ok((BlobLead(lead, None), bytes)),
+            Err(join) => Err(SharedBlob(SharedFrom::Load(join))),
+        }
     }
 
     /// Claims the cold read of the packed record at `at` and `index`, as

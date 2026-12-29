@@ -475,6 +475,8 @@ struct DescriptorFs {
     /// issue them, as the ring's does when its channel has no room.
     keeping_waits: core::sync::atomic::AtomicUsize,
     paths: spin::Mutex<Vec<(i32, PathBuf)>>,
+    /// Called with the length of each batched read before it is carried out.
+    before_read: std::sync::OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl DescriptorFs {
@@ -485,6 +487,7 @@ impl DescriptorFs {
             eager_queue: false,
             keeping_waits: core::sync::atomic::AtomicUsize::new(0),
             paths: spin::Mutex::new(Vec::new()),
+            before_read: std::sync::OnceLock::new(),
         }
     }
 
@@ -504,6 +507,9 @@ impl DescriptorFs {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "offset overflows"))?;
         let dst = req.buf.unfilled_mut();
         let want = dst.len();
+        if let Some(before_read) = self.before_read.get() {
+            before_read(want);
+        }
         let n = match req.file.backing_fd().filter(|_| self.by_descriptor) {
             Some(fd) => {
                 let path = self
@@ -2154,6 +2160,97 @@ fn a_multi_get_whose_reads_are_back_without_a_wait_times_them() -> crate::Result
     .join()
     .expect("reader")?;
     assert!(cache.load_estimates_total() > 0, "the reads were timed");
+    Ok(())
+}
+
+/// Two multi-gets of the same two values at once: the one that reads them
+/// hands the first over undecoded while its second is still being read, and
+/// the one waiting decodes it. Decoded by the reading thread alone, a batch
+/// kept every waiting thread for as long as all its values took together.
+#[test]
+fn a_multi_get_decodes_a_value_another_one_read_and_has_yet_to_decode() -> crate::Result<()> {
+    use crate::inflight::override_load_sampling_on_this_thread as sample_loads;
+    use crate::{AbstractTree, SeqNo, SequenceNumberCounter};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const LEN: u32 = 1_000_000;
+    let value = |key: u8| -> Vec<u8> { (0..LEN).map(|i| (i % 251) as u8 ^ key).collect() };
+    let fs = Arc::new(DescriptorFs::eager());
+    let cache = Arc::new(
+        crate::Cache::with_capacity_bytes(64 << 20)
+            .with_row_cache(false)
+            .with_load_coalescing_after(Duration::ZERO),
+    );
+    let tree = crate::Config::new(
+        "/tree",
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_shared_fs(Arc::<DescriptorFs>::clone(&fs))
+    .use_cache(Arc::clone(&cache))
+    .with_directory_lock(false)
+    .with_kv_separation(Some(
+        crate::KvSeparationOptions::default().separation_threshold(1),
+    ))
+    .blob_compression(crate::CompressionType::None)
+    .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    .open()?;
+    for key in [0_u8, 1] {
+        tree.insert([key], value(key), u64::from(key));
+    }
+    tree.flush_active_memtable(0)?;
+    // Only the waiting thread times its loads, and it reads nothing: what is
+    // timed is a value it decoded.
+    sample_loads(Some(false));
+    assert!(tree.contains_key([0], SeqNo::MAX)? && tree.contains_key([1], SeqNo::MAX)?);
+    let before = cache.load_estimates_total();
+
+    // The first value's read is held until the other batch waits on both, the
+    // second's until that batch has decoded the first.
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let reads = Arc::new(AtomicUsize::new(0));
+    {
+        let (entered, reads, cache) =
+            (Arc::clone(&entered), Arc::clone(&reads), Arc::clone(&cache));
+        let hooked = fs.before_read.set(Box::new(move |len| {
+            if len < LEN as usize {
+                return;
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.wait();
+                while cache.load_waiters() < 2 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            } else {
+                while cache.load_estimates_total() == before {
+                    assert!(Instant::now() < deadline, "nobody decoded the first value");
+                    std::thread::yield_now();
+                }
+            }
+        }));
+        assert!(hooked.is_ok(), "hooked once");
+    }
+    let batch = |sampled: bool| {
+        let tree = tree.clone();
+        std::thread::spawn(move || {
+            sample_loads(Some(sampled));
+            tree.multi_get([[0_u8], [1], [2]], SeqNo::MAX)
+        })
+    };
+    let reading = batch(false);
+    entered.wait();
+    let waiting = batch(true);
+    for got in [reading, waiting] {
+        let got = got.join().expect("reader")?;
+        assert_eq!(
+            got.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [Some(&*value(0)), Some(&*value(1)), None]
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "one read of each value");
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
     Ok(())
 }
 

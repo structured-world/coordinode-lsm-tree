@@ -487,7 +487,25 @@ pub(crate) enum ValueTurn<'c> {
 /// its packed block, which no other value of the block shares.
 pub(crate) type ReadOf = (crate::vlog::BlobFileId, u32, Option<u16>);
 
-impl ValueRead<'_> {
+/// The value a batched read's bytes hold: where it lies, and whether they are
+/// its packed record alone.
+#[derive(Clone, Copy)]
+pub(crate) struct ValueAt<'v> {
+    pub(crate) blob_file: &'v BlobFile,
+    pub(crate) vhandle: crate::vlog::ValueHandle,
+    pub(crate) record: bool,
+}
+
+impl<'v> ValueRead<'v> {
+    /// The value this read is for.
+    pub(crate) fn value_at(&self) -> ValueAt<'v> {
+        ValueAt {
+            blob_file: self.blob_file,
+            vhandle: self.vhandle,
+            record: self.record,
+        }
+    }
+
     /// What this read reads, for values of the same frame to share it.
     pub(crate) fn reads(&self) -> ReadOf {
         (
@@ -723,6 +741,115 @@ impl BlobSource {
         }
     }
 
+    /// Takes one value out of `later`, values other reads are loading (see
+    /// [`Self::claim_read`]), and returns the key index it is for and the
+    /// value: one whose read offers what it read, decoded here for every read
+    /// waiting on it, or else one whose read has ended, which stays there to
+    /// take. With neither, it waits for the first. `None` when `later` is
+    /// empty.
+    pub(crate) fn next_shared(
+        &self,
+        version: &Version,
+        later: &mut Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
+    ) -> Option<(usize, crate::Result<UserValue>)> {
+        loop {
+            let mut at = 0;
+            while let Some((_, _, shared)) = later.get(at) {
+                if shared.is_offered() {
+                    let (idx, item, shared) = later.swap_remove(at);
+                    match self.decode_offered(version, &item, shared) {
+                        Ok(value) => {
+                            let value = match value {
+                                Some(value) => Ok(value),
+                                None => self.value(version, item),
+                            };
+                            return Some((idx, value));
+                        }
+                        // Another read took it first: back to its place.
+                        Err(shared) => {
+                            later.push((idx, item, shared));
+                            let last = later.len() - 1;
+                            later.swap(at, last);
+                        }
+                    }
+                }
+                at += 1;
+            }
+            if let Some(at) = later.iter().position(|(_, _, shared)| shared.is_ready()) {
+                let (idx, item, shared) = later.swap_remove(at);
+                return Some((idx, self.value_shared(version, item, shared)));
+            }
+            let (_, _, first) = later.first()?;
+            first.wait_for_offer();
+        }
+    }
+
+    /// The value `item`, an indirection, stands for in `version`, decoded
+    /// from the bytes the read `shared` waits on offers, and handed on to the
+    /// other reads waiting on it: `None` when they do not check out, and the
+    /// value is then read on its own path. `shared` back when nothing is
+    /// offered any more.
+    fn decode_offered(
+        &self,
+        version: &Version,
+        item: &InternalValue,
+        shared: crate::cache::SharedBlob,
+    ) -> Result<Option<UserValue>, crate::cache::SharedBlob> {
+        let Ok(indirection) =
+            BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))
+        else {
+            return Err(shared);
+        };
+        let vhandle = indirection.vhandle;
+        let record = matches!(
+            indirection.stored,
+            crate::blob_tree::handle::Stored::Packed(_)
+        );
+        let (lead, bytes) = self.cache.lead_offered_blob(
+            self.tree_id,
+            vhandle.frame_at(),
+            record.then_some(vhandle.index),
+            shared,
+        )?;
+        let Some(blob_file) = version.blob_files.get(vhandle.blob_file_id) else {
+            return Ok(None);
+        };
+        let read = ValueAt {
+            blob_file,
+            vhandle,
+            record,
+        };
+        Ok(self
+            .finish_offered(version, &item.key.user_key, read, &bytes, lead)
+            .0)
+    }
+
+    /// As [`Self::finish_value`], for bytes that were offered: decoded apart
+    /// from the read that brought them, so the decode is timed here for the
+    /// estimate that decides whether misses share loads. Bytes that do not
+    /// check out give no value.
+    pub(crate) fn finish_offered(
+        &self,
+        version: &Version,
+        key: &[u8],
+        read: ValueAt<'_>,
+        bytes: &crate::Slice,
+        lead: crate::cache::BlobLead<'_>,
+    ) -> (Option<UserValue>, Option<crate::vlog::accessor::HeldFrame>) {
+        let timer = crate::Cache::time_load();
+        let finished = self
+            .finish_value(version, key, read, bytes, Some(lead))
+            .unwrap_or((None, None));
+        let at = read.vhandle.frame_at();
+        if read.record {
+            self.cache
+                .record_blob_record_load(self.tree_id, at, read.vhandle.index, timer);
+        } else {
+            self.cache.record_blob_load(self.tree_id, at, timer);
+        }
+        finished
+    }
+
     /// The value `item`, an indirection, stands for in `version`, out of
     /// `shared`, another read of it (see [`Self::claim_read`]), waited for if
     /// it has not ended; read as [`Self::value`] reads it when that one failed.
@@ -730,7 +857,7 @@ impl BlobSource {
     /// # Errors
     ///
     /// As [`Self::value`].
-    pub(crate) fn value_shared(
+    fn value_shared(
         &self,
         version: &Version,
         item: InternalValue,
@@ -788,7 +915,7 @@ impl BlobSource {
         &self,
         version: &Version,
         key: &[u8],
-        read: &ValueRead<'_>,
+        read: ValueAt<'_>,
         bytes: &crate::Slice,
         lead: Option<crate::cache::BlobLead<'_>>,
     ) -> crate::Result<(Option<UserValue>, Option<crate::vlog::accessor::HeldFrame>)> {
