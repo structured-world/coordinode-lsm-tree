@@ -827,23 +827,21 @@ impl Cache {
     /// page: from the first chunk it leads on, others may be waiting on it,
     /// and a chunk another read is loading is read again alone.
     pub(crate) fn claim_chunk(&self, vlog_id: crate::TreeId, at: BlobFrameAt) -> BlobClaim<'_> {
-        if !crate::inflight::batches_may_lead() {
-            return BlobClaim::Alone;
-        }
-        match self
-            .loads
-            .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
-        {
-            crate::inflight::Claim::Lead(lead) => {
+        let claim = crate::inflight::batches_may_lead().then(|| {
+            self.loads
+                .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
+        });
+        match claim {
+            Some(crate::inflight::Claim::Lead(lead)) => {
                 BlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
             }
-            crate::inflight::Claim::Join(join) if crate::inflight::may_wait() => {
+            Some(crate::inflight::Claim::Join(join)) if crate::inflight::may_wait() => {
                 match join.wait() {
                     Some(Item::BlobFrame(frame)) => BlobClaim::Shared(frame),
                     _ => BlobClaim::Alone,
                 }
             }
-            crate::inflight::Claim::Join(_) | crate::inflight::Claim::Alone => BlobClaim::Alone,
+            _ => BlobClaim::Alone,
         }
     }
 
@@ -1656,9 +1654,8 @@ impl Cache {
         chunks: core::ops::Range<u32>,
     ) {
         use crate::vlog::blob_file::frame::FrameKind;
-        let whole = self.take(&blob_frame_key(vlog_id, at), false, |item| match item {
-            Item::BlobFrame(frame) => Some(frame.header.kind != FrameKind::Head),
-            _ => None,
+        let whole = self.take(&blob_frame_key(vlog_id, at), false, |item| {
+            Some(matches!(item, Item::BlobFrame(frame) if frame.header.kind != FrameKind::Head))
         });
         if whole != Some(true) {
             return;

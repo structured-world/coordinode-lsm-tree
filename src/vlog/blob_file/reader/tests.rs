@@ -250,6 +250,16 @@ fn a_range_under_half_of_its_read_is_not_a_view_of_it() -> crate::Result<()> {
         |range: Range<u64>| view_of_read(&head, &chunks, &range, &read, CompressionType::None);
     assert_eq!(view(299..599)?.as_deref(), Some(&value[299..599]));
     assert_eq!(view(299..598)?, None, "299 bytes would keep 599");
+
+    // Chunks that are not the range's: one too few, and out of their order.
+    let [first, second] = &chunks;
+    for wrong in [&[first][..], &[second, first]] {
+        let refused = view_of_read(&head, wrong, &(0..599), &read, CompressionType::None);
+        assert!(
+            matches!(refused, Err(crate::Error::InvalidHeader("Blob"))),
+            "{refused:?}"
+        );
+    }
     Ok(())
 }
 

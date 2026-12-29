@@ -11,7 +11,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// One thread runs `a` in every round. The emulator a cross target's tests run
 /// under keeps about 250 KiB of each thread that ever ran, so a thread a round
 /// takes gigabytes over tens of thousands of them.
-pub(crate) fn race_rounds<A: Send, B, X: Send, Y, E: From<std::io::Error>>(
+///
+/// Only a panic ends one of the threads early; the other then panics too, and
+/// the scope passes both on.
+#[expect(clippy::expect_used, reason = "test code")]
+pub(crate) fn race_rounds<A: Send, B, X: Send, Y, E>(
     rounds: usize,
     set_up: impl Fn() -> Result<(A, B), E>,
     a: impl Fn(A) -> X + Send,
@@ -19,25 +23,21 @@ pub(crate) fn race_rounds<A: Send, B, X: Send, Y, E: From<std::io::Error>>(
     check: impl Fn(X, Y) -> Result<(), E>,
 ) -> Result<(), E> {
     let arrived = &AtomicUsize::new(0);
-    // Only a panic ends the other thread early, and the scope passes it on.
-    let stopped = || std::io::Error::other("the other thread stopped");
     std::thread::scope(|scope| {
         let (to, jobs) = std::sync::mpsc::channel();
         let (done, results) = std::sync::mpsc::channel();
         scope.spawn(move || {
             for (round, job) in jobs.into_iter().enumerate() {
                 meet(arrived, round, true);
-                if done.send(a(job)).is_err() {
-                    return;
-                }
+                done.send(a(job)).expect("the round waits for it");
             }
         });
         for round in 0..rounds {
             let (for_a, for_b) = set_up()?;
-            to.send(for_a).map_err(|_| stopped())?;
+            to.send(for_a).expect("the other thread runs");
             meet(arrived, round, false);
             let from_b = b(for_b);
-            check(results.recv().map_err(|_| stopped())?, from_b)?;
+            check(results.recv().expect("the other thread runs"), from_b)?;
         }
         Ok(())
     })

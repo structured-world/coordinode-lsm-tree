@@ -722,6 +722,8 @@ enum Admission {
     /// Dropped by a writer that does not wait, a shard's lock it needed
     /// being taken: not offered, as an ordinary entry dropped so is not.
     LockTaken,
+    /// Not offered: what its key holds is to stay.
+    Stays,
 }
 
 /// What a turn of the clock over the large entries did at one node.
@@ -1442,7 +1444,8 @@ where
     /// never waits to be cached, and where nearly every block is a large one
     /// (a cache far too small for its blocks) the misses of many threads
     /// would otherwise all queue here. A writer that does not `wait` drops
-    /// the entry where a shard's lock it needs is taken.
+    /// the entry where a shard's lock it needs is taken. One whose key holds
+    /// a value that `stays` is left out.
     #[expect(
         clippy::indexing_slicing,
         reason = "the shard number came from `index_of`"
@@ -1454,11 +1457,12 @@ where
         weight: u64,
         priority: Priority,
         wait: bool,
+        stays: impl Fn(&V) -> bool,
     ) -> Admission {
         let Some(mut large) = self.large.try_lock() else {
             return Admission::Refused;
         };
-        let taken = self.insert_large_held(&mut large, key, value, weight, priority, wait);
+        let taken = self.insert_large_held(&mut large, key, value, weight, priority, wait, stays);
         drop(large);
         // A shard released while the lock was held here left its take-back
         // to this writer, and that may take the entry just taken in.
@@ -1481,6 +1485,10 @@ where
         clippy::indexing_slicing,
         reason = "`index_of` is below the shard count"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one insert's inputs, each used once"
+    )]
     fn insert_large_held(
         &self,
         large: &mut Large,
@@ -1489,6 +1497,7 @@ where
         weight: u64,
         priority: Priority,
         wait: bool,
+        stays: impl Fn(&V) -> bool,
     ) -> Result<(usize, Node), Admission> {
         let h = self.hasher.hash_one(&key);
         let at = self.index_of(h);
@@ -1504,6 +1513,14 @@ where
                     .filter(|&link| write.queue(link) == Queue::Large)
                     .map_or(0, |link| write.weight(link))
             };
+            // Asked before any room is made for the entry, and again under
+            // the lock it is put in place with: another writer of the key may
+            // have come in between.
+            let stays_now = |write: &Write<'_, K, V, Policy>| {
+                write
+                    .find(h, &key)
+                    .is_some_and(|link| stays(write.value(link)))
+            };
             let (held, back) = {
                 let write = if wait {
                     shard.0.table.lock()
@@ -1512,6 +1529,9 @@ where
                 } else {
                     return Err(Admission::LockTaken);
                 };
+                if stays_now(&write) {
+                    return Err(Admission::Stays);
+                }
                 (held_now(&write), write.policy().in_ghost(h))
             };
             let more = weight.saturating_sub(held);
@@ -1573,6 +1593,10 @@ where
             } else {
                 return Err(Admission::LockTaken);
             };
+            if stays_now(&write) {
+                self.release(&shard.0, write, evicted);
+                return Err(Admission::Stays);
+            }
             // What the key held may have gone since it was looked up: the
             // trim above evicts it like any other, and a sweep of a deleted
             // file takes it out. The room found was for the difference, so
@@ -1833,7 +1857,7 @@ where
             false
         } else if self.is_large(weight) {
             // A writer that waits takes every shard lock it needs.
-            self.insert_large(key, value, weight, priority, true) == Admission::Kept
+            self.insert_large(key, value, weight, priority, true, |_| false) == Admission::Kept
         } else {
             let (h, shard) = self.locate(&key);
             let mut evicted = Evicted::new();
@@ -1847,21 +1871,21 @@ where
     /// Inserts `key` as [`Self::insert`] does, unless `stays` says of the value
     /// it holds now that it is to stay: asked and replaced under one hold of the
     /// shard's lock, so a concurrent writer of the key cannot slip between the
-    /// two. Only a large entry, which takes the locks of other shards, is asked
-    /// about before them: a writer between the two then has its value replaced,
-    /// which costs a cache an entry to build again and no read its answer.
+    /// two.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "`release_insert` takes the shard's lock and drops it, which the lint does not follow"
     )]
-    pub(crate) fn insert_unless(&self, key: K, value: V, stays: impl FnOnce(&V) -> bool) {
+    pub(crate) fn insert_unless(&self, key: K, value: V, stays: impl Fn(&V) -> bool) {
         let weight = self.weighter.weight(&key, &value);
-        if weight > self.max_entry_weight() || self.is_large(weight) {
-            if !self
-                .peek_held(&key)
-                .is_some_and(|held| stays(held.0.value()))
-            {
-                self.insert(key, value);
+        if weight > self.max_entry_weight() {
+            self.count(weight, false);
+            return;
+        }
+        if self.is_large(weight) {
+            let taken = self.insert_large(key, value, weight, Priority::Normal, true, stays);
+            if taken != Admission::Stays {
+                self.count(weight, taken == Admission::Kept);
             }
             return;
         }
@@ -1894,10 +1918,10 @@ where
         let kept = if weight > self.max_entry_weight() {
             false
         } else if self.is_large(weight) {
-            match self.insert_large(key, value, weight, priority, false) {
+            match self.insert_large(key, value, weight, priority, false, |_| false) {
                 Admission::Kept => true,
                 Admission::Refused => false,
-                Admission::LockTaken => return C::answer(false),
+                Admission::LockTaken | Admission::Stays => return C::answer(false),
             }
         } else {
             let (h, shard) = self.locate(&key);

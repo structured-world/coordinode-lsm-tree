@@ -229,14 +229,17 @@ fn a_whole_value_the_cache_refuses_leaves_its_chunks_cached() -> lsm_tree::Resul
         if !held {
             continue;
         }
-        told += 1;
-        assert_eq!(tree.get("large", SeqNo::MAX)?.as_deref(), Some(&*value));
+        let whole = tree.get("large", SeqNo::MAX)?.expect("present");
+        assert_eq!(&*whole, &*value);
         assert!(
             cached(&tree)?,
             "{hot} values: chunks were given up for a value that was not kept"
         );
+        // Kept, the value would be handed out from the same memory again.
+        let again = tree.get("large", SeqNo::MAX)?.expect("present");
+        told += usize::from(again.as_ptr() != whole.as_ptr());
     }
-    assert!(told > 0, "no set left the range's chunks cached to tell by");
+    assert!(told > 0, "no set refused a value whose chunks were cached");
     Ok(())
 }
 

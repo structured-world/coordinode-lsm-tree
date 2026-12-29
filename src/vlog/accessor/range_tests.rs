@@ -3,7 +3,7 @@
 
 //! What reads of byte ranges of a chunked value ask of the file.
 
-use super::{Accessor, Reader, chunks_span};
+use super::{Accessor, AskAhead, ChunkLeads, Reader, chunks_span};
 use crate::cache::{BlobClaim, BlobFrameAt};
 use crate::config::BlobCacheFill;
 use crate::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
@@ -464,6 +464,203 @@ fn a_chunk_another_read_loads_is_taken_from_it_and_cached() -> crate::Result<()>
     Ok(())
 }
 
+/// A chunk taken from another read of it is cached by a read whose policy says
+/// so, one that counts nothing too, and left alone by one whose does not.
+#[test]
+fn a_shared_chunk_is_cached_as_the_policy_of_the_read_that_takes_it_says() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (tree, _, _) = tree_of_chunks(folder.path(), BlobCacheFill::Always, CompressionType::None)?;
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("one blob file");
+    let (id, cache) = (tree.index.id(), &tree.index.config.cache);
+    let place = BlobFrameAt {
+        blob_file_id: blob_file.id(),
+        frame: 1,
+    };
+    let uncached = accessor(&version, BlobCacheFill::Never);
+    let head = uncached.frame(id, blob_file, 0, None)?;
+    let chunk = uncached.chunk_missed(id, blob_file, &head, 0, 0, None, None)?;
+    let shared = Arc::new((*chunk).clone());
+    for fill in [BlobCacheFill::Never, BlobCacheFill::Always] {
+        accessor(&version, fill).take_shared(id, place, cache, &shared);
+        assert_eq!(
+            cache.contains_blob_frame(id, place),
+            fill.fills(),
+            "{fill:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A chunk another read caches while this one looks for it is either found or
+/// this read's to load, never both, and none is left registered.
+#[test]
+fn a_chunk_cached_beside_the_look_for_it_is_found_or_led() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let cache = Arc::new(
+        Cache::with_capacity_bytes(16 << 20).with_load_coalescing_after(core::time::Duration::ZERO),
+    );
+    let fill = BlobCacheFill::Always;
+    let (tree, _, _) = tree_of_chunks_in(folder.path(), fill, CompressionType::None, &cache)?;
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("one blob file");
+    let id = tree.index.id();
+    let reader = accessor(&version, fill);
+    let head = reader.frame(id, blob_file, 0, None)?;
+    let chunk = reader.chunk_missed(id, blob_file, &head, 0, 0, None, None)?;
+    let chunk = Arc::new((*chunk).clone());
+    // A place of its own each round, none of them the file's.
+    let frame = core::cell::Cell::new(1_000);
+    crate::race::race_rounds(
+        4_000,
+        || {
+            let place = BlobFrameAt {
+                blob_file_id: blob_file.id(),
+                frame: frame.replace(frame.get() + 1),
+            };
+            Ok(((place, Arc::clone(&chunk)), place))
+        },
+        |(place, chunk)| cache.insert_blob_frame(id, place, chunk),
+        |place| {
+            let mut leads = ChunkLeads::new();
+            let found = reader.chunk_held(id, place, &cache, 0, &mut leads);
+            (found, leads.len())
+        },
+        |(), (found, led)| {
+            assert_eq!(led, usize::from(found.is_none()));
+            assert!(found.is_none_or(|found| Arc::ptr_eq(&found, &chunk)));
+            assert_eq!(cache.loads_in_flight(), 0);
+            Ok(())
+        },
+    )
+}
+
+/// A read refused as one that does not wait has no later one tried so: what
+/// the page cache holds is looked up instead. Chunks the file does not list
+/// are not asked for, nor told to be.
+#[test]
+fn a_refused_read_that_does_not_wait_is_not_tried_again() -> crate::Result<()> {
+    use crate::vlog::read_streams::AskWhen;
+
+    let folder = tempfile::tempdir()?;
+    let (tree, _, injector) =
+        tree_of_chunks(folder.path(), BlobCacheFill::Never, CompressionType::None)?;
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("one blob file");
+    let id = tree.index.id();
+    let file = accessor(&version, BlobCacheFill::Never).file(id, blob_file)?;
+    let head = BlobFrameAt {
+        blob_file_id: blob_file.id(),
+        frame: 0,
+    };
+    let streams = Cache::with_capacity_bytes(1 << 20);
+    let note = |at: u32| {
+        let chunk = u32::try_from(CHUNK).expect("fits");
+        streams.note_chunks_read(id, head, &(at..at + 1), true, 32, chunk)
+    };
+    assert_eq!(note(0), None, "nothing read before it");
+    streams.chunks_found_held(id, head, 0);
+    assert_eq!(note(1).map(|ahead| ahead.when), Some(AskWhen::OnceItWaits));
+
+    let ask = |chunks| AskAhead {
+        streams: &streams,
+        tree_id: id,
+        head,
+        last: 1,
+        chunks,
+    };
+    Accessor::ask_waiting(blob_file, file.as_ref(), &ask(32..34), true);
+    assert!(injector.prefetches_for("blobs").is_empty(), "past the last");
+    let next = note(2).expect("read in order still");
+    assert_eq!(next.when, AskWhen::UnlessHeld);
+
+    Accessor::ask_waiting(blob_file, file.as_ref(), &ask(next.chunks.clone()), false);
+    let (start, end) = chunks_span(blob_file, 0, &next.chunks)?;
+    assert_eq!(injector.prefetches_for("blobs"), [(start, end - start)]);
+    Ok(())
+}
+
+/// A read of a value's extent that finds no head there hands the frame out as
+/// it is, holding its own bytes, with no chunks to it.
+#[test]
+fn an_extent_that_starts_with_no_head_is_its_one_frame() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let AnyTree::Blob(tree) = Config::new(
+        folder.path(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .with_kv_separation(Some(KvSeparationOptions::default()))
+    .open()?
+    else {
+        panic!("a tree with kv separation opens as a blob tree");
+    };
+    let value = vec![7_u8; 100_000];
+    tree.insert("k", &value, 0);
+    tree.flush_active_memtable(0)?;
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("one blob file");
+    let (offset, len) = Reader::frame_span(blob_file, 0)?;
+    let at = BlobFrameAt {
+        blob_file_id: blob_file.id(),
+        frame: 0,
+    };
+    let (frame, chunks, area) = accessor(&version, BlobCacheFill::Always).whole_at_once(
+        tree.index.id(),
+        blob_file,
+        at,
+        offset,
+        len,
+        u32::try_from(len).expect("fits"),
+        &tree.index.config.cache,
+    )?;
+    assert_eq!(frame.header.kind, FrameKind::Single);
+    assert_eq!(*frame.payload, value[..]);
+    assert!(chunks.is_empty() && area.is_none());
+    Ok(())
+}
+
+/// A run read in parts at once whose file no longer tells what the page cache
+/// holds of it is read chunk by chunk, the chunks after it asked for first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_run_of_a_file_that_stops_telling_asks_for_what_follows_it() -> crate::Result<()> {
+    let folder = crate::table::tests::build_disk_folder()?;
+    let fill = BlobCacheFill::Always;
+    let (tree, value, injector) = tree_of_chunks(folder.path(), fill, CompressionType::None)?;
+    let version = tree.current_version();
+    let blob_file = version.blob_files.iter().next().expect("one blob file");
+    let id = tree.index.id();
+    let cache = &tree.index.config.cache;
+    let file = std::fs::File::open(&blob_file.0.path)?;
+    let (start, end) = chunks_span(blob_file, 0, &(0..2))?;
+    if crate::file::holds(&file, start, end - start) != Some(true) {
+        eprintln!("the page cache does not tell of what was just written: none to test");
+        return Ok(());
+    }
+    let splitting = accessor(&version, fill).splitting(true);
+    let head = splitting.frame(id, blob_file, 0, None)?;
+    let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
+        let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);
+        let range = from as u64..to as u64;
+        let got =
+            splitting.read_covering(id, blob_file, &head, 0, range, Some(cache), Some(cache))?;
+        assert_eq!(*got, value[from..to]);
+        Ok(())
+    };
+    injector.lending_descriptors(|| read(0..1).and_then(|()| read(1..2)))?;
+    assert!(injector.prefetches_for("blobs").is_empty(), "held so far");
+
+    injector.clear();
+    read(2..18)?;
+    assert_eq!(injector.read_count(), 16, "a read a chunk");
+    let (after, _) = chunks_span(blob_file, 0, &(18..19))?;
+    let asked = injector.prefetches_for("blobs");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].0, after, "right after the run");
+    Ok(())
+}
+
 /// A value whose head alone is cached is read whole in one request of its
 /// chunks, and that read is timed as a load of them, so reads of them know
 /// whether waiting for another's is worth it.
@@ -658,7 +855,7 @@ fn the_first_chunk_that_waits_asks_for_the_rest_of_its_run() -> crate::Result<()
 
         // A read of what is held, tried before one that waits, goes past the
         // injector: it counts the chunks read without that try, or in vain.
-        if crate::table::tests::refuses_nowait(&file) {
+        if crate::table::tests::refuses_nowait(&file)? {
             eprintln!("the file system under the build refuses such reads: none to test");
             return Ok(());
         }

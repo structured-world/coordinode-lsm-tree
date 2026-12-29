@@ -12167,10 +12167,10 @@ pub(crate) fn evicts(file: &std::fs::File) -> crate::Result<bool> {
 /// Whether the system of `file`, not empty, refuses reads that do not wait:
 /// one of a byte its page cache holds then goes the way of one that waits.
 #[cfg(target_os = "linux")]
-pub(crate) fn refuses_nowait(file: &std::fs::File) -> bool {
+pub(crate) fn refuses_nowait(file: &std::fs::File) -> crate::Result<bool> {
     let mut refuses = false;
-    crate::file::read_exact_or(file, 0, 1, |refused| refuses = refused).expect("not empty");
-    refuses
+    crate::file::read_exact_or(file, 0, 1, |refused| refuses = refused)?;
+    Ok(refuses)
 }
 
 /// A lookup reads a cold data block of 4 MiB or more in one request through

@@ -704,13 +704,45 @@ fn a_large_entry_whose_shard_is_taken_while_others_give_room_is_dropped_for_the_
             Gate::wait(&done);
             c.release(shard, held.unwrap(), Evicted::new());
         });
-        let taken = c.insert_large(large, Gated::plain(400), 400, Priority::Normal, false);
+        let taken = c.insert_large(
+            large,
+            Gated::plain(400),
+            400,
+            Priority::Normal,
+            false,
+            |_| false,
+        );
         done.store(true, Ordering::Release);
         taken
     });
     assert_eq!(taken, Admission::LockTaken);
     assert!(!c.contains(&small), "self-check: the other shard gave room");
     assert!(!c.contains(&large));
+}
+
+/// What a key holds and is to stay is not replaced by a large entry either,
+/// where another writer put it there only while the insert made room: asked
+/// before that alone, the insert took the place of an entry it never saw.
+#[cfg(feature = "std")]
+#[test]
+fn a_large_insert_unless_leaves_what_came_to_its_key_while_it_made_room() {
+    let c = gated_cache();
+    let gate = alloc::sync::Arc::new(Gate::default());
+    let small = keys_of_shard(&c, 1, 0).next().unwrap();
+    c.insert(small, Gated::at(&gate, 90));
+    let key = keys_of_shard(&c, 0, 0).next().unwrap();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            gate.during_drop(|| {
+                c.insert(key, Gated::plain(40));
+            });
+        });
+        c.insert_unless(key, Gated::plain(400), |held| held.weight == 40);
+    });
+    assert!(!c.contains(&small), "self-check: the other shard gave room");
+    assert_eq!(c.get(&key).map(|held| held.weight), Some(40));
+    assert_eq!((c.weight(), c.len()), (40, 1));
 }
 
 /// A large entry seen first, that another writer's growth pushes out right

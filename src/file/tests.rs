@@ -143,7 +143,7 @@ fn a_file_that_refuses_reads_that_do_not_wait_is_told_apart() -> crate::Result<(
     let path = dir.path().join("short.bin");
     std::fs::write(&path, b"hello")?;
     let file = File::open(&path)?;
-    if !crate::table::tests::refuses_nowait(&file) {
+    if !crate::table::tests::refuses_nowait(&file)? {
         read_exact_or(&file, 0, 10, |refused| told = Some(refused)).unwrap_err();
         assert_eq!(told, Some(false));
     }

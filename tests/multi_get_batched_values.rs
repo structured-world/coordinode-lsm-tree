@@ -420,6 +420,81 @@ fn a_multi_get_answers_fully_cached_chunked_values_from_the_cache() -> lsm_tree:
     Ok(())
 }
 
+/// A value too heavy to be cached whole leaves its chunks in the cache out of
+/// the one read a multi-get makes of it, as a read of it alone does: the next
+/// read, batched or not, is served from them. Kept only its head, every
+/// multi-get read and decoded all of it again.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_multi_get_keeps_the_chunks_of_a_value_too_heavy_to_cache_whole() -> lsm_tree::Result<()> {
+    const CHUNK: usize = 256 * 1_024;
+    let codecs = [
+        lsm_tree::CompressionType::None,
+        #[cfg(feature = "lz4")]
+        lsm_tree::CompressionType::Lz4,
+    ];
+    let value: Vec<u8> = (0..10 * CHUNK).map(|b| (b % 251) as u8).collect();
+    for compression in codecs {
+        for batched in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let fs = BatchCountFs::default();
+            // Half of it, the most an entry may weigh, is under the value.
+            let cache = Arc::new(Cache::with_capacity_bytes(4 << 20).with_row_cache(false));
+            let AnyTree::Blob(tree) = Config::new(
+                dir.path(),
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .with_shared_fs(Arc::new(fs.clone()))
+            .use_cache(Arc::clone(&cache))
+            .blob_compression(compression)
+            .blob_cache_fill(lsm_tree::config::BlobCacheFill::Always)
+            .with_kv_separation(Some(
+                KvSeparationOptions::default()
+                    .separation_threshold(1)
+                    // A frame a value: the light ones share no read.
+                    .block_size(0),
+            ))
+            .open()?
+            else {
+                panic!("a tree with kv separation opens as a blob tree");
+            };
+            tree.insert("heavy", &*value, 0);
+            for i in 0..2 {
+                tree.insert(key_for(i), value_for(i), 0);
+            }
+            tree.flush_active_memtable(0)?;
+            // Two keys are read one by one, three are a batch.
+            let keys = ["heavy".to_owned(), key_for(0), key_for(1)];
+            let m = tree.metrics();
+            fs.take();
+
+            let first = tree.multi_get(&keys, SeqNo::MAX)?;
+            assert_eq!(first[0].as_deref(), Some(&*value), "{compression:?}");
+            for i in 0..2 {
+                assert_eq!(first[i + 1].as_deref(), Some(&*value_for(i)));
+            }
+            // The table's block first, then the values together, a read each.
+            assert_eq!(fs.take(), [1, 3], "{compression:?}");
+
+            let decoded = m.bytes_decoded();
+            let again = if batched {
+                tree.multi_get(&keys, SeqNo::MAX)?.remove(0)
+            } else {
+                tree.get("heavy", SeqNo::MAX)?
+            };
+            assert_eq!(again.as_deref(), Some(&*value), "{compression:?}");
+            // Not all of them: their shards may not have room for every chunk.
+            assert!(
+                m.bytes_decoded() - decoded < value.len() as u64,
+                "{compression:?}, batched {batched}: no chunk was served from the cache"
+            );
+            assert!(cache.size() <= cache.capacity());
+        }
+    }
+    Ok(())
+}
+
 /// A blob file that will not open fails a multi-get as it fails a read of a
 /// key alone, with the same error.
 #[test]

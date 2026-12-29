@@ -7,9 +7,11 @@
 //! 128 KiB and 1 MiB, and at random by ranges of 4 KiB and 512 KiB; cold, the
 //! page cache holding none of the value files, and warm. Under each blob cache
 //! policy. Prints the bandwidth of each arm and the mean, median, p99 and p999 of a
-//! read, per round. Timed read by read, not by Criterion: its warm-up would
-//! read the files a cold arm finds dropped, and it reports no percentile of the
-//! single reads of one pass.
+//! read, per round. Not a Criterion bench: a cold pass is one operation, all of
+//! its reads after one drop of the page cache, and is told from a warm one by
+//! what the device read during it. Two builds are compared a process against a
+//! process, one pass of each arm in it, where Criterion takes ten at the least
+//! and reports no percentile of the single reads.
 //!
 //! The page cache is dropped by advice, which only Linux takes, and only of
 //! files on a disk: the values lie under the build's folder, not in a `/tmp`

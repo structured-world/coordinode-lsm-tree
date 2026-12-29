@@ -138,11 +138,7 @@ impl ReadStreams {
         if read.end >= 1 << CHUNK_BITS {
             return None;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the low bits pick the slot"
-        )]
-        let slot = self.slots.get(value as usize % SLOTS)?;
+        let slot = self.slot(value);
         // Never zero, which an unused slot holds.
         let tag = (value >> TAG_SHIFT) as u32 | 1;
         let was = Stream::unpack(slot.load(Ordering::Relaxed));
@@ -209,16 +205,20 @@ impl ReadStreams {
         self.set(value, last, HELD);
     }
 
+    /// The slot of the value hashed to `value`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::indexing_slicing,
+        reason = "the low bits pick one of the slots"
+    )]
+    const fn slot(&self, value: u64) -> &AtomicU64 {
+        &self.slots[value as usize % SLOTS]
+    }
+
     fn set(&self, value: u64, last: u32, ahead: u32) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the low bits pick the slot"
-        )]
-        let Some(slot) = self.slots.get(value as usize % SLOTS) else {
-            return;
-        };
         let tag = (value >> TAG_SHIFT) as u32 | 1;
-        slot.store(Stream { tag, last, ahead }.pack(), Ordering::Relaxed);
+        self.slot(value)
+            .store(Stream { tag, last, ahead }.pack(), Ordering::Relaxed);
     }
 }
 

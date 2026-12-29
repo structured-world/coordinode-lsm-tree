@@ -400,25 +400,26 @@ impl<'a> Accessor<'a> {
 
     /// The `size` bytes of `file` at `offset`, one chunk of a run up to
     /// `run_end` that the page cache likely holds. If it does not, the rest of
-    /// the run is asked for before this read waits, and what `ahead` names,
-    /// which is then taken.
+    /// the run is asked for before this read waits, and what `ahead` names.
+    /// Returns too whether it did.
     fn read_held(
         blob_file: &BlobFile,
         file: &dyn crate::fs::FsFile,
         offset: u64,
         size: usize,
         run_end: u64,
-        ahead: &mut Option<AskAhead<'_>>,
-    ) -> crate::io::Result<crate::Slice> {
-        crate::file::read_exact_or(file, offset, size, |refused| {
+        ahead: &AskAhead<'_>,
+    ) -> crate::io::Result<(crate::Slice, bool)> {
+        let mut waits = false;
+        let bytes = crate::file::read_exact_or(file, offset, size, |refused| {
+            waits = true;
             // The run's last chunk is asked for by its own read.
             if offset + (size as u64) < run_end {
                 Self::ask_run(file, offset, run_end - offset);
             }
-            if let Some(ahead) = ahead.take() {
-                Self::ask_waiting(blob_file, file, &ahead, refused);
-            }
-        })
+            Self::ask_waiting(blob_file, file, ahead, refused);
+        })?;
+        Ok((bytes, waits))
     }
 
     /// [`Self::ask_ahead`] of a read tried first without waiting, which waits
@@ -1640,17 +1641,21 @@ impl<'a> Accessor<'a> {
         for at in run.clone() {
             let (from, to) = chunks_span(blob_file, head_frame, &(at..at + 1))?;
             let stored = if let Some(bytes) = &bytes {
+                // Within the run read: the index's starts only grow, which is
+                // checked where it is decoded.
                 let part = usize::try_from(from - start).map_err(|_| malformed())?
                     ..usize::try_from(to - start).map_err(|_| malformed())?;
-                if part.end > bytes.len() {
-                    return Err(malformed());
-                }
                 bytes.slice(part)
             } else {
                 let len = usize::try_from(to - from).map_err(|_| malformed())?;
                 self.count_request(len);
-                if ahead.is_some() {
-                    Self::read_held(blob_file, file.as_ref(), from, len, end, ahead)?
+                if let Some(ask) = &*ahead {
+                    let (bytes, waited) =
+                        Self::read_held(blob_file, file.as_ref(), from, len, end, ask)?;
+                    if waited {
+                        *ahead = None;
+                    }
+                    bytes
                 } else {
                     crate::file::read_exact(file.as_ref(), from, len)?
                 }
@@ -1710,7 +1715,7 @@ impl<'a> Accessor<'a> {
     /// # Errors
     ///
     /// Chunks that are not the ones `head` lists, or do not check or decode.
-    fn chunks_of_read(
+    pub(crate) fn chunks_of_read(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
@@ -2402,9 +2407,7 @@ fn chunks_span(
     let (_, end) = blob_file
         .frame_span(chunk_frame(head_frame, last)?)
         .ok_or_else(malformed)?;
-    if end < start {
-        return Err(malformed());
-    }
+    debug_assert!(start < end, "the index's starts grow");
     Ok((start, end))
 }
 
