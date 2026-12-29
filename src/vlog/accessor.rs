@@ -1715,7 +1715,7 @@ impl<'a> Accessor<'a> {
     /// # Errors
     ///
     /// Chunks that are not the ones `head` lists, or do not check or decode.
-    pub(crate) fn chunks_of_read(
+    fn chunks_of_read(
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,

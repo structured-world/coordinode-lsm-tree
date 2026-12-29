@@ -410,7 +410,8 @@ pub enum BlobCacheFill {
     /// values ahead into the cache. A value split into chunks is cached whole
     /// by a read of all of it, so reading it again copies nothing, and by the
     /// chunks it covers by a read of a range; one too large for the cache to
-    /// keep as one entry is cached by its chunks alone.
+    /// keep as one entry is cached by its chunks alone, and by a multi-get not
+    /// at all: that hands it out of its read without a copy.
     Always,
     /// No value of a frame of its own read from a blob file is cached, nor is
     /// the cache asked for one: it lies in its file as it is handed out, so

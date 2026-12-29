@@ -802,16 +802,13 @@ impl BlobSource {
             return Ok((None, None));
         }
         let area = frame_bytes(end, start + bytes.len() as u64)?;
-        let value = if self.fill.fills() {
-            // Too heavy to be cached whole: its chunks are, each apart, as a
-            // single read leaves them.
-            accessor.chunks_of_read(self.tree_id, read.blob_file, &frame, at, &area, &self.cache)
-        } else {
-            // The chunks follow the head back to back: a value stored as it
-            // is is handed out of the read as it lies, any other decoded into
-            // place.
-            accessor.stored_chunks(read.blob_file, &frame, &area)
-        }?;
+        // The chunks follow the head back to back: a value stored as it is
+        // is handed out of the read as it lies, any other decoded into place.
+        // Those of one too heavy to be cached whole are not cached apart, as a
+        // read of it alone caches them: each would take a copy of its own,
+        // measured at 40% more time for a value of 10 MiB whose chunks are gone
+        // before it is read again, against 27% less where they are not.
+        let value = accessor.stored_chunks(read.blob_file, &frame, &area)?;
         Ok((Some(value), None))
     }
 
