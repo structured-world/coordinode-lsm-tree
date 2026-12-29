@@ -1016,24 +1016,24 @@ pub(super) unsafe fn read_nowait(
     };
     // The x32 entry takes the offset whole, in one argument
     // (`compat_sys_preadv64v2`, fs/read_write.c), where a `long` is half of it.
-    if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
-        // SAFETY: the caller promises the memory; the kernel writes nothing else.
-        #[expect(unsafe_code, reason = "see safety")]
-        let got = unsafe {
-            libc::syscall(
-                libc::SYS_preadv2,
-                libc::c_long::from(fd),
-                &raw const to,
-                libc::c_long::from(1u8),
-                offset,
-                libc::c_long::from(libc::RWF_NOWAIT),
-            )
-        };
-        return usize::try_from(got).map_err(|_| std::io::Error::last_os_error());
-    }
+    //
+    // SAFETY: the caller promises the memory; the kernel writes nothing else.
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+    #[expect(unsafe_code, reason = "see safety")]
+    let got = unsafe {
+        libc::syscall(
+            libc::SYS_preadv2,
+            libc::c_long::from(fd),
+            &raw const to,
+            libc::c_long::from(1u8),
+            offset,
+            libc::c_long::from(libc::RWF_NOWAIT),
+        )
+    };
     // Elsewhere both halves of it, each a `long`: a 64-bit kernel takes the
     // whole from the low one and shifts the high one out (`pos_from_hilo`,
     // fs/read_write.c).
+    #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
     #[cfg_attr(
         target_pointer_width = "32",
         expect(
@@ -1043,6 +1043,7 @@ pub(super) unsafe fn read_nowait(
     )]
     let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
     // SAFETY: the caller promises the memory; the kernel writes nothing else.
+    #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
     #[expect(unsafe_code, reason = "see safety")]
     let got = unsafe {
         libc::syscall(
