@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.2.1](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.2.0...v8.2.1) - 2026-12-29
+
+### Fixed
+
+- *(tree)* keep the last write of equal versions through a flush and a pin restore ([#1195](https://github.com/structured-world/coordinode-lsm-tree/pull/1195))
+- *(recovery)* replay lost records above the retention floor after a repair ([#1192](https://github.com/structured-world/coordinode-lsm-tree/pull/1192))
+
+### Performance
+
+- *(vlog)* hand out a cached chunked value whole ([#1197](https://github.com/structured-world/coordinode-lsm-tree/pull/1197))
+
 ## [8.2.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.1.3...v8.2.0) - 2026-12-25
 
 ### Added
