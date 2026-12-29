@@ -476,7 +476,7 @@ fn reads_waiting_on_one_record_share_it_unless_they_lead_a_batch() {
 /// chunk already does not wait, as others may be waiting on it.
 #[test]
 fn reads_waiting_on_one_chunk_share_it_unless_they_lead_another() {
-    use super::BlobClaim;
+    use super::ChunkClaim;
     use crate::vlog::blob_file::frame::decoded_frame;
     use std::sync::Arc;
 
@@ -489,7 +489,7 @@ fn reads_waiting_on_one_chunk_share_it_unless_they_lead_another() {
         frame,
     };
     let lead = || {
-        let BlobClaim::Lead(lead) = cache.claim_chunk(0, at(1)) else {
+        let ChunkClaim::Lead(lead) = cache.claim_chunk(0, at(1)) else {
             panic!("no other read loads the chunk");
         };
         lead
@@ -498,9 +498,9 @@ fn reads_waiting_on_one_chunk_share_it_unless_they_lead_another() {
         let reader = std::thread::spawn({
             let cache = Arc::clone(&cache);
             move || match cache.claim_chunk(0, at(1)) {
-                BlobClaim::Shared(chunk) => Some(chunk),
-                BlobClaim::Alone => None,
-                BlobClaim::Lead(_) => panic!("another read leads the chunk"),
+                ChunkClaim::Shared(chunk) => Some(chunk),
+                ChunkClaim::Alone => None,
+                ChunkClaim::Lead(_) => panic!("another read leads the chunk"),
             }
         });
         while cache.load_waiters() < 1 {
@@ -513,12 +513,12 @@ fn reads_waiting_on_one_chunk_share_it_unless_they_lead_another() {
     let alone = std::thread::spawn({
         let cache = Arc::clone(&cache);
         move || {
-            let BlobClaim::Lead(other) = cache.claim_chunk(0, at(2)) else {
+            let ChunkClaim::Lead(other) = cache.claim_chunk(0, at(2)) else {
                 panic!("no other read loads this chunk");
             };
             let claim = cache.claim_chunk(0, at(1));
             drop(other);
-            matches!(claim, BlobClaim::Alone)
+            matches!(claim, ChunkClaim::Alone)
         }
     })
     .join()

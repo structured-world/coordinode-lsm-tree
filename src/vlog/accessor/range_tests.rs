@@ -4,7 +4,7 @@
 //! What reads of byte ranges of a chunked value ask of the file.
 
 use super::{Accessor, AskAhead, ChunkLeads, Reader, chunks_span};
-use crate::cache::{BlobClaim, BlobFrameAt};
+use crate::cache::{BlobFrameAt, ChunkClaim};
 use crate::config::BlobCacheFill;
 use crate::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
 use crate::vlog::blob_file::frame::FrameKind;
@@ -473,7 +473,7 @@ fn a_chunk_another_read_loads_is_taken_from_it_and_cached() -> crate::Result<()>
         blob_file_id: blob_file.id(),
         frame: 1,
     };
-    let BlobClaim::Lead(lead) = cache.claim_chunk(id, place) else {
+    let ChunkClaim::Lead(lead) = cache.claim_chunk(id, place) else {
         panic!("nothing else loads the chunk");
     };
     injector.clear();

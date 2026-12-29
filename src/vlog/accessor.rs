@@ -698,9 +698,17 @@ impl<'a> Accessor<'a> {
             blob_file_id: blob_file.id(),
             frame,
         };
-        self.load_missed(tree_id, at, LoadIdentity::BlobFrame, cache, || {
+        self.load_missed(tree_id, at, LoadIdentity::BlobFrame, cache, |offered| {
             let timer = Cache::time_load();
-            let read = self.read_frame(tree_id, blob_file, frame, ahead, decode)?;
+            let read = match offered {
+                Some(bytes) => {
+                    let mut decoded = 0;
+                    let parsed = decode(&bytes, &mut decoded);
+                    self.count_decoded(decoded);
+                    parsed?
+                }
+                None => self.read_frame(tree_id, blob_file, frame, ahead, decode)?,
+            };
             cache.record_blob_load(tree_id, at, timer);
             Ok(read)
         })
@@ -709,7 +717,8 @@ impl<'a> Accessor<'a> {
     /// The frame at `at`, which the cache was just asked for and does not
     /// hold: `read` now, or taken from a concurrent read of the same
     /// `identity`. A whole value ([`LoadIdentity::BlobValue`]) is not answered
-    /// by its head, cached meanwhile or before.
+    /// by its head, cached meanwhile or before. `read` is given the bytes when
+    /// a multi-get has read them and leaves them to this read to decode.
     ///
     /// # Errors
     ///
@@ -723,8 +732,9 @@ impl<'a> Accessor<'a> {
         at: BlobFrameAt,
         identity: LoadIdentity,
         cache: &Cache,
-        read: impl FnOnce() -> crate::Result<DecodedFrame>,
+        read: impl FnOnce(Option<crate::Slice>) -> crate::Result<DecodedFrame>,
     ) -> crate::Result<HeldFrame> {
+        let mut offered = None;
         let lead = match cache.claim_blob_frame(tree_id, at, identity) {
             crate::cache::BlobClaim::Shared(shared) => {
                 self.take_shared(tree_id, at, cache, &shared);
@@ -742,10 +752,14 @@ impl<'a> Accessor<'a> {
                 }
                 Some(lead)
             }
+            crate::cache::BlobClaim::Offered(lead, bytes) => {
+                offered = Some(bytes);
+                Some(lead)
+            }
             crate::cache::BlobClaim::Alone => None,
         };
 
-        let frame = read()?;
+        let frame = read(offered)?;
         let fills = caches(self.fill, cache, tree_id, at, &frame);
         Ok(Self::keep_read(tree_id, at, cache, lead, frame, fills))
     }
@@ -951,6 +965,7 @@ impl<'a> Accessor<'a> {
         }
         // Concurrent misses of one record read it once, when reads take long
         // enough for waiting to pay: the others take the record it read.
+        let mut offered = None;
         let lead = match cache.claim_blob_record(tree_id, at, vhandle.index) {
             crate::cache::RecordClaim::Shared(record) => {
                 self.take_shared_record(tree_id, vhandle, cache, &record);
@@ -966,13 +981,22 @@ impl<'a> Accessor<'a> {
                 }
                 Some(lead)
             }
+            // Read by a multi-get, which leaves it to this read to decode.
+            crate::cache::RecordClaim::Offered(lead, bytes) => {
+                offered = Some(bytes);
+                Some(lead)
+            }
             crate::cache::RecordClaim::Alone => None,
         };
         let timer = crate::cache::Cache::time_load();
-        let offset = record_offset(blob_file, vhandle, len)?;
-        let file = self.file(tree_id, blob_file)?;
-        self.count_request(len as usize);
-        let bytes = crate::file::read_exact(file.as_ref(), offset, len as usize)?;
+        let bytes = if let Some(bytes) = offered {
+            bytes
+        } else {
+            let offset = record_offset(blob_file, vhandle, len)?;
+            let file = self.file(tree_id, blob_file)?;
+            self.count_request(len as usize);
+            crate::file::read_exact(file.as_ref(), offset, len as usize)?
+        };
         let value = self.record_read(tree_id, blob_file, key, vhandle, &bytes, cache, lead)?;
         cache.record_blob_record_load(tree_id, at, vhandle.index, timer);
         Ok(Some(value))
@@ -1016,21 +1040,35 @@ impl<'a> Accessor<'a> {
             {
                 HeldFrame::Shared(cached)
             }
-            Some(head) => self.load_missed(tree_id, at, LoadIdentity::BlobValue, cache, || {
-                let whole = self.whole_of_head(tree_id, blob_file, &head, at, cache)?;
-                chunks = chunk_frames(&head, at.frame, blob_file.frame_count())?;
-                Ok(whole)
-            })?,
+            Some(head) => {
+                self.load_missed(tree_id, at, LoadIdentity::BlobValue, cache, |offered| {
+                    if let Some(bytes) = offered {
+                        let (_, head_len) = Reader::frame_span(blob_file, vhandle.frame)?;
+                        let frame;
+                        (frame, chunks, area) =
+                            self.whole_of_bytes(tree_id, blob_file, at, head_len, &bytes, cache)?;
+                        return Ok(frame);
+                    }
+                    let whole = self.whole_of_head(tree_id, blob_file, &head, at, cache)?;
+                    chunks = chunk_frames(&head, at.frame, blob_file.frame_count())?;
+                    Ok(whole)
+                })?
+            }
             None => match Self::span_at_once(blob_file, vhandle, stored)? {
                 // Stored, its chunks take no more than the value they decode to.
                 Some((offset, head_len))
                     if u64::from(stored) - head_len as u64 <= cache.max_entry_weight() =>
                 {
-                    self.load_missed(tree_id, at, LoadIdentity::BlobValue, cache, || {
+                    self.load_missed(tree_id, at, LoadIdentity::BlobValue, cache, |offered| {
                         let frame;
-                        (frame, chunks, area) = self.whole_at_once(
-                            tree_id, blob_file, at, offset, head_len, stored, cache,
-                        )?;
+                        (frame, chunks, area) = match offered {
+                            Some(bytes) => {
+                                self.whole_of_bytes(tree_id, blob_file, at, head_len, &bytes, cache)
+                            }
+                            None => self.whole_at_once(
+                                tree_id, blob_file, at, offset, head_len, stored, cache,
+                            ),
+                        }?;
                         Ok(frame)
                     })?
                 }
@@ -1117,19 +1155,64 @@ impl<'a> Accessor<'a> {
     ) -> crate::Result<(DecodedFrame, Range<u32>, Option<crate::Slice>)> {
         let timer = Cache::time_load();
         let (bytes, head) = self.head_and_chunks(tree_id, blob_file, offset, head_len, stored)?;
+        self.whole_of_read(tree_id, blob_file, at, head_len, &bytes, head, cache, timer)
+    }
+
+    /// As [`Self::whole_at_once`], out of `bytes`, that one read as a
+    /// multi-get did it and left it to be decoded here.
+    ///
+    /// # Errors
+    ///
+    /// A head or chunks that do not check or decode.
+    fn whole_of_bytes(
+        &self,
+        tree_id: TreeId,
+        blob_file: &BlobFile,
+        at: BlobFrameAt,
+        head_len: usize,
+        bytes: &crate::Slice,
+        cache: &Cache,
+    ) -> crate::Result<(DecodedFrame, Range<u32>, Option<crate::Slice>)> {
+        let timer = Cache::time_load();
+        // As long as the value is stored, so longer than its head, which is
+        // when it is read under the identity of a whole value at all.
+        let head_bytes = bytes.slice(..head_len);
+        let mut decoded = 0;
+        let head = Reader::decode(blob_file, &head_bytes, &mut decoded);
+        self.count_decoded(decoded);
+        self.whole_of_read(tree_id, blob_file, at, head_len, bytes, head?, cache, timer)
+    }
+
+    /// The value `head` at `at` names out of `bytes`, the read of it and its
+    /// chunks that `timer` timed: see [`Self::whole_at_once`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one read: its place, its bytes and head, and where its value is cached"
+    )]
+    fn whole_of_read(
+        &self,
+        tree_id: TreeId,
+        blob_file: &BlobFile,
+        at: BlobFrameAt,
+        head_len: usize,
+        bytes: &crate::Slice,
+        head: DecodedFrame,
+        cache: &Cache,
+        timer: crate::inflight::LoadTimer,
+    ) -> crate::Result<(DecodedFrame, Range<u32>, Option<crate::Slice>)> {
         if head.header.kind != FrameKind::Head {
-            let (frame, copied) = own_frame(head, &bytes, true);
+            let (frame, copied) = own_frame(head, bytes, true);
             self.count_gather(copied);
             return Ok((frame, 0..0, None));
         }
         if head.whole_weight() > cache.max_entry_weight() {
             let chunks = chunk_frames(&head, at.frame, blob_file.frame_count())?;
             cache.record_blob_loads(tree_id, at.blob_file_id, at.frame..chunks.end, timer);
-            let (head, copied) = own_frame(head, &bytes, true);
+            let (head, copied) = own_frame(head, bytes, true);
             self.count_gather(copied);
             return Ok((head, 0..0, Some(bytes.slice(head_len..))));
         }
-        let (whole, chunks) = self.whole_read(blob_file, head, at, &bytes, head_len)?;
+        let (whole, chunks) = self.whole_read(blob_file, head, at, bytes, head_len)?;
         cache.record_blob_loads(tree_id, at.blob_file_id, at.frame..chunks.end, timer);
         Ok((whole, chunks, None))
     }
@@ -1625,11 +1708,11 @@ impl<'a> Accessor<'a> {
             return Some(cached);
         }
         match cache.claim_chunk(tree_id, place) {
-            crate::cache::BlobClaim::Shared(shared) => {
+            crate::cache::ChunkClaim::Shared(shared) => {
                 self.take_shared(tree_id, place, cache, &shared);
                 Some(shared)
             }
-            crate::cache::BlobClaim::Lead(lead) => {
+            crate::cache::ChunkClaim::Lead(lead) => {
                 // A read that finished between the miss above and this claim
                 // left its chunk in the cache, when the fill policy let it.
                 if let Some(cached) = cache.get_blob_frame(tree_id, place) {
@@ -1639,7 +1722,7 @@ impl<'a> Accessor<'a> {
                 leads.push((at, lead));
                 None
             }
-            crate::cache::BlobClaim::Alone => None,
+            crate::cache::ChunkClaim::Alone => None,
         }
     }
 

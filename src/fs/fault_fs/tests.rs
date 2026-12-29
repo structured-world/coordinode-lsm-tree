@@ -2169,13 +2169,39 @@ fn a_multi_get_whose_reads_are_back_without_a_wait_times_them() -> crate::Result
 /// kept every waiting thread for as long as all its values took together.
 #[test]
 fn a_multi_get_decodes_a_value_another_one_read_and_has_yet_to_decode() -> crate::Result<()> {
+    a_waiting_read_decodes_what_a_multi_get_offers(1_000_000, 2, |tree| {
+        crate::AbstractTree::multi_get(tree, [[0_u8], [1], [2]], crate::SeqNo::MAX)
+    })
+}
+
+/// As above, with point reads waiting: of a value in chunks, of one in a frame
+/// of its own, and of a packed record.
+#[test]
+fn a_point_read_decodes_a_value_a_multi_get_read_and_has_yet_to_decode() -> crate::Result<()> {
+    for len in [1_000_000, 100_000, 5_000] {
+        a_waiting_read_decodes_what_a_multi_get_offers(len, 1, |tree| {
+            (0..3_u8)
+                .map(|key| crate::AbstractTree::get(tree, [key], crate::SeqNo::MAX))
+                .collect()
+        })?;
+    }
+    Ok(())
+}
+
+/// Holds a multi-get's read of the first of two values of `len` bytes until
+/// `waits` loads are waited for by `waiting`, which reads both and a key that
+/// is not there, and its read of the second until the first is decoded.
+fn a_waiting_read_decodes_what_a_multi_get_offers(
+    len: u32,
+    waits: usize,
+    waiting: fn(&crate::AnyTree) -> crate::Result<Vec<Option<crate::UserValue>>>,
+) -> crate::Result<()> {
     use crate::inflight::override_load_sampling_on_this_thread as sample_loads;
     use crate::{AbstractTree, SeqNo, SequenceNumberCounter};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    const LEN: u32 = 1_000_000;
-    let value = |key: u8| -> Vec<u8> { (0..LEN).map(|i| (i % 251) as u8 ^ key).collect() };
+    let value = |key: u8| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8 ^ key).collect() };
     let fs = Arc::new(DescriptorFs::eager());
     let cache = Arc::new(
         crate::Cache::with_capacity_bytes(64 << 20)
@@ -2213,14 +2239,15 @@ fn a_multi_get_decodes_a_value_another_one_read_and_has_yet_to_decode() -> crate
     {
         let (entered, reads, cache) =
             (Arc::clone(&entered), Arc::clone(&reads), Arc::clone(&cache));
-        let hooked = fs.before_read.set(Box::new(move |len| {
-            if len < LEN as usize {
+        let hooked = fs.before_read.set(Box::new(move |read| {
+            if read < len as usize {
                 return;
             }
             let deadline = Instant::now() + Duration::from_secs(10);
             if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                 entered.wait();
-                while cache.load_waiters() < 2 && Instant::now() < deadline {
+                while cache.load_waiters() < waits {
+                    assert!(Instant::now() < deadline, "nobody waits for the values");
                     std::thread::yield_now();
                 }
             } else {
@@ -2232,16 +2259,18 @@ fn a_multi_get_decodes_a_value_another_one_read_and_has_yet_to_decode() -> crate
         }));
         assert!(hooked.is_ok(), "hooked once");
     }
-    let batch = |sampled: bool| {
+    let reading = std::thread::spawn({
         let tree = tree.clone();
-        std::thread::spawn(move || {
-            sample_loads(Some(sampled));
+        move || {
+            sample_loads(Some(false));
             tree.multi_get([[0_u8], [1], [2]], SeqNo::MAX)
-        })
-    };
-    let reading = batch(false);
+        }
+    });
     entered.wait();
-    let waiting = batch(true);
+    let waiting = std::thread::spawn(move || {
+        sample_loads(Some(true));
+        waiting(&tree)
+    });
     for got in [reading, waiting] {
         let got = got.join().expect("reader")?;
         assert_eq!(

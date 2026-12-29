@@ -432,7 +432,21 @@ pub(crate) enum BlobClaim<'a> {
     Lead(BlobLead<'a>),
     /// A concurrent read of the same frame finished.
     Shared(alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>),
+    /// A multi-get read the bytes and left them to this read to decode, then
+    /// [`BlobLead::publish`].
+    Offered(BlobLead<'a>, crate::Slice),
     /// Read the frame without coordination.
+    Alone,
+}
+
+/// How a miss of one chunk of a value proceeds, as [`BlobClaim`] for a frame;
+/// no multi-get reads chunks apart, so none is offered.
+pub(crate) enum ChunkClaim<'a> {
+    /// Read the chunk, then [`BlobLead::publish`] it.
+    Lead(BlobLead<'a>),
+    /// A concurrent read of the same chunk finished.
+    Shared(alloc::sync::Arc<crate::vlog::blob_file::frame::DecodedFrame>),
+    /// Read the chunk without coordination.
     Alone,
 }
 
@@ -444,6 +458,9 @@ pub(crate) enum RecordClaim<'a> {
     /// A concurrent read of the same record finished: the record as the cache
     /// holds it.
     Shared(crate::Slice),
+    /// A multi-get read the record and left it to this read to decode, then
+    /// [`BlobLead::hand_over`].
+    Offered(BlobLead<'a>, crate::Slice),
     /// Read the record without coordination.
     Alone,
 }
@@ -523,7 +540,7 @@ impl SharedBlob {
 
 /// What a batched read of a blob read and has yet to decode, offered to the
 /// reads waiting on it (see [`BlobLead::offer`]). It still counts as a lead of
-/// the batch: a point read waits for the value, and never takes the offer.
+/// the batch, which takes it back if none of them does.
 pub(crate) struct BlobOffer<'a>(
     crate::inflight::Offer<'a, CacheKey, Item, LoadIdentity, rustc_hash::FxBuildHasher>,
     Option<crate::inflight::BatchToken>,
@@ -904,20 +921,39 @@ impl Cache {
         at: BlobFrameAt,
         identity: LoadIdentity,
     ) -> BlobClaim<'_> {
-        match self.loads.claim(blob_frame_key(vlog_id, at), identity) {
+        let key = blob_frame_key(vlog_id, at);
+        match self.loads.claim(key, identity) {
             crate::inflight::Claim::Lead(lead) => BlobClaim::Lead(BlobLead(lead, None)),
-            crate::inflight::Claim::Join(join) => {
-                let shared = if crate::inflight::may_wait() {
-                    join.wait()
-                } else {
-                    join.try_take()
-                };
-                match shared {
-                    Some(Item::BlobFrame(frame)) => BlobClaim::Shared(frame),
-                    _ => BlobClaim::Alone,
-                }
-            }
+            crate::inflight::Claim::Join(join) => match self.wait_or_lead(key, join) {
+                Ok((lead, bytes)) => BlobClaim::Offered(lead, bytes),
+                Err(Some(Item::BlobFrame(frame))) => BlobClaim::Shared(frame),
+                Err(_) => BlobClaim::Alone,
+            },
             crate::inflight::Claim::Alone => BlobClaim::Alone,
+        }
+    }
+
+    /// Waits for the load of `key`, a blob's, that `join` holds, and returns
+    /// what it published; or the lead of it and the bytes it read, when its
+    /// lead offers them and no other waiter took them first. A thread that may
+    /// not wait takes only what is published already.
+    fn wait_or_lead(
+        &self,
+        key: CacheKey,
+        mut join: crate::inflight::Join<Item, LoadIdentity>,
+    ) -> Result<(BlobLead<'_>, crate::Slice), Option<Item>> {
+        if !crate::inflight::may_wait() {
+            return Err(join.try_take());
+        }
+        loop {
+            join.wait_for_offer();
+            if join.is_settled() {
+                return Err(join.try_take());
+            }
+            match self.loads.lead_offered(key, join) {
+                Ok((lead, bytes)) => return Ok((BlobLead(lead, None), bytes)),
+                Err(taken) => join = taken,
+            }
         }
     }
 
@@ -926,22 +962,22 @@ impl Cache {
     /// this thread leads none of a batch, as [`Self::claim_page`] does for a
     /// page: from the first chunk it leads on, others may be waiting on it,
     /// and a chunk another read is loading is read again alone.
-    pub(crate) fn claim_chunk(&self, vlog_id: crate::TreeId, at: BlobFrameAt) -> BlobClaim<'_> {
+    pub(crate) fn claim_chunk(&self, vlog_id: crate::TreeId, at: BlobFrameAt) -> ChunkClaim<'_> {
         let claim = crate::inflight::batches_may_lead().then(|| {
             self.loads
                 .claim(blob_frame_key(vlog_id, at), LoadIdentity::BlobFrame)
         });
         match claim {
             Some(crate::inflight::Claim::Lead(lead)) => {
-                BlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
+                ChunkClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
             }
             Some(crate::inflight::Claim::Join(join)) if crate::inflight::may_wait() => {
                 match join.wait() {
-                    Some(Item::BlobFrame(frame)) => BlobClaim::Shared(frame),
-                    _ => BlobClaim::Alone,
+                    Some(Item::BlobFrame(frame)) => ChunkClaim::Shared(frame),
+                    _ => ChunkClaim::Alone,
                 }
             }
-            _ => BlobClaim::Alone,
+            _ => ChunkClaim::Alone,
         }
     }
 
@@ -1019,22 +1055,14 @@ impl Cache {
         at: BlobFrameAt,
         index: u16,
     ) -> RecordClaim<'_> {
-        match self
-            .loads
-            .claim(blob_record_key(vlog_id, at, index), LoadIdentity::BlobFrame)
-        {
+        let key = blob_record_key(vlog_id, at, index);
+        match self.loads.claim(key, LoadIdentity::BlobFrame) {
             crate::inflight::Claim::Lead(lead) => RecordClaim::Lead(BlobLead(lead, None)),
-            crate::inflight::Claim::Join(join) => {
-                let shared = if crate::inflight::may_wait() {
-                    join.wait()
-                } else {
-                    join.try_take()
-                };
-                match shared {
-                    Some(Item::BlobRecord(record)) => RecordClaim::Shared(record),
-                    _ => RecordClaim::Alone,
-                }
-            }
+            crate::inflight::Claim::Join(join) => match self.wait_or_lead(key, join) {
+                Ok((lead, bytes)) => RecordClaim::Offered(lead, bytes),
+                Err(Some(Item::BlobRecord(record))) => RecordClaim::Shared(record),
+                Err(_) => RecordClaim::Alone,
+            },
             crate::inflight::Claim::Alone => RecordClaim::Alone,
         }
     }
