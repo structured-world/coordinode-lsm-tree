@@ -1637,6 +1637,101 @@ fn a_value_held_from_another_read_neither_blocks_a_leading_thread_nor_is_decoded
     assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
 }
 
+/// Of the reads waiting on a load whose bytes are offered, one decodes them,
+/// however many saw the offer; the others go on waiting and take what it
+/// hands them, and the read that offered finds the load taken.
+#[test]
+fn one_of_many_waiting_reads_takes_an_offer_and_the_others_wait_for_it() {
+    use crate::cache::{BatchedBlobClaim, BlobFrameAt, LoadIdentity, RecordClaim};
+    let cache = sharing_cache(1 << 20);
+    let record = crate::Slice::from(&b"the record"[..]);
+    for frame in 0..500 {
+        let at = BlobFrameAt {
+            blob_file_id: 1,
+            frame,
+        };
+        let BatchedBlobClaim::Lead(lead) =
+            cache.claim_batched_blob(0, at, Some(0), LoadIdentity::BlobFrame)
+        else {
+            panic!("nothing else reads the record");
+        };
+        let decoded = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    let got = match cache.claim_blob_record(0, at, 0) {
+                        RecordClaim::Offered(lead, bytes) => {
+                            decoded.fetch_add(1, Ordering::SeqCst);
+                            lead.hand_over(bytes.clone());
+                            bytes
+                        }
+                        RecordClaim::Shared(record) => record,
+                        RecordClaim::Lead(_) | RecordClaim::Alone => {
+                            panic!("the record is being read")
+                        }
+                    };
+                    assert_eq!(got, record);
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while cache.load_waiters() < usize::from(READERS) {
+                assert!(Instant::now() < deadline, "every read waits");
+                std::thread::yield_now();
+            }
+            let offer = lead.offer(record.clone());
+            while decoded.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "nobody took the offer");
+                std::thread::yield_now();
+            }
+            assert!(offer.take_back().is_err(), "a waiting read has it");
+        });
+        assert_eq!(decoded.load(Ordering::SeqCst), 1, "decoded once");
+        assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    }
+}
+
+/// A multi-get waiting on a point read of a value that decodes to more than
+/// the cache keeps an entry of is handed its head alone, and reads the value
+/// on its own path instead of answering with what the head holds.
+#[cfg(feature = "lz4")]
+#[test]
+fn a_multi_get_handed_the_head_of_a_value_too_heavy_to_cache_reads_it_itself() -> crate::Result<()>
+{
+    let folder = tempfile::tempdir()?;
+    let config = || {
+        config(folder.path())
+            .with_kv_separation(Some(
+                crate::KvSeparationOptions::default().separation_threshold(1),
+            ))
+            .blob_compression(crate::CompressionType::Lz4)
+            .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    };
+    let value: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
+    {
+        let tree = config().open()?;
+        tree.insert([0], &value, 0);
+        tree.flush_active_memtable(0)?;
+    }
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let cache = sharing_cache(512 << 10);
+    assert!(cache.max_entry_weight() < value.len() as u64, "self-check");
+    let tree = config().with_fs(fs).use_cache(Arc::clone(&cache)).open()?;
+    assert!(tree.contains_key([0], SeqNo::MAX)?);
+    let (entered, _) = hold_first_blob_read(&injector, &cache, 0);
+
+    let point = {
+        let tree = tree.clone();
+        std::thread::spawn(move || tree.get([0], SeqNo::MAX))
+    };
+    entered.wait();
+    let batch = batch_of_key_0(&tree)?;
+    let point = point.join().expect("reader")?.expect("key 0 is present");
+    assert!(*point == *value && *batch == *value);
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    Ok(())
+}
+
 /// Two multi-gets whose values overlap, each reading first what the other
 /// reads last, both answer right and leave no load registered: a batch waits
 /// on another's load only once it leads none of its own.

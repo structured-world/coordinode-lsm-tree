@@ -526,13 +526,13 @@ impl SharedBlob {
     /// cannot be waited for.
     pub(crate) fn take(self) -> Option<TakenBlob> {
         let (item, loaded) = match self.0 {
-            SharedFrom::Load(join) if crate::inflight::may_wait() => (join.wait()?, true),
-            SharedFrom::Load(join) => (join.try_take()?, true),
-            SharedFrom::Cache(item) => (item, false),
+            SharedFrom::Load(join) if crate::inflight::may_wait() => (join.wait(), true),
+            SharedFrom::Load(join) => (join.try_take(), true),
+            SharedFrom::Cache(item) => (Some(item), false),
         };
         match item {
-            Item::BlobFrame(frame) => Some(TakenBlob::Frame { frame, loaded }),
-            Item::BlobRecord(record) => Some(TakenBlob::Record(record)),
+            Some(Item::BlobFrame(frame)) => Some(TakenBlob::Frame { frame, loaded }),
+            Some(Item::BlobRecord(record)) => Some(TakenBlob::Record(record)),
             _ => None,
         }
     }

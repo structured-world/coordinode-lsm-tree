@@ -626,14 +626,10 @@ where
     /// one of them decode this one meanwhile. The one that takes the offer
     /// leads the load; the offer handed back takes it back if none has.
     pub(crate) fn offer(mut self, bytes: crate::Slice) -> Offer<'a, K, V, I, S> {
-        let ticket = self.ticket.take();
-        if let Some(ticket) = &ticket {
-            ticket.put_offer(bytes);
-        }
         Offer {
             loads: self.loads,
             key: self.key.clone(),
-            ticket,
+            ticket: self.ticket.take().inspect(|ticket| ticket.put_offer(bytes)),
         }
     }
 

@@ -741,54 +741,58 @@ impl BlobSource {
         }
     }
 
-    /// Takes one value out of `later`, values other reads are loading (see
-    /// [`Self::claim_read`]), and returns the key index it is for and the
-    /// value: one whose read offers what it read, decoded here for every read
-    /// waiting on it, or else one whose read has ended, which stays there to
-    /// take. With neither, it waits for the first. `None` when `later` is
-    /// empty.
-    pub(crate) fn next_shared(
+    /// The values of `later`, which other reads are loading (see
+    /// [`Self::claim_read`]), each with the key index it is for, as they come:
+    /// those whose read offers what it read first, decoded here for every read
+    /// waiting on them, then those whose read has ended, which stay there to
+    /// take. With neither, it waits for the first of them. Every pass takes
+    /// all there is, so values that are all there cost one pass, not one each.
+    pub(crate) fn take_shared(
         &self,
         version: &Version,
-        later: &mut Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
-    ) -> Option<(usize, crate::Result<UserValue>)> {
+        mut later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
+    ) -> Vec<(usize, crate::Result<UserValue>)> {
+        let mut taken = Vec::with_capacity(later.len());
         loop {
+            let before = taken.len();
             let mut at = 0;
             while let Some((_, _, shared)) = later.get(at) {
-                if shared.is_offered() {
-                    let (idx, item, shared) = later.swap_remove(at);
-                    match self.decode_offered(version, &item, shared) {
-                        Ok(value) => {
-                            let value = match value {
-                                Some(value) => Ok(value),
-                                None => self.value(version, item),
-                            };
-                            return Some((idx, value));
-                        }
-                        // Another read took it first: back to its place.
-                        Err(shared) => {
-                            later.push((idx, item, shared));
-                            let last = later.len() - 1;
-                            later.swap(at, last);
-                        }
+                if !shared.is_offered() {
+                    at += 1;
+                    continue;
+                }
+                let (idx, item, shared) = later.swap_remove(at);
+                match self.decode_offered(version, &item, shared) {
+                    Ok(Some(value)) => taken.push((idx, Ok(value))),
+                    Ok(None) => taken.push((idx, self.value(version, item))),
+                    // Another read took it first: left for a later pass.
+                    Err(shared) => {
+                        later.push((idx, item, shared));
+                        let last = later.len() - 1;
+                        later.swap(at, last);
+                        at += 1;
                     }
                 }
-                at += 1;
             }
-            if let Some(at) = later.iter().position(|(_, _, shared)| shared.is_ready()) {
-                let (idx, item, shared) = later.swap_remove(at);
-                return Some((idx, self.value_shared(version, item, shared)));
+            let ended = later.extract_if(.., |(_, _, shared)| shared.is_ready());
+            taken.extend(
+                ended.map(|(idx, item, shared)| (idx, self.value_shared(version, item, shared))),
+            );
+            let Some((_, _, first)) = later.first() else {
+                return taken;
+            };
+            if taken.len() == before {
+                first.wait_for_offer();
             }
-            let (_, _, first) = later.first()?;
-            first.wait_for_offer();
         }
     }
 
     /// The value `item`, an indirection, stands for in `version`, decoded
     /// from the bytes the read `shared` waits on offers, and handed on to the
-    /// other reads waiting on it: `None` when they do not check out, and the
-    /// value is then read on its own path. `shared` back when nothing is
-    /// offered any more.
+    /// other reads waiting on it: `None` when they do not check out, or `item`
+    /// names nothing `version` holds, and the value is then read on its own
+    /// path, which reports what is wrong. `shared` back when nothing is offered
+    /// any more.
     fn decode_offered(
         &self,
         version: &Version,
@@ -798,7 +802,7 @@ impl BlobSource {
         let Ok(indirection) =
             BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))
         else {
-            return Err(shared);
+            return Ok(None);
         };
         let vhandle = indirection.vhandle;
         let record = matches!(

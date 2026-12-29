@@ -132,8 +132,8 @@ pub(super) enum Job {
     /// Reads the value the indirection `item`, the newest version of the key
     /// at `idx`, points to in the value log.
     Blob { idx: usize, item: InternalValue },
-    /// Takes one of the values other reads are loading, whichever comes first:
-    /// for each, its key's index, its indirection and its hold on that read.
+    /// Takes the values other reads are loading, as they come: for each, its
+    /// key's index, its indirection and its hold on that read.
     BlobsShared {
         later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
     },
@@ -199,11 +199,9 @@ pub(super) enum JobDone {
         idx: usize,
         value: crate::Result<Option<UserValue>>,
     },
-    /// The value [`Job::BlobsShared`] took, `None` when it was asked for none,
-    /// and the values still to take.
-    BlobShared {
-        taken: Option<(usize, crate::Result<UserValue>)>,
-        later: Vec<(usize, InternalValue, crate::cache::SharedBlob)>,
+    /// The values [`Job::BlobsShared`] took, each with its key's index.
+    BlobsShared {
+        taken: Vec<(usize, crate::Result<UserValue>)>,
     },
     /// A table of the merge tagged `tag`, located.
     MergeLocated {
@@ -297,12 +295,11 @@ impl Job {
                     Values::Inline => Ok(Some(item.value)),
                 },
             },
-            Self::BlobsShared { mut later } => JobDone::BlobShared {
+            Self::BlobsShared { later } => JobDone::BlobsShared {
                 taken: match &ctx.values {
-                    Values::Blob(source) => source.next_shared(version, &mut later),
-                    Values::Inline => later.pop().map(|(idx, item, _)| (idx, Ok(item.value))),
+                    Values::Blob(source) => source.take_shared(version, later),
+                    Values::Inline => Vec::new(),
                 },
-                later,
             },
             Self::OpenBlob { tag, blob_file } => JobDone::Opened {
                 tag,

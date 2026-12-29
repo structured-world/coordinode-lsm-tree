@@ -1037,8 +1037,8 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
         self.open_files(out);
         self.issue_blobs(out);
         // Counted among the jobs already too: with no other left, no load is
-        // led here any more. One value is taken per job, whichever is there
-        // first, and the rest come back with it.
+        // led here any more, and nothing else is out for the one job that takes
+        // them all to hold up.
         if !self.later.is_empty() && self.jobs == self.later.len() {
             out.job(Job::BlobsShared {
                 later: core::mem::take(&mut self.later),
@@ -1058,10 +1058,8 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
     fn job_done<S: ReadSink<'a>>(&mut self, done: JobDone, out: &mut S) {
         match done {
             JobDone::Value { idx, value } => self.value_done(idx, value),
-            JobDone::BlobShared { taken, later } => {
-                debug_assert!(self.later.is_empty(), "handed out whole, with nothing out");
-                self.later = later;
-                if let Some((idx, value)) = taken {
+            JobDone::BlobsShared { taken } => {
+                for (idx, value) in taken {
                     self.value_done(idx, value.map(Some));
                 }
             }
