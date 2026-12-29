@@ -191,6 +191,12 @@ fn p999(samples: &[u64]) -> String {
     samples[samples.len() * 999 / 1_000].to_string()
 }
 
+/// The mean of `samples`, never empty: where about half of the reads hit, the
+/// median is the border between a hit and a miss and says little alone.
+fn mean(samples: &[u64]) -> u64 {
+    samples.iter().sum::<u64>() / samples.len() as u64
+}
+
 fn main() -> lsm_tree::Result<()> {
     // `cargo test` runs a bench target too: a small data set then.
     let measuring = std::env::args().any(|a| a == "--bench");
@@ -223,12 +229,13 @@ fn main() -> lsm_tree::Result<()> {
             let samples = pass(&tree, keys, reads)?;
             let census = cache.admission_census();
             println!(
-                "{} cache {} MiB: p50 {} p99 {} p999 {} ns; refused {:.1}% of entries, {:.1}% of bytes, commonest {}; large {} KiB, shard {} KiB, occupancy skew {:.2}",
+                "{} cache {} MiB: p50 {} p99 {} p999 {} mean {} ns; refused {:.1}% of entries, {:.1}% of bytes, commonest {}; large {} KiB, shard {} KiB, occupancy skew {:.2}",
                 workload.name,
                 capacity >> 20,
                 samples[samples.len() / 2],
                 samples[samples.len() * 99 / 100],
                 p999(&samples),
+                mean(&samples),
                 census.refused_ratio() * 100.0,
                 census.refused_bytes_ratio() * 100.0,
                 commonest_refusal(&census),
@@ -243,12 +250,13 @@ fn main() -> lsm_tree::Result<()> {
             let hot = pass(&tree, hot_keys, hot_reads)?;
             let after = cache.admission_census();
             println!(
-                "{} cache {} MiB hot: p50 {} p99 {} p999 {} ns; refused {} of {} offered",
+                "{} cache {} MiB hot: p50 {} p99 {} p999 {} mean {} ns; refused {} of {} offered",
                 workload.name,
                 capacity >> 20,
                 hot[hot.len() / 2],
                 hot[hot.len() * 99 / 100],
                 p999(&hot),
+                mean(&hot),
                 after.refused - census.refused,
                 after.offered - census.offered,
             );
