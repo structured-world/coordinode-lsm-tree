@@ -88,28 +88,39 @@ record of each restriction. That is the `.restrict-bound` sidecar, and the order
 in step 3 is what makes it trustworthy: because the sidecar is written *strictly
 after* the version install commits, **a sidecar on disk proves its restriction is
 committed.** An aborted or crashed slice can never leave an uncommitted sidecar
-behind, so there is no rollback that must chase one down. The two remaining crash
-windows are both safe:
+behind, so there is no rollback that must chase one down. That leaves two crash
+windows, and one case, below them, that a repair refuses:
 
 - *Committed, sidecar written, not yet punched.* Recovery honors the bound (the
   installed output covers the dropped prefix); the punch is pure reclaim and its
   absence loses nothing.
 - *Committed, crash before the sidecar is written.* No sidecar and an unpunched
-  input, so recovery keeps the whole input unrestricted. This is safe because a
-  slice output is a **superset** of its consumed inputs: tight-space slices run
-  their merges *without bottommost GC* (no tombstone drop, no seqno zeroing, no
-  range-tombstone application), even when the destination is the last level. So
-  the committed output shadows the unrestricted input's prefix by sequence number
-  for every key — including keys whose tombstone lived in a *different*,
-  fully-consumed input, which ordinary last-level GC would have dropped along with
-  the rows it covered. Nothing is resurrected and nothing is lost; only the
-  redundant prefix waits for a later compaction to reclaim it. No punch was armed
+  input, so its prefix is on the disk beside the slice output. Tight-space slices
+  run their merges *without bottommost GC* (no tombstone drop, no seqno zeroing,
+  no range-tombstone application), even when the destination is the last level. So
+  the committed output shadows that prefix by sequence number, including keys
+  whose tombstone lived in a *different*, fully-consumed input, which ordinary
+  last-level GC would have dropped along with the rows it covered. The one
+  exception is a weak delete that meets its put: as in every compaction, both go.
+  The slice records that it dropped rows and the key it ended before, and recovery
+  cuts the input there, also where the output holds no row. Releases up to 8.2.0
+  drop such pairs too without recording that key, and their repair can read the
+  put again. Nothing else is resurrected and nothing is lost. No punch was armed
   in this window (the punch follows the sidecar write), so this slice reclaims
   nothing from that input; a later compaction reclaims it.
 
-Either way, reopening a partially-rewritten tree yields a consistent state with
-every key readable, and a later compaction continues the work. The recovery rules
-are specified in `docs/manifest-recovery.md`.
+In both windows a partially-rewritten tree comes back in a consistent state with
+every key readable, and a later compaction continues the work.
+
+The repair fails with `Error::Unrecoverable`, and removes nothing, where the disk
+no longer shows that the slice was installed: writing the sidecars failed for
+every input, the process ran on and removed an input the slice had consumed
+whole, and the manifest was lost before the next open, which writes the sidecars
+again. It does so where keeping the slice beside the inputs left would count
+merge operands twice or bring back rows a filter removed. With the manifest
+intact the tree opens as usual. A slice damaged on the disk can make a repair
+refuse too. The recovery rules are specified in
+`docs/manifest-recovery.md`.
 
 ## KV-separated trees
 
@@ -158,8 +169,8 @@ file).
 - **Correctness**: identical to an ordinary merge. Every key is preserved, the
   latest version wins, and the result round-trips through a reopen.
 - **GC is deferred, not performed here.** Slice merges run without bottommost GC
-  (tombstones and superseded versions are retained) so every output is a superset
-  that stays crash-safe under manifest repair (see *Crash safety*). Tight-space
+  (tombstones are retained, only a weak delete leaves with its put), so every
+  output stays crash-safe under manifest repair (see *Crash safety*). Tight-space
   reclaims space through the hole punch; a later normal last-level compaction does
   the tombstone / seqno GC.
 

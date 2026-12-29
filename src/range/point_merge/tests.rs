@@ -23,7 +23,7 @@ fn take_versions_stops_at_the_first_base() -> crate::Result<()> {
         ]
         .into_iter()
         .inspect(|_| read.set(read.get() + 1))
-        .map(Ok),
+        .map(crate::Result::Ok),
         4,
         &mut entries,
     )?;
@@ -37,6 +37,32 @@ fn take_versions_stops_at_the_first_base() -> crate::Result<()> {
     Ok(())
 }
 
+/// A version of as many levels as its `u8` count allows is walked to its end.
+/// Guards against the level number being counted once past the last level.
+#[test]
+fn merge_walk_over_the_most_levels_ends_without_overflow() {
+    use crate::version::{BlobFileList, Level, SuperVersion, Version};
+    use alloc::sync::Arc;
+
+    let super_version = SuperVersion {
+        active_memtable: Arc::new(crate::Memtable::new(
+            0,
+            crate::comparator::default_comparator(),
+        )),
+        sealed_memtables: Arc::default(),
+        version: Version::from_levels(
+            0,
+            crate::TreeType::Standard,
+            (0..u8::MAX).map(|_| Level::empty()).collect(),
+            BlobFileList::default(),
+            crate::blob_tree::FragmentationMap::default(),
+        ),
+        seqno: 0,
+    };
+    let mut walk = super::MergeWalk::new(&super_version, b"k", crate::SeqNo::MAX);
+    assert!(walk.next_table().is_none(), "no level holds a table");
+}
+
 /// A source holding only operands is taken whole.
 #[test]
 fn take_versions_takes_every_operand_without_a_base() -> crate::Result<()> {
@@ -47,7 +73,7 @@ fn take_versions_takes_every_operand_without_a_base() -> crate::Result<()> {
             version(2, ValueType::MergeOperand),
         ]
         .into_iter()
-        .map(Ok),
+        .map(crate::Result::Ok),
         0,
         &mut entries,
     )?;

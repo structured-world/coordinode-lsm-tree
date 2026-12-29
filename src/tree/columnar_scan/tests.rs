@@ -7,6 +7,7 @@ use test_log::test;
 fn empty_scan(metrics: alloc::sync::Arc<crate::Metrics>) -> ColumnarScan {
     ColumnarScan {
         groups: alloc::collections::VecDeque::new(),
+        deletions: ScanDeletions::default(),
         current: None,
         projection: Vec::new(),
         fields: Vec::new(),
@@ -23,6 +24,7 @@ fn empty_scan(metrics: alloc::sync::Arc<crate::Metrics>) -> ColumnarScan {
         budget: crate::config::DEFAULT_COLUMNAR_SCAN_BUDGET,
         peak_payload: core::cell::Cell::new(0),
         oversized: core::cell::Cell::new(0),
+        stepping: false,
         metrics,
     }
 }
@@ -162,18 +164,105 @@ fn a_row_after_a_held_batch_is_written_after_it() -> crate::Result<()> {
     Ok(())
 }
 
+/// A group is handed the tombstones of a memtable that reach it, without a copy
+/// of their keys being kept when no group follows; those starting past the
+/// group are left out, and none comes out where each ends below the group.
+#[test]
+fn scan_deletions_over_a_group_leaves_out_what_does_not_reach_it() {
+    let cmp = crate::comparator::default_comparator();
+    let cmp = cmp.as_ref();
+    let group = |min: &[u8], max: &[u8]| Group {
+        segments: alloc::vec![Segment {
+            source: Source::Memtable(alloc::sync::Arc::new(crate::memtable::Memtable::new(
+                0,
+                crate::comparator::default_comparator(),
+            ))),
+            min: min.into(),
+            max: max.into(),
+            global: 0,
+            visibility: SeqnoVisibility::All,
+            may_dup: true,
+            recency_rank: 0,
+            whole: true,
+            cells: false,
+        }],
+        max: max.into(),
+    };
+    let found: Vec<Deletion> = alloc::vec![
+        (b"c".into(), b"p".into(), 1),
+        (b"m".into(), b"n".into(), 2),
+        (b"x".into(), b"z".into(), 3),
+    ];
+    let expected: Vec<Deletion> = found.iter().take(2).cloned().collect();
+    let of = |found: Vec<Deletion>| ScanDeletions {
+        seqno: 9,
+        ahead: alloc::vec![DeletionSource::Memtable(found.into())].into(),
+        entered: Vec::new(),
+    };
+    let mut deletions = of(found);
+    assert_eq!(expected, deletions.over(&group(b"m", b"q"), None, cmp));
+    assert!(deletions.entered.is_empty(), "no group follows");
+
+    let mut below = of(alloc::vec![(b"c".into(), b"m".into(), 1)]);
+    assert!(
+        below.over(&group(b"m", b"q"), None, cmp).is_empty(),
+        "an end is exclusive, so the only tombstone holds no key of the group"
+    );
+}
+
+/// A table cut at a bound hands out its tombstones from the bound on: one that
+/// lies below it is left out, one that crosses it begins there. Rows below the
+/// bound are another table's, which the tombstone must not hide.
+#[test]
+#[expect(clippy::expect_used, reason = "test code")]
+fn scan_deletions_of_a_restricted_table_begin_at_its_bound() -> crate::Result<()> {
+    use crate::AbstractTree;
+
+    let folder = crate::get_tmp_folder();
+    let any = crate::Config::new(
+        folder.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .open()?;
+    for key in ["a", "f", "m"] {
+        any.insert(key, "v", 1);
+    }
+    any.remove_range("b", "c", 2);
+    any.remove_range("d", "h", 3);
+    any.remove_range("k", "l", 4);
+    any.flush_active_memtable(0)?;
+    let version = any.current_version();
+    let table = version.iter_tables().next().expect("a table");
+
+    let cmp = crate::comparator::default_comparator();
+    let group = Group {
+        segments: Vec::new(),
+        max: b"z".into(),
+    };
+    let mut source = DeletionSource::Table(table.with_restriction(b"f".into()), 0..3);
+    let mut over = Vec::new();
+    source.take_over(&group, 9, cmp.as_ref(), &mut over);
+    let expected: Vec<Deletion> =
+        alloc::vec![(b"f".into(), b"h".into(), 3), (b"k".into(), b"l".into(), 4),];
+    assert_eq!(expected, over);
+    assert!(source.next_start().is_none(), "none is left");
+    Ok(())
+}
+
 /// The sweep finds a row covered exactly when some tombstone over it is
-/// newer than the row, whatever the tombstones' overlap and order: checked
-/// against every tombstone in turn, over keys that ascend and repeat.
+/// newer than the row, whatever the tombstones' overlap and the order of
+/// their seqnos: checked against every tombstone in turn, over keys that
+/// ascend and repeat.
 #[test]
 fn a_tombstone_sweep_covers_what_a_check_of_every_tombstone_covers() {
     let cmp = crate::comparator::default_comparator();
     let cmp = cmp.as_ref();
     let key = |i: u8| alloc::vec![b'k', i];
     let rts: Vec<(UserKey, UserKey, SeqNo)> = [
-        (5u8, 20u8, 9u64),
-        (0, 4, 3),
+        (0u8, 4u8, 3u64),
         (2, 30, 1),
+        (5, 20, 9),
         (10, 12, 15),
         (11, 25, 6),
         (18, 19, 20),

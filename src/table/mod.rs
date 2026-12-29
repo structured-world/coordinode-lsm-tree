@@ -94,7 +94,7 @@ use crate::{
     descriptor_table::DescriptorTable,
     file_accessor::FileAccessor,
     fs::{Fs, FsFile, FsOpenOptions},
-    range_tombstone::RangeTombstone,
+    range_tombstone::{RangeTombstone, TableTombstones},
     table::{
         block::{BlockType, ParsedItem},
         block_index::{BlockIndex, FullBlockIndex, TwoLevelBlockIndex, VolatileBlockIndex},
@@ -609,7 +609,9 @@ pub(crate) enum ReconcileGate {
 pub(crate) struct MetaBoundsProbe {
     /// The disk-fresh meta whose bounds are on trial.
     meta: crate::table::meta::ParsedMeta,
-    /// The recorded range tombstones, whose spans the key range must cover.
+    /// The recorded range tombstones. The key range covers their starts; a
+    /// compaction has always let their ends reach past it (see
+    /// [`Table::finish_meta_bounds`]).
     tombstones: Option<Vec<crate::range_tombstone::RangeTombstone>>,
     /// `(start, seqno)` of the synthetic RT-only sentinel entry, excluded from
     /// the KV seqno maximum exactly once.
@@ -2523,11 +2525,11 @@ impl Table {
         use crate::table::columnar::{
             COL_USER_KEY, DecodeBudget, PointPage, TypeTag, key_rows, point_version,
         };
-        use crate::table::row_group::{PageWant, PerRowPage, RowPageSelect};
+        use crate::table::row_group::{ColumnSelect, PageWant, PerRowPage, RowPageSelect};
 
         /// Each hit page's run of a key's rows. Held inline: a key's
         /// versions seldom cross more than one row page boundary.
-        type Runs = smallvec::SmallVec<[core::ops::Range<u32>; 2]>;
+        type Runs = smallvec::SmallVec<core::ops::Range<u32>, 2>;
 
         /// Where the key pages in hand place a key.
         enum Located {
@@ -2673,11 +2675,11 @@ impl Table {
                 };
                 // The rest of the row's columns on those row pages, through
                 // the directory and key pages already in hand. The key search
-                // placed the key's rows, so the key pages are not read again.
+                // placed the key's rows, so the key pages are not taken again.
                 let blocks = group.load_after(
                     whole.map_or(&key_blocks, |(whole, _)| whole),
                     &PageWant {
-                        columns: None,
+                        columns: ColumnSelect::AllBut(COL_USER_KEY),
                         row_pages: RowPageSelect::Range(row_pages.clone()),
                         whole: false,
                     },
@@ -2689,7 +2691,7 @@ impl Table {
                 // write order, so the first column opens each page and the
                 // ones after it are added to the page in place.
                 blocks.each_page_column(
-                    |column_id| column_id != COL_USER_KEY,
+                    |_| true,
                     &mut row_budget,
                     |at, column, budget| {
                         if at.place == pages.len() {
@@ -3021,7 +3023,7 @@ impl Table {
         self.load_row_group(
             handle,
             &crate::table::row_group::PageWant {
-                columns: Some(projection),
+                columns: crate::table::row_group::ColumnSelect::Only(projection),
                 row_pages,
                 whole,
             },
@@ -7167,8 +7169,11 @@ impl Table {
     /// Judges the recorded metadata BOUNDS against everything the walk
     /// accumulated. Checks, against the ON-DISK meta:
     /// - the recorded key range COVERS the decoded first/last data keys and
-    ///   every recorded range tombstone's bounds (covers, not equals: the
-    ///   writer legitimately widens the range over tombstone-only spans);
+    ///   every recorded range tombstone's start (covers, not equals: a flush
+    ///   widens the range over tombstone-only spans). It covers their ends
+    ///   only in a table of tombstones alone: compactions of every release
+    ///   that writes this format leave tables whose tombstones end past the
+    ///   range, and they are whole;
     /// - the recorded `item_count` equals the decoded entry count (the
     ///   tombstone sentinel is an on-disk entry counted on both sides);
     /// - the recorded `data_block_count` equals the indexed block count
@@ -7374,14 +7379,19 @@ impl Table {
                 None => {}
             }
         }
-        // Range tombstones mask entries in OLDER tables during reads and
-        // merges, so a key range narrowed below a tombstone's extent routes
-        // reads around this table and resurrects the data it deletes. Reuse the
-        // list loaded up front (for the sentinel derivation) rather than
-        // re-reading the block.
+        // No tombstone starts below the key range, and a table of tombstones
+        // alone takes its range from them. Past the last key of a table with
+        // rows they may reach: a compaction cuts them at the next output's
+        // first key, or just past its last key, and leaves the range at the
+        // rows so that outputs stay disjoint. Reads find a tombstone by its own
+        // span, not by the range. Reuse the list loaded up front (for the
+        // sentinel derivation) rather than re-reading the block.
         if let Some(tombstones) = &tombstones {
+            let alone = seqno_hi.is_none();
             for rt in tombstones {
-                if !(covers(rt.start.as_ref()) && covers(rt.end.as_ref())) {
+                let below = cmp.compare(rt.start.as_ref(), meta.key_range.min().as_ref())
+                    == core::cmp::Ordering::Less;
+                if below || (alone && !covers(rt.end.as_ref())) {
                     return Err(crate::Error::InvalidHeader(
                         "meta key range does not cover a recorded range tombstone",
                     ));
@@ -9221,9 +9231,10 @@ impl Table {
         // cannot decode), and even before the punch runs their rows'
         // authoritative copies live in the superseding slice output — a
         // compaction reading them here would merge every prefix row twice.
-        // The bound never exceeds the table's last key, so at least one live
-        // block always remains; the straddling block's sub-bound entries are
-        // dropped by the scanner's key filter.
+        // The straddling block's sub-bound entries are dropped by the
+        // scanner's key filter. A copy salvaged to less than its source may
+        // end below the bound: its last block is scanned then, and the filter
+        // drops all of it.
         let mut start_offset = 0u64;
         // A columnar scan streams the data without the index, so the index
         // hands it the entry of every group it will read: a group whose tag or
@@ -9232,6 +9243,7 @@ impl Table {
         let mut groups = Vec::new();
         if self.1.is_some() || self.metadata.columnar {
             let mut started = self.1.is_none();
+            let mut last_below = None;
             // The index walk reads from the file too, a cold index at length:
             // its reads report as the scan's do.
             let walk = self.maintenance_index_walk();
@@ -9250,6 +9262,7 @@ impl Table {
                         // count was derived from, so at most `block_count`
                         // decrements can ever run.
                         block_count -= 1;
+                        last_below = Some(*keyed.as_ref());
                         continue;
                     }
                     start_offset = keyed.offset().0;
@@ -9259,6 +9272,13 @@ impl Table {
                     }
                 }
                 groups.push(*keyed.as_ref());
+            }
+            if !started && let Some(last) = last_below {
+                block_count = 1;
+                start_offset = last.offset().0;
+                if self.metadata.columnar {
+                    groups.push(last);
+                }
             }
         }
         self.scan_groups(block_count, start_offset, groups, pace)
@@ -9559,7 +9579,8 @@ impl Table {
             .and_then(|starts| starts.get(&group.group.offset().0))
             .map(|&start| (self.delete_bitmap.as_ref(), start));
         let mut budget = DecodeBudget::default();
-        let mut pages: PerRowPage<WindowPage<'_>> = PerRowPage::new();
+        let selected = blocks.row_pages.len();
+        let mut pages: PerRowPage<WindowPage<'_>> = PerRowPage::with_capacity(selected);
         // A column's pages arrive in row order, so the first column opens each
         // page and the ones after it are added to the page in place.
         blocks.each_page_column(
@@ -9577,10 +9598,6 @@ impl Table {
         )?;
         // A row page none of whose columns arrived was never opened, and its
         // rows would go unasked. One that lacks some of them is refused below.
-        let selected = match &blocks.row_pages {
-            RowPageSet::Range(range) => range.len(),
-            RowPageSet::Listed(listed) => listed.len(),
-        };
         if pages.len() != selected {
             return Err(crate::Error::InvalidHeader(
                 "columnar: row group missing the intrinsic columns",
@@ -9628,7 +9645,7 @@ impl Table {
                 &PageWant::projected(&value_columns, RowPageSelect::Range(first.ordinal..end)),
             )?;
             let mut budget = budget.clone();
-            let mut values: PerRowPage<ValueColumns<'_>> = PerRowPage::new();
+            let mut values: PerRowPage<ValueColumns<'_>> = PerRowPage::with_capacity(run.len());
             blocks.each_page_column(
                 |column_id| column_id >= COL_VALUE,
                 &mut budget,
@@ -10904,25 +10921,13 @@ impl Table {
                 )));
             }
 
-            let mut rts = Self::decode_range_tombstones(&block, comparator.as_ref())?;
-            // Sort range tombstones by (start asc, seqno desc) using the
-            // user comparator so the order matches the tree's key ordering.
-            // The seqno-desc tiebreaker ensures higher-seqno RTs are checked
-            // first when multiple share the same start key.
-            let cmp = &comparator;
-            rts.sort_unstable_by(|a, b| {
-                cmp.compare(&a.start, &b.start)
-                    .then_with(|| b.seqno.cmp(&a.seqno))
-            });
-            rts
+            TableTombstones::new(
+                Self::decode_range_tombstones(&block, comparator.as_ref())?,
+                comparator.as_ref(),
+            )
         } else {
-            Vec::new()
+            TableTombstones::default()
         };
-        let range_tombstones_end = range_tombstones
-            .iter()
-            .map(|rt| &rt.end)
-            .max_by(|a, b| comparator.compare(a, b))
-            .cloned();
 
         // Load the optional inner-block layout section (present only when the
         // table has data blocks that split into >= 2 inner zstd blocks). Mirrors
@@ -11379,7 +11384,6 @@ impl Table {
                 access_seen: AtomicU64::new(0),
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
-                range_tombstones_end,
                 block_layout,
                 seqno_bounds,
                 zone_map,
@@ -12315,14 +12319,12 @@ impl Table {
     /// Returns the range tombstones stored in this table.
     #[must_use]
     pub(crate) fn range_tombstones(&self) -> &[RangeTombstone] {
-        &self.0.range_tombstones
+        self.0.range_tombstones.as_slice()
     }
 
-    /// The greatest end of this table's range tombstones, in the tree's key
-    /// order: with the first one's start, the stretch they can cover, which
-    /// may reach past the table's key range. `None` without tombstones.
-    pub(crate) fn range_tombstones_end(&self) -> Option<&UserKey> {
-        self.0.range_tombstones_end.as_ref()
+    /// The range tombstones stored in this table, to look up a key in.
+    pub(crate) fn tombstones(&self) -> &TableTombstones {
+        &self.0.range_tombstones
     }
 
     /// The range tombstones as visible through THIS view: a tight-space
@@ -12338,26 +12340,49 @@ impl Table {
     pub(crate) fn visible_range_tombstones(
         &self,
     ) -> impl Iterator<Item = alloc::borrow::Cow<'_, RangeTombstone>> + '_ {
+        self.range_tombstones()
+            .iter()
+            .filter_map(|rt| self.clamped_to_view(rt))
+    }
+
+    /// Those of [`Self::visible_range_tombstones`] stored at `at`, a stretch
+    /// of [`Self::range_tombstones`].
+    #[cfg(feature = "columnar")]
+    pub(crate) fn visible_range_tombstones_at(
+        &self,
+        at: core::ops::Range<usize>,
+    ) -> impl Iterator<Item = alloc::borrow::Cow<'_, RangeTombstone>> + '_ {
+        self.range_tombstones()
+            .get(at)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|rt| self.clamped_to_view(rt))
+    }
+
+    /// `rt` as this view shows it, `None` when it lies wholly below the
+    /// view's restriction.
+    fn clamped_to_view<'t>(
+        &'t self,
+        rt: &'t RangeTombstone,
+    ) -> Option<alloc::borrow::Cow<'t, RangeTombstone>> {
         use alloc::borrow::Cow;
 
-        self.0.range_tombstones.iter().filter_map(move |rt| {
-            let Some(bound) = self.1.as_ref() else {
-                return Some(Cow::Borrowed(rt));
-            };
-            // Live keys are `>= bound`; a tombstone covers `[start, end)`.
-            if self.comparator.compare(&rt.end, bound) != core::cmp::Ordering::Greater {
-                // Wholly below the restriction: every covered key is punched.
-                return None;
-            }
-            if self.comparator.compare(&rt.start, bound) == core::cmp::Ordering::Less {
-                return Some(Cow::Owned(RangeTombstone::new(
-                    bound.clone(),
-                    rt.end.clone(),
-                    rt.seqno,
-                )));
-            }
-            Some(Cow::Borrowed(rt))
-        })
+        let Some(bound) = self.1.as_ref() else {
+            return Some(Cow::Borrowed(rt));
+        };
+        // Live keys are `>= bound`; a tombstone covers `[start, end)`.
+        if self.comparator.compare(&rt.end, bound) != core::cmp::Ordering::Greater {
+            // Wholly below the restriction: every covered key is punched.
+            return None;
+        }
+        if self.comparator.compare(&rt.start, bound) == core::cmp::Ordering::Less {
+            return Some(Cow::Owned(RangeTombstone::new(
+                bound.clone(),
+                rt.end.clone(),
+                rt.seqno,
+            )));
+        }
+        Some(Cow::Borrowed(rt))
     }
 
     pub(crate) fn mark_as_deleted(&self) {

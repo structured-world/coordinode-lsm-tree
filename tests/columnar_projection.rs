@@ -1228,6 +1228,46 @@ fn a_predicate_over_the_raw_value_runs_on_the_late_read_path() -> lsm_tree::Resu
     Ok(())
 }
 
+/// The values of a table that keeps its deleted rows in place are read after
+/// its keys, for the rows left alone: each key comes with its own value.
+/// Guards against the second read taking the page's rows as they are stored,
+/// which would shift the values by the rows deleted before them.
+#[test]
+fn values_read_late_from_a_table_with_deleted_rows_match_their_keys() -> lsm_tree::Result<()> {
+    use lsm_tree::config::{DeleteStrategy, DeleteStrategyPolicy};
+
+    let folder = get_tmp_folder();
+    let any = open_columnar(folder.path());
+    let tree = standard(&any);
+    tree.update_runtime_config(|cfg| {
+        cfg.zone_map = true;
+        cfg.delete_strategy = DeleteStrategyPolicy::all(DeleteStrategy::MergeOnRead);
+    })?;
+    for i in 0..6 {
+        tree.insert(key(i), row_value(10 + i, 40 + i), u64::from(i));
+    }
+    tree.remove_range(key(1), key(3), 6);
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(64 * 1024 * 1024, 100)?;
+    assert!(
+        tree.current_version()
+            .iter_tables()
+            .any(|table| !table.delete_bitmap().is_empty()),
+        "premise: the deleted rows stay in the table",
+    );
+
+    assert_eq!(
+        vec![
+            (key(0), Some(40)),
+            (key(3), Some(43)),
+            (key(4), Some(44)),
+            (key(5), Some(45)),
+        ],
+        rows(tree, &projected())?
+    );
+    Ok(())
+}
+
 /// A predicate over the raw value judges a row before the projector reads
 /// it: a value the predicate drops is never handed to the projector, so one
 /// the projector cannot read does not fail the scan.

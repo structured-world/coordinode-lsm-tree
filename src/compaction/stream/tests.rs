@@ -903,7 +903,7 @@ mod merge_operator_tests {
         {
             let mut iter = CompactionStream::new(iter, 2_000)
                 .with_merge_operator(Some(composing_merge_op()))
-                .with_range_tombstone_application(vec![rt], cmp)
+                .with_range_tombstone_application(&[rt], cmp)
                 // Complete inputs, so only the barrier can decline the fold.
                 .with_input_completeness(inputs_are_complete())
                 .with_drop_callback(&mut callback);
@@ -957,7 +957,7 @@ mod merge_operator_tests {
         let iter = entries.into_iter().map(Ok);
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_merge_operator(Some(composing_merge_op()))
-            .with_range_tombstone_barriers(vec![rt], cmp)
+            .with_range_tombstone_barriers(&[rt], cmp)
             .with_input_completeness(inputs_are_complete());
 
         // Both operands come through untouched: nothing folded, nothing deleted.
@@ -1017,7 +1017,7 @@ mod merge_operator_tests {
             let mut iter = CompactionStream::new(iter, 1_000)
                 .with_filter(DropOldest)
                 .with_merge_operator(Some(composing_merge_op()))
-                .with_range_tombstone_barriers(Vec::new(), cmp)
+                .with_range_tombstone_barriers(&[], cmp)
                 .with_input_completeness(inputs_are_complete())
                 .with_drop_callback(&mut callback);
 
@@ -1068,7 +1068,7 @@ mod merge_operator_tests {
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_filter(AlwaysKeeps)
             .with_merge_operator(Some(composing_merge_op()))
-            .with_range_tombstone_barriers(Vec::new(), cmp)
+            .with_range_tombstone_barriers(&[], cmp)
             .with_input_completeness(inputs_are_complete());
 
         let item = iter.next().unwrap()?;
@@ -1107,7 +1107,7 @@ mod merge_operator_tests {
         let iter = entries.into_iter().map(Ok);
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_merge_operator(Some(merge_op()))
-            .with_range_tombstone_barriers(vec![rt], cmp);
+            .with_range_tombstone_barriers(&[rt], cmp);
 
         let first = iter.next().unwrap()?;
         assert_eq!(first.key.value_type, ValueType::MergeOperand);
@@ -1161,7 +1161,7 @@ mod merge_operator_tests {
         let iter = entries.into_iter().map(Ok);
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_merge_operator(Some(merge_op()))
-            .with_range_tombstone_barriers(vec![rt], cmp);
+            .with_range_tombstone_barriers(&[rt], cmp);
 
         let first = iter.next().unwrap()?;
         assert_eq!(first.key.value_type, ValueType::MergeOperand);
@@ -1206,7 +1206,7 @@ mod merge_operator_tests {
         let iter = entries.into_iter().map(Ok);
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_merge_operator(Some(composing_merge_op()))
-            .with_range_tombstone_barriers(vec![rt], cmp)
+            .with_range_tombstone_barriers(&[rt], cmp)
             .with_input_completeness(inputs_are_complete());
 
         let item = iter.next().unwrap()?;
@@ -1238,7 +1238,7 @@ mod merge_operator_tests {
         let iter = vec.iter().cloned().map(Ok);
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_merge_operator(Some(composing_merge_op()))
-            .with_range_tombstone_application(Vec::new(), cmp)
+            .with_range_tombstone_application(&[], cmp)
             .with_input_completeness(inputs_are_complete());
 
         let item = iter.next().unwrap()?;
@@ -1357,7 +1357,7 @@ mod merge_operator_tests {
         {
             let mut iter = CompactionStream::new(iter, 1_000)
                 .with_merge_operator(Some(merge_op()))
-                .with_range_tombstone_application(vec![rt], cmp)
+                .with_range_tombstone_application(&[rt], cmp)
                 .with_drop_callback(&mut callback);
 
             let item = iter.next().unwrap()?;
@@ -1411,7 +1411,7 @@ mod merge_operator_tests {
         );
         let rows: Vec<InternalValue> = CompactionStream::new(entries.into_iter().map(Ok), 3)
             .with_merge_operator(Some(Arc::new(RefusesEmpty)))
-            .with_range_tombstone_application(vec![rt], crate::comparator::default_comparator())
+            .with_range_tombstone_application(&[rt], crate::comparator::default_comparator())
             .collect::<crate::Result<_>>()?;
         assert!(rows.is_empty(), "{rows:?}");
         Ok(())
@@ -1450,7 +1450,7 @@ mod merge_operator_tests {
         let iter = entries.into_iter().map(Ok);
         let mut iter = CompactionStream::new(iter, 1_000)
             .with_merge_operator(Some(merge_op()))
-            .with_range_tombstone_application(vec![rt], cmp);
+            .with_range_tombstone_application(&[rt], cmp);
 
         let item = iter.next().unwrap()?;
         assert_eq!(item.key.value_type, ValueType::Value);

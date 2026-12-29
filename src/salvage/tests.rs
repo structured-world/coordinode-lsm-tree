@@ -327,6 +327,33 @@ fn salvage_recovers_all_blocks_under_a_reordered_tli() -> crate::Result<()> {
     Ok(())
 }
 
+/// A salvaged copy still says where the slice it was the last output of ended.
+/// Guards against a repair that salvages such an output, and is run again,
+/// cutting the inputs behind the last row kept instead: a put whose weak delete
+/// both were dropped by the slice would be read again.
+#[test]
+fn a_salvaged_copy_keeps_the_end_of_its_slice() -> crate::Result<()> {
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let dest = dir.path().join("salvaged");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+
+    let mut writer = Writer::new(source.clone(), 0, 0, Arc::clone(&fs))?
+        .use_lineage(Some(alloc::vec![7]))
+        .use_lineage_transformed(true)
+        .use_lineage_end(Some(b"key9".into()));
+    for i in 0u32..100 {
+        writer.write(iv(i))?;
+    }
+    assert!(writer.finish()?.is_some(), "source SST is non-empty");
+
+    salvage_sst(&source, dest.clone(), &fs)?;
+
+    let copy = open(dest, &fs)?;
+    assert_eq!(copy.metadata.lineage_end.as_deref(), Some(&b"key9"[..]));
+    Ok(())
+}
+
 /// A partitioned index whose MIDDLE leaf partition is corrupt yields only the
 /// earlier partitions' handles before erroring, setting `index_broken`. The
 /// physical data section is still intact, writer-ordered, and self-framing, so
@@ -8560,6 +8587,33 @@ fn divergent_non_derivable_metadata_is_never_arbitrated() -> crate::Result<()> {
         result.is_err(),
         "a disagreement in provenance the walk cannot re-derive must refuse \
          arbitration, not publish the mirror that happens to decode: {result:?}",
+    );
+    Ok(())
+}
+
+/// The files a folder was still writing below a table are recorded in the table
+/// alone, and a repair reads them to tell a file a power loss cut short from a
+/// table that lost its bytes. Guards against taking the list of the mirror that
+/// happens to recover more blocks where the two disagree on it.
+#[test]
+fn mirrors_disagreeing_on_the_files_being_written_are_never_arbitrated() -> crate::Result<()> {
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let dest = dir.path().join("salvaged");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+
+    let mut writer = Writer::new(source.clone(), 9, 0, Arc::clone(&fs))?
+        .use_copied_writing_below(alloc::vec![7]);
+    for i in 0u32..32 {
+        writer.write(iv(i))?;
+    }
+    assert!(writer.finish()?.is_some(), "the source SST is non-empty");
+    crate::test_forge::forge_tail_meta_value(&source, b"writing_below", &8u64.to_le_bytes())?;
+
+    let result = salvage_sst(&source, dest, &fs);
+    assert!(
+        matches!(result, Err(crate::Error::Unrecoverable)),
+        "nothing tells which list is the written one: {result:?}",
     );
     Ok(())
 }

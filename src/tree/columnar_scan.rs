@@ -169,27 +169,212 @@ impl Segment {
             Source::Memtable(_) => true,
         }
     }
+}
 
-    /// The base the source's range tombstone seqnos are local to. A row
-    /// table's range read already yields effective row seqnos, so its rows
-    /// are merged at base `0`, but its tombstones are stored local.
-    fn rt_base(&self) -> SeqNo {
-        match &self.source {
-            Source::Columnar(_) => self.global,
-            Source::RowTable(table) => table.global_seqno(),
-            Source::Memtable(_) => 0,
+/// The span a range tombstone deletes, start included and end not, and its
+/// effective seqno.
+type Deletion = (UserKey, UserKey, SeqNo);
+
+/// The range tombstones of one source that the scan has not come to yet, by
+/// start key. Never kept without any.
+enum DeletionSource {
+    /// Those of a table at these places of its own list, read when the scan
+    /// comes to their keys. Their seqnos with the table's base do not overflow.
+    Table(Table, core::ops::Range<usize>),
+    /// Those of a memtable the snapshot sees, copied as the scan is made.
+    Memtable(alloc::collections::VecDeque<Deletion>),
+}
+
+impl DeletionSource {
+    /// The least start key of those left, `None` when none is.
+    fn next_start(&self) -> Option<&UserKey> {
+        match self {
+            Self::Table(table, left) if left.start < left.end => {
+                table.range_tombstones().get(left.start).map(|rt| &rt.start)
+            }
+            Self::Table(..) => None,
+            Self::Memtable(left) => left.front().map(|(start, _, _)| start),
         }
     }
 
-    /// The source's range tombstones, in its local seqno space.
-    fn range_tombstones(&self) -> Vec<crate::range_tombstone::RangeTombstone> {
-        match &self.source {
-            Source::Columnar(table) | Source::RowTable(table) => table
-                .visible_range_tombstones()
-                .map(alloc::borrow::Cow::into_owned)
-                .collect(),
-            Source::Memtable(memtable) => memtable.range_tombstones_sorted(),
+    /// Moves to `over` those that start at or below the greatest key of
+    /// `group` and are visible at `seqno`, leaving out what ends below the
+    /// group; of a table some that do may be among them, which the sweep over
+    /// the group drops.
+    fn take_over(
+        &mut self,
+        group: &Group,
+        seqno: SeqNo,
+        cmp: &dyn UserComparator,
+        over: &mut Vec<Deletion>,
+    ) {
+        match self {
+            Self::Table(table, left) => {
+                let least = group.least().map_or(Bound::Unbounded, Bound::Included);
+                let near = table
+                    .tombstones()
+                    .near(&(least, Bound::Included(&group.max)), cmp);
+                let to = near.end.min(left.end);
+                let from = near.start.max(left.start);
+                left.start = to;
+                over.reserve(to.saturating_sub(from));
+                let base = table.global_seqno();
+                over.extend(
+                    table
+                        .visible_range_tombstones_at(from..to)
+                        // Same exclusive visibility as rows. The sum was
+                        // checked as the scan was made.
+                        .filter(|rt| rt.seqno + base < seqno)
+                        .map(|rt| match rt {
+                            Cow::Borrowed(rt) => {
+                                (rt.start.clone(), rt.end.clone(), rt.seqno + base)
+                            }
+                            Cow::Owned(rt) => (rt.start, rt.end, rt.seqno + base),
+                        }),
+                );
+            }
+            Self::Memtable(left) => {
+                let starting = left.partition_point(|(start, _, _)| {
+                    cmp.compare(start, &group.max) != core::cmp::Ordering::Greater
+                });
+                over.extend(
+                    left.drain(..starting)
+                        .filter(|(_, end, _)| group.reached_by(end, cmp)),
+                );
+            }
         }
+    }
+}
+
+/// The range tombstones a scan sees in its range, handed to its groups in
+/// their ascending key order.
+///
+/// They are taken from every source of the version, not from the segments of a
+/// group: a tombstone can reach past the key range of its table, over rows of
+/// another group or of a scan that reads no row of that table. Each is looked
+/// at when the scan comes to a group past its start, so a scan stopped early
+/// does not pay for the deletions of the rest of its range.
+#[derive(Default)]
+struct ScanDeletions {
+    /// The snapshot of the scan.
+    seqno: SeqNo,
+    /// The sources with tombstones starting past the groups reached so far, by
+    /// the start key of their next one.
+    ahead: alloc::collections::VecDeque<DeletionSource>,
+    /// Those entered that reach the next group too, by start key.
+    entered: Vec<Deletion>,
+}
+
+impl ScanDeletions {
+    /// The sources of `super_version` with range tombstones over `bounds`, for
+    /// a read at `seqno`. A flushed range deletion lives only in them until a
+    /// relocation folds it into a positional delete bitmap.
+    ///
+    /// # Errors
+    ///
+    /// The effective seqno of a tombstone overflows.
+    fn new(
+        super_version: &crate::version::SuperVersion,
+        bounds: &(Bound<UserKey>, Bound<UserKey>),
+        seqno: SeqNo,
+        cmp: &dyn UserComparator,
+    ) -> crate::Result<Self> {
+        let in_range = |rt: &crate::range_tombstone::RangeTombstone| {
+            crate::range::range_tombstone_overlaps_bounds(rt, bounds, cmp)
+        };
+        let mut ahead: Vec<DeletionSource> = Vec::new();
+        for memtable in core::iter::once(&super_version.active_memtable)
+            .chain(super_version.sealed_memtables.iter())
+        {
+            let seen: alloc::collections::VecDeque<Deletion> = memtable
+                .range_tombstones_sorted()
+                .into_iter()
+                .filter(|rt| rt.seqno < seqno && in_range(rt))
+                .map(|rt| (rt.start, rt.end, rt.seqno))
+                .collect();
+            if !seen.is_empty() {
+                ahead.push(DeletionSource::Memtable(seen));
+            }
+        }
+        for table in super_version
+            .version
+            .iter_levels()
+            .flat_map(|level| level.iter())
+            .filter(|run| run.holds_range_tombstones())
+            .flat_map(|run| run.iter())
+        {
+            let tombstones = table.tombstones();
+            let Some(highest) = tombstones.highest_seqno() else {
+                continue;
+            };
+            // Asked here for all of them, so that no group fails halfway
+            // through and loses those of the groups after it.
+            highest
+                .checked_add(table.global_seqno())
+                .ok_or(Error::InvalidHeader(
+                    "columnar_scan: effective range-tombstone seqno overflows",
+                ))?;
+            let near = tombstones.near(bounds, cmp);
+            if !near.is_empty() {
+                ahead.push(DeletionSource::Table(table.clone(), near));
+            }
+        }
+        // Every source has a tombstone left, so each has a start.
+        ahead.sort_by(|a, b| {
+            let starts = a.next_start().zip(b.next_start());
+            starts.map_or(core::cmp::Ordering::Equal, |(a, b)| cmp.compare(a, b))
+        });
+        Ok(Self {
+            seqno,
+            ahead: ahead.into(),
+            entered: Vec::new(),
+        })
+    }
+
+    /// Those over the keys of `group`, which lies above every group asked
+    /// before, by start key; some that end below it may be among them. `next`
+    /// is the group to be asked after it, `None` for the last: the tombstones
+    /// that reach it too are kept for it.
+    fn over(
+        &mut self,
+        group: &Group,
+        next: Option<&Group>,
+        cmp: &dyn UserComparator,
+    ) -> Vec<Deletion> {
+        use core::cmp::Ordering;
+
+        let mut over = core::mem::take(&mut self.entered);
+        // Each source adds its own by start key, as those entered come.
+        let mut ordered = usize::from(!over.is_empty());
+        while let Some(mut source) = self.ahead.pop_front_if(|source| {
+            source
+                .next_start()
+                .is_some_and(|start| cmp.compare(start, &group.max) != Ordering::Greater)
+        }) {
+            let before = over.len();
+            source.take_over(group, self.seqno, cmp, &mut over);
+            ordered += usize::from(over.len() > before);
+            // What it has left starts past the group: back to its new place.
+            if let Some(start) = source.next_start() {
+                let at = self.ahead.partition_point(|other| {
+                    other
+                        .next_start()
+                        .is_some_and(|other| cmp.compare(other, start) != Ordering::Greater)
+                });
+                self.ahead.insert(at, source);
+            }
+        }
+        if ordered > 1 {
+            over.sort_by(|a, b| cmp.compare(&a.0, &b.0));
+        }
+        if let Some(next) = next {
+            self.entered.extend(
+                over.iter()
+                    .filter(|(_, end, _)| next.reached_by(end, cmp))
+                    .cloned(),
+            );
+        }
+        over
     }
 }
 
@@ -199,6 +384,19 @@ struct Group {
     segments: Vec<Segment>,
     /// Running maximum key of the group's span, used while grouping.
     max: UserKey,
+}
+
+impl Group {
+    /// The least key of the group's span: its segments are ordered by theirs.
+    fn least(&self) -> Option<&UserKey> {
+        self.segments.first().map(|segment| &segment.min)
+    }
+
+    /// Whether a deletion ending at `end`, exclusive, ends past the least key.
+    fn reached_by(&self, end: &UserKey, cmp: &dyn UserComparator) -> bool {
+        self.least()
+            .is_none_or(|least| cmp.compare(end, least) == core::cmp::Ordering::Greater)
+    }
 }
 
 impl Tree {
@@ -394,7 +592,7 @@ impl Tree {
             .chain(super_version.sealed_memtables.iter().rev().cloned());
         let mut recency_rank = 0;
         for memtable in memtables {
-            if let Some((min, max)) = memtable_span(&memtable, &lo, &hi, comparator.as_ref()) {
+            if let Some((min, max)) = memtable_span(&memtable, &lo, &hi) {
                 segments.push(Segment {
                     min,
                     max,
@@ -467,9 +665,17 @@ impl Tree {
         }
 
         let groups = group_by_overlap(segments, comparator.as_ref());
+        let bounds = (lo, hi);
+        let deletions = if groups.is_empty() {
+            ScanDeletions::default()
+        } else {
+            ScanDeletions::new(&super_version, &bounds, seqno, comparator.as_ref())?
+        };
+        let (lo, hi) = bounds;
 
         Ok(ColumnarScan {
             groups: groups.into_iter().collect(),
+            deletions,
             current: None,
             projection: projection.column_ids(),
             fields: projection.fields().to_vec(),
@@ -488,22 +694,21 @@ impl Tree {
             budget: self.config.columnar_scan_budget,
             peak_payload: core::cell::Cell::new(0),
             oversized: core::cell::Cell::new(0),
+            stepping: false,
             #[cfg(feature = "metrics")]
             metrics: self.0.metrics.clone(),
         })
     }
 }
 
-/// The span of keys `memtable` holds in `lo..hi`, rows and range tombstones
-/// alike, or `None` when it holds none there.
+/// The least and the greatest key of the rows `memtable` holds in `lo..hi`, or
+/// `None` when it holds none there. Its range tombstones reach the scan through
+/// [`ScanDeletions`].
 fn memtable_span(
     memtable: &crate::memtable::Memtable,
     lo: &Bound<UserKey>,
     hi: &Bound<UserKey>,
-    cmp: &dyn UserComparator,
 ) -> Option<(UserKey, UserKey)> {
-    use core::cmp::Ordering;
-
     let (ilo, ihi) = crate::range::internal_bounds(lo, hi);
     let mut rows = memtable.range_internal((ilo, ihi));
     let first = rows.next().map(|row| row.key.user_key);
@@ -511,29 +716,7 @@ fn memtable_span(
         .next_back()
         .map(|row| row.key.user_key)
         .or_else(|| first.clone());
-    let mut span = first.zip(last);
-    let bounds = (lo.clone(), hi.clone());
-    for rt in memtable.range_tombstones_sorted() {
-        if !crate::range::range_tombstone_overlaps_bounds(&rt, &bounds, cmp) {
-            continue;
-        }
-        span = Some(match span {
-            None => (rt.start, rt.end),
-            Some((min, max)) => (
-                if cmp.compare(&rt.start, &min) == Ordering::Less {
-                    rt.start
-                } else {
-                    min
-                },
-                if cmp.compare(&rt.end, &max) == Ordering::Greater {
-                    rt.end
-                } else {
-                    max
-                },
-            ),
-        });
-    }
-    span
+    first.zip(last)
 }
 
 /// The tighter of two lower bounds: the greater key, an excluded one when
@@ -785,9 +968,12 @@ pub(super) struct TombstoneSweep {
 }
 
 impl TombstoneSweep {
-    /// The sweep over `rts`, ordered by `cmp`.
-    pub(super) fn new(mut rts: Vec<(UserKey, UserKey, SeqNo)>, cmp: &dyn UserComparator) -> Self {
-        rts.sort_by(|a, b| cmp.compare(&a.0, &b.0));
+    /// The sweep over `rts`, which come by start key as `cmp` orders them.
+    pub(super) fn new(rts: Vec<(UserKey, UserKey, SeqNo)>, cmp: &dyn UserComparator) -> Self {
+        debug_assert!(
+            rts.is_sorted_by(|a, b| cmp.compare(&a.0, &b.0) != core::cmp::Ordering::Greater),
+            "tombstones come by start key"
+        );
         Self {
             rts,
             next: 0,
@@ -865,8 +1051,14 @@ struct Resolver {
 /// segment streams its table as it yields, one row group at a time, so a
 /// caller that stops early reads nothing more; a group of overlapping
 /// segments is merged when the scan reaches it.
+///
+/// A panic of the comparator, the projector or the merge operator leaves the
+/// scan refusing: a caller that catches it and asks again gets an error, never
+/// batches with deleted rows in them or an end with rows left.
 pub struct ColumnarScan {
     groups: alloc::collections::VecDeque<Group>,
+    /// The range tombstones over the groups left.
+    deletions: ScanDeletions,
     current: Option<GroupStream>,
     /// The projected column ids, in output order.
     projection: Vec<u16>,
@@ -906,6 +1098,12 @@ pub struct ColumnarScan {
     peak_payload: core::cell::Cell<u64>,
     /// Reads past a segment's share, as [`Self::oversized_reads`] counts them.
     oversized: core::cell::Cell<u64>,
+
+    /// Whether a step is under way. A step takes the current group, or the
+    /// next one and its deletions, out of the scan while it runs the user's
+    /// comparator, projector and merge operator; one that panics leaves this
+    /// set, and a scan that finds it set refuses to go on without them.
+    stepping: bool,
 
     /// Where this scan's gather cost is recorded. Held rather than reached
     /// for through the tree because the scan outlives the call that built it.
@@ -1024,15 +1222,16 @@ impl ColumnarScan {
     /// Opens one overlap group as the stream of its projected, key-ordered
     /// output batches. A singleton group streams its segment's table (masking
     /// by seqno only when the snapshot straddles the segment); an overlapping
-    /// group is row-merged with newest-effective-seqno-wins dedup.
+    /// group is row-merged with newest-effective-seqno-wins dedup. The rows
+    /// `rts` cover, the visible range tombstones over the group, are left out.
     ///
     /// Lowers `support` to how far the predicate ran over what opening read.
     fn open_group(
         &self,
         group: &Group,
+        rts: Vec<Deletion>,
         support: &mut PredicateSupport,
     ) -> crate::Result<GroupStream> {
-        let rts = self.visible_group_range_tombstones(&group.segments)?;
         // A row source yields every version of its keys, deletions among
         // them, and its values whole: the merge decides each key. So does a
         // table whose values are read only for the rows it returns.
@@ -1595,37 +1794,6 @@ impl ColumnarScan {
         Ok(filtered)
     }
 
-    /// The range tombstones of `segments` visible to the scan snapshot, with
-    /// tree-global effective seqnos: an UNMATERIALIZED range deletion (a
-    /// flushed `remove_range` no relocation has folded into a positional
-    /// delete bitmap yet) lives only in the segments' RT sections, and the
-    /// scan must suppress the rows it covers exactly as the point and
-    /// ordinary range reads do. A group is key-disjoint from its neighbours
-    /// and a tombstone's span is inside its own segment's key range, so
-    /// per-group collection sees every tombstone that can cover a group row.
-    fn visible_group_range_tombstones(
-        &self,
-        segments: &[Segment],
-    ) -> crate::Result<Vec<(UserKey, UserKey, SeqNo)>> {
-        let mut rts = Vec::new();
-        for seg in segments {
-            for rt in seg.range_tombstones() {
-                let eff = rt
-                    .seqno
-                    .checked_add(seg.rt_base())
-                    .ok_or(Error::InvalidHeader(
-                        "columnar_scan: effective range-tombstone seqno overflows",
-                    ))?;
-                // Same exclusive-MVCC visibility as rows: the deletion exists
-                // for this snapshot only below it.
-                if eff < self.seqno {
-                    rts.push((rt.start, rt.end, eff));
-                }
-            }
-        }
-        Ok(rts)
-    }
-
     /// Whether the requested key range is fully unbounded, so no per-row range
     /// filtering is needed (the segment's every row is in range).
     fn range_is_full(&self) -> bool {
@@ -1701,6 +1869,10 @@ impl ColumnarScan {
     /// it keeps every row), with the seqno column
     /// written in the tree's global space as it is gathered (see
     /// [`Self::globalize_seqnos`]). The gather is charged.
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(clippy::unused_self, reason = "only the metrics are read from it")
+    )]
     fn gather_kept(
         &self,
         batch: &ColumnBatch,
@@ -2182,6 +2354,22 @@ impl Iterator for ColumnarScan {
     type Item = crate::Result<ColumnBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.stepping {
+            return Some(Err(Error::Io(crate::io::Error::new(
+                crate::io::ErrorKind::Other,
+                "an earlier step of this scan panicked",
+            ))));
+        }
+        self.stepping = true;
+        let batch = self.step();
+        self.stepping = false;
+        batch
+    }
+}
+
+impl ColumnarScan {
+    /// The next batch, from the current group or the ones after it.
+    fn step(&mut self) -> Option<crate::Result<ColumnBatch>> {
         loop {
             let mut support = self.support;
             if let Some(mut stream) = self.current.take() {
@@ -2203,7 +2391,10 @@ impl Iterator for ColumnarScan {
                 }
             }
             let group = self.groups.pop_front()?;
-            let opened = self.open_group(&group, &mut support);
+            let rts = self
+                .deletions
+                .over(&group, self.groups.front(), self.comparator.as_ref());
+            let opened = self.open_group(&group, rts, &mut support);
             self.support = support;
             match opened {
                 Ok(stream) => self.current = Some(stream),

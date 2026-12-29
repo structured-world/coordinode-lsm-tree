@@ -2101,13 +2101,15 @@ struct SliceCaps {
 /// writer that writes them, bounds them, one more on every key of `cut_keys`
 /// (in key order) the slice passes, each holding the range tombstones of
 /// `tombstones`. No table or blob file spans two of `domains`, so each domain
-/// past the first a slice's keys lie in opens its outputs again.
+/// past the first a slice's keys lie in opens its outputs again. The last one
+/// may record the key the slice ends before, in at most `end_bytes`.
 #[cfg(feature = "std")]
 struct SliceOutputs<'a> {
     probe: &'a crate::table::multi_writer::BoundProbe,
     tombstones: crate::table::writer::RewriteLoad,
     cut_keys: &'a [UserKey],
     domains: Option<&'a dyn crate::KeyDomains>,
+    end_bytes: u64,
 }
 
 /// What a relocating pass moves: the frames its inputs point at in the
@@ -2759,6 +2761,14 @@ fn run_tight_space_compaction(
         return Ok(CompactionResult::nothing());
     }
     let tables_in = inputs.len();
+    // A slice ends before a key of the inputs, which its last output may
+    // record. A table that does not record its longest key may hold any.
+    const LONGEST_KEY: u64 = u16::MAX as u64;
+    let longest_input_key = inputs
+        .iter()
+        .map(|t| t.metadata.longest_user_key.unwrap_or(LONGEST_KEY))
+        .max()
+        .unwrap_or(0);
 
     let comparator = opts.config.comparator.clone();
     // A relocating merge writes the RELOCATED blob payload as well as the
@@ -2806,6 +2816,7 @@ fn run_tight_space_compaction(
         tombstones,
         cut_keys: &cut_keys,
         domains: opts.config.key_domains.as_deref(),
+        end_bytes: probe.slice_end_bound(longest_input_key),
     };
     // Recorded once the first slice takes a key: the pass is sure to run then.
     let mut estimate = Some(estimate);
@@ -2962,11 +2973,14 @@ fn run_tight_space_compaction(
     // the tombstone from the output — and a filter verdict would drop a record
     // that survives nowhere else. A crash window that leaves the survivor
     // unrestricted (sidecar not yet written, prefix not yet punched) would then
-    // let manifest repair re-expose the removed rows. Retaining every record makes
-    // the slice output a SUPERSET that shadows any surviving prefix in every crash
-    // window; a later normal last-level compaction reclaims
-    // the deferred GC. Space is still reclaimed here via the hole punch, which is
-    // what tight-space is for.
+    // let manifest repair re-expose the removed rows. Retaining the tombstones
+    // makes the slice output shadow any surviving prefix in every crash window; a
+    // later normal last-level compaction reclaims the deferred GC. The stream
+    // itself drops one pair in every merge, a slice's too: a weak delete below
+    // the watermark with its put. Such an output is marked `lineage_transformed`
+    // and records the key the slice ended before, where repair cuts the
+    // survivor, not behind the output's last key. Space is still reclaimed here
+    // via the hole punch, which is what tight-space is for.
     let bottommost_gc = false;
     let blobs_folder = opts.config.path.join(BLOBS_FOLDER);
     // Canonicalize range tombstones across all inputs (a boundary-spanning RT is
@@ -3416,12 +3430,11 @@ fn run_tight_space_compaction(
             // leave that input UNPUNCHED meanwhile, so a manifest-loss repair that
             // runs before that open sees no-sidecar + unpunched and keeps the whole
             // input rather than deriving a conservative bound and dropping up to one
-            // live block. Keeping it whole is itself only tolerable transiently: the
-            // repair would publish both the input and the slice output as L0 runs,
-            // and while point reads are shadowed by the output, merge operands are
-            // deliberately never deduplicated across sources, so an operand in the
-            // consumed prefix WOULD be applied twice. Hence the republish on open —
-            // never punch without the sidecar, and never leave it missing for good.
+            // live block. The repair settles the overlap from the rows themselves,
+            // but not where a consumed input is gone and no other carries a
+            // restriction: that reads as a run that lost an output, and it refuses
+            // the store. Hence the republish on open — never punch without the
+            // sidecar, and never leave it missing for good.
             //
             // The slice's sidecars are published together: each written and
             // synced, then renamed, then their folder synced once rather than
@@ -3466,11 +3479,9 @@ fn run_tight_space_compaction(
                     // the PREVIOUS slice's sidecar in place — valid but
                     // stale (a lower bound). Deliberately left there: a
                     // manifest-loss repair before the next open then
-                    // restricts to that lower bound and republishes only the
-                    // newly consumed interval beside the slice output — the
-                    // same already-tolerated duplication class as a FIRST
-                    // slice's failure (whole unpunched input republished),
-                    // and strictly less of it. REMOVING the stale sidecar
+                    // restricts to that lower bound and settles the newly
+                    // consumed interval as it does the whole prefix after a
+                    // FIRST slice's failure. REMOVING the stale sidecar
                     // gains nothing and can lose data: the punch geometry
                     // re-derives the SAME lower bound (the holes end where
                     // that slice punched), while a backend that cannot
@@ -3599,9 +3610,10 @@ fn run_subcompaction(
     dst_lvl: usize,
     is_last_level: bool,
     // Whether the user compaction filter runs in this merge. `false` on
-    // tight-space slices, which apply NO removal semantics (bottommost GC is
-    // deferred the same way): a slice's output must be a SUPERSET that shadows
-    // any surviving input prefix in every crash window — a post-commit sidecar
+    // tight-space slices, which defer it as they defer bottommost GC: a slice's
+    // output must shadow any surviving input prefix in every crash window (a weak
+    // delete that leaves with its put is settled by the slice's recorded end
+    // instead) — a post-commit sidecar
     // write failure deliberately leaves the input unpunched, and a
     // manifest-loss repair then republishes that prefix whole, so a record the
     // filter removed here would survive nowhere else and resurrect. The
@@ -3740,11 +3752,8 @@ fn run_subcompaction(
         .evict_tombstones(holds_everything)
         .zero_seqnos(false);
     if let Some((tombstones, rt_use)) = &rt_plan {
-        merge_iter = merge_iter.with_range_tombstones(
-            tombstones.clone(),
-            opts.config.comparator.clone(),
-            *rt_use,
-        );
+        merge_iter =
+            merge_iter.with_range_tombstones(tombstones, opts.config.comparator.clone(), *rt_use);
     }
     if let Some(predicate) = &completeness {
         merge_iter = merge_iter.with_input_completeness(predicate);
@@ -5204,11 +5213,8 @@ fn merge_tables(
     // RT-application + zeroing runs on the `no_std` serial path too (see the
     // zeroer wrap below).
     if let Some((tombstones, rt_use)) = &rt_plan {
-        merge_iter = merge_iter.with_range_tombstones(
-            tombstones.clone(),
-            opts.config.comparator.clone(),
-            *rt_use,
-        );
+        merge_iter =
+            merge_iter.with_range_tombstones(tombstones, opts.config.comparator.clone(), *rt_use);
     }
     if let Some(predicate) = &completeness {
         merge_iter = merge_iter.with_input_completeness(predicate);

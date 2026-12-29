@@ -913,6 +913,12 @@ pub struct Writer {
     /// the marker key `lineage_last`, only alongside `lineage`.
     lineage_last: bool,
 
+    /// The key a tight-space pass ended this slice before, for a slice's last
+    /// output whose window dropped keys: manifest repair cuts the inputs there
+    /// rather than behind the output's last row. Persisted as `lineage_end`,
+    /// only alongside `lineage`.
+    lineage_end: Option<UserKey>,
+
     /// What a synced flush writes about itself into the table (the `flush#`
     /// properties), so an open can install it with no manifest edit naming
     /// it; `None` for every other table.
@@ -924,6 +930,10 @@ pub struct Writer {
     /// given up once the table is synced (see
     /// [`crate::table::file_pool::Writing`]).
     writing: Option<crate::table::file_pool::Writing>,
+
+    /// The `writing_below` of the table this one copies under the same id;
+    /// used when the file has no place of its own ([`Self::writing`]).
+    copied_writing_below: Vec<TableId>,
 
     /// The age to record instead of the clock or the inputs' age, set by
     /// tests; `None` for every table the engine writes.
@@ -1402,8 +1412,10 @@ impl Writer {
             lineage_prev: None,
             lineage_transformed: false,
             lineage_last: false,
+            lineage_end: None,
             flush_mark: None,
             writing: None,
+            copied_writing_below: Vec::new(),
             created_at: None,
             clock: None,
 
@@ -1741,11 +1753,12 @@ impl Writer {
             lineage_prev: self.lineage_prev,
             lineage_transformed: self.lineage_transformed,
             lineage_last: self.lineage_last,
+            lineage_end: self.lineage_end.clone(),
             flush_mark: self.flush_mark,
-            writing_below: self
-                .writing
-                .as_ref()
-                .map_or_default(crate::table::file_pool::Writing::below),
+            writing_below: self.writing.as_ref().map_or_else(
+                || self.copied_writing_below.clone(),
+                crate::table::file_pool::Writing::below,
+            ),
             range_tombstone_count,
             delete_bitmap_len: delete_bitmap.0,
             delete_bitmap_hash: delete_bitmap.1,
@@ -1771,7 +1784,8 @@ impl Writer {
     ///
     /// Every other value it holds is fixed-width or fixed for the table once
     /// writing starts, so the payload of the finished table is this plus its
-    /// key bounds. The lineage markers `finish` may still add are counted.
+    /// key bounds. The lineage markers `finish` may still add are counted, and
+    /// so are the wider offsets of its entries that long keys bring.
     fn meta_payload_len_without_keys(&self) -> crate::Result<u64> {
         let mut params = self.meta_section_params(&[], &[], (0, 0), 0, (0, 0), 0);
         // From above: a filter this writer builds is not built yet, so its
@@ -1799,8 +1813,11 @@ impl Writer {
                 alloc::vec![TableId::MAX; crate::table::file_pool::WRITING_BELOW_CAP];
         }
         let mut payload = Vec::new();
-        encode_meta_payload(self.ecc, &params, &mut payload)?;
-        Ok(payload.len() as u64)
+        let entries = encode_meta_payload(self.ecc, &params, &mut payload)?;
+        // Every entry has an offset, of two bytes while the last one fits them
+        // and of four past that.
+        let widening = core::mem::size_of::<u32>() - core::mem::size_of::<u16>();
+        Ok((payload.len() + entries * widening) as u64)
     }
 
     /// Refreshes the held-state and finish-metadata estimates.
@@ -2477,6 +2494,9 @@ impl Writer {
             // The copy takes the source's id and name, so the mark beside the
             // source stays the copy's.
             .use_replacing(meta.replacing)
+            // Likewise the files its folder was still writing below it, which
+            // a repair must not take for tables that lost their bytes.
+            .use_copied_writing_below(meta.writing_below.clone())
             // A rewrite keeps the source's L0 recency key AND its compaction
             // lineage: the copy carries the same content, so it belongs at the
             // same position and stays recognizable as the same derived output
@@ -2486,6 +2506,7 @@ impl Writer {
             .use_lineage_prev(meta.lineage_prev)
             .use_lineage_transformed(meta.lineage_transformed)
             .use_lineage_last(meta.lineage_last)
+            .use_lineage_end(meta.lineage_end.clone())
             .use_zone_map(has_zone_map)
             // A source with a seqno_bounds section keeps its seqno-scoped
             // block-skip: the writer re-derives the per-block ranges from
@@ -2739,6 +2760,16 @@ impl Writer {
         self
     }
 
+    /// Records `below`, the `writing_below` of the table this one copies under
+    /// the same id.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub(crate) fn use_copied_writing_below(mut self, below: Vec<TableId>) -> Self {
+        self.assert_not_started("use_copied_writing_below");
+        self.copied_writing_below = below;
+        self
+    }
+
     /// Sets the recency key (see [`Self::recency`] field): the highest
     /// `l0_recency` among a compaction's inputs, so L0 places this output
     /// where its CONTENT belongs instead of where its id falls. The default,
@@ -2801,6 +2832,40 @@ impl Writer {
     /// [`Self::lineage_last`]).
     pub(crate) fn mark_lineage_last(&mut self) {
         self.lineage_last = true;
+    }
+
+    /// Records the key this output's slice ended before (callable at finish
+    /// time; see [`Self::lineage_end`]).
+    #[cfg(feature = "std")]
+    pub(crate) fn mark_lineage_end(&mut self, end: UserKey) {
+        self.lineage_end = Some(end);
+    }
+
+    /// Bytes [`Self::mark_lineage_end`] adds to the table for a key of
+    /// `key_len` bytes, from above: the property in both meta copies. That the
+    /// other entries' offsets widen with it is in [`Self::meta_payload_len`],
+    /// which the bound of any table starts from.
+    #[cfg(feature = "std")]
+    pub(crate) fn lineage_end_bound(&self, key_len: u64) -> u64 {
+        // The property's name, and its lengths, seqno, type and offset.
+        const ENTRY: u64 = b"lineage_end".len() as u64 + 32;
+        2 * crate::table::block::framed_len_bound(
+            ENTRY + key_len,
+            crate::table::block::BlockType::Meta,
+            CompressionType::None,
+            self.encryption.as_deref(),
+            self.ecc.map(|_| crate::table::block::EccParams::RS_4_2),
+        )
+    }
+
+    /// Sets the slice's end at build time (see [`Self::lineage_end`]); the
+    /// rewrite path carries a source table's onto its replacement.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub(crate) fn use_lineage_end(mut self, end: Option<UserKey>) -> Self {
+        self.assert_not_started("use_lineage_end");
+        self.lineage_end = end;
+        self
     }
 
     /// Makes the table describe itself as table `index` of synced flush `seq`
@@ -5819,6 +5884,9 @@ struct MetaSectionParams<'a> {
     /// `true` writes the `lineage_last` marker (only alongside `lineage`):
     /// this output closed its compaction run.
     lineage_last: bool,
+    /// `Some(_)` writes `lineage_end` (only alongside `lineage`): the key the
+    /// output's slice ended before.
+    lineage_end: Option<UserKey>,
     /// A synced flush's self-description: written as the `flush#` properties.
     flush_mark: Option<crate::table::meta::FlushMark>,
     /// The ids below this table's of the files its folder was still writing
@@ -5911,12 +5979,13 @@ fn write_meta_section<W: crate::io::Write + crate::io::Seek>(
     write_meta_block(file_writer, block_buffer, encryption, ecc, table_id)
 }
 
-/// Encodes the meta block payload for `p` into `block_buffer`.
+/// Encodes the meta block payload for `p` into `block_buffer`, and returns how
+/// many entries it has.
 fn encode_meta_payload(
     ecc: Option<crate::table::block::EccParams>,
     p: &MetaSectionParams<'_>,
     block_buffer: &mut Vec<u8>,
-) -> crate::Result<()> {
+) -> crate::Result<usize> {
     // Record the EFFECTIVE Page-ECC scheme, not the requested one. On
     // builds without the `page_ecc` cargo feature, `with_ecc()` compiles to
     // the identity and no parity trailer is ever emitted, so the descriptor
@@ -6177,6 +6246,9 @@ fn encode_meta_payload(
         if p.lineage_last {
             meta_items.push(meta("lineage_last", &[]));
         }
+        if let Some(end) = &p.lineage_end {
+            meta_items.push(meta("lineage_end", end));
+        }
     }
 
     // A synced flush's self-description: the flush and the table's place in
@@ -6221,7 +6293,7 @@ fn encode_meta_payload(
 
     block_buffer.clear();
     DataBlock::encode_into(block_buffer, &meta_items, 1, 0.0)?;
-    Ok(())
+    Ok(meta_items.len())
 }
 
 /// Writes the meta block payload in `block_buffer` as the open section.
