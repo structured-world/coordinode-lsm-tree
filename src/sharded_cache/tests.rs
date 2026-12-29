@@ -1921,6 +1921,18 @@ fn an_insert_unless_told_to_stay_replaces_entries_of_both_kinds() {
     }
 }
 
+/// An entry heavier than the cache keeps is refused before its key is looked
+/// at: what the key holds stays, unasked.
+#[test]
+fn an_insert_unless_of_an_entry_too_heavy_leaves_what_its_key_holds() {
+    let c = byte_cache(800);
+    c.insert(1, vec![1u8; 20]);
+    let too_heavy = usize::try_from(c.max_entry_weight()).unwrap() + 1;
+    c.insert_unless(1, vec![2u8; too_heavy], |_| panic!("not to be asked"));
+    assert_eq!(c.get(&1), Some(vec![1u8; 20]));
+    assert_eq!((c.weight(), c.len()), (20, 1));
+}
+
 /// A first miss of a large entry is taken at once only while the whole
 /// cache has its bytes free; past that, on its second miss.
 #[test]

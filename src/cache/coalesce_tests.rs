@@ -1389,6 +1389,63 @@ fn a_point_read_and_a_multi_get_of_one_chunked_value_read_it_once() -> crate::Re
     Ok(())
 }
 
+/// A multi-get naming one key several times beside a point read of it answers
+/// every one of them with the value that read cached, and reads nothing.
+#[test]
+fn a_multi_get_repeating_a_key_another_read_is_loading_answers_each_from_it() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let cache = sharing_cache(64 << 20);
+    let (tree, value, injector) = chunked_tree(folder.path(), &cache)?;
+    let (entered, reads) = hold_first_blob_read(&injector, &cache, 0);
+
+    let first = {
+        let tree = tree.clone();
+        std::thread::spawn(move || tree.get([0], SeqNo::MAX))
+    };
+    entered.wait();
+    let batch = tree.multi_get([[0_u8]; 4], SeqNo::MAX)?;
+    let first = first.join().expect("reader")?.expect("key 0 is present");
+
+    assert_eq!(*first, *value);
+    assert_eq!(batch.len(), 4);
+    for got in batch {
+        let got = got.expect("key 0 is present");
+        assert_eq!(got.as_ptr(), first.as_ptr(), "the value the read cached");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read of the value");
+    assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    Ok(())
+}
+
+/// A head a range read left in the cache does not answer for its value: a
+/// multi-get reads the value whole, once, and leaves it cached whole.
+#[test]
+fn a_multi_get_of_a_value_whose_head_alone_is_cached_reads_and_caches_it_whole() -> crate::Result<()>
+{
+    let folder = tempfile::tempdir()?;
+    let cache = sharing_cache(64 << 20);
+    let (tree, value, injector) = chunked_tree(folder.path(), &cache)?;
+    let part = tree.get_range([0], 10..20, SeqNo::MAX)?;
+    assert_eq!(part.as_deref(), value.get(10..20));
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    injector.hook_read_at(
+        "blobs",
+        0,
+        Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let tree = AnyTree::Blob(tree);
+    let first = batch_of_key_0(&tree)?;
+    let again = batch_of_key_0(&tree)?;
+    assert_eq!(*first, *value);
+    assert_eq!(first.as_ptr(), again.as_ptr(), "the value cached whole");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read of the value");
+    Ok(())
+}
+
 /// A point read missing a value a multi-get is reading waits for it whatever
 /// the value lies in: a frame of its own, or a record of a packed block, which
 /// is shared under either fill policy.

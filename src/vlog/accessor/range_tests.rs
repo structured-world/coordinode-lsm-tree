@@ -417,6 +417,37 @@ fn accessor(version: &crate::version::Version, fill: BlobCacheFill) -> Accessor<
     )
 }
 
+/// A chunked value whose recorded length does not end where a frame does is
+/// not read by that length: its head is, and then the chunks the head lists.
+#[test]
+fn a_value_recorded_with_a_length_that_ends_inside_a_frame_is_read_by_its_head() -> crate::Result<()>
+{
+    for compression in compressions() {
+        let folder = tempfile::tempdir()?;
+        let (tree, value, injector) =
+            tree_of_chunks(folder.path(), BlobCacheFill::Never, compression)?;
+        let version = tree.current_version();
+        let blob_file = version.blob_files.iter().next().expect("one blob file");
+        let vhandle = crate::vlog::ValueHandle {
+            blob_file_id: blob_file.id(),
+            frame: 0,
+            index: 0,
+        };
+        let got = accessor(&version, BlobCacheFill::Never)
+            .get_stored(
+                tree.index.id(),
+                b"k",
+                &vhandle,
+                super::Stored::Frames(1),
+                &tree.index.config.cache,
+            )?
+            .expect("present");
+        assert_eq!(*got, value, "{compression:?}");
+        assert_eq!(injector.read_count(), 2, "its head, then its chunks");
+    }
+    Ok(())
+}
+
 /// A chunk another read is loading is taken from it, not read again, and this
 /// read caches it where its own policy says so though the other's did not;
 /// the chunks after it are read as ever.
