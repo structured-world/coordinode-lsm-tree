@@ -2114,6 +2114,49 @@ fn identity_probes_forward_to_inner_backend() {
     );
 }
 
+/// A multi-get whose queue hands back every read at a wait for none, as the
+/// ring does with large reads the page cache holds, still tells the cache what
+/// its loads took: untimed, they never came to be shared between threads.
+#[test]
+fn a_multi_get_whose_reads_are_back_without_a_wait_times_them() -> crate::Result<()> {
+    use crate::{AbstractTree, SeqNo, SequenceNumberCounter};
+
+    let fs: Arc<dyn Fs> = Arc::new(DescriptorFs::eager());
+    let cache = Arc::new(crate::Cache::with_capacity_bytes(16 << 20).with_row_cache(false));
+    let open = || {
+        crate::Config::new(
+            "/tree",
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::clone(&fs))
+        .use_cache(Arc::clone(&cache))
+        .with_directory_lock(false)
+        .open()
+    };
+    {
+        let tree = open()?;
+        for key in 0..64_u8 {
+            tree.insert([key], [key; 1_024], u64::from(key));
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    let tree = open()?;
+    assert_eq!(cache.load_estimates_total(), 0, "nothing timed yet");
+    std::thread::spawn(move || -> crate::Result<()> {
+        crate::inflight::override_load_sampling_on_this_thread(Some(true));
+        let values = tree.multi_get((0..64_u8).map(|key| [key]), SeqNo::MAX)?;
+        for (key, got) in (0..64_u8).zip(values) {
+            assert_eq!(got.as_deref(), Some(&[key; 1_024][..]), "key {key}");
+        }
+        Ok(())
+    })
+    .join()
+    .expect("reader")?;
+    assert!(cache.load_estimates_total() > 0, "the reads were timed");
+    Ok(())
+}
+
 /// A read into a buffer already filled by an earlier one reads the whole
 /// buffer again from its offset, so a rule on an offset it covers fails it.
 /// Guards against screening only the unfilled part, which misses the rule.

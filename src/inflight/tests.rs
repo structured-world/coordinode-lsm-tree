@@ -340,6 +340,36 @@ fn a_batched_wait_feeds_every_shard_its_share_per_read() {
     .expect("sampling thread");
 }
 
+/// A look at what is back without waiting sees at least part of what its
+/// reads took, so it raises the estimates and never lowers them: quick looks
+/// between the waits of a slow device leave sharing on.
+#[test]
+fn a_batched_poll_raises_the_estimates_and_never_lowers_them() {
+    std::thread::spawn(|| {
+        super::override_load_sampling_on_this_thread(Some(true));
+        let loads: Loads =
+            InflightLoads::new(8, 8, Duration::from_micros(100), rustc_hash::FxBuildHasher);
+        let timed = LoadTimer::start();
+        std::thread::sleep(Duration::from_millis(20));
+        loads.record_batch_poll(timed, 4);
+        let raised: Vec<u64> = (0..64u64).map(|key| loads.estimate(&key)).collect();
+        assert!(raised.iter().all(|&estimate| estimate >= 5_000_000 / 8));
+
+        // Next to nothing over many reads: far below the estimate.
+        loads.record_batch_poll(LoadTimer::start(), 1_000_000);
+        for (key, &was) in (0..64u64).zip(&raised) {
+            assert_eq!(loads.estimate(&key), was, "key {key}");
+        }
+        // A wait of the same length does lower it.
+        loads.record_batch_wait(LoadTimer::start(), 1_000_000);
+        for (key, &was) in (0..64u64).zip(&raised) {
+            assert!(loads.estimate(&key) < was, "key {key}");
+        }
+    })
+    .join()
+    .expect("sampling thread");
+}
+
 /// About one load in `LOAD_SAMPLE_EVERY` of a thread is timed, and a timed
 /// one feeds the estimate when recorded.
 #[test]

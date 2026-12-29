@@ -4858,6 +4858,9 @@ impl Tree {
             // seen by the sleep below.
             #[cfg(feature = "std")]
             let seen = wake.generation.load(core::sync::atomic::Ordering::SeqCst);
+            // Timed as a wait is: a ring copies a large read the page cache
+            // holds right here, and its decode follows, which no wait sees.
+            let timer = crate::cache::Cache::time_load();
             let mut handed = 0usize;
             for q in queues.iter_mut() {
                 q.queue.wait(0, &mut |done| {
@@ -4866,6 +4869,9 @@ impl Tree {
                 });
             }
             if handed > 0 {
+                if let Some(cache) = cache {
+                    cache.record_batch_poll(timer, handed);
+                }
                 continue;
             }
             // Nothing is back. One backend still reading is waited on itself.

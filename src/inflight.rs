@@ -700,6 +700,20 @@ where
     /// batch's reads carry no key between them a sample could be told apart
     /// by, and how long storage takes is not a property of any one key.
     pub(crate) fn record_batch_wait(&self, timer: LoadTimer, reads: usize) {
+        self.fold_batch(timer, reads, false);
+    }
+
+    /// As [`Self::record_batch_wait`], for a look at what is back that waits
+    /// for nothing. It sees what a read the page cache held took, and only the
+    /// tail of one that was in flight before it: the least its reads took, so
+    /// it raises an estimate and never lowers one.
+    pub(crate) fn record_batch_poll(&self, timer: LoadTimer, reads: usize) {
+        self.fold_batch(timer, reads, true);
+    }
+
+    /// Folds what `timer` timed over `reads` reads into every shard's
+    /// estimate, or, when it is the least they took, into those below it.
+    fn fold_batch(&self, timer: LoadTimer, reads: usize, at_least: bool) {
         #[cfg(feature = "std")]
         if let Some(started) = timer.started
             && reads > 0
@@ -711,11 +725,14 @@ where
             for shard in &self.shards {
                 let estimate = &shard.0.load_nanos;
                 let old = estimate.load(Ordering::Relaxed);
+                if at_least && sample <= old {
+                    continue;
+                }
                 estimate.store(old - old / 8 + sample / 8, Ordering::Relaxed);
             }
         }
         #[cfg(not(feature = "std"))]
-        let _ = (timer, reads);
+        let _ = (timer, reads, at_least);
     }
 
     /// Folds a read of the objects `keys` names that `timer` timed, if it is

@@ -1154,6 +1154,12 @@ impl Cache {
         self.loads.record_batch_wait(timer, reads);
     }
 
+    /// Records a look at a batched read's queue that `timer` timed, which
+    /// handed back `reads` block reads without waiting for any.
+    pub(crate) fn record_batch_poll(&self, timer: crate::inflight::LoadTimer, reads: usize) {
+        self.loads.record_batch_poll(timer, reads);
+    }
+
     /// Records the cold read of the blob frame at `at` that `timer` timed.
     pub(crate) fn record_blob_load(
         &self,
