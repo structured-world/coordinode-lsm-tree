@@ -1363,6 +1363,7 @@ impl<'a> Accessor<'a> {
         clippy::too_many_arguments,
         reason = "one record: its place, its bytes, and who takes it besides this read"
     )]
+    #[inline]
     pub(crate) fn record_read(
         &self,
         tree_id: TreeId,

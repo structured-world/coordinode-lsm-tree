@@ -36,9 +36,6 @@ struct BlobRead<'a> {
     /// many and being read once for all of them: the first of their chain in
     /// [`MultiGetRead::waiters`], [`NO_WAITER`] for none.
     waiters: u32,
-    /// The lead of its load while the read is out: other reads missing the
-    /// value wait for it.
-    lead: Option<crate::cache::BlobLead<'a>>,
 }
 
 /// The end of a chain of [`Waiter`]s.
@@ -185,6 +182,11 @@ pub(super) struct MultiGetRead<'a, K> {
     blob_bytes_out: usize,
     /// The value reads handed out and not yet back.
     blob_reads_out: usize,
+    /// The leads of the value reads out, by tag: other reads missing one of
+    /// those values wait for it. As long as the last tag that has one, so
+    /// empty where loads are not shared, and apart from the reads, which are
+    /// moved whole.
+    leads: Vec<Option<crate::cache::BlobLead<'a>>>,
     /// Value reads back and not decoded, offered to the reads waiting on them
     /// while this one decodes the next, latest last.
     offered: Vec<(BlobRead<'a>, crate::cache::BlobOffer<'a>)>,
@@ -268,6 +270,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             waiters: Vec::new(),
             blob_bytes_out: 0,
             blob_reads_out: 0,
+            leads: Vec::new(),
             offered: Vec::new(),
         }
     }
@@ -284,7 +287,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let version = ctx.version();
         let leads = out.leads_loads();
         while let Some(&tag) = self.blobs_ready.front() {
-            let Some(Some(ValueReadOut::Blob(pending))) = self.reads.get_mut(tag) else {
+            let Some(Some(ValueReadOut::Blob(pending))) = self.reads.get(tag) else {
                 self.blobs_ready.pop_front();
                 continue;
             };
@@ -303,7 +306,15 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             };
             if leads {
                 match source.claim_read(&pending.read) {
-                    ValueTurn::Read(lead) => pending.lead = lead,
+                    ValueTurn::Read(None) => {}
+                    ValueTurn::Read(lead) => {
+                        if self.leads.len() <= tag {
+                            self.leads.resize_with(tag + 1, || None);
+                        }
+                        if let Some(slot) = self.leads.get_mut(tag) {
+                            *slot = lead;
+                        }
+                    }
                     ValueTurn::Later(shared) => {
                         self.blobs_ready.pop_front();
                         self.leave_for_later(tag, &shared);
@@ -480,13 +491,17 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             self.file_waits.push_back(FileWait::Blob(slot));
             slot
         });
+        if self.reads.capacity() == 0 {
+            // Room for a read of every key not looked at yet: growing it would
+            // copy every read queued so far.
+            self.reads.reserve(self.entries.len() - idx);
+        }
         self.reads.push(Some(ValueReadOut::Blob(BlobRead {
             idx,
             item,
             read,
             slot,
             waiters: NO_WAITER,
-            lead: None,
         })));
     }
 
@@ -563,11 +578,11 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     /// other reads wait on, with more reads of this one still to come back, is
     /// offered to them instead: they decode it while this one takes the next,
     /// where they would otherwise wait for one thread to decode the batch.
-    fn blob_read_done(&mut self, mut pending: BlobRead<'a>, done: crate::fs::ReadDone) {
+    fn blob_read_done(&mut self, pending: BlobRead<'a>, done: crate::fs::ReadDone) {
         self.blob_reads_out -= 1;
         // Handed on with the value, or, when there is none, let go here so the
         // reads waiting on it read for themselves.
-        let lead = pending.lead.take();
+        let lead = self.leads.get_mut(done.tag).and_then(Option::take);
         // A read reported done and left short goes on its own path, as a
         // failed one does.
         let frame = match done.result {
@@ -599,6 +614,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     /// Takes back the value reads offered to others: one nobody took is
     /// decoded here, one taken is left to be taken from the read that has it.
     /// The latest first, as those waiting take the earliest first.
+    #[inline(never)]
     fn take_back_offered(&mut self) {
         while let Some((pending, offer)) = self.offered.pop() {
             match offer.take_back() {
@@ -626,6 +642,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     /// Takes the value a read of this batch was decoded to, with the frame it
     /// lies in when that holds other values; without one, the value goes on
     /// its own path.
+    #[inline]
     fn blob_finished(
         &mut self,
         pending: BlobRead<'a>,
@@ -1028,7 +1045,9 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
             self.resolved = true;
             self.resolve(out);
         }
-        self.take_back_offered();
+        if !self.offered.is_empty() {
+            self.take_back_offered();
+        }
         // Counted among the jobs already, as the reads they replace were.
         for (idx, item) in self.alone.drain(..) {
             out.job(Job::Blob { idx, item });

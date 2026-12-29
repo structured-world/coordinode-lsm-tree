@@ -690,6 +690,7 @@ where
     /// since a load that closed between that miss and this claim has already
     /// put its result there. While the key's shard loads quicker than the
     /// coalescing threshold, the request loads alone without a lock taken.
+    #[inline]
     pub(crate) fn claim(&self, key: K, identity: I) -> Claim<'_, K, V, I, S> {
         self.claim_as(key, identity, false)
     }
@@ -699,6 +700,7 @@ where
     /// one whose load is coordinated already, such as a page of a row group
     /// whose directory load is, whose own loads may never have been timed.
     /// A threshold no load reaches still coordinates nothing.
+    #[inline]
     pub(crate) fn claim_as(&self, key: K, identity: I, coordinated: bool) -> Claim<'_, K, V, I, S> {
         let shard = self.shard(&key);
         let coalesces = if coordinated {
@@ -709,6 +711,15 @@ where
         if !coalesces {
             return Claim::Alone;
         }
+        self.claim_in(shard, key, identity)
+    }
+
+    /// Claims the load of `key` in `shard`, its shard, where loads are
+    /// coordinated.
+    // Out of line, so a miss that loads alone pays the check before it and no
+    // more.
+    #[inline(never)]
+    fn claim_in(&self, shard: &Shard<K, V, I, S>, key: K, identity: I) -> Claim<'_, K, V, I, S> {
         let mut shard = shard.state.lock();
         if let Some(ticket) = shard.loads.get(&key) {
             return if ticket.identity == identity {

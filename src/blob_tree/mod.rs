@@ -109,8 +109,7 @@ impl IterGuard for Guard {
         let kv = self.kv?;
 
         if kv.key.value_type.is_indirection() {
-            let mut cursor = crate::io::Cursor::new(kv.value);
-            Ok(BlobIndirection::decode_from(&mut cursor)?.size)
+            Ok(BlobIndirection::decode_slice(&kv.value)?.size)
         } else if kv.key.value_type.is_cell_row() {
             field_row::logical_len(&kv.value)
         } else {
@@ -413,8 +412,7 @@ pub(crate) fn resolve_value_handle(
         return Ok((item.key.user_key, UserValue::from(value)));
     }
     if item.key.value_type.is_indirection() {
-        let mut cursor = crate::io::Cursor::new(item.value);
-        let vptr = BlobIndirection::decode_from(&mut cursor)?;
+        let vptr = BlobIndirection::decode_slice(&item.value)?;
         if let Some(value) = prefetched_value(prefetched, &vptr.vhandle) {
             return Ok((item.key.user_key, value));
         }
@@ -574,7 +572,7 @@ impl BlobSource {
             let value = self.value(version, item)?;
             return crate::vlog::accessor::slice_range(&value, &range);
         }
-        let vptr = BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))?;
+        let vptr = BlobIndirection::decode_slice(&item.value)?;
         Accessor::new(
             &version.blob_files,
             self.fill,
@@ -612,8 +610,7 @@ impl BlobSource {
         if !item.key.value_type.is_indirection() {
             return ValuePlan::Alone;
         }
-        let mut cursor = crate::io::Cursor::new(&item.value[..]);
-        let Ok(indirection) = BlobIndirection::decode_from(&mut cursor) else {
+        let Ok(indirection) = BlobIndirection::decode_slice(&item.value) else {
             return ValuePlan::Alone;
         };
         let vhandle = indirection.vhandle;
@@ -799,9 +796,7 @@ impl BlobSource {
         item: &InternalValue,
         shared: crate::cache::SharedBlob,
     ) -> Result<Option<UserValue>, crate::cache::SharedBlob> {
-        let Ok(indirection) =
-            BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))
-        else {
+        let Ok(indirection) = BlobIndirection::decode_slice(&item.value) else {
             return Ok(None);
         };
         let vhandle = indirection.vhandle;
@@ -832,6 +827,9 @@ impl BlobSource {
     /// from the read that brought them, so the decode is timed here for the
     /// estimate that decides whether misses share loads. Bytes that do not
     /// check out give no value.
+    // Out of line, as `finish_value` lies in the path of a value nobody waits
+    // on, and is to be inlined there alone.
+    #[inline(never)]
     pub(crate) fn finish_offered(
         &self,
         version: &Version,
@@ -867,8 +865,7 @@ impl BlobSource {
         item: InternalValue,
         shared: crate::cache::SharedBlob,
     ) -> crate::Result<UserValue> {
-        let vhandle =
-            BlobIndirection::decode_from(&mut crate::io::Cursor::new(&item.value[..]))?.vhandle;
+        let vhandle = BlobIndirection::decode_slice(&item.value)?.vhandle;
         let accessor = Accessor::new(
             &version.blob_files,
             self.fill,
