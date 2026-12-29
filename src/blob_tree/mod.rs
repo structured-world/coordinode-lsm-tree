@@ -468,6 +468,19 @@ pub(crate) struct ValueRead<'v> {
     pub(crate) offset: u64,
     pub(crate) len: usize,
     pub(crate) record: bool,
+    /// What a read of the value on its own claims its load as; `None` where
+    /// it claims none, and this read then has nobody to share with.
+    pub(crate) shared_as: Option<crate::cache::LoadIdentity>,
+}
+
+/// What a batched read does with a value whose read it is about to issue: see
+/// [`BlobSource::claim_read`].
+pub(crate) enum ValueTurn<'c> {
+    /// Issue it, leading its load where there is a lead.
+    Read(Option<crate::cache::BlobLead<'c>>),
+    /// Another read has the value or is reading it: take it from there once
+    /// the batch leads no load.
+    Later,
 }
 
 /// What one batched read reads: a frame of a blob file, or one record of
@@ -568,15 +581,14 @@ impl BlobSource {
     /// one), which also reports what is wrong with it. Nothing here blocks on
     /// I/O.
     ///
-    /// Each value plans a read of its own frame: values of one batch that
-    /// share a block each read and decode that block, the cache sparing only
-    /// reads issued after the first is back. Known cost, kept in this layout
-    /// step; a multi-get of many small values from few blocks pays it.
+    /// Each value plans a read of its own frame; the batch issues one for all
+    /// its values of a frame (see [`ValueRead::reads`]).
     pub(crate) fn plan_value<'v>(
         &self,
         version: &'v Version,
         item: &InternalValue,
     ) -> ValuePlan<'v> {
+        use crate::cache::LoadIdentity;
         use crate::vlog::blob_file::{frame::FrameKind, reader};
 
         if !item.key.value_type.is_indirection() {
@@ -633,6 +645,7 @@ impl BlobSource {
                 offset,
                 len: len as usize,
                 record: true,
+                shared_as: Some(LoadIdentity::BlobFrame),
             });
         }
         // A cached head holds none of its value: a range read left it, or the
@@ -669,13 +682,47 @@ impl BlobSource {
             }
             _ => frame_len,
         };
+        let shared_as = if own && !self.fill.fills() {
+            None
+        } else if len == frame_len {
+            Some(LoadIdentity::BlobFrame)
+        } else {
+            // One too heavy to be cached whole is read chunk by chunk on its
+            // own, each its own load.
+            ((len - frame_len) as u64 <= self.cache.max_entry_weight())
+                .then_some(LoadIdentity::BlobValue)
+        };
         ValuePlan::Read(ValueRead {
             blob_file,
             vhandle,
             offset,
             len,
             record: false,
+            shared_as,
         })
+    }
+
+    /// Claims the load of what `read` is about to read, so a read missing it
+    /// meanwhile waits for it instead of reading it again. Never waits: a
+    /// value another read has in flight is left for [`ValueTurn::Later`] where
+    /// that read caches it, and read here again where it may not.
+    pub(crate) fn claim_read(&self, read: &ValueRead<'_>) -> ValueTurn<'_> {
+        use crate::cache::BatchedBlobClaim;
+
+        let Some(identity) = read.shared_as else {
+            return ValueTurn::Read(None);
+        };
+        let record = read.record.then_some(read.vhandle.index);
+        let at = read.vhandle.frame_at();
+        match self
+            .cache
+            .claim_batched_blob(self.tree_id, at, record, identity)
+        {
+            BatchedBlobClaim::Lead(lead) => ValueTurn::Read(Some(lead)),
+            BatchedBlobClaim::Cached => ValueTurn::Later,
+            BatchedBlobClaim::InFlight if self.fill.fills() => ValueTurn::Later,
+            BatchedBlobClaim::InFlight | BatchedBlobClaim::Alone => ValueTurn::Read(None),
+        }
     }
 
     /// `blob_file` open for a batched lookup, from the descriptor cache or
@@ -699,6 +746,7 @@ impl BlobSource {
     /// whose chunks are read on the value's own path, which finds the head
     /// cached. The frame comes back beside the value when it holds values of
     /// its own (a block or a single), for the other values of the batch in it.
+    /// `lead` hands what was read to the reads waiting on it.
     ///
     /// # Errors
     ///
@@ -711,11 +759,9 @@ impl BlobSource {
         key: &[u8],
         read: &ValueRead<'_>,
         bytes: &crate::Slice,
+        lead: Option<crate::cache::BlobLead<'_>>,
     ) -> crate::Result<(Option<UserValue>, Option<crate::vlog::accessor::HeldFrame>)> {
-        use crate::vlog::{
-            accessor::HeldFrame,
-            blob_file::{frame::FrameKind, reader},
-        };
+        use crate::vlog::blob_file::{frame::FrameKind, reader};
 
         let accessor = Accessor::new(
             &version.blob_files,
@@ -731,6 +777,7 @@ impl BlobSource {
                 &read.vhandle,
                 bytes,
                 &self.cache,
+                lead,
             )?;
             return Ok((Some(value), None));
         }
@@ -765,34 +812,29 @@ impl BlobSource {
             let (whole, chunks) =
                 accessor.whole_read(read.blob_file, frame, at, bytes, head_len)?;
             let value = whole.payload.clone();
-            self.cache
-                .insert_blob_frame(self.tree_id, at, Arc::new(whole));
+            Accessor::keep_read(self.tree_id, at, &self.cache, lead, whole, true);
             self.cache.evict_chunks_of_whole(self.tree_id, at, chunks);
             return Ok((Some(value), None));
         }
-        // Shared only with the cache: the batch's other values in the frame
-        // are taken out of it here, by reference.
+        // Shared only with the cache and the reads waiting on it: the batch's
+        // other values in the frame are taken out of it here, by reference.
         let at = read.vhandle.frame_at();
-        let frame =
-            if crate::vlog::accessor::caches(self.fill, &self.cache, self.tree_id, at, &frame) {
-                // Read with the chunks after it, a head decoded as a view
-                // would keep the whole value's read alive in the cache, which
-                // charges it only its own bytes: it is cached detached. A
-                // frame read alone is the whole read and is cached as it is.
-                let frame = if bytes.len() == head_len {
-                    frame
-                } else {
-                    let (owned, copied) = crate::vlog::accessor::own_frame(frame, bytes, true);
-                    accessor.count_gather(copied);
-                    owned
-                };
-                let frame = Arc::new(frame);
-                self.cache
-                    .insert_blob_frame(self.tree_id, at, Arc::clone(&frame));
-                HeldFrame::Shared(frame)
-            } else {
-                HeldFrame::Own(frame)
-            };
+        let fills = crate::vlog::accessor::caches(self.fill, &self.cache, self.tree_id, at, &frame);
+        // Read with the chunks after it, a head decoded as a view would keep
+        // the whole value's read alive in the cache, which charges it only its
+        // own bytes: it is cached detached. A frame read alone is the whole
+        // read and is shared as it is; a head is not the value the reads
+        // waiting on a chunked one asked for, and they read it themselves.
+        let alone = bytes.len() == head_len;
+        let frame = if alone || !fills {
+            frame
+        } else {
+            let (owned, copied) = crate::vlog::accessor::own_frame(frame, bytes, true);
+            accessor.count_gather(copied);
+            owned
+        };
+        let lead = lead.filter(|_| alone);
+        let frame = Accessor::keep_read(self.tree_id, at, &self.cache, lead, frame, fills);
         if frame.header.kind != FrameKind::Head {
             let value = reader::value_in(&frame, read.vhandle.index, key)?;
             return Ok((Some(value), Some(frame)));

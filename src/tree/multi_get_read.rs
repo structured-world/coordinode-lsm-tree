@@ -15,7 +15,7 @@ use super::read_job::{
     BlockRequest, Job, JobDone, MergeLocated, ReadCtx, ReadMachine, ReadSink, TableAt, Values,
 };
 use super::tables_read::TablesRead;
-use crate::blob_tree::{ValuePlan, ValueRead};
+use crate::blob_tree::{ValuePlan, ValueRead, ValueTurn};
 use crate::fs::FsFile;
 use crate::range::{MergeTable, MergeWalk, TableFilter};
 use crate::table::BlockHandle;
@@ -36,6 +36,9 @@ struct BlobRead<'a> {
     /// many and being read once for all of them: the first of their chain in
     /// [`MultiGetRead::waiters`], [`NO_WAITER`] for none.
     waiters: u32,
+    /// The lead of its load while the read is out: other reads missing the
+    /// value wait for it.
+    lead: Option<crate::cache::BlobLead<'a>>,
 }
 
 /// The end of a chain of [`Waiter`]s.
@@ -147,6 +150,11 @@ pub(super) struct MultiGetRead<'a, K> {
     /// Values whose read failed or did not check out, to read on their own
     /// path, which reports what is wrong as a single read would.
     alone: Vec<(usize, InternalValue)>,
+    /// Values another read has in flight or has cached since they were
+    /// planned, to take on their own path, which waits for that read, once
+    /// nothing else of this one is out: a read waiting while it leads loads
+    /// could wait on one that waits on it.
+    later: Vec<(usize, InternalValue)>,
     /// The merges walked, by slot; `None` once over.
     merges: Vec<Option<MergeKey<'a>>>,
     /// Merges whose block is back, to move on next.
@@ -243,6 +251,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             files_held: 0,
             file_waits: VecDeque::new(),
             alone: Vec::new(),
+            later: Vec::new(),
             merges: Vec::new(),
             merges_ready: Vec::new(),
             merges_parked: VecDeque::new(),
@@ -257,15 +266,18 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     }
 
     /// Hands out the value reads whose file is open, first come first, while
-    /// the bytes out stay within the window; one read is always let out.
+    /// the bytes out stay within the window; one read is always let out. Each
+    /// is claimed as it goes out, not when it is planned, so a read waiting on
+    /// it waits for that one read, never for the window's turn.
     fn issue_blobs(&mut self, out: &mut impl ReadSink<'a>) {
         let ctx = self.ctx;
         let Values::Blob(source) = &ctx.values else {
             return;
         };
         let version = ctx.version();
+        let leads = out.leads_loads();
         while let Some(&tag) = self.blobs_ready.front() {
-            let Some(Some(ValueReadOut::Blob(pending))) = self.reads.get(tag) else {
+            let Some(Some(ValueReadOut::Blob(pending))) = self.reads.get_mut(tag) else {
                 self.blobs_ready.pop_front();
                 continue;
             };
@@ -282,6 +294,16 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 self.blobs_ready.pop_front();
                 continue;
             };
+            if leads {
+                match source.claim_read(&pending.read) {
+                    ValueTurn::Read(lead) => pending.lead = lead,
+                    ValueTurn::Later => {
+                        self.blobs_ready.pop_front();
+                        self.leave_for_later(tag);
+                        continue;
+                    }
+                }
+            }
             source.count_issued(version, &pending.read);
             out.read(BlockRequest {
                 tag,
@@ -293,6 +315,37 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             });
             self.blob_bytes_out += len;
             self.blobs_ready.pop_front();
+        }
+    }
+
+    /// Gives up the value read `tag`, not handed out, for its values to be
+    /// taken from the read that has them (see [`Self::later`]).
+    fn leave_for_later(&mut self, tag: usize) {
+        let Some(ValueReadOut::Blob(pending)) = self.reads.get_mut(tag).and_then(Option::take)
+        else {
+            debug_assert!(false, "only a value read is given up");
+            return;
+        };
+        self.frames_out.remove(&pending.read.reads());
+        self.later.push((pending.idx, pending.item));
+        let mut next = pending.waiters;
+        while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
+            next = waiter.next;
+            self.later.push((waiter.idx, waiter.item));
+        }
+        self.blob_file_read_over(pending.slot);
+    }
+
+    /// Counts one read of the blob file in `slot` as over. With its last read
+    /// the file is given back: the descriptor cache can close it, and another
+    /// file can be opened in its place.
+    fn blob_file_read_over(&mut self, slot: usize) {
+        if let Some(slot) = self.blob_files.get_mut(slot) {
+            slot.reads_out -= 1;
+            if slot.reads_out == 0 {
+                slot.file = None;
+                self.files_held -= 1;
+            }
         }
     }
 
@@ -408,6 +461,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                         read,
                         slot,
                         waiters: NO_WAITER,
+                        lead: None,
                     })));
                     self.jobs += 1;
                 }
@@ -485,8 +539,11 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
 
     /// Takes back a value read: checked and taken as the key's value, or, when
     /// it failed or does not check out, left to the value's own path.
-    fn blob_read_done(&mut self, pending: BlobRead<'a>, done: crate::fs::ReadDone) {
+    fn blob_read_done(&mut self, mut pending: BlobRead<'a>, done: crate::fs::ReadDone) {
         self.blob_bytes_out -= pending.read.len;
+        // Handed on with the value, or, when there is none, let go here so the
+        // reads waiting on it read for themselves.
+        let lead = pending.lead.take();
         // A read reported done and left short goes on its own path, as a
         // failed one does.
         let frame = match done.result {
@@ -500,19 +557,12 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                     &pending.item.key.user_key,
                     &pending.read,
                     &frame,
+                    lead,
                 )
                 .unwrap_or((None, None)),
             _ => (None, None),
         };
-        // Its last read back, the file is given back: the descriptor cache can
-        // close it, and another file can be opened in its place.
-        if let Some(slot) = self.blob_files.get_mut(pending.slot) {
-            slot.reads_out -= 1;
-            if slot.reads_out == 0 {
-                slot.file = None;
-                self.files_held -= 1;
-            }
-        }
+        self.blob_file_read_over(pending.slot);
         self.frames_out.remove(&pending.read.reads());
         match value {
             Some(value) => self.value_done(pending.idx, Ok(Some(value))),
@@ -915,6 +965,13 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
         self.move_merges(out);
         self.open_files(out);
         self.issue_blobs(out);
+        // Counted among the jobs already too: with no other left, no load is
+        // led here any more.
+        if !self.later.is_empty() && self.jobs == self.later.len() {
+            for (idx, item) in self.later.drain(..) {
+                out.job(Job::Blob { idx, item });
+            }
+        }
         if self.jobs > 0 {
             return None;
         }

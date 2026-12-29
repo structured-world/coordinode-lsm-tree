@@ -753,7 +753,7 @@ impl<'a> Accessor<'a> {
     /// The frame at `at` this read just read: cached when `fills` says so and
     /// handed to the reads waiting on `lead`, or the read's own when neither
     /// takes it.
-    fn keep_read(
+    pub(crate) fn keep_read(
         tree_id: TreeId,
         at: BlobFrameAt,
         cache: &Cache,
@@ -928,27 +928,8 @@ impl<'a> Accessor<'a> {
         let file = self.file(tree_id, blob_file)?;
         self.count_request(len as usize);
         let bytes = crate::file::read_exact(file.as_ref(), offset, len as usize)?;
-        let record = checked_record(key, &bytes)?;
-        let waiters = lead.filter(crate::cache::BlobLead::has_waiters);
-        let keep = self.keeps_record(tree_id, vhandle, &record, cache);
-        // The record the waiters take is the one the cache keeps, built once,
-        // and the value this read hands out is a view of it.
-        let value = if waiters.is_some() || keep {
-            let (cached, value) = self.cached_record(blob_file, &record, &bytes)?;
-            cache.record_blob_record_load(tree_id, at, vhandle.index, timer);
-            if let Some(lead) = waiters {
-                lead.hand_over(cached.clone());
-            }
-            let value = cached.slice(value);
-            if keep {
-                cache.fill_blob_record(tree_id, at, vhandle.index, cached);
-            }
-            value
-        } else {
-            let value = self.record_value(blob_file, &record, &bytes)?;
-            cache.record_blob_record_load(tree_id, at, vhandle.index, timer);
-            value
-        };
+        let value = self.record_read(tree_id, blob_file, key, vhandle, &bytes, cache, lead)?;
+        cache.record_blob_record_load(tree_id, at, vhandle.index, timer);
         Ok(Some(value))
     }
 
@@ -1244,11 +1225,16 @@ impl<'a> Accessor<'a> {
 
     /// The value of the record `vhandle` names in its packed block of
     /// `blob_file`, out of `bytes`, the record as read: checked to be `key`'s,
-    /// decoded, and left to be cached (see [`Self::keeps_record`]).
+    /// decoded, left to be cached (see [`Self::keeps_record`]) and handed to
+    /// the reads waiting on `lead`.
     ///
     /// # Errors
     ///
     /// As [`Self::record_value`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one record: its place, its bytes, and who takes it besides this read"
+    )]
     pub(crate) fn record_read(
         &self,
         tree_id: TreeId,
@@ -1257,14 +1243,24 @@ impl<'a> Accessor<'a> {
         vhandle: &ValueHandle,
         bytes: &crate::Slice,
         cache: &Cache,
+        lead: Option<crate::cache::BlobLead<'_>>,
     ) -> crate::Result<UserValue> {
         let record = checked_record(key, bytes)?;
-        if !self.keeps_record(tree_id, vhandle, &record, cache) {
+        let waiters = lead.filter(crate::cache::BlobLead::has_waiters);
+        let keep = self.keeps_record(tree_id, vhandle, &record, cache);
+        if waiters.is_none() && !keep {
             return self.record_value(blob_file, &record, bytes);
         }
+        // The record the waiters take is the one the cache keeps, built once,
+        // and the value this read hands out is a view of it.
         let (cached, value) = self.cached_record(blob_file, &record, bytes)?;
         let value = cached.slice(value);
-        cache.fill_blob_record(tree_id, vhandle.frame_at(), vhandle.index, cached);
+        if let Some(lead) = waiters {
+            lead.hand_over(cached.clone());
+        }
+        if keep {
+            cache.fill_blob_record(tree_id, vhandle.frame_at(), vhandle.index, cached);
+        }
         Ok(value)
     }
 

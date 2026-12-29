@@ -448,6 +448,18 @@ pub(crate) enum RecordClaim<'a> {
     Alone,
 }
 
+/// How a batched read of a blob frame or packed record proceeds.
+pub(crate) enum BatchedBlobClaim<'a> {
+    /// Read it, then publish it.
+    Lead(BlobLead<'a>),
+    /// Cached since the batch looked.
+    Cached,
+    /// Another read of it is in flight.
+    InFlight,
+    /// Read it without coordination.
+    Alone,
+}
+
 /// The lead of a blob frame load, as [`BlockLead`] for a block.
 pub(crate) struct BlobLead<'a>(LoadLead<'a>, Option<crate::inflight::BatchToken>);
 
@@ -843,6 +855,43 @@ impl Cache {
             }
             _ => BlobClaim::Alone,
         }
+    }
+
+    /// Claims the cold read of the blob frame at `at`, or of the packed record
+    /// at `record` of it, for a batched read about to issue it along with
+    /// others. Never waits, as [`Self::claim_batched_block`] does not. The
+    /// lead checks the cache once more, since a batch issues a read well after
+    /// it found the cache without it.
+    pub(crate) fn claim_batched_blob(
+        &self,
+        vlog_id: crate::TreeId,
+        at: BlobFrameAt,
+        record: Option<u16>,
+        identity: LoadIdentity,
+    ) -> BatchedBlobClaim<'_> {
+        let key = record.map_or_else(
+            || blob_frame_key(vlog_id, at),
+            |index| blob_record_key(vlog_id, at, index),
+        );
+        let lead = match self.loads.claim(key, identity) {
+            crate::inflight::Claim::Lead(lead) => lead,
+            crate::inflight::Claim::Join(_) => return BatchedBlobClaim::InFlight,
+            crate::inflight::Claim::Alone => return BatchedBlobClaim::Alone,
+        };
+        let cached = match (record, identity) {
+            (Some(index), _) => self.contains_blob_record(vlog_id, at, index),
+            // A cached head does not answer for the whole value.
+            (None, LoadIdentity::BlobValue) => {
+                self.get_blob_frame(vlog_id, at).is_some_and(|frame| {
+                    frame.header.kind != crate::vlog::blob_file::frame::FrameKind::Head
+                })
+            }
+            (None, _) => self.contains_blob_frame(vlog_id, at),
+        };
+        if cached {
+            return BatchedBlobClaim::Cached;
+        }
+        BatchedBlobClaim::Lead(BlobLead(lead, Some(crate::inflight::BatchToken::new())))
     }
 
     /// Claims the cold read of the packed record at `at` and `index`, as

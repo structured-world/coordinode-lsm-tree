@@ -1025,13 +1025,17 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
     let file = std::fs::read(&read.blob_file.0.path)?;
     let at = usize::try_from(read.offset).expect("fits");
     let head = crate::Slice::from(&file[at..at + read.len]);
-    let (value, frame) = source.finish_value(&version, b"k", &read, &head)?;
+    let (value, frame) = source.finish_value(&version, b"k", &read, &head, None)?;
     assert!(
         value.is_none() && frame.is_none(),
         "the chunks are read on the value's own path"
     );
     let short = crate::Slice::from(&file[at..at + read.len - 1]);
-    assert!(source.finish_value(&version, b"k", &read, &short).is_err());
+    assert!(
+        source
+            .finish_value(&version, b"k", &read, &short, None)
+            .is_err()
+    );
 
     // A range read caching what it reads leaves the head and every chunk
     // cached: the value's own path assembles it from them, with no read.

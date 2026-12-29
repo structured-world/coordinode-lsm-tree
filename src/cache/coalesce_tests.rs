@@ -1313,6 +1313,168 @@ fn simultaneous_cold_caching_reads_of_one_chunked_value_read_it_once() -> crate:
     Ok(())
 }
 
+/// Counts the reads of the blob files at `offset`, holding the first until a
+/// read waits on a cold load (or ten seconds pass); the barrier opens once
+/// that first read has begun.
+fn hold_first_blob_read(
+    injector: &crate::fs::FaultInjector,
+    cache: &Arc<Cache>,
+    offset: u64,
+) -> (Arc<Barrier>, Arc<AtomicUsize>) {
+    let entered = Arc::new(Barrier::new(2));
+    let (reads, hook) = hold_until_joined(cache, 1);
+    let seen = Arc::clone(&reads);
+    let opens = Arc::clone(&entered);
+    injector.hook_read_at(
+        "blobs",
+        offset,
+        Arc::new(move || {
+            if seen.load(Ordering::SeqCst) == 0 {
+                opens.wait();
+            }
+            hook();
+        }),
+    );
+    (entered, reads)
+}
+
+/// Three keys, so the multi-get reads them as a batch, of which key 0 alone
+/// is in the tree.
+fn batch_of_key_0(tree: &AnyTree) -> crate::Result<crate::UserValue> {
+    let mut values = tree.multi_get([[0_u8], [1], [2]], SeqNo::MAX)?;
+    assert_eq!(values.len(), 3);
+    assert!(values.iter().skip(1).all(Option::is_none));
+    Ok(values.swap_remove(0).expect("key 0 is present"))
+}
+
+/// A point read and a multi-get of one cold chunked value read it once,
+/// whichever comes first: the other waits for that read and is handed the
+/// value it cached.
+#[test]
+fn a_point_read_and_a_multi_get_of_one_chunked_value_read_it_once() -> crate::Result<()> {
+    for batch_first in [true, false] {
+        let folder = tempfile::tempdir()?;
+        let cache = sharing_cache(64 << 20);
+        let (tree, value, injector) = chunked_tree(folder.path(), &cache)?;
+        let tree = AnyTree::Blob(tree);
+        let (entered, reads) = hold_first_blob_read(&injector, &cache, 0);
+
+        let read = |batch: bool| {
+            let tree = tree.clone();
+            std::thread::spawn(move || {
+                if batch {
+                    batch_of_key_0(&tree)
+                } else {
+                    tree.get([0], SeqNo::MAX)
+                        .map(|value| value.expect("key 0 is present"))
+                }
+            })
+        };
+        let first = read(batch_first);
+        entered.wait();
+        let second = read(!batch_first);
+        let first = first.join().expect("reader")?;
+        let second = second.join().expect("reader")?;
+
+        assert_eq!(*first, *value, "batch first: {batch_first}");
+        assert_eq!(*second, *value, "batch first: {batch_first}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "one read of the value, batch first: {batch_first}"
+        );
+        assert_eq!(first.as_ptr(), second.as_ptr(), "one value handed to both");
+        assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    }
+    Ok(())
+}
+
+/// A point read missing a value a multi-get is reading waits for it whatever
+/// the value lies in: a frame of its own, or a record of a packed block, which
+/// is shared under either fill policy.
+#[test]
+fn a_point_read_waits_for_the_frame_or_record_a_multi_get_reads() -> crate::Result<()> {
+    use crate::config::BlobCacheFill;
+    let packed = crate::KvSeparationOptions::default().separation_threshold(1);
+    let framed = packed.clone().block_size(16);
+    let record = crate::vlog::blob_file::frame::FRAME_HEADER_LEN as u64;
+    for (options, fill, offset) in [
+        (framed, BlobCacheFill::Always, 0),
+        (packed.clone(), BlobCacheFill::Always, record),
+        (packed, BlobCacheFill::Never, record),
+    ] {
+        let folder = tempfile::tempdir()?;
+        let config = || {
+            config(folder.path())
+                .with_kv_separation(Some(options.clone()))
+                .blob_compression(crate::CompressionType::None)
+                .blob_cache_fill(fill)
+        };
+        write_keys(config(), 1)?;
+        let fs = FaultFs::new(StdFs);
+        let injector = fs.injector();
+        let cache = sharing_cache(64 << 20);
+        let tree = config().with_fs(fs).use_cache(Arc::clone(&cache)).open()?;
+        assert!(tree.contains_key([0], SeqNo::MAX)?);
+        let (entered, reads) = hold_first_blob_read(&injector, &cache, offset);
+
+        let batch = {
+            let tree = tree.clone();
+            std::thread::spawn(move || batch_of_key_0(&tree))
+        };
+        entered.wait();
+        assert_eq!(tree.get([0], SeqNo::MAX)?.as_deref(), Some(&value(0)[..]));
+        assert_eq!(*batch.join().expect("reader")?, value(0)[..]);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one read, {fill:?}");
+        assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    }
+    Ok(())
+}
+
+/// Two multi-gets whose values overlap, each reading first what the other
+/// reads last, both answer right and leave no load registered: a batch waits
+/// on another's load only once it leads none of its own.
+#[test]
+fn overlapping_multi_gets_of_separated_values_never_wait_on_each_other_in_a_ring()
+-> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let config = || {
+        config(folder.path())
+            .with_kv_separation(Some(
+                crate::KvSeparationOptions::default()
+                    .separation_threshold(1)
+                    .block_size(16),
+            ))
+            .blob_cache_fill(crate::config::BlobCacheFill::Always)
+    };
+    write_keys(config(), READERS)?;
+    for _ in 0..50 {
+        let cache = sharing_cache(64 << 20);
+        let tree = config().use_cache(Arc::clone(&cache)).open()?;
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for reversed in [false, true] {
+                let (tree, barrier) = (&tree, &barrier);
+                scope.spawn(move || {
+                    let mut keys: Vec<u8> = (0..READERS).collect();
+                    if reversed {
+                        keys.reverse();
+                    }
+                    barrier.wait();
+                    let values = tree
+                        .multi_get(keys.iter().map(|key| [*key]), SeqNo::MAX)
+                        .expect("multi-get");
+                    for (key, got) in keys.iter().zip(values) {
+                        assert_eq!(got.as_deref(), Some(&value(*key)[..]), "key {key}");
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.loads_in_flight(), 0, "no load stays registered");
+    }
+    Ok(())
+}
+
 /// A range read of a value a whole read is reading does not wait for all of
 /// it: it reads its own chunk meanwhile. Whichever ends last, the cache is
 /// left with the value whole, never with its head in the value's place.
