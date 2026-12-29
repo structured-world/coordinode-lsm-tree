@@ -371,6 +371,11 @@ impl PinnedVersion {
 struct WriteOrder<'a, I: Iterator<Item = Entry<'a>>> {
     entries: Peekable<I>,
     /// What is left of the current run, the next entry to hand out last.
+    ///
+    /// A `Vec`, not an inline buffer: it allocates once per memtable and only
+    /// if a run occurs, while every entry looks here first. With a `SmallVec`
+    /// of four, walks of 100,000 entries without runs took 2 to 4% longer from
+    /// two and four memtables, and walks with runs of four gained under 1%.
     run: Vec<Entry<'a>>,
 }
 
