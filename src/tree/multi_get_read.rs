@@ -430,57 +430,64 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                     out.job(Job::Blob { idx, item: entry });
                     self.jobs += 1;
                 }
-                ValuePlan::Read(read) => {
-                    let frame = read.reads();
-                    // A batch of more waiters than a chain can number reads
-                    // the rest each on its own read.
-                    if let Some(&tag) = self.frames_out.get(&frame)
-                        && let Some(Some(ValueReadOut::Blob(lead))) = self.reads.get_mut(tag)
-                        && let Ok(at) = u32::try_from(self.waiters.len())
-                        && at != NO_WAITER
-                    {
-                        self.waiters.push(Some(Waiter {
-                            idx,
-                            item: entry,
-                            index: read.vhandle.index,
-                            next: lead.waiters,
-                        }));
-                        lead.waiters = at;
-                        self.jobs += 1;
-                        continue;
-                    }
-                    self.frames_out.insert(frame, self.reads.len());
-                    let id = read.vhandle.blob_file_id;
-                    let held = self.blob_files.iter().position(|slot| slot.id == id);
-                    let slot = held.unwrap_or_else(|| {
-                        Self::note_file_cap(
-                            &mut self.file_cap,
-                            read.blob_file
-                                .file_accessor()
-                                .as_descriptor_table()
-                                .map(crate::descriptor_table::DescriptorTable::capacity),
-                        );
-                        self.blob_files.push(BlobSlot {
-                            id,
-                            file: None,
-                            reads_out: 0,
-                        });
-                        let slot = self.blob_files.len() - 1;
-                        self.file_waits.push_back(FileWait::Blob(slot));
-                        slot
-                    });
-                    self.reads.push(Some(ValueReadOut::Blob(BlobRead {
-                        idx,
-                        item: entry,
-                        read,
-                        slot,
-                        waiters: NO_WAITER,
-                        lead: None,
-                    })));
-                    self.jobs += 1;
-                }
+                ValuePlan::Read(read) => self.queue_blob(idx, entry, read),
             }
         }
+    }
+
+    /// Queues `read` for the value `item`, the newest version of the key at
+    /// `idx`, stands for: with the read of the same frame another value of
+    /// the batch asked for, or as one of its own once its file is open.
+    // Out of line: inlined into the loop over the keys it cost a batch whose
+    // values are all in memory 25 instructions a key.
+    #[inline(never)]
+    fn queue_blob(&mut self, idx: usize, item: InternalValue, read: ValueRead<'a>) {
+        self.jobs += 1;
+        let frame = read.reads();
+        // A batch of more waiters than a chain can number reads the rest each
+        // on its own read.
+        if let Some(&tag) = self.frames_out.get(&frame)
+            && let Some(Some(ValueReadOut::Blob(first))) = self.reads.get_mut(tag)
+            && let Ok(at) = u32::try_from(self.waiters.len())
+            && at != NO_WAITER
+        {
+            self.waiters.push(Some(Waiter {
+                idx,
+                item,
+                index: read.vhandle.index,
+                next: first.waiters,
+            }));
+            first.waiters = at;
+            return;
+        }
+        self.frames_out.insert(frame, self.reads.len());
+        let id = read.vhandle.blob_file_id;
+        let held = self.blob_files.iter().position(|slot| slot.id == id);
+        let slot = held.unwrap_or_else(|| {
+            Self::note_file_cap(
+                &mut self.file_cap,
+                read.blob_file
+                    .file_accessor()
+                    .as_descriptor_table()
+                    .map(crate::descriptor_table::DescriptorTable::capacity),
+            );
+            self.blob_files.push(BlobSlot {
+                id,
+                file: None,
+                reads_out: 0,
+            });
+            let slot = self.blob_files.len() - 1;
+            self.file_waits.push_back(FileWait::Blob(slot));
+            slot
+        });
+        self.reads.push(Some(ValueReadOut::Blob(BlobRead {
+            idx,
+            item,
+            read,
+            slot,
+            waiters: NO_WAITER,
+            lead: None,
+        })));
     }
 
     /// Takes back the blob file opened for `slot` and hands `out` the value
