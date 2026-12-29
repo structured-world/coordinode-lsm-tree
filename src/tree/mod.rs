@@ -4525,6 +4525,21 @@ impl Tree {
         false
     }
 
+    /// Whether any memtable or table of `super_version` holds a range
+    /// tombstone: without one no key is suppressed, whatever it is.
+    pub(crate) fn holds_range_tombstones(super_version: &SuperVersion) -> bool {
+        super_version.active_memtable.range_tombstone_count() > 0
+            || super_version
+                .sealed_memtables
+                .iter()
+                .any(|mt| mt.range_tombstone_count() > 0)
+            || super_version
+                .version
+                .iter_levels()
+                .flat_map(|lvl| lvl.iter())
+                .any(|run| run.holds_range_tombstones())
+    }
+
     /// De-duplicates equal query keys in a comparator-sorted `remaining` index
     /// list, returning the `(key_index, bloom_hash)` pairs for the batched
     /// on-disk resolver (which requires strictly-sorted-unique input) and a

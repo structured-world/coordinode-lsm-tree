@@ -481,10 +481,6 @@ pub(crate) enum ValueTurn<'c> {
     Later(crate::cache::SharedBlob),
 }
 
-/// What one batched read reads: a frame of a blob file, or one record of
-/// its packed block, which no other value of the block shares.
-pub(crate) type ReadOf = (crate::vlog::BlobFileId, u32, Option<u16>);
-
 /// The value a batched read's bytes hold: where it lies, and whether they are
 /// its packed record alone.
 #[derive(Clone, Copy)]
@@ -502,15 +498,6 @@ impl<'v> ValueRead<'v> {
             vhandle: self.vhandle,
             record: self.record,
         }
-    }
-
-    /// What this read reads, for values of the same frame to share it.
-    pub(crate) fn reads(&self) -> ReadOf {
-        (
-            self.vhandle.blob_file_id,
-            self.vhandle.frame,
-            self.record.then_some(self.vhandle.index),
-        )
     }
 }
 
@@ -598,7 +585,7 @@ impl BlobSource {
     /// I/O.
     ///
     /// Each value plans a read of its own frame; the batch issues one for all
-    /// its values of a frame (see [`ValueRead::reads`]).
+    /// its values of a frame.
     pub(crate) fn plan_value<'v>(
         &self,
         version: &'v Version,

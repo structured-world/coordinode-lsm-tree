@@ -171,10 +171,11 @@ pub(super) struct MultiGetRead<'a, K> {
     merge_room: Option<u64>,
     /// Value reads whose blob file is open, by tag, not yet handed out.
     blobs_ready: VecDeque<usize>,
-    /// The tag of the read out for each blob frame or packed record, by what
-    /// it reads (see [`crate::blob_tree::ValueRead::reads`]): a value in a
-    /// frame already being read waits on that read.
-    frames_out: crate::HashMap<crate::blob_tree::ReadOf, usize>,
+    /// The tag of the read queued for each blob frame, by its file and number:
+    /// a value in a frame another value of the batch reads waits on that read.
+    /// Asked only while the values are planned, before any read is back, so
+    /// nothing is taken out of it.
+    frames_out: crate::HashMap<(crate::vlog::BlobFileId, u32), usize>,
     /// The values waiting on another value's read, chained per read from
     /// [`BlobRead::waiters`]; `None` once taken.
     waiters: Vec<Option<Waiter>>,
@@ -351,7 +352,6 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     /// Leaves the values of `pending`, whose read is not this one's to decode,
     /// to be taken from `shared`, the read that has them.
     fn take_later(&mut self, pending: BlobRead<'a>, shared: &crate::cache::SharedBlob) {
-        self.frames_out.remove(&pending.read.reads());
         let mut next = pending.waiters;
         while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
             next = waiter.next;
@@ -383,6 +383,9 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     )]
     fn resolve(&mut self, out: &mut impl ReadSink<'a>) {
         let ctx = self.ctx;
+        // Asked once for the batch: each key would take the memtable's lock
+        // and walk every level to find there is none.
+        let holds_range_tombstones = Tree::holds_range_tombstones(&ctx.super_version);
         for idx in 0..self.entries.len() {
             let Some(entry) = self.entries[idx].take() else {
                 continue;
@@ -390,13 +393,15 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             if entry.is_tombstone() {
                 continue;
             }
-            if Tree::is_suppressed_by_range_tombstones(
-                &ctx.super_version,
-                ctx.key(idx),
-                entry.key.seqno,
-                ctx.seqno,
-                ctx.comparator.as_ref(),
-            ) {
+            if holds_range_tombstones
+                && Tree::is_suppressed_by_range_tombstones(
+                    &ctx.super_version,
+                    ctx.key(idx),
+                    entry.key.seqno,
+                    ctx.seqno,
+                    ctx.comparator.as_ref(),
+                )
+            {
                 continue;
             }
             if entry.key.value_type.is_merge_operand() {
@@ -454,10 +459,13 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     #[inline(never)]
     fn queue_blob(&mut self, idx: usize, item: InternalValue, read: ValueRead<'a>) {
         self.jobs += 1;
-        let frame = read.reads();
+        // A record holds the value of one key alone, so no other key of the
+        // batch asks for it.
+        let frame = (!read.record).then_some((read.vhandle.blob_file_id, read.vhandle.frame));
         // A batch of more waiters than a chain can number reads the rest each
         // on its own read.
-        if let Some(&tag) = self.frames_out.get(&frame)
+        if let Some(frame) = &frame
+            && let Some(&tag) = self.frames_out.get(frame)
             && let Some(Some(ValueReadOut::Blob(first))) = self.reads.get_mut(tag)
             && let Ok(at) = u32::try_from(self.waiters.len())
             && at != NO_WAITER
@@ -471,7 +479,9 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             first.waiters = at;
             return;
         }
-        self.frames_out.insert(frame, self.reads.len());
+        if let Some(frame) = frame {
+            self.frames_out.insert(frame, self.reads.len());
+        }
         let id = read.vhandle.blob_file_id;
         let held = self.blob_files.iter().position(|slot| slot.id == id);
         let slot = held.unwrap_or_else(|| {
@@ -523,7 +533,6 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 if let Some(ValueReadOut::Blob(read)) = pending.take_if(
                     |pending| matches!(pending, ValueReadOut::Blob(read) if read.slot == slot),
                 ) {
-                    self.frames_out.remove(&read.read.reads());
                     self.alone.push((read.idx, read.item));
                     let mut next = read.waiters;
                     while let Some(waiter) =
@@ -650,7 +659,6 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     ) {
         self.blob_bytes_out -= pending.read.len;
         self.blob_file_read_over(pending.slot);
-        self.frames_out.remove(&pending.read.reads());
         match value {
             Some(value) => self.value_done(pending.idx, Ok(Some(value))),
             None => self.alone.push((pending.idx, pending.item)),
