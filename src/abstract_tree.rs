@@ -2487,9 +2487,12 @@ fn flush_sealed<T: AbstractTree + ?Sized>(
         .sort_by(|a, b| a.cmp_with_comparator(b, tree.tree_config().comparator.as_ref()));
     range_tombstones.dedup();
 
+    // Newest first: of entries of one key and seqno in two memtables, the
+    // merge puts the first input's in front, and a read takes that one.
     let merger = Merger::new(
         chosen
             .iter()
+            .rev()
             .map(|mt| mt.iter().map(Ok))
             .collect::<Vec<_>>(),
         tree.tree_config().comparator.clone(),

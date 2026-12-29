@@ -297,6 +297,220 @@ fn restored_blob_tree_reads_as_the_source_at_the_pin() -> lsm_tree::Result<()> {
     restore_matches_the_source(true)
 }
 
+/// Appends the operands to the base, so their order shows in the result.
+struct Concat;
+
+impl lsm_tree::MergeOperator for Concat {
+    fn merge(
+        &self,
+        _key: &[u8],
+        base_value: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> lsm_tree::Result<lsm_tree::UserValue> {
+        let mut merged = base_value.unwrap_or_default().to_vec();
+        for operand in operands {
+            merged.extend_from_slice(operand);
+        }
+        Ok(merged.into())
+    }
+}
+
+/// Runs `write` on a tree and restores that tree from a pin, for a standard
+/// and a blob tree. At every snapshot up to `seqno` the point read of `k` and
+/// the scans in both directions must answer as the source did, and the latest
+/// read of `k` must be `latest`.
+fn restore_matches_the_source_after(
+    write: impl Fn(&AnyTree),
+    seqno: SeqNo,
+    latest: Option<&[u8]>,
+) -> lsm_tree::Result<()> {
+    type Reads = (Option<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>);
+    let read = |tree: &AnyTree, at: SeqNo| -> lsm_tree::Result<Reads> {
+        let forward = read_at(tree, at)?;
+        let mut backward = tree
+            .iter(at, None)
+            .rev()
+            .map(|guard| {
+                let (key, value) = guard.into_inner()?;
+                Ok((key.to_vec(), value.to_vec()))
+            })
+            .collect::<lsm_tree::Result<Vec<_>>>()?;
+        backward.reverse();
+        assert_eq!(forward, backward, "both scans agree at snapshot {at}");
+        Ok((tree.get("k", at)?.map(|value| value.to_vec()), forward))
+    };
+
+    for blob in [false, true] {
+        let src = tempfile::tempdir()?;
+        let dst = tempfile::tempdir()?;
+        let config = |path: &Path, visible: SequenceNumberCounter| {
+            Config::new(path, SequenceNumberCounter::default(), visible)
+                .with_merge_operator(Some(Arc::new(Concat)))
+                .with_kv_separation(
+                    blob.then(|| KvSeparationOptions::default().separation_threshold(64)),
+                )
+        };
+        let visible = SequenceNumberCounter::default();
+        let tree = config(src.path(), visible.clone()).open()?;
+        write(&tree);
+        visible.set(seqno);
+        let expected = (0..=seqno)
+            .map(|at| read(&tree, at))
+            .collect::<lsm_tree::Result<Vec<_>>>()?;
+        assert_eq!(
+            expected.last().and_then(|(value, _)| value.as_deref()),
+            latest,
+            "self-check: the source reads the last written (blob: {blob})"
+        );
+
+        let pin = tree.pin();
+        ship(&pin, dst.path())?;
+        let restored = config(dst.path(), SequenceNumberCounter::default()).restore_pinned(
+            &pin.layout()?,
+            pin.memtable_entries(),
+            pin.memtable_range_tombstones(),
+        )?;
+        for (at, expected) in (0..=seqno).zip(&expected) {
+            assert_eq!(
+                &read(&restored, at)?,
+                expected,
+                "snapshot {at} (blob: {blob})"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A key written twice at one seqno reads as the last write on the source.
+/// Guards against a restore that inserts the two the other way round and
+/// serves the first.
+#[test]
+fn restore_of_a_key_written_twice_at_one_seqno_reads_the_last_write() -> lsm_tree::Result<()> {
+    // Short values stay inline, long ones are separated in a blob tree.
+    for len in [1, 200] {
+        restore_matches_the_source_after(
+            |tree| {
+                tree.insert("k", "a".repeat(len), 0);
+                tree.insert("k", "b".repeat(len), 0);
+            },
+            1,
+            Some("b".repeat(len).as_bytes()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Equal versions spread over two sealed memtables: the newer memtable wins,
+/// and within it the last write. Guards against a fix that turns the whole
+/// stream around, which would put the older memtable in front.
+#[test]
+fn restore_of_equal_versions_in_two_memtables_reads_the_last_write() -> lsm_tree::Result<()> {
+    restore_matches_the_source_after(
+        |tree| {
+            tree.insert("k", "a", 0);
+            tree.insert("k", "b", 0);
+            assert!(tree.rotate_memtable().is_some());
+            tree.insert("k", "c", 0);
+            tree.insert("k", "d", 0);
+        },
+        1,
+        Some(b"d"),
+    )
+}
+
+/// Merge operands of one key and seqno reach the operator in the order they
+/// were written, a repeated one as often as it was. Guards against a restore
+/// that reorders, joins or loses them.
+#[test]
+fn restore_of_merge_operands_at_one_seqno_keeps_order_and_count() -> lsm_tree::Result<()> {
+    restore_matches_the_source_after(
+        |tree| {
+            tree.insert("k", "base:", 0);
+            for operand in ["x", "x", "y", "z", "x"] {
+                tree.merge("k", operand, 1);
+            }
+            assert!(tree.rotate_memtable().is_some());
+            for operand in ["x", "w"] {
+                tree.merge("k", operand, 1);
+            }
+        },
+        2,
+        Some(b"base:xxyzxxw"),
+    )
+}
+
+/// A value and a tombstone at one seqno: whichever was written last decides.
+/// Guards against a restore that brings a deleted key back, or loses one
+/// written again after its delete.
+#[test]
+fn restore_of_a_value_and_a_tombstone_at_one_seqno_reads_the_last_write() -> lsm_tree::Result<()> {
+    restore_matches_the_source_after(
+        |tree| {
+            tree.insert("k", "a", 0);
+            tree.remove("k", 0);
+        },
+        1,
+        None,
+    )?;
+    restore_matches_the_source_after(
+        |tree| {
+            tree.remove("k", 0);
+            tree.insert("k", "a", 0);
+        },
+        1,
+        Some(b"a"),
+    )
+}
+
+/// Older snapshots see their own equal versions in order too, with other keys
+/// around them. Guards against a fix that holds for the newest seqno only.
+#[test]
+fn restore_of_equal_versions_reads_as_the_source_at_every_snapshot() -> lsm_tree::Result<()> {
+    restore_matches_the_source_after(
+        |tree| {
+            for seqno in 0..4 {
+                for key in ["j", "k", "l"] {
+                    for write in 0..3 {
+                        tree.insert(key, format!("{key}{seqno}{write}"), seqno);
+                    }
+                }
+            }
+        },
+        4,
+        Some(b"k32"),
+    )
+}
+
+/// The order a consumer streaming the entries elsewhere relies on: memtables
+/// from the oldest to the newest, keys ascending within one, newer seqnos
+/// first, and equal versions as they were written.
+#[test]
+fn memtable_entries_with_equal_versions_come_in_write_order() -> lsm_tree::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let visible = SequenceNumberCounter::default();
+    let tree = open(dir.path(), false, &visible)?;
+    tree.insert("k", "1", 0);
+    tree.insert("k", "2", 1);
+    tree.insert("k", "3", 1);
+    tree.insert("k", "4", 1);
+    tree.insert("a", "5", 1);
+    tree.insert("a", "6", 1);
+    assert!(tree.rotate_memtable().is_some());
+    tree.insert("a", "7", 1);
+    tree.insert("a", "8", 1);
+    // Not published: the pin leaves it out.
+    tree.insert("a", "9", 2);
+    visible.set(2);
+
+    let values: Vec<u8> = tree
+        .pin()
+        .memtable_entries()
+        .flat_map(|entry| entry.value.to_vec())
+        .collect();
+    assert_eq!(values, b"56234178");
+    Ok(())
+}
+
 /// A layout is named and versioned: one of another version, or one that does
 /// not start with the name at all, is refused before the restore writes
 /// anything.

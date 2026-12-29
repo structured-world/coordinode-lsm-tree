@@ -15,7 +15,8 @@
 //! and the memtable contents.
 
 use crate::{
-    SeqNo, UserKey, UserValue, ValueType,
+    InternalValue, SeqNo, UserKey, UserValue, ValueType,
+    comparator::same_held_key,
     deletion_pause::DeletionPause,
     encryption::EncryptionProvider,
     fs::{Fs, FsFile, FsOpenOptions, MemFs, SyncMode},
@@ -25,6 +26,7 @@ use crate::{
     version::Version,
 };
 use alloc::sync::Arc;
+use core::iter::Peekable;
 use std::io::Read;
 
 /// What a [`PinnedVersion::layout`] starts with.
@@ -311,11 +313,19 @@ impl PinnedVersion {
 
     /// The entries of the sealed memtables, every version of every key below
     /// [`seqno`](Self::seqno), with their sequence numbers and value types.
+    ///
+    /// The memtables come from the oldest to the newest, each in key order
+    /// with a key's newest seqno first. Entries of one key and seqno within a
+    /// memtable come in the order they were written. The order is part of the
+    /// contents: of such equal entries a read takes the last written, and a
+    /// merge operator gets its operands in that order, so a consumer that
+    /// streams the entries elsewhere hands them to
+    /// [`Config::restore_pinned`](crate::Config::restore_pinned) as they came.
     pub fn memtable_entries(&self) -> impl Iterator<Item = PinnedEntry> + '_ {
         let seqno = self.seqno;
         self.sealed
             .iter()
-            .flat_map(|memtable| memtable.iter())
+            .flat_map(|memtable| WriteOrder::new(memtable.iter()))
             .filter(move |entry| entry.key.seqno < seqno)
             .map(|entry| PinnedEntry {
                 key: entry.key.user_key,
@@ -339,6 +349,42 @@ impl PinnedVersion {
                 seqno: tombstone.seqno,
             })
             .collect()
+    }
+}
+
+/// A memtable's entries with those of one key and seqno in the order they were
+/// written. The memtable lists such equal entries newest first; only a run of
+/// them is held back, everything else passes through.
+struct WriteOrder<I: Iterator<Item = InternalValue>> {
+    entries: Peekable<I>,
+    /// What is left of the current run, the next entry to hand out last.
+    run: Vec<InternalValue>,
+}
+
+impl<I: Iterator<Item = InternalValue>> WriteOrder<I> {
+    fn new(entries: I) -> Self {
+        Self {
+            entries: entries.peekable(),
+            run: Vec::new(),
+        }
+    }
+}
+
+impl<I: Iterator<Item = InternalValue>> Iterator for WriteOrder<I> {
+    type Item = InternalValue;
+
+    fn next(&mut self) -> Option<InternalValue> {
+        if let Some(entry) = self.run.pop() {
+            return Some(entry);
+        }
+        let mut oldest = self.entries.next()?;
+        while let Some(older) = self.entries.next_if(|next| {
+            next.key.seqno == oldest.key.seqno
+                && same_held_key(&next.key.user_key, &oldest.key.user_key)
+        }) {
+            self.run.push(core::mem::replace(&mut oldest, older));
+        }
+        Some(oldest)
     }
 }
 

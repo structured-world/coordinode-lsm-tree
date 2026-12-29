@@ -1830,7 +1830,9 @@ impl Config {
     /// `layout` is the pin's [`layout`](crate::PinnedVersion::layout), and
     /// `entries` and `range_tombstones` are its
     /// [`memtable_entries`](crate::PinnedVersion::memtable_entries) and
-    /// [`memtable_range_tombstones`](crate::PinnedVersion::memtable_range_tombstones).
+    /// [`memtable_range_tombstones`](crate::PinnedVersion::memtable_range_tombstones),
+    /// the entries in the order the pin hands them out: it decides between
+    /// entries of one key and seqno.
     ///
     /// The directory lock is taken first and held into the open, so no other
     /// opener sees the folder half restored. Until the restored memtable
