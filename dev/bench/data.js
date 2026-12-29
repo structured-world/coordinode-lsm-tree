@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798571810489,
+  "lastUpdate": 1798571815594,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -164814,6 +164814,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.409520673,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c09673db501dfe0ef6143265c498c058fd72a8dc",
+          "message": "fix(tree): keep the last write of equal versions through a flush and a pin restore (#1195)\n\n## Summary\n\nEntries of one key and seqno are decided by the order they were written\nin: a read takes the last one, and a merge operator gets its operands in\nthat order. A restore from a pin and a flush of several sealed memtables\nboth keep that order now.\n\n## Changes\n\n- `PinnedVersion::memtable_entries` hands out the entries of one key and\nseqno within a memtable in the order they were written, so\n`Config::restore_pinned` rebuilds the source's order. Entries the pin\ndoes not see are left out first, and only a run of equal entries is held\nback, as references into the memtable: an entry is built once, when it\nis handed out.\n- The documentation of both states the order, which a consumer that\nstreams the entries to another machine has to keep.\n- A flush merges the sealed memtables newest first. Oldest first, it\nbrought an overwritten value or a deleted key back where two memtables\nheld the key at one seqno, and with a watermark above that seqno it\ndropped the last write for good.\n- New bench `flush_sealed`: a flush that merges several sealed\nmemtables, and the walk over a pin's entries.\n\nA pin already streamed by an earlier release carries the entries in the\nold order; a tree restored from it is not corrected by this change.\n\n## Measurements\n\n`flush_sealed` against `main`: 100,000 entries in memory without\ncompression, both sides in alternating pairs on one Linux host. Times\nare medians in nanoseconds per entry; a difference is the median of the\npairs' differences.\n\nWalk over a pin's entries, 12 pairs:\n\n| Entries | Memtables | `main` | This PR | Difference | Slower in |\n|---|---:|---:|---:|---:|---:|\n| No key repeated at one seqno | 2 | 170 | 147 | -12.1% | 0/12 |\n| No key repeated at one seqno | 4 | 170 | 147 | -13.3% | 0/12 |\n| No key repeated at one seqno | 16 | 167 | 147 | -12.0% | 0/12 |\n| Each key written four times at one seqno | 2 | 67.3 | 68.8 | +2.5% |\n12/12 |\n| Each key written four times at one seqno | 4 | 67.3 | 68.8 | +2.6% |\n12/12 |\n| Each key written four times at one seqno | 16 | 67.7 | 69.4 | +2.6% |\n12/12 |\n\nWhere every key repeats, putting the entries back in write order costs\nabout 1.6 ns an entry; `main` hands them out in the wrong order.\n\nFlush, 24 pairs:\n\n| Keys | Memtables | `main` | This PR | Difference | Slower in |\n|---|---:|---:|---:|---:|---:|\n| Ascending | 2 | 611 | 581 | -2.9% | 10/24 |\n| Ascending | 4 | 575 | 570 | -2.0% | 8/24 |\n| Ascending | 16 | 582 | 578 | +4.7% | 14/24 |\n| Shuffled between the memtables | 2 | 805 | 821 | +1.3% | 14/24 |\n| Shuffled between the memtables | 4 | 808 | 854 | -0.4% | 12/24 |\n| Shuffled between the memtables | 16 | 939 | 956 | -0.4% | 11/24 |\n| Overwritten in each memtable | 2 | 434 | 452 | +2.5% | 13/24 |\n| Overwritten in each memtable | 4 | 348 | 370 | +3.3% | 14/24 |\n| Overwritten in each memtable | 16 | 505 | 502 | -0.9% | 11/24 |\n\nThe flush shows no consistent change: single pairs differ by 15% and\nmore either way, and no layout is slower in more than 14 pairs of 24. A\nchange of a few percent would not be told from that spread.\n\nSmaller trees with tails: 20,000 entries, 100 trees per case and\nprocess, 8 pairs on another Linux host. The p99 is over whole flushes\nand whole walks:\n\n| Case | Memtables | Median, `main` to PR | Difference | p99, `main` to\nPR | Difference |\n|---|---:|---:|---:|---:|---:|\n| Walk, no key repeated | 2 | 82 to 80 | +0.9%, slower in 4/8 | 154 to\n138 | -8.2% |\n| Walk, no key repeated | 4 | 83 to 79 | -4.2% | 163 to 148 | -6.0% |\n| Walk, no key repeated | 16 | 82 to 85 | +9.1%, slower in 5/8 | 150 to\n140 | +0.7%, slower in 5/8 |\n| Walk, each key four times | 2 | 63 to 69 | +8.7%, slower in 8/8 | 79\nto 84 | +7.9%, slower in 6/8 |\n| Walk, each key four times | 4 | 63 to 70 | +11.1%, slower in 8/8 | 78\nto 85 | +6.4%, slower in 6/8 |\n| Walk, each key four times | 16 | 64 to 70 | +8.7%, slower in 8/8 | 77\nto 86 | +6.8%, slower in 6/8 |\n| Flush, ascending | 2 | 436 to 479 | +6.9%, slower in 4/8 | 903 to 916\n| +6.2%, slower in 5/8 |\n| Flush, ascending | 4 | 641 to 574 | -6.1% | 835 to 836 | -2.2% |\n| Flush, ascending | 16 | 668 to 645 | -4.4% | 1059 to 869 | -4.5% |\n| Flush, shuffled | 2 | 539 to 577 | +6.6%, slower in 5/8 | 811 to 929 |\n+9.2%, slower in 6/8 |\n| Flush, shuffled | 4 | 763 to 611 | -20.3% | 1077 to 1022 | -7.5% |\n| Flush, shuffled | 16 | 867 to 855 | -0.7% | 1215 to 1244 | +9.7%,\nslower in 5/8 |\n| Flush, overwritten | 2 | 354 to 381 | +2.1%, slower in 7/8 | 569 to\n548 | -2.9% |\n| Flush, overwritten | 4 | 490 to 341 | -16.3% | 668 to 571 | -21.4% |\n| Flush, overwritten | 16 | 542 to 476 | -8.0% | 788 to 809 | -5.3% |\n\nThe walk without repeated keys gains nothing here, and putting repeated\nones back in order costs about 6 ns an entry. The flush spreads by tens\nof percent from process to process on both sides, so its differences\nhere are not evidence either way.\n\nThe buffer that holds a run back is a `Vec`: it allocates only if a run\noccurs, grows with the longest one and is reused for the memtable's\nlater runs. Against the same code with a `SmallVec` of four entries, 12\npairs on one Linux host:\n\n| Entries | Memtables | 100,000 entries, `Vec` to `SmallVec` |\nDifference | 1,000 entries, `Vec` to `SmallVec` | Difference |\n|---|---:|---:|---:|---:|---:|\n| No key repeated at one seqno | 2 | 153.5 to 157.1 | +4.3%, slower in\n9/12 | 60.6 to 59.9 | -0.5%, slower in 6/12 |\n| No key repeated at one seqno | 4 | 153.2 to 154.8 | +1.8%, slower in\n10/12 | 61.1 to 60.5 | -0.4%, slower in 3/12 |\n| No key repeated at one seqno | 16 | 156.0 to 153.6 | +0.1%, slower in\n7/12 | 61.3 to 60.8 | -0.5%, slower in 4/12 |\n| Each key written four times at one seqno | 2 | 68.9 to 69.2 | +0.3%,\nslower in 9/12 | 66.9 to 66.5 | -0.8%, slower in 4/12 |\n| Each key written four times at one seqno | 4 | 69.1 to 68.9 | +0.1%,\nslower in 7/12 | 67.4 to 67.1 | -0.5%, slower in 2/12 |\n| Each key written four times at one seqno | 16 | 69.4 to 69.5 | +0.3%,\nslower in 10/12 | 69.6 to 68.9 | -0.8%, slower in 2/12 |\n\nThe inline buffer saves under 1% on small trees and loses up to 4% on\nlarge ones without repeats.\n\n## Testing\n\n- Regression tests for the restore and for the flush, on standard trees\nand on trees with separated values; each fails without its fix.\n- Tests, lints, formatting, the documentation build and the build\nwithout `std` are gates in CI.\n\nCloses #1186\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Bug Fixes**\n* Restored data now preserves the expected order for writes sharing the\nsame sequence number, including overwrites, merge operations, and\ntombstones.\n* Reads and forward or reverse scans now remain consistent across\nrestored trees, sealed memtables, flushes, and compaction.\n* Snapshot results correctly exclude entries at or beyond the snapshot’s\nsequence number.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-29T19:30:09+02:00",
+          "tree_id": "84b43d4fc5bf9cb03f524abff00143defb40f9b2",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/c09673db501dfe0ef6143265c498c058fd72a8dc"
+        },
+        "date": 1798571813785,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 746.294,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 174.840473ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 259.738,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 210.142382ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1633.717,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 275.445417ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6315.371999999999,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 25188.779000000002,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 29.103,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.624255,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.430151646,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 28.687,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 74.776575,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.4587925,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
