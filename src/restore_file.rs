@@ -335,6 +335,23 @@ pub(crate) fn restore_in_tree(
     file: TreeFile,
     copy: &Path,
 ) -> crate::Result<bool> {
+    // Again only after a tight-space slice cut the file meanwhile. The view it
+    // installs keeps its descriptor, so the second round ends the call.
+    loop {
+        if let Some(replaced) = restore_current_view(tree, file, copy)? {
+            return Ok(replaced);
+        }
+    }
+}
+
+/// [`restore_in_tree`] for the view of the file the tree has now. `None` when
+/// another one took its place before the file was replaced, which it then is
+/// not.
+fn restore_current_view(
+    tree: &impl AbstractTree,
+    file: TreeFile,
+    copy: &Path,
+) -> crate::Result<Option<bool>> {
     let config = tree.tree_config();
     let sync_mode = tree.sync_mode();
     match file {
@@ -372,15 +389,12 @@ pub(crate) fn restore_in_tree(
                 &table.file_accessor,
                 table.deletion_pause.get().map(|pause| &**pause),
                 || table.file_accessor.remove_for_table(&table.global_id()),
+                || current().is_ok_and(|now| !now.downgrade().ptr_eq(&table.downgrade())),
             )
         }
         TreeFile::BlobFile(id) => {
-            let blob = tree
-                .current_version()
-                .blob_files
-                .get(id)
-                .cloned()
-                .ok_or(Error::FileNotInTree(file))?;
+            let current = || tree.current_version().blob_files.get(id).cloned();
+            let blob = current().ok_or(Error::FileNotInTree(file))?;
             let inner = &blob.0;
             let target = Target {
                 config,
@@ -397,20 +411,23 @@ pub(crate) fn restore_in_tree(
                 &inner.file_accessor,
                 inner.deletion_pause.get().map(|pause| &**pause),
                 || inner.file_accessor.remove_for_blob_file(&inner.global_id()),
+                || current().is_some_and(|now| !now.downgrade().ptr_eq(&blob.downgrade())),
             )
         }
     }
 }
 
 /// Restores a file an open tree reads through `accessor`, `evict` closing the
-/// descriptors cached for it.
+/// descriptors cached for it. `None`, with nothing replaced, when the tree has
+/// `another_view` of the file by the time the copy is written.
 fn restore_live(
     target: &Target<'_>,
     copy: &Path,
     accessor: &crate::file_accessor::FileAccessor,
     pause: Option<&crate::deletion_pause::DeletionPause>,
     evict: impl Fn(),
-) -> crate::Result<bool> {
+    another_view: impl Fn() -> bool,
+) -> crate::Result<Option<bool>> {
     if target.is_intact()? {
         // The path may have been repaired from outside while a descriptor of
         // the file before it stayed cached, or is pinned for good.
@@ -421,13 +438,20 @@ fn restore_live(
         }
         evict();
         target.sync_folder()?;
-        return Ok(false);
+        return Ok(Some(false));
     }
     if !accessor.can_retarget() {
         return Err(Error::DescriptorPinned(target.file));
     }
     let staged = target.stage(copy)?;
     {
+        // Not held for the copy: a slice waits for it with the compaction
+        // state locked, and flushes wait for that.
+        let _views = pause.map(|pause| pause.hold_file_views());
+        if another_view() {
+            target.discard(&staged);
+            return Ok(None);
+        }
         // A checkpoint links its files with no rename among them.
         let _window = pause.map(|pause| pause.enter_mutation_window());
         target.publish(&staged)?;
@@ -435,7 +459,7 @@ fn restore_live(
         evict();
     }
     target.sync_folder()?;
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// Reads the manifest of the closed tree at `config`, refusing what an open

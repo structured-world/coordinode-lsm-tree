@@ -1881,8 +1881,8 @@ impl Config {
     /// of a file, or in a block left to the cache, is not listed: the open does
     /// not meet it either, and
     /// [`verify_checksum`](crate::AbstractTree::verify_checksum) of the opened
-    /// tree finds it. Only where an interrupted repair left several files of
-    /// one id, or a replacement beside a table, are they read whole, as an
+    /// tree finds it. Only where several files bear one id, or an interrupted
+    /// repair left a replacement beside a table, are they read whole, as an
     /// open reads them: the one it takes is told by its digest. A table whose
     /// replacement the open puts in its place is not listed. Nothing in the
     /// tree changes. The config must match the tree's, as for [`Self::open`].

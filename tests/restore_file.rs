@@ -147,10 +147,17 @@ fn first_failing_read(tree: &AnyTree) -> Option<Error> {
 }
 
 /// What the folders of a tree hold, to show that nothing was left behind.
+///
+/// Without the empty files under the ids of tables to come: an open tree makes
+/// them in the background, at any time.
 fn names_in(folder: &Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(folder)? {
-        names.push(entry?.file_name().to_string_lossy().into_owned());
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.parse::<u64>().is_err() || entry.metadata()?.len() > 0 {
+            names.push(name);
+        }
     }
     names.sort();
     Ok(names)
@@ -161,10 +168,13 @@ fn names_in(folder: &Path) -> std::io::Result<Vec<String>> {
 #[test]
 fn restore_file_open_tree_serves_damaged_file_and_keeps_newer_data() -> lsm_tree::Result<()> {
     for blobs in [false, true] {
+        // The damage is near the start of the file, whose keys stay current.
+        const FLUSHED: u32 = KEYS - 20;
+        const UNFLUSHED: u32 = KEYS - 10;
         let (dirs, tree, file) = tree_with_checkpoint(blobs)?;
-        write_generation(&tree, 2, 0..10);
+        write_generation(&tree, 2, FLUSHED..UNFLUSHED);
         tree.flush_active_memtable(0)?;
-        write_generation(&tree, 3, 10..20);
+        write_generation(&tree, 3, UNFLUSHED..KEYS);
 
         let live = path_in(&dirs.tree, file);
         common::corrupt_data_region(&live)?;
@@ -176,9 +186,9 @@ fn restore_file_open_tree_serves_damaged_file_and_keeps_newer_data() -> lsm_tree
 
         assert!(tree.restore_file(file, &dirs.copy)?);
 
-        assert_generation(&tree, 2, 0..10)?;
-        assert_generation(&tree, 3, 10..20)?;
-        assert_generation(&tree, 1, 20..KEYS)?;
+        assert_generation(&tree, 1, 0..FLUSHED)?;
+        assert_generation(&tree, 2, FLUSHED..UNFLUSHED)?;
+        assert_generation(&tree, 3, UNFLUSHED..KEYS)?;
         assert_eq!(
             version,
             tree.current_version().id(),
@@ -188,8 +198,9 @@ fn restore_file_open_tree_serves_damaged_file_and_keeps_newer_data() -> lsm_tree
         // And across a reopen, but for what was never flushed.
         drop(tree);
         let tree = config(&dirs.tree, blobs).open()?;
-        assert_generation(&tree, 2, 0..10)?;
-        assert_generation(&tree, 1, 10..KEYS)?;
+        assert_generation(&tree, 1, 0..FLUSHED)?;
+        assert_generation(&tree, 2, FLUSHED..UNFLUSHED)?;
+        assert_generation(&tree, 1, UNFLUSHED..KEYS)?;
     }
     Ok(())
 }

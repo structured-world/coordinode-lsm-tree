@@ -161,6 +161,140 @@ fn cut_file(tree: &AnyTree, blobs: bool) -> crate::Result<Option<(TreeFile, Path
     Ok(None)
 }
 
+/// Lets the next major compaction of `tree` run as a tight-space pass.
+fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
+    let used = tree.storage_stats()?.used_bytes;
+    let limit = |c: &mut crate::runtime_config::RuntimeConfig| {
+        c.storage_admission_check = true;
+        c.storage_limit_bytes = Some(used + used / 4);
+        c.tight_space_compaction = true;
+    };
+    match tree {
+        AnyTree::Standard(tree) => tree.update_runtime_config(limit),
+        AnyTree::Blob(tree) => tree.update_runtime_config(limit),
+    }
+}
+
+/// A tight-space pass opens a file anew, with a descriptor of its own, before
+/// it installs that view. A restore that replaces the file in between must not
+/// report success: the view goes on reading the damaged file.
+#[test]
+fn restore_file_while_a_pass_installs_a_view_of_it_reports_no_false_success() -> crate::Result<()> {
+    for blobs in [false, true] {
+        let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+        let tree = config_on(&fs, blobs).open()?;
+        let mut seqno = 0;
+        for generation in [1, 2] {
+            for i in (0..KEYS).filter(|i| generation == 1 || latest(*i, blobs) == 2) {
+                tree.insert(key(i), value(i, generation), seqno);
+                seqno += 1;
+            }
+            tree.flush_active_memtable(0)?;
+        }
+        if blobs {
+            tree.major_compact(64 * 1024 * 1024, WATERMARK)?;
+        }
+        make_space_tight(&tree)?;
+
+        let version = tree.current_version();
+        let files: Vec<(TreeFile, PathBuf)> = if blobs {
+            version
+                .blob_files
+                .iter()
+                .map(|blob| (TreeFile::BlobFile(blob.id()), blob.path().to_path_buf()))
+                .collect()
+        } else {
+            version
+                .iter_tables()
+                .map(|table| (TreeFile::Table(table.id()), (*table.path).clone()))
+                .collect()
+        };
+        drop(version);
+
+        let (send, restores) = std::sync::mpsc::channel();
+        let (hook_fs, hook_tree) = (Arc::clone(&fs), tree.clone());
+        tree.tree_config().arm_before_output_install(move || {
+            // The views are open and not installed yet.
+            let mut started = Vec::new();
+            for (at, (file, path)) in files.into_iter().enumerate() {
+                let copy = PathBuf::from(format!("/copy{at}"));
+                let bytes = read(&*hook_fs, &path).expect("a live file");
+                write(&*hook_fs, &copy, &bytes).expect("a copy");
+                let last = bytes.len() as u64 * 3 / 4;
+                damage(&*hook_fs, &path, last).expect("a live file");
+                let tree = hook_tree.clone();
+                started.push(std::thread::spawn(move || {
+                    (file, tree.restore_file(file, &copy))
+                }));
+            }
+            // One that does not wait for the install is done well before this.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut waiting = true;
+            while waiting && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                waiting = !started.iter().all(std::thread::JoinHandle::is_finished);
+            }
+            send.send((started, waiting)).expect("the test waits");
+        });
+        // It may meet the damage of a file not put back.
+        let _compacted = tree.major_compact(64 * 1024 * 1024, WATERMARK);
+
+        let (started, waited) = restores.recv().expect("the pass installs a slice");
+        for restore in started {
+            let (file, outcome) = restore.join().expect("no panic");
+            match outcome {
+                Ok(_) => {
+                    let version = tree.current_version();
+                    let pinned_is_intact = match file {
+                        TreeFile::Table(id) => version
+                            .iter_tables()
+                            .find(|table| table.id() == id)
+                            .map(|table| {
+                                view_is_intact(
+                                    &table.file_accessor,
+                                    table
+                                        .restrict_lower_bound()
+                                        .map_or(Ok(0), |bound| table.punch_offset_for(bound))?,
+                                    table.checksum(),
+                                )
+                            }),
+                        TreeFile::BlobFile(id) => version.blob_files.get(id).map(|blob| {
+                            view_is_intact(
+                                &blob.0.file_accessor,
+                                blob.live_data_start(),
+                                blob.0.checksum,
+                            )
+                        }),
+                    };
+                    assert!(
+                        pinned_is_intact.transpose()?.unwrap_or(true),
+                        "{file:?} is reported restored and read from the damaged file",
+                    );
+                }
+                Err(Error::DescriptorPinned(at) | Error::FileNotInTree(at)) => {
+                    assert_eq!(file, at);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        assert!(waited, "no restore waits for the views (blobs: {blobs})");
+    }
+    Ok(())
+}
+
+/// Whether the descriptor a view keeps for good, if it keeps one, reads the
+/// content its version records from `start` on.
+fn view_is_intact(
+    accessor: &crate::file_accessor::FileAccessor,
+    start: u64,
+    recorded: Checksum,
+) -> crate::Result<bool> {
+    accessor.pinned().map_or(Ok(true), |pinned| {
+        let digest = digest_from(pinned, start, &mut alloc::vec![0; COPY_CHUNK], |_| Ok(()))?;
+        Ok(digest == recorded)
+    })
+}
+
 /// Cuts the pass at each of its syncs until one leaves such a file, whose
 /// whole content from before the pass is then at [`WHOLE`].
 fn tree_with_cut_file(blobs: bool) -> crate::Result<Cut> {
@@ -180,16 +314,7 @@ fn tree_with_cut_file(blobs: bool) -> crate::Result<Cut> {
         if blobs {
             tree.major_compact(64 * 1024 * 1024, WATERMARK)?;
         }
-        let used = tree.storage_stats()?.used_bytes;
-        let limit = |c: &mut crate::runtime_config::RuntimeConfig| {
-            c.storage_admission_check = true;
-            c.storage_limit_bytes = Some(used + used / 4);
-            c.tight_space_compaction = true;
-        };
-        match &tree {
-            AnyTree::Standard(tree) => tree.update_runtime_config(limit)?,
-            AnyTree::Blob(tree) => tree.update_runtime_config(limit)?,
-        }
+        make_space_tight(&tree)?;
 
         let mut before = Vec::new();
         for folder in ["tables", "blobs"] {

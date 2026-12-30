@@ -303,7 +303,7 @@ blocks all stay.
   manifest names that are missing or damaged where the open reads them: in their
   metadata, or in a filter or index the open pins. Each comes with its path, the
   digest a copy has to have, and what the open fails with. The call reads no file
-  whole, except where an interrupted repair left several files of one id, or a
+  whole, except where several files bear one id, or an interrupted repair left a
   replacement beside a table: an open tells those apart by their digests too. A table
   whose replacement the open puts in its place is not listed. A dictionary the tree no
   longer holds is an error of the call, since no copy of a listed file would help.
