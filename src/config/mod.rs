@@ -1881,10 +1881,11 @@ impl Config {
     /// of a file, or in a block left to the cache, is not listed: the open does
     /// not meet it either, and
     /// [`verify_checksum`](crate::AbstractTree::verify_checksum) of the opened
-    /// tree finds it. Only where several files bear one id, as an interrupted
-    /// repair may leave them, are they read whole, as an open reads them: the
-    /// one it takes is told by its digest. Nothing in the tree changes. The
-    /// config must match the tree's, as for [`Self::open`].
+    /// tree finds it. Only where an interrupted repair left several files of
+    /// one id, or a replacement beside a table, are they read whole, as an
+    /// open reads them: the one it takes is told by its digest. A table whose
+    /// replacement the open puts in its place is not listed. Nothing in the
+    /// tree changes. The config must match the tree's, as for [`Self::open`].
     ///
     /// The tables of a flush made after the last manifest write are found by
     /// an open, not named by the manifest, and are not listed.
@@ -1893,7 +1894,8 @@ impl Config {
     ///
     /// [`Error::Locked`](crate::Error::Locked) when the tree is open; the
     /// errors of [`Self::open`] for a manifest or a stored dictionary that
-    /// does not read or does not fit the config; an I/O error that says
+    /// does not read or does not fit the config, and for a dictionary a file
+    /// needs and the tree does not hold; an I/O error that says
     /// nothing about the file it met, such as a missing permission.
     ///
     /// # Examples

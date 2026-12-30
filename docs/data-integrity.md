@@ -303,8 +303,11 @@ blocks all stay.
   manifest names that are missing or damaged where the open reads them: in their
   metadata, or in a filter or index the open pins. Each comes with its path, the
   digest a copy has to have, and what the open fails with. The call reads no file
-  whole, except where several files bear one id and an open would tell them apart by
-  their digests too. `Config::restore_file(file, copy)` puts each back.
+  whole, except where an interrupted repair left several files of one id, or a
+  replacement beside a table: an open tells those apart by their digests too. A table
+  whose replacement the open puts in its place is not listed. A dictionary the tree no
+  longer holds is an error of the call, since no copy of a listed file would help.
+  `Config::restore_file(file, copy)` puts each back.
 
 One call handles one file: it reads the live file and the copy and writes the file
 once, whatever the size of the tree. The answer is `true` for a replaced file and

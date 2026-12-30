@@ -458,6 +458,126 @@ fn unreadable_files_lists_a_damaged_filter_or_index_where_the_open_pins_it() -> 
     Ok(())
 }
 
+/// An interrupted repair left its replacement, which the manifest already
+/// names, beside the table it replaces: an open swaps it in, so the table is
+/// not listed, and the call itself swaps nothing. A replacement that is damaged
+/// as well keeps the tree closed, and the table is listed.
+#[test]
+fn unreadable_files_leaves_out_a_table_whose_committed_replacement_is_intact() -> crate::Result<()>
+{
+    for restricted in [false, true] {
+        for live_missing in [false, true] {
+            for intact in [true, false] {
+                let (fs, file, path) = if restricted {
+                    let cut = tree_with_cut_file(false)?;
+                    drop(cut.tree);
+                    (cut.fs, cut.file, cut.path)
+                } else {
+                    let (fs, id, path, _) = one_table()?;
+                    (fs, TreeFile::Table(id), path)
+                };
+                let bytes = read(&*fs, &path)?;
+                let half = bytes.get(..bytes.len() / 2).expect("half");
+                let TreeFile::Table(id) = file else {
+                    panic!("{file:?} is no table");
+                };
+                let replacement = path.with_file_name(format!("{id}.repair-tmp"));
+                write(&*fs, &replacement, if intact { &bytes } else { half })?;
+                if live_missing {
+                    fs.remove_file(&path)?;
+                } else {
+                    write(&*fs, &path, half)?;
+                }
+
+                let context =
+                    format!("restricted: {restricted}, missing: {live_missing}, intact: {intact}");
+                let listed: Vec<_> = config_on(&fs, false)
+                    .unreadable_files()?
+                    .iter()
+                    .map(|entry| entry.file)
+                    .collect();
+                let expected: &[TreeFile] = if intact { &[] } else { &[file] };
+                assert_eq!(expected, listed, "{context}");
+                assert!(fs.exists(&replacement)?, "{context}");
+                assert_eq!(!live_missing, fs.exists(&path)?, "{context}");
+                match config_on(&fs, false).open() {
+                    Ok(tree) if intact => assert_latest(&tree, false)?,
+                    Err(_) if !intact => {}
+                    other => panic!("{context}: opened: {}", other.is_ok()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The replacement an open puts in the place of a missing table is told from a
+/// file of the same id and other content by its digest, as two files found from
+/// the start are: the open does not take the other one for the only one.
+#[test]
+fn open_takes_a_committed_replacement_over_a_twin_of_the_missing_table() -> crate::Result<()> {
+    let (fs, id, path, _) = one_table()?;
+    let bytes = read(&*fs, &path)?;
+    write(
+        &*fs,
+        &path.with_file_name(format!("{id}.repair-tmp")),
+        &bytes,
+    )?;
+    let twin = path.with_file_name(format!("0{id}"));
+    write(&*fs, &twin, &bytes)?;
+    damage(&*fs, &twin, 300)?;
+    fs.remove_file(&path)?;
+
+    let listed = config_on(&fs, false).unreadable_files()?;
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_latest(&config_on(&fs, false).open()?, false)?;
+    assert!(bytes == read(&*fs, &path)?);
+    Ok(())
+}
+
+/// A blob file whose dictionary the tree no longer holds keeps it closed, and
+/// is itself intact: the error names the dictionary, no copy of the file being
+/// of use.
+#[cfg(zstd_any)]
+#[test]
+fn unreadable_files_reports_a_missing_dictionary_of_an_intact_blob_file() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let dictionary = Arc::new(crate::ZstdDictionary::new(
+        &b"a dictionary for blob values ".repeat(40),
+    ));
+    let written = config_on(&fs, false)
+        .with_kv_separation(Some(
+            KvSeparationOptions::default()
+                .separation_threshold(1)
+                .dict(Arc::clone(&dictionary)),
+        ))
+        .blob_compression(crate::CompressionType::zstd_dict(3, dictionary.id())?);
+    let tree = written.open()?;
+    for i in 0..KEYS {
+        tree.insert(key(i), value(i, 2), SeqNo::from(i));
+    }
+    tree.flush_active_memtable(0)?;
+    assert!(
+        tree.blob_file_count() > 0,
+        "self-check: values lie in blob files"
+    );
+    drop(tree);
+    assert!(config_on(&fs, true).unreadable_files()?.is_empty());
+
+    let stored = crate::dicts::path_of(&root().join(crate::file::DICTS_FOLDER), dictionary.id());
+    fs.remove_file(&stored)?;
+    assert!(matches!(
+        config_on(&fs, true).open(),
+        Err(Error::ZstdDictMismatch { .. })
+    ));
+    let listed = config_on(&fs, true).unreadable_files();
+    assert!(
+        matches!(listed, Err(Error::ZstdDictMismatch { .. })),
+        "{listed:?}"
+    );
+    Ok(())
+}
+
 /// A closed tree of one table, in memory, with the digest its manifest has.
 fn one_table() -> crate::Result<(Arc<dyn Fs>, TableId, PathBuf, Checksum)> {
     let fs: Arc<dyn Fs> = Arc::new(MemFs::new());

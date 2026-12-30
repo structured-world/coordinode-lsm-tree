@@ -496,6 +496,17 @@ impl FilesById {
         )
     }
 
+    /// The replacements an interrupted repair left beside the tables.
+    fn table_replacements(config: &Config) -> crate::Result<Self> {
+        Self::scan(
+            config.all_tables_folders(),
+            |name| match TableDirEntry::classify(name) {
+                TableDirEntry::RepairTmp(id) => Some(id),
+                _ => None,
+            },
+        )
+    }
+
     fn blob_files(config: &Config) -> crate::Result<Self> {
         let folder = config.path.join(BLOBS_FOLDER);
         Self::scan(
@@ -580,8 +591,35 @@ fn first_unreadable(
     Ok(first)
 }
 
-/// `config` with the dictionaries the tree stores, against which a table
-/// resolves the one it records.
+/// The first of `replacements`, those a repair left for `table`, that the
+/// manifest names: an open puts it in the table's place before it reads any.
+fn committed_replacement(
+    config: &Config,
+    table: &RecoveredTable,
+    bound: Option<&UserKey>,
+    replacements: Vec<Place>,
+) -> crate::Result<Option<Place>> {
+    for (path, fs) in replacements {
+        match crate::repair::repair_tmp_is_published(
+            config,
+            &fs,
+            &path,
+            table.id,
+            table.checksum,
+            bound,
+        ) {
+            Ok(true) => return Ok(Some((path, fs))),
+            Err(e) if e.is_environmental() => return Err(e),
+            // An abandoned build, or damaged like the table beside it: the
+            // open is left with that one.
+            Ok(false) | Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// `config` with the dictionaries the tree stores, against which a table or a
+/// blob file resolves the one it records.
 #[cfg_attr(
     not(zstd_any),
     expect(
@@ -692,10 +730,15 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
     let mut unreadable = Vec::new();
 
     let mut tables = FilesById::tables(config)?;
+    let mut replacements = FilesById::table_replacements(config)?;
     for (level, table) in recorded_tables(&recovery) {
         let (folder, fs) = config.tables_folder_for_level(level);
-        let places = tables.take(table.id, &folder, &fs);
         let bound = recovery.restrictions.get(&table.id);
+        let left = replacements.0.remove(&table.id).unwrap_or_default();
+        let places = match committed_replacement(config, table, bound, left)? {
+            Some(replacement) => alloc::vec![replacement],
+            None => tables.take(table.id, &folder, &fs),
+        };
         let several = places.len() > 1;
         // What an open reads of a table: its end, with the filter and index
         // it pins at this level, and of a cut one the index up to the cut.
@@ -724,11 +767,23 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
 
     let folder = config.path.join(BLOBS_FOLDER);
     let mut blob_files = FilesById::blob_files(config)?;
+    #[cfg(zstd_any)]
+    let dictionaries = config.current_zstd_dictionaries();
     for &(id, expected) in &recovery.blob_file_ids {
         let places = blob_files.take(id, &folder, &config.fs);
         let failure = first_unreadable(places, expected, |path, fs| {
             let file = fs.open(path, &FsOpenOptions::new().read(true))?;
-            crate::vlog::read_blob_tail(&*file, id)?;
+            #[cfg_attr(
+                not(zstd_any),
+                expect(unused_variables, reason = "no dictionary without zstd")
+            )]
+            let (meta, _, own_dictionary) = crate::vlog::read_blob_tail(&*file, id)?;
+            // One the tree does not hold is no damage of the file, and ends
+            // the call as it ends the open.
+            #[cfg(zstd_any)]
+            if own_dictionary.is_none() {
+                dictionaries.for_compression(meta.compression)?;
+            }
             Ok(recovery.blob_restrictions.get(&id).copied().unwrap_or(0))
         })?;
         if let Some(((path, _), cause)) = failure {

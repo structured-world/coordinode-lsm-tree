@@ -73,9 +73,9 @@ impl DescriptorTable {
     /// and the removal that followed its replacement would have missed this
     /// entry.
     ///
-    /// The epoch advances before the removal. An unchanged epoch after the
-    /// insert therefore puts the insert before the removal, which takes the
-    /// entry with it.
+    /// The epoch advances before the removal takes the shard's lock, and is
+    /// read here under that lock. Unchanged, it therefore puts the insert
+    /// before the removal, which takes the entry with it.
     fn cache_opened(
         &self,
         key: CacheKey,
@@ -83,10 +83,9 @@ impl DescriptorTable {
         epoch: &portable_atomic::AtomicU64,
         seen: u64,
     ) {
-        self.inner.insert(key, item);
-        if epoch.load(portable_atomic::Ordering::Acquire) != seen {
-            self.inner.remove(&key);
-        }
+        self.inner.insert_merged(key, |_| {
+            (epoch.load(portable_atomic::Ordering::Acquire) == seen).then_some(item)
+        });
     }
 
     /// The blob file descriptor epoch, see [`Self::cache_opened`].
