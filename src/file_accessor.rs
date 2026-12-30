@@ -138,6 +138,15 @@ impl FileAccessor {
         matches!(self, Self::DescriptorTable { .. })
     }
 
+    /// The descriptor every read goes through, when it is a pinned one.
+    #[cfg(feature = "std")]
+    pub(crate) fn pinned(&self) -> Option<&dyn FsFile> {
+        match self {
+            Self::File(file) => Some(&**file),
+            Self::DescriptorTable { .. } | Self::Closed => None,
+        }
+    }
+
     /// The descriptor cache's table epoch: a descriptor resolved under it
     /// stays current until it changes. A pinned FD never changes.
     pub(crate) fn table_epoch(&self) -> u64 {

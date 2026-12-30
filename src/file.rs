@@ -131,11 +131,14 @@ impl BlobDirEntry {
 /// of the file that is not in its place yet.
 pub(crate) const HEAL_TMP_INFIX: &str = ".healtmp-";
 
-/// Creates the file a replacement of `live` is built in: `{id}.healtmp-{n}`
-/// beside it, which an open sweeps when a crash leaves it behind.
+/// Creates the file a replacement of `live`, the file of `id`, is built in:
+/// `{id}.healtmp-{n}` beside it, which an open sweeps when a crash leaves it
+/// behind.
 ///
 /// `n` is the first of the process's sequence no file bears, so replacements
-/// built at once, and one a crash left, never share a file.
+/// built at once, and one a crash left, never share a file. The id is spelled
+/// anew: `live` may bear it as `07`, which an open takes for a blob file and
+/// not for the owner of a temporary one.
 ///
 /// # Errors
 ///
@@ -144,6 +147,7 @@ pub(crate) const HEAL_TMP_INFIX: &str = ".healtmp-";
 pub(crate) fn create_replacement(
     fs: &dyn Fs,
     live: &Path,
+    id: u64,
 ) -> crate::io::Result<(crate::path::PathBuf, alloc::boxed::Box<dyn FsFile>)> {
     use portable_atomic::{AtomicU64, Ordering};
 
@@ -151,10 +155,7 @@ pub(crate) fn create_replacement(
 
     loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut name = live.as_os_str().to_os_string();
-        name.push(HEAL_TMP_INFIX);
-        name.push(alloc::string::ToString::to_string(&seq));
-        let path = crate::path::PathBuf::from(name);
+        let path = live.with_file_name(alloc::format!("{id}{HEAL_TMP_INFIX}{seq}"));
         let options = crate::fs::FsOpenOptions::new()
             .read(true)
             .write(true)

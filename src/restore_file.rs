@@ -8,7 +8,7 @@
 //! the copy is read once, hashed while it is written beside the live file, and
 //! renamed over it only when its digest is the recorded one.
 
-use crate::file::{BLOBS_FOLDER, RESTORE_MARKER_FILE};
+use crate::file::{BLOBS_FOLDER, BlobDirEntry, RESTORE_MARKER_FILE, TableDirEntry};
 use crate::fs::{Fs, FsFile, FsOpenOptions, SyncMode};
 use crate::table::Table;
 use crate::version::recovery::{RecoveredTable, Recovery};
@@ -48,6 +48,10 @@ pub struct UnreadableFile {
 
 /// Bytes moved per read and write of a copy.
 const COPY_CHUNK: usize = 1 << 20;
+
+/// The unit holes are looked for in. File systems allocate in blocks of this
+/// size or larger ones, so a smaller hole takes up space anyway.
+const PAGE: usize = 4 << 10;
 
 /// Where the part of a file its recorded digest covers starts.
 #[derive(Clone, Copy)]
@@ -91,11 +95,28 @@ impl Target<'_> {
 
     /// Whether the live file already holds the recorded content.
     fn is_intact(&self) -> crate::Result<bool> {
-        let digest = self.covered_from(self.fs, self.path).and_then(|start| {
-            crate::file::checksum_from_with_overrides(&**self.fs, self.path, start, &[])
-        });
-        match digest {
-            Ok(digest) => Ok(digest == self.expected.into_u128()),
+        self.holds_recorded(|start| {
+            let live = self.fs.open(self.path, &FsOpenOptions::new().read(true))?;
+            digest_from(&*live, start, &mut alloc::vec![0; COPY_CHUNK], |_| Ok(()))
+        })
+    }
+
+    /// Whether `descriptor`, opened of the live file some time ago, reads the
+    /// recorded content: the path may have been given another file since.
+    fn is_read_intact_through(&self, descriptor: &dyn FsFile) -> crate::Result<bool> {
+        self.holds_recorded(|start| {
+            digest_from(descriptor, start, &mut alloc::vec![0; COPY_CHUNK], |_| {
+                Ok(())
+            })
+        })
+    }
+
+    fn holds_recorded(
+        &self,
+        digest: impl FnOnce(u64) -> crate::Result<Checksum>,
+    ) -> crate::Result<bool> {
+        match self.covered_from(self.fs, self.path).and_then(digest) {
+            Ok(digest) => Ok(digest == self.expected),
             Err(e) => graded_as_damage(e).map(|_| false),
         }
     }
@@ -108,7 +129,8 @@ impl Target<'_> {
             .fs
             .open(copy, &FsOpenOptions::new().read(true))?;
         let start = self.covered_from(&self.config.fs, copy)?;
-        let (staged, mut out) = crate::file::create_replacement(&**self.fs, self.path)?;
+        let (TreeFile::Table(id) | TreeFile::BlobFile(id)) = self.file;
+        let (staged, mut out) = crate::file::create_replacement(&**self.fs, self.path, id)?;
         let written = self.write_verified(&*source, start, &mut *out);
         drop(out);
         if let Err(e) = written {
@@ -131,20 +153,8 @@ impl Target<'_> {
             self.write_uncovered(source, start, out, &mut buf)?;
         }
 
-        let mut hasher = crate::xxh3::Hasher::new();
-        let mut offset = start;
-        out.seek(SeekFrom::Start(offset))?;
-        loop {
-            let read = source.read_at(&mut buf, offset)?;
-            let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
-                break;
-            };
-            hasher.update(chunk);
-            out.write_all(chunk)?;
-            offset += read as u64;
-        }
-
-        let got = Checksum::from_raw(hasher.digest128());
+        out.seek(SeekFrom::Start(start))?;
+        let got = digest_from(source, start, &mut buf, |chunk| Ok(out.write_all(chunk)?))?;
         if got != self.expected {
             return Err(Error::CopyMismatch {
                 file: self.file,
@@ -187,10 +197,7 @@ impl Target<'_> {
                     crate::io::ErrorKind::UnexpectedEof,
                 )));
             }
-            if chunk.iter().any(|&b| b != 0) {
-                out.seek(SeekFrom::Start(offset))?;
-                out.write_all(chunk)?;
-            }
+            write_but_holes(out, chunk, offset)?;
             offset += want as u64;
         }
         Ok(())
@@ -225,6 +232,49 @@ impl Target<'_> {
             .sync_directory_with(crate::file::entry_directory(self.path), mode)
             .map_err(|e| Error::RestoreOutcomeUnknown(Box::new(Error::from(e))))
     }
+}
+
+/// The digest of `file` from byte `start` on, each chunk read into `buf`
+/// handed to `sink` as well.
+fn digest_from(
+    file: &dyn FsFile,
+    start: u64,
+    buf: &mut [u8],
+    mut sink: impl FnMut(&[u8]) -> crate::Result<()>,
+) -> crate::Result<Checksum> {
+    let mut hasher = crate::xxh3::Hasher::new();
+    let mut offset = start;
+    loop {
+        let read = file.read_at(buf, offset)?;
+        let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            return Ok(Checksum::from_raw(hasher.digest128()));
+        };
+        hasher.update(chunk);
+        sink(chunk)?;
+        offset += read as u64;
+    }
+}
+
+/// Writes `chunk` at `offset`, a multiple of [`PAGE`], but for its pages of
+/// zeros: past the end written so far, or over a length set, those are holes.
+fn write_but_holes(out: &mut dyn FsFile, chunk: &[u8], offset: u64) -> crate::Result<()> {
+    let mut write = |from: usize, to: usize| -> crate::Result<()> {
+        if let Some(run) = chunk.get(from..to).filter(|run| !run.is_empty()) {
+            out.seek(SeekFrom::Start(offset + from as u64))?;
+            out.write_all(run)?;
+        }
+        Ok(())
+    };
+    let (mut run, mut at) = (0, 0);
+    for page in chunk.chunks(PAGE) {
+        let end = at + page.len();
+        if page.iter().all(|&b| b == 0) {
+            write(run, at)?;
+            run = end;
+        }
+        at = end;
+    }
+    write(run, at)
 }
 
 /// Opens the table at `path` apart from any tree: its reads go to a cache of
@@ -359,7 +409,12 @@ fn restore_live(
 ) -> crate::Result<bool> {
     if target.is_intact()? {
         // The path may have been repaired from outside while a descriptor of
-        // the file before it stayed cached.
+        // the file before it stayed cached, or is pinned for good.
+        if let Some(pinned) = accessor.pinned()
+            && !target.is_read_intact_through(pinned)?
+        {
+            return Err(Error::DescriptorPinned(target.file));
+        }
         evict();
         target.sync_folder()?;
         return Ok(false);
@@ -419,28 +474,106 @@ fn recorded_tables(recovery: &Recovery) -> impl Iterator<Item = (u8, &RecoveredT
         .flat_map(|(level, runs)| runs.iter().flatten().map(move |table| (level, table)))
 }
 
-/// The files bearing table `id`, that of the folder its `level` writes to
-/// first; that path alone when there is none.
-fn table_paths(
-    config: &Config,
-    level: u8,
-    id: TableId,
-) -> crate::Result<Vec<(PathBuf, Arc<dyn Fs>)>> {
-    let name = id.to_string();
-    let (home, home_fs) = config.tables_folder_for_level(level);
-    let mut found = Vec::new();
-    for (folder, fs) in config.all_tables_folders() {
-        let path = folder.join(&name);
-        if fs.exists(&path)? {
-            // A config that names one folder for several levels lists it once.
-            let at = if folder == home { 0 } else { found.len() };
-            found.insert(at, (path, fs));
+/// Where a file lies, and the file system it lies on.
+type Place = (PathBuf, Arc<dyn Fs>);
+
+/// The files of some folders by the id an open takes each for: one id may be
+/// in several folders, and in one folder as `7` and as `07`.
+struct FilesById(crate::HashMap<u64, Vec<Place>>);
+
+impl FilesById {
+    fn tables(config: &Config) -> crate::Result<Self> {
+        Self::scan(
+            config.all_tables_folders(),
+            |name| match TableDirEntry::classify(name) {
+                TableDirEntry::Table(id) => Some(id),
+                _ => None,
+            },
+        )
+    }
+
+    fn blob_files(config: &Config) -> crate::Result<Self> {
+        let folder = config.path.join(BLOBS_FOLDER);
+        Self::scan(
+            [(folder, Arc::clone(&config.fs))],
+            |name| match BlobDirEntry::classify(name) {
+                BlobDirEntry::Blob(id) => Some(id),
+                BlobDirEntry::SalvageTmp(_) | BlobDirEntry::Foreign => None,
+            },
+        )
+    }
+
+    fn scan(
+        folders: impl IntoIterator<Item = Place>,
+        id_of: impl Fn(&str) -> Option<u64>,
+    ) -> crate::Result<Self> {
+        let mut files: crate::HashMap<u64, Vec<Place>> = crate::HashMap::default();
+        for (folder, fs) in folders {
+            let entries = match fs.read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == crate::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                if !entry.is_dir
+                    && let Some(id) = id_of(&entry.file_name)
+                {
+                    let path = folder.join(&entry.file_name);
+                    files.entry(id).or_default().push((path, Arc::clone(&fs)));
+                }
+            }
+        }
+        Ok(Self(files))
+    }
+
+    /// The files of `id`, those of `folder` first and the one named as the
+    /// engine names it before all; that name in `folder` when there is none.
+    fn take(&mut self, id: u64, folder: &Path, fs: &Arc<dyn Fs>) -> Vec<Place> {
+        let named = folder.join(id.to_string());
+        let mut places = self.0.remove(&id).unwrap_or_default();
+        if places.is_empty() {
+            return alloc::vec![(named, Arc::clone(fs))];
+        }
+        let rank = |path: &Path| (path != named, path.parent() != Some(folder));
+        places.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+        places
+    }
+}
+
+/// The first of `places`, those of one id, with what keeps an open from
+/// reading it; `None` when the open reads one of them. `read` gives what the
+/// open reads of a file, and where the part `expected` covers starts in it.
+///
+/// Of several files of one id an open takes the one with the recorded digest,
+/// so one that reads and has another is not what it needs.
+fn first_unreadable(
+    places: Vec<Place>,
+    expected: Checksum,
+    read: impl Fn(&Path, &Arc<dyn Fs>) -> crate::Result<u64>,
+) -> crate::Result<Option<(Place, Error)>> {
+    let several = places.len() > 1;
+    let mut first = None;
+    for (path, fs) in places {
+        let outcome = read(&path, &fs).and_then(|start| {
+            if several {
+                let file = fs.open(&path, &FsOpenOptions::new().read(true))?;
+                let buf = &mut alloc::vec![0; COPY_CHUNK];
+                let got = digest_from(&*file, start, buf, |_| Ok(()))?;
+                if got != expected {
+                    return Err(Error::ChecksumMismatch { got, expected });
+                }
+            }
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => return Ok(None),
+            Err(e) => {
+                let cause = graded_as_damage(e)?;
+                first.get_or_insert(((path, fs), cause));
+            }
         }
     }
-    if found.is_empty() {
-        found.push((home.join(name), home_fs));
-    }
-    Ok(found)
+    Ok(first)
 }
 
 /// `config` with the dictionaries the tree stores, against which a table
@@ -487,9 +620,10 @@ pub(crate) fn restore_in_folder(
                 config
             };
 
-            let paths = table_paths(config, level, id)?;
-            let mut targets = Vec::with_capacity(paths.len());
-            for (path, fs) in &paths {
+            let (folder, folder_fs) = config.tables_folder_for_level(level);
+            let places = FilesById::tables(config)?.take(id, &folder, &folder_fs);
+            let mut targets = Vec::with_capacity(places.len());
+            for (path, fs) in &places {
                 targets.push(Target {
                     config,
                     file,
@@ -508,18 +642,22 @@ pub(crate) fn restore_in_folder(
                 .iter()
                 .find(|(blob, _)| *blob == id)
                 .ok_or(Error::FileNotInTree(file))?;
-            let path = config.path.join(BLOBS_FOLDER).join(id.to_string());
             let start = recovery.blob_restrictions.get(&id).copied().unwrap_or(0);
-            let target = Target {
-                config,
-                file,
-                path: &path,
-                fs: &config.fs,
-                expected,
-                covered: Covered::FromByte(start),
-                sync_mode: config.sync_mode,
-            };
-            restore_closed(core::slice::from_ref(&target), copy)
+            let folder = config.path.join(BLOBS_FOLDER);
+            let places = FilesById::blob_files(config)?.take(id, &folder, &config.fs);
+            let targets: Vec<_> = places
+                .iter()
+                .map(|(path, fs)| Target {
+                    config,
+                    file,
+                    path,
+                    fs,
+                    expected,
+                    covered: Covered::FromByte(start),
+                    sync_mode: config.sync_mode,
+                })
+                .collect();
+            restore_closed(&targets, copy)
         }
     }
 }
@@ -550,29 +688,18 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
     let config = &with_own_dictionaries(config)?;
     let mut unreadable = Vec::new();
 
+    let mut tables = FilesById::tables(config)?;
     for (level, table) in recorded_tables(&recovery) {
+        let (folder, fs) = config.tables_folder_for_level(level);
+        let places = tables.take(table.id, &folder, &fs);
         let bound = recovery.restrictions.get(&table.id);
-        let mut first_failure = None;
-        let mut readable = false;
-        for (path, fs) in table_paths(config, level, table.id)? {
-            // What an open reads of a table: its end, and of a cut one the
-            // index up to the cut.
-            let opened = open_table(config, &fs, &path, table.id).and_then(|opened| match bound {
-                Some(bound) => opened.punch_offset_for(bound).map(|_| ()),
-                None => Ok(()),
-            });
-            match opened {
-                Ok(()) => {
-                    readable = true;
-                    break;
-                }
-                Err(e) => {
-                    let cause = graded_as_damage(e)?;
-                    first_failure.get_or_insert((path, fs, cause));
-                }
-            }
-        }
-        if let Some((path, fs, cause)) = first_failure.filter(|_| !readable) {
+        // What an open reads of a table: its end, and of a cut one the index
+        // up to the cut.
+        let failure = first_unreadable(places, table.checksum, |path, fs| {
+            let opened = open_table(config, fs, path, table.id)?;
+            bound.map_or(Ok(0), |bound| opened.punch_offset_for(bound))
+        })?;
+        if let Some(((path, fs), cause)) = failure {
             unreadable.push(UnreadableFile {
                 file: TreeFile::Table(table.id),
                 expected: table_digest(config, &*fs, &path, table.id, table.checksum)?,
@@ -582,19 +709,21 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
         }
     }
 
+    let folder = config.path.join(BLOBS_FOLDER);
+    let mut blob_files = FilesById::blob_files(config)?;
     for &(id, expected) in &recovery.blob_file_ids {
-        let path = config.path.join(BLOBS_FOLDER).join(id.to_string());
-        let read = config
-            .fs
-            .open(&path, &FsOpenOptions::new().read(true))
-            .map_err(Error::from)
-            .and_then(|file| crate::vlog::read_blob_tail(&*file, id).map(|_| ()));
-        if let Err(e) = read {
+        let places = blob_files.take(id, &folder, &config.fs);
+        let failure = first_unreadable(places, expected, |path, fs| {
+            let file = fs.open(path, &FsOpenOptions::new().read(true))?;
+            crate::vlog::read_blob_tail(&*file, id)?;
+            Ok(recovery.blob_restrictions.get(&id).copied().unwrap_or(0))
+        })?;
+        if let Some(((path, _), cause)) = failure {
             unreadable.push(UnreadableFile {
                 file: TreeFile::BlobFile(id),
                 path,
                 expected,
-                cause: graded_as_damage(e)?,
+                cause,
             });
         }
     }

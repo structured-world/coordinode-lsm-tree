@@ -11,15 +11,20 @@
 
 use super::*;
 use crate::config::BlockSizePolicy;
-use crate::fs::{CrashFs, FaultFs, MemFs};
+use crate::fs::{CrashFs, FaultFs, FaultInjector, MemFs};
 use crate::io::ErrorKind;
 use crate::{AnyTree, KvSeparationOptions, SeqNo, SequenceNumberCounter};
 use test_log::test;
 
 const KEYS: u32 = 2_000;
-const ROOT: &str = "/db";
 const WHOLE: &str = "/whole";
 const WATERMARK: SeqNo = 4 * KEYS as SeqNo;
+
+/// The tree's folder as the config spells it, with a drive on Windows: the
+/// tree's paths are compared to paths made from it.
+fn root() -> PathBuf {
+    std::path::absolute("/db").expect("a current directory")
+}
 
 fn key(i: u32) -> Vec<u8> {
     format!("key{i:08}").into_bytes()
@@ -41,7 +46,7 @@ fn latest(i: u32, blobs: bool) -> u8 {
 
 fn config_on(fs: &Arc<dyn Fs>, blobs: bool) -> Config {
     let config = Config::new(
-        ROOT,
+        root(),
         SequenceNumberCounter::default(),
         SequenceNumberCounter::default(),
     )
@@ -100,6 +105,8 @@ fn assert_latest(tree: &AnyTree, blobs: bool) -> crate::Result<()> {
 /// records the digest of the rest.
 struct Cut {
     fs: Arc<dyn Fs>,
+    /// Records what is written through `fs`.
+    injector: Arc<FaultInjector>,
     tree: AnyTree,
     file: TreeFile,
     path: PathBuf,
@@ -170,7 +177,7 @@ fn tree_with_cut_file(blobs: bool) -> crate::Result<Cut> {
 
         let mut before = Vec::new();
         for folder in ["tables", "blobs"] {
-            let folder = Path::new(ROOT).join(folder);
+            let folder = root().join(folder);
             if crash.exists(&folder)? {
                 for entry in crash.read_dir(&folder)? {
                     let path = folder.join(&entry.file_name);
@@ -189,7 +196,8 @@ fn tree_with_cut_file(blobs: bool) -> crate::Result<Cut> {
         drop(tree);
         crash.crash();
 
-        let fs: Arc<dyn Fs> = Arc::new(crash.clone());
+        let reopened = Arc::new(FaultFs::new(crash.clone()));
+        let fs: Arc<dyn Fs> = reopened.clone();
         let tree = config_on(&fs, blobs).open()?;
         if let Some((file, path, start)) = cut_file(&tree, blobs)? {
             let (_, whole) = before
@@ -199,6 +207,7 @@ fn tree_with_cut_file(blobs: bool) -> crate::Result<Cut> {
             write(&crash, Path::new(WHOLE), whole)?;
             return Ok(Cut {
                 fs,
+                injector: reopened.injector(),
                 tree,
                 file,
                 path,
@@ -222,6 +231,7 @@ fn restore_cut_file_takes_the_whole_copy_and_keeps_the_prefix_reclaimed() -> cra
             file,
             path,
             start,
+            ..
         } = tree_with_cut_file(blobs)?;
         let cut = read(&*fs, &path)?;
         let whole = read(&*fs, Path::new(WHOLE))?;
@@ -243,6 +253,37 @@ fn restore_cut_file_takes_the_whole_copy_and_keeps_the_prefix_reclaimed() -> cra
         assert!(cut == read(&*fs, &path)?, "blobs: {blobs}");
         assert_latest(&config_on(&fs, blobs).open()?, blobs)?;
     }
+    Ok(())
+}
+
+/// A block left in the reclaimed prefix, as the header of a blob file always
+/// is, is carried over without the holes around it, which would take up space
+/// again.
+///
+/// On a table: the blob file the fixture cuts has a prefix shorter than a page.
+#[test]
+fn restore_cut_file_writes_no_hole_beside_a_block_kept_in_the_prefix() -> crate::Result<()> {
+    let cut = tree_with_cut_file(false)?;
+    let mut bytes = read(&*cut.fs, &cut.path)?;
+    let start = usize::try_from(cut.start).expect("a small file");
+    let kept = 2 * PAGE;
+    assert!(
+        start > 4 * PAGE,
+        "self-check: {start} leaves room for holes"
+    );
+    bytes
+        .get_mut(kept..kept + 100)
+        .expect("in the prefix")
+        .fill(7);
+    write(&*cut.fs, &cut.path, &bytes)?;
+    damage(&*cut.fs, &cut.path, cut.start + 40)?;
+
+    assert!(cut.tree.restore_file(cut.file, Path::new(WHOLE))?);
+    assert!(bytes == read(&*cut.fs, &cut.path)?);
+    let written: usize = cut.injector.writes_for(".healtmp-").iter().sum();
+    // The page of the kept block, and the one the cut falls in.
+    let most = bytes.len() - start + 2 * PAGE;
+    assert!(written <= most, "{written} bytes written, {most} expected");
     Ok(())
 }
 

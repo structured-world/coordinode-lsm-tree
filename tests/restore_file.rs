@@ -499,9 +499,88 @@ fn restore_file_pinned_descriptor_is_refused_on_the_open_tree() -> lsm_tree::Res
         ));
         assert_eq!(damaged, std::fs::read(&live)?);
 
+        // Repaired from outside, the path is intact and the reads are not.
+        let beside = dirs.tree.join("beside");
+        std::fs::copy(&dirs.copy, &beside)?;
+        std::fs::rename(&beside, &live)?;
+        assert!(first_failing_read(&tree).is_some(), "self-check");
+        assert!(matches!(
+            tree.restore_file(file, &dirs.copy),
+            Err(Error::DescriptorPinned(named)) if named == file
+        ));
         drop(tree);
+        let tree = pinned().open()?;
+        assert!(!tree.restore_file(file, &dirs.copy)?);
+        assert_generation(&tree, 1, 0..KEYS)?;
+        drop(tree);
+
+        common::corrupt_data_region(&live)?;
         assert!(pinned().restore_file(file, &dirs.copy)?);
         assert_generation(&pinned().open()?, 1, 0..KEYS)?;
+    }
+    Ok(())
+}
+
+/// The path of `file` under another spelling of its id, which an open takes
+/// for the same file.
+fn respelled(live: &Path, file: TreeFile) -> PathBuf {
+    let (TreeFile::Table(id) | TreeFile::BlobFile(id)) = file;
+    live.with_file_name(format!("0{id}"))
+}
+
+/// A file an open finds under another spelling of its id is found by the
+/// closed forms too: intact it is left alone, damaged it is replaced there.
+#[test]
+fn restore_file_closed_tree_finds_a_file_under_another_spelling() -> lsm_tree::Result<()> {
+    for blobs in [false, true] {
+        let (dirs, tree, file) = tree_with_checkpoint(blobs)?;
+        drop(tree);
+        let live = path_in(&dirs.tree, file);
+        let respelled = respelled(&live, file);
+        std::fs::rename(&live, &respelled)?;
+        let folder = live.parent().expect("a folder");
+        let names = names_in(folder)?;
+
+        assert!(config(&dirs.tree, blobs).unreadable_files()?.is_empty());
+        let absent = dirs.tree.join("no such copy");
+        assert!(!config(&dirs.tree, blobs).restore_file(file, &absent)?);
+
+        std::fs::write(&respelled, b"cut")?;
+        let listed = config(&dirs.tree, blobs).unreadable_files()?;
+        assert_eq!(1, listed.len(), "{listed:?}");
+        assert_eq!(respelled, listed[0].path);
+        assert!(config(&dirs.tree, blobs).restore_file(file, &dirs.copy)?);
+        assert_eq!(names, names_in(folder)?);
+        assert_generation(&config(&dirs.tree, blobs).open()?, 1, 0..KEYS)?;
+    }
+    Ok(())
+}
+
+/// Beside a file that does not read, another of the same id that reads but
+/// holds other content does not let the tree open, so the file is listed.
+#[test]
+fn unreadable_files_lists_a_file_whose_twin_holds_other_content() -> lsm_tree::Result<()> {
+    for blobs in [false, true] {
+        let (dirs, tree, file) = tree_with_checkpoint(blobs)?;
+        drop(tree);
+        let live = path_in(&dirs.tree, file);
+        let twin = respelled(&live, file);
+        std::fs::copy(&dirs.copy, &twin)?;
+        std::fs::remove_file(&live)?;
+        std::fs::write(&live, b"cut")?;
+        assert!(
+            config(&dirs.tree, blobs).unreadable_files()?.is_empty(),
+            "an intact twin is the file",
+        );
+
+        common::corrupt_data_region(&twin)?;
+        assert!(config(&dirs.tree, blobs).open().is_err());
+        let listed = config(&dirs.tree, blobs).unreadable_files()?;
+        assert_eq!(1, listed.len(), "blobs: {blobs}: {listed:?}");
+        assert_eq!((file, &live), (listed[0].file, &listed[0].path));
+
+        assert!(config(&dirs.tree, blobs).restore_file(file, &dirs.copy)?);
+        assert_generation(&config(&dirs.tree, blobs).open()?, 1, 0..KEYS)?;
     }
     Ok(())
 }
@@ -550,6 +629,8 @@ fn restore_file_concurrent_reads_see_the_content_or_the_damage() -> lsm_tree::Re
     let live = path_in(&dirs.tree, file);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| -> lsm_tree::Result<()> {
+        // Also when an assertion below unwinds: the scope joins the readers.
+        let _stop = StopReaders(&done);
         for reader in 0..4 {
             let (tree, done) = (&tree, &done);
             scope.spawn(move || {
@@ -562,21 +643,33 @@ fn restore_file_concurrent_reads_see_the_content_or_the_damage() -> lsm_tree::Re
                 }
             });
         }
-        let restored = (0..30).try_for_each(|_| {
+        (0..30).try_for_each(|_| {
             common::corrupt_data_region(&live)?;
             assert!(tree.restore_file(file, &dirs.copy)?);
             // No stale descriptor outlives the call.
             assert_generation(&tree, 1, 0..KEYS)
-        });
-        done.store(true, Ordering::Relaxed);
-        restored
+        })
     })
+}
+
+/// Ends the reader loops when dropped.
+struct StopReaders<'a>(&'a AtomicBool);
+
+impl Drop for StopReaders<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 // The rest runs in memory, over layers that fail or cut the power.
 
-const ROOT: &str = "/db";
 const COPY: &str = "/copy";
+
+/// The tree's folder as the config spells it, with a drive on Windows: the
+/// layers tell files apart by the spelling of their paths.
+fn root() -> PathBuf {
+    std::path::absolute("/db").expect("a current directory")
+}
 
 fn read_all(fs: &dyn Fs, path: &Path) -> lsm_tree::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -608,7 +701,7 @@ impl Damaged {
     fn new(blobs: bool) -> lsm_tree::Result<Self> {
         let crash = CrashFs::new(MemFs::new());
         let fault = Arc::new(FaultFs::new(crash.clone()));
-        let tree = config(Path::new(ROOT), blobs)
+        let tree = config(&root(), blobs)
             .with_shared_fs(fault.clone())
             .open()?;
         write_generation(&tree, 1, 0..KEYS);
@@ -618,7 +711,7 @@ impl Damaged {
         tree.flush_active_memtable(0)?;
         drop(tree);
 
-        let live = path_in(Path::new(ROOT), file);
+        let live = path_in(&root(), file);
         let intact = read_all(&*fault, &live)?;
         let mut damaged = intact.clone();
         damaged[600] ^= 0xFF;
@@ -635,7 +728,7 @@ impl Damaged {
     }
 
     fn config(&self, blobs: bool) -> Config {
-        config(Path::new(ROOT), blobs).with_shared_fs(self.fault.clone())
+        config(&root(), blobs).with_shared_fs(self.fault.clone())
     }
 
     /// Restores the file through the open tree or the closed one's folder.
@@ -703,7 +796,7 @@ fn restore_file_failure_before_the_rename_leaves_the_live_file() -> lsm_tree::Re
 fn restore_file_live_read_failure_is_damage_unless_access_is_refused() -> lsm_tree::Result<()> {
     let case = Damaged::new(false)?;
     let on_live = |kind| {
-        FaultRule::new(FaultOp::Read, Fault::Error(kind)).on_path(case.live.to_string_lossy())
+        FaultRule::new(FaultOp::ReadAt, Fault::Error(kind)).on_path(case.live.to_string_lossy())
     };
     let injector = case.fault.injector();
     injector.arm(on_live(ErrorKind::PermissionDenied));
@@ -786,11 +879,14 @@ fn restore_file_stopped_at_any_change_leaves_the_old_file_or_the_intact_one() ->
                 } else {
                     SyncMode::Normal
                 };
-                case.fault.injector().stop_after_changes(stopped_at);
+                let injector = case.fault.injector();
+                let changes_before = injector.change_count();
+                injector.stop_after_changes(stopped_at);
                 let returned = case
                     .config(blobs)
                     .sync_mode(mode)
                     .restore_file(case.file, Path::new(COPY));
+                let stopped = injector.change_count() - changes_before > stopped_at;
                 if power_loss {
                     case.crash.crash();
                 }
@@ -808,7 +904,7 @@ fn restore_file_stopped_at_any_change_leaves_the_old_file_or_the_intact_one() ->
 
                 // A process of its own: the injector stopped the first for good.
                 let fs: Arc<dyn Fs> = Arc::new(case.crash.clone());
-                let reopened = config(Path::new(ROOT), blobs).with_shared_fs(fs);
+                let reopened = config(&root(), blobs).with_shared_fs(fs);
                 let tree = reopened.open()?;
                 assert_eq!(0, case.temporaries()?, "stopped at {stopped_at}");
                 tree.restore_file(case.file, Path::new(COPY))?;
@@ -818,7 +914,10 @@ fn restore_file_stopped_at_any_change_leaves_the_old_file_or_the_intact_one() ->
                 if returned.is_ok() {
                     break;
                 }
+                // A failure of its own would never let the loop end.
+                assert!(stopped, "stopped at {stopped_at}: {returned:?}");
                 stopped_at += 1;
+                assert!(stopped_at < 100, "a restore makes a handful of changes");
             }
             assert!(kept_old > 0, "self-check: some stops precede the rename");
             assert!(
@@ -828,6 +927,28 @@ fn restore_file_stopped_at_any_change_leaves_the_old_file_or_the_intact_one() ->
         }
     }
     Ok(())
+}
+
+/// The temporary file of a blob file found under another spelling of its id is
+/// removed by the next open as any other is.
+#[test]
+fn restore_file_stopped_under_another_spelling_leaves_nothing_after_an_open() -> lsm_tree::Result<()>
+{
+    let case = Damaged::new(true)?;
+    let respelled = respelled(&case.live, case.file);
+    case.crash.rename(&case.live, &respelled)?;
+    let tree = case.config(true).open()?;
+    // Creating the temporary file is the last change let through.
+    case.fault.injector().stop_after_changes(1);
+    assert!(case.restore(Some(&tree), true).is_err());
+    drop(tree);
+    assert_eq!(1, case.temporaries()?, "self-check: one is left behind");
+
+    let fs: Arc<dyn Fs> = Arc::new(case.crash.clone());
+    let tree = config(&root(), true).with_shared_fs(fs).open()?;
+    assert_eq!(0, case.temporaries()?);
+    assert!(tree.restore_file(case.file, Path::new(COPY))?);
+    assert_generation(&tree, 1, 10..KEYS)
 }
 
 /// The cost is the one file's: no other file of the tree is read, and what is
@@ -845,7 +966,7 @@ fn restore_file_reads_and_writes_the_one_file() -> lsm_tree::Result<()> {
             let injector = case.fault.injector();
             let mut others = 0;
             for folder in ["tables", "blobs"] {
-                let folder = Path::new(ROOT).join(folder);
+                let folder = root().join(folder);
                 if !case.crash.exists(&folder)? {
                     continue;
                 }

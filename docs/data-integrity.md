@@ -302,7 +302,8 @@ blocks all stay.
 - **The tree does not open:** `Config::unreadable_files()` lists the files the
   manifest names that are missing or whose metadata or index does not read, each
   with its path, the digest a copy has to have, and what the open fails with. It
-  reads no file whole. `Config::restore_file(file, copy)` puts each back.
+  reads no file whole, except where several files bear one id and an open would tell
+  them apart by their digests too. `Config::restore_file(file, copy)` puts each back.
 
 One call handles one file: it reads the live file and the copy and writes the file
 once, whatever the size of the tree. The answer is `true` for a replaced file and
@@ -315,8 +316,10 @@ one. The copy is read through the tree's `Fs`, may lie on another file system, a
 never written to.
 
 What the digest covers is what is checked. A file whose consumed prefix a tight-space
-pass reclaimed is judged by its live rest: a whole copy from before the pass is taken,
-and the reclaimed prefix does not take up space again. A table a heal left ahead of
+pass reclaimed is judged by its live rest, and a whole copy from before the pass is
+taken. The prefix is carried over from the live file, so what was reclaimed stays so.
+Where the live file is missing or its prefix does not read, the prefix comes from the
+copy: with a whole one, allow for the space of the whole file. A table a heal left ahead of
 the manifest is judged by the digest its heal attestation names.
 
 | Error | Meaning | What to do |

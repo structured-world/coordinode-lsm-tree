@@ -1880,8 +1880,10 @@ impl Config {
     /// what an open reads of each file, and none whole, so damage in the data
     /// of a file is not listed: the open does not meet it either, and
     /// [`verify_checksum`](crate::AbstractTree::verify_checksum) of the opened
-    /// tree finds it. Nothing in the tree changes. The config must match the
-    /// tree's, as for [`Self::open`].
+    /// tree finds it. Only where several files bear one id, as an interrupted
+    /// repair may leave them, are they read whole, as an open reads them: the
+    /// one it takes is told by its digest. Nothing in the tree changes. The
+    /// config must match the tree's, as for [`Self::open`].
     ///
     /// The tables of a flush made after the last manifest write are found by
     /// an open, not named by the manifest, and are not listed.

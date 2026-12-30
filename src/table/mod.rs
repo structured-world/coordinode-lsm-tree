@@ -3540,7 +3540,7 @@ impl Table {
             .punch_offset()
             .map_err(|e| alloc::format!("punch offset: {e}"))?;
         let sparse = punch > 0 && self.fs.capabilities(&self.path).punch_hole;
-        let (tmp_path, mut tmp) = crate::file::create_replacement(&*self.fs, &self.path)
+        let (tmp_path, mut tmp) = crate::file::create_replacement(&*self.fs, &self.path, self.id())
             .map_err(|e| alloc::format!("create heal copy: {e}"))?;
 
         // Any failure past this point must take the copy with it (see above).
