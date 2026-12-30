@@ -705,6 +705,25 @@ pub enum Error {
     #[cfg(feature = "std")]
     DescriptorPinned(crate::TreeFile),
 
+    /// A tight-space compaction would cut a file whose live rest is damaged: a
+    /// table's block or a blob file's frame does not match its checksum, and
+    /// Page-ECC, where there is any, does not recover it.
+    ///
+    /// The cut records a digest of the rest, and one taken over the damage
+    /// would turn an intact copy away. The slice is not installed and the file
+    /// stays as it is: put it back with
+    /// [`AbstractTree::restore_file`](crate::AbstractTree::restore_file) or
+    /// [`Config::restore_file`](crate::Config::restore_file) and compact again.
+    #[cfg(feature = "std")]
+    CutOverDamage {
+        /// The damaged file.
+        file: crate::TreeFile,
+        /// Where the first damaged block starts, or a blob file's value whose
+        /// frames are damaged; where the rest starts when the damage lies in
+        /// none of its blocks.
+        offset: u64,
+    },
+
     /// A restored file is in its place, but the sync of its folder failed, so
     /// a power loss may still bring back the file that was there before.
     ///

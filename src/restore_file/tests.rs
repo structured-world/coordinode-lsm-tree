@@ -282,6 +282,192 @@ fn restore_file_while_a_pass_installs_a_view_of_it_reports_no_false_success() ->
     Ok(())
 }
 
+/// Every table, or every blob file, of `tree` by id, and where its last data
+/// block or its last frame starts: a cut leaves that in the rest.
+fn files_of(tree: &AnyTree, blobs: bool) -> crate::Result<Vec<(TreeFile, PathBuf, u64)>> {
+    let version = tree.current_version();
+    let mut files = Vec::new();
+    if blobs {
+        for blob in version.blob_files.iter() {
+            let frames = &blob.0.frames;
+            let last = frames.len().checked_sub(2).and_then(|at| frames.get(at));
+            files.push((
+                blob.id(),
+                TreeFile::BlobFile(blob.id()),
+                blob.path().to_path_buf(),
+                *last.expect("a frame"),
+            ));
+        }
+    } else {
+        for table in version.iter_tables() {
+            files.push((
+                table.id(),
+                TreeFile::Table(table.id()),
+                (*table.path).clone(),
+                table.punch_offset_for(&key(KEYS - 1))?,
+            ));
+        }
+    }
+    files.sort_by_key(|(id, ..)| *id);
+    Ok(files
+        .into_iter()
+        .map(|(_, file, path, last)| (file, path, last))
+        .collect())
+}
+
+/// A tree of two generations whose next major compaction is a tight-space pass.
+fn tree_short_of_space(config: impl FnOnce() -> Config, blobs: bool) -> crate::Result<AnyTree> {
+    let tree = config().open()?;
+    let mut seqno = 0;
+    for generation in [1, 2] {
+        for i in (0..KEYS).filter(|i| generation == 1 || latest(*i, blobs) == 2) {
+            tree.insert(key(i), value(i, generation), seqno);
+            seqno += 1;
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    if blobs {
+        tree.major_compact(64 * 1024 * 1024, WATERMARK)?;
+    }
+    make_space_tight(&tree)?;
+    Ok(tree)
+}
+
+/// A pass that cuts a file records the digest of the rest it keeps. Taken over
+/// a damaged block, that digest would name the damage as the file's content,
+/// and an intact copy would be turned away for good: the pass stops instead.
+#[test]
+fn tight_pass_over_a_file_damaged_past_the_cut_leaves_it_restorable() -> crate::Result<()> {
+    for blobs in [false, true] {
+        let mut refused = 0;
+        let mut at = 0;
+        loop {
+            let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+            let tree = tree_short_of_space(|| config_on(&fs, blobs), blobs)?;
+            let Some((file, path, last)) = files_of(&tree, blobs)?.into_iter().nth(at) else {
+                break;
+            };
+            at += 1;
+            write(&*fs, Path::new(WHOLE), &read(&*fs, &path)?)?;
+            damage(&*fs, &path, last + 60)?;
+
+            // A file the pass reads to its end is not cut: the merge itself
+            // meets the damage.
+            if let Err(Error::CutOverDamage {
+                file: named,
+                offset,
+            }) = tree.major_compact(64 * 1024 * 1024, WATERMARK)
+            {
+                refused += 1;
+                assert_eq!((file, last), (named, offset));
+            }
+            drop(tree);
+
+            match config_on(&fs, blobs).restore_file(file, Path::new(WHOLE)) {
+                Ok(replaced) => {
+                    assert!(
+                        replaced,
+                        "the damage of {file:?} is recorded as its content"
+                    );
+                    assert_latest(&config_on(&fs, blobs).open()?, blobs)?;
+                }
+                // The pass was done with the file.
+                Err(Error::FileNotInTree(named)) => assert_eq!(file, named),
+                Err(e) => return Err(e),
+            }
+        }
+        assert!(refused > 0, "no pass was refused (blobs: {blobs})");
+    }
+    Ok(())
+}
+
+/// Bytes of a table no block checksum covers are part of its content as well.
+#[test]
+fn tight_pass_over_a_table_damaged_outside_its_blocks_is_refused() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = tree_short_of_space(|| config_on(&fs, false), false)?;
+    let (file, path, _) = files_of(&tree, false)?.pop().expect("a table");
+    write(&*fs, Path::new(WHOLE), &read(&*fs, &path)?)?;
+    let mut opened = fs.open(&path, &FsOpenOptions::new().read(true))?;
+    let padding = crate::sfa::Reader::from_reader(&mut opened)?
+        .toc()
+        .section(b"meta_separator")
+        .expect("between the two copies of the metadata")
+        .pos();
+    drop(opened);
+    damage(&*fs, &path, padding + 10)?;
+
+    let refused = tree.major_compact(64 * 1024 * 1024, WATERMARK);
+    assert!(
+        matches!(refused, Err(Error::CutOverDamage { file: named, .. }) if named == file),
+        "{refused:?}",
+    );
+    drop(tree);
+    assert!(config_on(&fs, false).restore_file(file, Path::new(WHOLE))?);
+    assert_latest(&config_on(&fs, false).open()?, false)
+}
+
+/// A block its parity recovers reads as written, so the pass goes on over it,
+/// and stops over one the parity does not recover.
+#[cfg(feature = "page_ecc")]
+#[test]
+fn tight_pass_is_refused_only_over_a_block_its_parity_does_not_recover() -> crate::Result<()> {
+    for recoverable in [true, false] {
+        let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+        let tree = tree_short_of_space(|| config_on(&fs, false).page_ecc(true), false)?;
+        let version = tree.current_version();
+        let table = version.iter_tables().next().expect("a table");
+        let (id, path) = (table.id(), (*table.path).clone());
+        let block = table.punch_offset_for(&key(KEYS - 100))?;
+        drop(version);
+        // The parity corrects one flipped bit of a word, not a flipped byte.
+        let flipped = if recoverable { 0x01 } else { 0xFF };
+        let mut bytes = read(&*fs, &path)?;
+        let at = usize::try_from(block + 100).expect("a small file");
+        *bytes.get_mut(at).expect("in the block") ^= flipped;
+        write(&*fs, &path, &bytes)?;
+
+        let outcome = tree.major_compact(64 * 1024 * 1024, WATERMARK);
+        if recoverable {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            assert_latest(&tree, false)?;
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(Error::CutOverDamage { file: TreeFile::Table(named), offset })
+                        if named == id && offset == block
+                ),
+                "{outcome:?}",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The digest a cut records over a block its parity recovers is that of the
+/// recovered bytes: with the damaged ones, an intact copy would not be taken
+/// any more once the block decays past recovery.
+#[cfg(feature = "page_ecc")]
+#[test]
+fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = tree_short_of_space(|| config_on(&fs, false).page_ecc(true), false)?;
+    let version = tree.current_version();
+    let table = version.iter_tables().next().expect("a table");
+    let bound = UserKey::from(key(KEYS / 2));
+    let intact = table.cut_to(bound.clone())?.checksum();
+
+    let block = table.punch_offset_for(&key(KEYS - 100))?;
+    let mut bytes = read(&*fs, &table.path)?;
+    let at = usize::try_from(block + 100).expect("a small file");
+    *bytes.get_mut(at).expect("in the block") ^= 0x01;
+    write(&*fs, &table.path, &bytes)?;
+
+    assert_eq!(intact, table.cut_to(bound)?.checksum());
+    Ok(())
+}
+
 /// Whether the descriptor a view keeps for good, if it keeps one, reads the
 /// content its version records from `start` on.
 fn view_is_intact(

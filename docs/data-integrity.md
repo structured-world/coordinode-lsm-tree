@@ -326,11 +326,17 @@ Where the live file is missing or its prefix does not read, the prefix comes fro
 copy: with a whole one, allow for the space of the whole file. A table a heal left ahead of
 the manifest is judged by the digest its heal attestation names.
 
+A tight-space pass does not cut a file over damage in the rest it would keep: the
+manifest would then record the damage as the file's content, and an intact copy would
+be turned away. The compaction fails with `Error::CutOverDamage`, which names the file
+and the offset of the damaged table block or blob value. Put the file back and compact
+again. A block that Page-ECC recovers does not stop the pass.
+
 | Error | Meaning | What to do |
 |-------|---------|------------|
 | `CopyMismatch` | The copy holds other content; the tree's file is untouched | Use another copy. A checkpoint's hard link of the damaged file shares its damage |
 | `FileNotInTree` | The version names no such file. Before an open, also a table of a flush made after the last manifest write | Check the id, or restore on the open tree |
-| `DescriptorPinned` | The open tree runs with `use_descriptor_table(None)` and reads the old file for good | Close the tree and use `Config::restore_file` |
+| `DescriptorPinned` | The open tree reads the old file for good: it runs with `use_descriptor_table(None)`, or a tight-space pass cut the file since the open and its view keeps a descriptor of its own | Close the tree and use `Config::restore_file` |
 | `RestoreOutcomeUnknown` | The file is in place, its name is not known to be durable | Repeat the call |
 | `Io` | Reading the copy or writing failed, or the heal attestation does not read; the tree's file is untouched | Act on the cause |
 

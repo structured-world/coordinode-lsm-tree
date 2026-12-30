@@ -3311,7 +3311,7 @@ fn run_tight_space_compaction(
                         }
                         _ => boundary.clone(),
                     };
-                    let restricted = view.reopen_restricted(bound)?;
+                    let restricted = view.cut_to(bound)?;
                     restricted_pairs.push((view.id(), restricted.clone()));
                     next_views.push(restricted);
                 }

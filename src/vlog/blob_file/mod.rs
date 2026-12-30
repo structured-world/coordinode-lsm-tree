@@ -528,14 +528,41 @@ impl BlobFile {
     ///
     /// # Errors
     ///
-    /// Propagates any error from re-opening the file or hashing its suffix.
+    /// [`crate::Error::CutOverDamage`] when a frame from `frontier` on does not
+    /// check, whose damage the digest would record as the file's content; any
+    /// error from re-opening the file or hashing it.
     #[cfg(feature = "std")]
     pub(crate) fn reopen_restricted(&self, frontier: u64) -> crate::Result<Self> {
-        let checksum = crate::Checksum::from_raw(crate::repair::compute_table_checksum_from(
+        let (recorded, rest) = crate::repair::compute_checksums_from_and_past(
             &*self.0.fs,
             &self.0.path,
+            self.live_data_start(),
             frontier,
-        )?);
+        )?;
+        // The frames are looked at only when the bytes are not the recorded
+        // ones. With every frame of the rest intact the damage lies in the
+        // consumed prefix, or past the frames, where the re-open below checks
+        // each section it reads.
+        if crate::Checksum::from_raw(recorded) != self.checksum() {
+            let file = self
+                .0
+                .fs
+                .open(&self.0.path, &crate::fs::FsOpenOptions::new().read(true))?;
+            if let Some((offset, damage)) =
+                crate::vlog::first_damaged_frame(&*file, &self.0.frames, frontier)?
+            {
+                log::error!(
+                    "blob file {} is not cut at {frontier}: its frame at {offset} is damaged: \
+                     {damage}",
+                    self.id(),
+                );
+                return Err(crate::Error::CutOverDamage {
+                    file: crate::TreeFile::BlobFile(self.id()),
+                    offset,
+                });
+            }
+        }
+        let checksum = crate::Checksum::from_raw(rest);
         // The restricted view is the SAME file, so its dictionary is the one
         // already pinned here. Carrying it over re-resolves nothing and cannot
         // disagree with the descriptor the view keeps.

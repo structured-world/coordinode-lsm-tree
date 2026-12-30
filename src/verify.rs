@@ -938,6 +938,109 @@ fn scan_one_table(
     report
 }
 
+/// How the blocks of a table's live rest read.
+#[cfg(feature = "std")]
+pub(crate) enum RestBlocks {
+    /// The block at this offset is the first one that does not.
+    Damaged(u64),
+    /// All of them do; these frames, by their offset, only through their
+    /// parity, and are given as recovered.
+    Readable(Vec<(u64, Vec<u8>)>),
+}
+
+/// Checks the data blocks of `table` from byte `data_start` on and every block
+/// of its other sections. An intact block whose parity is damaged reads.
+///
+/// # Errors
+///
+/// An environmental failure, which says nothing about the blocks.
+#[cfg(feature = "std")]
+pub(crate) fn check_rest(
+    table: &crate::table::Table,
+    data_start: u64,
+) -> crate::Result<RestBlocks> {
+    let layout = SstLayout {
+        max_enc_overhead: table.encryption.as_ref().map_or(0, |e| e.max_overhead()),
+        ecc: table.metadata.ecc_params,
+        ecc_unrecognized: table.metadata.ecc_unrecognized,
+        data_start,
+    };
+    let scan = scan_sst_blocks(&*table.fs, &table.path, table.id(), layout, None)?;
+    let mut recovered = Vec::new();
+    for error in scan.errors {
+        let offset = match error {
+            BlockVerifyError::EccParityMismatch { .. } => continue,
+            BlockVerifyError::DataCorrupted { offset, .. } => {
+                if let Some(frame) = recover_frame(table, offset)? {
+                    recovered.push((offset, frame));
+                    continue;
+                }
+                offset
+            }
+            BlockVerifyError::DataReadError { error, .. }
+            | BlockVerifyError::SstFileUnreadable { error, .. }
+                if error.kind().is_environmental() =>
+            {
+                return Err(error.into());
+            }
+            BlockVerifyError::SstFileUnreadable { .. } => data_start,
+            BlockVerifyError::HeaderCorrupted { offset, .. }
+            | BlockVerifyError::DataReadError { offset, .. } => offset,
+            BlockVerifyError::TocCorrupted { section_offset, .. } => section_offset,
+        };
+        return Ok(RestBlocks::Damaged(offset));
+    }
+    Ok(RestBlocks::Readable(recovered))
+}
+
+/// The frame of `table`'s block at `offset`, whose header is intact and whose
+/// payload was not, as its Page-ECC parity recovers it: empty when it reads
+/// clean this time, `None` when it is not recovered.
+#[cfg(all(feature = "std", feature = "page_ecc"))]
+fn recover_frame(table: &crate::table::Table, offset: u64) -> crate::Result<Option<Vec<u8>>> {
+    use crate::table::BlockHandle;
+    use crate::table::block::{Block, BlockOffset, BlockTransform, EccParams};
+
+    let file = table
+        .fs
+        .open(&table.path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let head = crate::file::read_exact(&*file, offset, Header::MIN_LEN + 1)?;
+    let header = Header::decode_from(&mut &head[..])?;
+    let ecc = if Header::has_block_flags(header.block_type) {
+        (header.block_flags & crate::table::block::header::block_flags::ECC_PARITY != 0)
+            .then_some(EccParams::RS_4_2)
+    } else {
+        table.metadata.ecc_params
+    };
+    let Some(ecc) = ecc else {
+        return Ok(None);
+    };
+    let handle = BlockHandle::new(BlockOffset(offset), header.on_disk_size_with(Some(ecc)));
+    // Only the parity scheme is asked of the transform.
+    let transform = BlockTransform::from_parts(
+        crate::CompressionType::None,
+        table.encryption.as_deref(),
+        #[cfg(zstd_any)]
+        None,
+    )?
+    .with_ecc(ecc);
+    match Block::heal_frame(&*file, handle, table.id(), &transform) {
+        Ok(healed) => Ok(Some(healed.map_or_else(Vec::new, |(frame, _)| frame))),
+        Err(e) if e.is_environmental() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Without the ECC codecs no block is recovered.
+#[cfg(all(feature = "std", not(feature = "page_ecc")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with the codecs reads the block"
+)]
+fn recover_frame(_table: &crate::table::Table, _offset: u64) -> crate::Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
 /// Walks every block in every SST referenced by the tree's current
 /// version and verifies each block's XXH3 checksum.
 ///
