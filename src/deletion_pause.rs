@@ -80,6 +80,16 @@ pub(crate) struct DeletionPause {
     #[cfg(feature = "std")]
     link_gate: parking_lot::RwLock<()>,
 
+    /// Keeps a file from being replaced by name between the opening of another
+    /// view of it, with a descriptor of its own, and the install of that view:
+    /// the view would go on reading the file that was replaced. A tight-space
+    /// slice holds it across both, a restore for the check of the view it
+    /// replaces the file under and the rename.
+    ///
+    /// Taken after a table's heal lock and before the mutation window.
+    #[cfg(feature = "std")]
+    view_swap: parking_lot::Mutex<()>,
+
     /// The files live pins list, and the in-place mutations that keep a pin
     /// from being taken: a pinned file's bytes must not change until its last
     /// pin drops. `parking_lot`: a pin waits on `pins_settled` for in-flight
@@ -267,6 +277,13 @@ impl DeletionPause {
     #[cfg(feature = "std")]
     pub(crate) fn enter_mutation_window(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
         self.link_gate.read()
+    }
+
+    /// Keeps the views of the tree's files and the files under their names
+    /// together; see the `view_swap` field docs.
+    #[cfg(feature = "std")]
+    pub(crate) fn hold_file_views(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.view_swap.lock()
     }
 
     /// Enters a checkpoint link window (blocks while any in-place-mutation

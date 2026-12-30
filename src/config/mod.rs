@@ -1871,6 +1871,95 @@ impl Config {
         crate::pin::restore(self, layout, entries, range_tombstones)
     }
 
+    /// Lists the files the manifest of the closed tree at [`Self::path`] names
+    /// that an open cannot read: those that are missing, and those damaged in
+    /// their metadata, or in a filter or index the open pins. Empty when no
+    /// file keeps the tree from opening.
+    ///
+    /// Each is put back from an intact copy with [`Self::restore_file`]. Reads
+    /// what an open reads of each file, and none whole, so damage in the data
+    /// of a file, or in a block left to the cache, is not listed: the open does
+    /// not meet it either, and
+    /// [`verify_checksum`](crate::AbstractTree::verify_checksum) of the opened
+    /// tree finds it. Only where several files bear one id, or an interrupted
+    /// repair left a replacement beside a table, are they read whole, as an
+    /// open reads them: the one it takes is told by its digest. A table whose
+    /// replacement the open puts in its place is not listed. Nothing in the
+    /// tree changes. The config must match the tree's, as for [`Self::open`].
+    ///
+    /// The tables of a flush made after the last manifest write are found by
+    /// an open, not named by the manifest, and are not listed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Locked`](crate::Error::Locked) when the tree is open; the
+    /// errors of [`Self::open`] for a manifest or a stored dictionary that
+    /// does not read or does not fit the config, and for a dictionary a file
+    /// needs and the tree does not hold; an I/O error that says
+    /// nothing about the file it met, such as a missing permission.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Config, SeqNo, SequenceNumberCounter, TreeFile};
+    ///
+    /// let folder = tempfile::tempdir()?;
+    /// let config = Config::new(
+    ///     folder.path().join("tree"),
+    ///     SequenceNumberCounter::default(),
+    ///     SequenceNumberCounter::default(),
+    /// );
+    /// let checkpoint = folder.path().join("checkpoint");
+    /// {
+    ///     let tree = config.clone().open()?;
+    ///     tree.insert("a", "1", 0);
+    ///     tree.flush_active_memtable(0)?;
+    ///     tree.create_checkpoint(&checkpoint)?;
+    /// }
+    /// std::fs::remove_file(folder.path().join("tree/tables/0"))?;
+    /// assert!(config.clone().open().is_err());
+    ///
+    /// let unreadable = config.unreadable_files()?;
+    /// assert_eq!(unreadable.len(), 1);
+    /// assert_eq!(unreadable[0].file, TreeFile::Table(0));
+    ///
+    /// config.restore_file(unreadable[0].file, &checkpoint.join("tables/0"))?;
+    /// assert_eq!(config.open()?.get("a", SeqNo::MAX)?.as_deref(), Some(&b"1"[..]));
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    #[cfg(feature = "std")]
+    pub fn unreadable_files(&self) -> crate::Result<Vec<crate::UnreadableFile>> {
+        crate::restore_file::unreadable_files(self)
+    }
+
+    /// Puts one damaged or missing file of the closed tree at [`Self::path`]
+    /// back from `copy`, as
+    /// [`AbstractTree::restore_file`](crate::AbstractTree::restore_file) does
+    /// for an open one: for a file that keeps the tree from opening, or one an
+    /// open tree reads through a pinned descriptor. Returns whether the file
+    /// was replaced: `false` when it already held its content.
+    ///
+    /// [`Self::unreadable_files`] names the files that keep the tree from
+    /// opening. The manifest is read and not changed. The config must match
+    /// the tree's, as for [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`AbstractTree::restore_file`](crate::AbstractTree::restore_file)
+    /// except [`DescriptorPinned`](crate::Error::DescriptorPinned), and those
+    /// of [`Self::unreadable_files`] for the lock and the manifest.
+    /// [`FileNotInTree`](crate::Error::FileNotInTree) also names a table of a
+    /// flush made after the last manifest write, whose content no digest
+    /// records yet.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::unreadable_files`].
+    #[cfg(feature = "std")]
+    pub fn restore_file(&self, file: crate::TreeFile, copy: &Path) -> crate::Result<bool> {
+        crate::restore_file::restore_in_folder(self, file, copy)
+    }
+
     /// A snapshot of the dictionaries the tree can currently decompress
     /// against.
     ///

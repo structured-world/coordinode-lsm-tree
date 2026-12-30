@@ -3218,6 +3218,10 @@ fn run_tight_space_compaction(
             let _heal_guards: Vec<parking_lot::MutexGuard<'_, ()>> =
                 heal_locks.iter().map(|l| l.lock()).collect();
 
+            // The views opened below keep a descriptor of their own: no file
+            // may be replaced by name until they are installed.
+            let file_views = opts.deletion_pause.hold_file_views();
+
             // Classify each input at this boundary: restrict (extends past it) or
             // remove (fully consumed by this slice). Re-open restricted views as
             // distinct Inners so a prior view drops and punches independently.
@@ -3307,7 +3311,7 @@ fn run_tight_space_compaction(
                         }
                         _ => boundary.clone(),
                     };
-                    let restricted = view.reopen_restricted(bound)?;
+                    let restricted = view.cut_to(bound)?;
                     restricted_pairs.push((view.id(), restricted.clone()));
                     next_views.push(restricted);
                 }
@@ -3404,6 +3408,7 @@ fn run_tight_space_compaction(
                 history.released().record(published, released_objects, []);
             }
             drop(history);
+            drop(file_views);
             // The version names this slice's outputs now: a later slice's failure
             // must not remove them.
             opts.outputs.installed();

@@ -186,6 +186,15 @@ matching entry (and add one for a new subsystem).
   Enforced by the version ref-counting in `src/version` and the file GC in
   `src/compaction` / `src/tree` (tests `tests/compaction_durability.rs`).
 
+- **A file is replaced under its name only by the content the manifest records
+  for it.** A restore writes the copy to a temporary name, compares its digest,
+  syncs it and only then renames it, so no crash leaves a third state. The
+  replaced file's descriptors are closed after the rename, and a descriptor
+  opened before that and offered to the descriptor table later is not kept (the
+  table's epochs, `DescriptorTable::cache_opened`): reads would otherwise go on
+  through the old file for as long as the entry lives. Enforced in
+  `src/restore_file.rs` (tests `tests/restore_file.rs`).
+
 - **A table's name is durable before the manifest edit that names it.** A
   tables folder keeps a pool of empty files under the names of tables to come,
   made a batch at a time with one folder sync for the batch

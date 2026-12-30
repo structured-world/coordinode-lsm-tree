@@ -938,6 +938,117 @@ fn scan_one_table(
     report
 }
 
+/// How the blocks of a table's live rest read.
+#[cfg(feature = "std")]
+pub(crate) enum RestBlocks {
+    /// The block or section at this offset is the first one that does not.
+    /// Without an offset the catalogue that places them does not.
+    Damaged(Option<u64>),
+    /// All of them do. These frames, by their offset, are damaged on disk, in
+    /// their payload or in their parity, and are given as they were written.
+    Readable(Vec<(u64, Vec<u8>)>),
+}
+
+/// Checks the data blocks of `table` from byte `data_start` on and every block
+/// of its other sections.
+///
+/// # Errors
+///
+/// An environmental failure, which says nothing about the blocks.
+#[cfg(feature = "std")]
+pub(crate) fn check_rest(
+    table: &crate::table::Table,
+    data_start: u64,
+) -> crate::Result<RestBlocks> {
+    let layout = SstLayout {
+        max_enc_overhead: table.encryption.as_ref().map_or(0, |e| e.max_overhead()),
+        ecc: table.metadata.ecc_params,
+        ecc_unrecognized: table.metadata.ecc_unrecognized,
+        data_start,
+    };
+    let scan = match scan_sst_blocks(&*table.fs, &table.path, table.id(), layout, None) {
+        Ok(scan) => scan,
+        Err(e) if e.kind().is_environmental() => return Err(e.into()),
+        Err(e) => {
+            log::error!("the catalogue of table {} does not read: {e}", table.id());
+            return Ok(RestBlocks::Damaged(None));
+        }
+    };
+    let mut recovered = Vec::new();
+    for error in scan.errors {
+        let offset = match error {
+            BlockVerifyError::EccParityMismatch { offset, .. }
+            | BlockVerifyError::DataCorrupted { offset, .. } => {
+                if let Some(frame) = recover_frame(table, offset)? {
+                    recovered.push((offset, frame));
+                    continue;
+                }
+                Some(offset)
+            }
+            BlockVerifyError::DataReadError { error, .. }
+            | BlockVerifyError::SstFileUnreadable { error, .. }
+                if error.kind().is_environmental() =>
+            {
+                return Err(error.into());
+            }
+            BlockVerifyError::SstFileUnreadable { .. } => None,
+            BlockVerifyError::HeaderCorrupted { offset, .. }
+            | BlockVerifyError::DataReadError { offset, .. } => Some(offset),
+            BlockVerifyError::TocCorrupted { section_offset, .. } => Some(section_offset),
+        };
+        return Ok(RestBlocks::Damaged(offset));
+    }
+    Ok(RestBlocks::Readable(recovered))
+}
+
+/// The frame of `table`'s block at `offset`, whose header is intact, as it was
+/// written: the payload recovered by its Page-ECC parity where it is damaged,
+/// and the parity of that payload. `None` when it is not recovered.
+#[cfg(all(feature = "std", feature = "page_ecc"))]
+fn recover_frame(table: &crate::table::Table, offset: u64) -> crate::Result<Option<Vec<u8>>> {
+    use crate::table::BlockHandle;
+    use crate::table::block::{Block, BlockOffset, BlockTransform, EccParams};
+
+    let file = table
+        .fs
+        .open(&table.path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let head = crate::file::read_exact(&*file, offset, Header::MIN_LEN + 1)?;
+    let header = Header::decode_from(&mut &head[..])?;
+    let ecc = if Header::has_block_flags(header.block_type) {
+        (header.block_flags & crate::table::block::header::block_flags::ECC_PARITY != 0)
+            .then_some(EccParams::RS_4_2)
+    } else {
+        table.metadata.ecc_params
+    };
+    let Some(ecc) = ecc else {
+        return Ok(None);
+    };
+    let handle = BlockHandle::new(BlockOffset(offset), header.on_disk_size_with(Some(ecc)));
+    // Only the parity scheme is asked of the transform.
+    let transform = BlockTransform::from_parts(
+        crate::CompressionType::None,
+        table.encryption.as_deref(),
+        #[cfg(zstd_any)]
+        None,
+    )?
+    .with_ecc(ecc);
+    match Block::intact_frame(&*file, handle, table.id(), &transform) {
+        Ok(intact) => Ok(intact.map(|(frame, _)| frame)),
+        Err(e) if e.is_environmental() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Without the ECC codecs no block is recovered.
+#[cfg(all(feature = "std", not(feature = "page_ecc")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with the codecs reads the block"
+)]
+fn recover_frame(_table: &crate::table::Table, _offset: u64) -> crate::Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
 /// Walks every block in every SST referenced by the tree's current
 /// version and verifies each block's XXH3 checksum.
 ///
@@ -2648,13 +2759,17 @@ fn scan_sst_blocks(
     // offset; each per-section walk below explicitly seeks to the
     // section's `pos()` first so the unknown post-trailer position
     // doesn't matter.
-    // Capture the sfa error's Debug form in the message. crate::io::Error is
-    // message-only (no source chain) so it stays portable on no_std; the `{:?}`
-    // repr keeps the original variant (InvalidHeader / InvalidVersion /
-    // ChecksumMismatch / underlying Io) visible for downstream diagnostics, just
-    // as a string rather than a downcastable `Error::source()`.
-    let sfa_reader = crate::sfa::Reader::from_reader(&mut file)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, alloc::format!("{e:?}")))?;
+    // A failed read keeps its kind, by which the callers tell a refused one
+    // from damage. For the structural failures, capture the sfa error's Debug
+    // form in the message: crate::io::Error is message-only (no source chain)
+    // so it stays portable on no_std, and the `{:?}` repr keeps the original
+    // variant (InvalidHeader / InvalidVersion / ChecksumMismatch) visible for
+    // downstream diagnostics, just as a string rather than a downcastable
+    // `Error::source()`.
+    let sfa_reader = crate::sfa::Reader::from_reader(&mut file).map_err(|e| match e {
+        crate::sfa::Error::Io(e) => e,
+        e => io::Error::new(io::ErrorKind::InvalidData, alloc::format!("{e:?}")),
+    })?;
     let toc = sfa_reader.toc();
     // SFA TOC layout for an SST. The writer opens the file and
     // immediately calls `crate::sfa::Writer::start("data")`, so the first

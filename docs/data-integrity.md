@@ -288,6 +288,62 @@ Compaction continues during the checkpoint (deletions are deferred), and the
 resulting directory opens as an independent tree, usable for backup, forensic
 inspection, or rollback to a known-good point.
 
+## Putting one file back
+
+When one table or blob file is damaged or gone, the manifest is intact and a copy
+of that file is whole (a checkpoint's, a backup's, a replica's of the same files),
+the file alone is replaced. The manifest records what the file holds, so nothing
+else changes: writes made since the copy, sequence numbers, snapshots and cached
+blocks all stay.
+
+- **The tree is open:** `AbstractTree::restore_file(TreeFile::Table(id), copy)`, or
+  `TreeFile::BlobFile(id)`. Reads go on; one already on the old file may still
+  report its damage, and those that start after the call read the new one.
+- **The tree does not open:** `Config::unreadable_files()` lists the files the
+  manifest names that are missing or damaged where the open reads them: in their
+  metadata, or in a filter or index the open pins. Each comes with its path, the
+  digest a copy has to have, and what the open fails with. The call reads no file
+  whole, except where several files bear one id, or an interrupted repair left a
+  replacement beside a table: an open tells those apart by their digests too. A table
+  whose replacement the open puts in its place is not listed. A dictionary the tree no
+  longer holds is an error of the call, since no copy of a listed file would help.
+  `Config::restore_file(file, copy)` puts each back.
+
+One call handles one file: it reads the live file and the copy and writes the file
+once, whatever the size of the tree. The answer is `true` for a replaced file and
+`false` for one that already held its content, which is left as it is.
+
+The copy is written under a temporary name beside the live file while it is
+hashed, synced, renamed over the live file, and the folder is synced. A crash at any
+point leaves the old file or the intact one, and the next open removes the temporary
+one. The copy is read through the tree's `Fs`, may lie on another file system, and is
+never written to.
+
+What the digest covers is what is checked. A file whose consumed prefix a tight-space
+pass reclaimed is judged by its live rest, and a whole copy from before the pass is
+taken. The prefix is carried over from the live file, so what was reclaimed stays so.
+Where the live file is missing or its prefix does not read, the prefix comes from the
+copy: with a whole one, allow for the space of the whole file. A table a heal left ahead of
+the manifest is judged by the digest its heal attestation names.
+
+A tight-space pass does not cut a file over damage in the rest it would keep: the
+manifest would then record the damage as the file's content, and an intact copy would
+be turned away. The compaction fails with `Error::CutOverDamage`, which names the file
+and the offset of the damaged table block or section or blob value, or of the rest itself
+when the damage lies outside them, as in the file's trailer. Put the file back and
+compact again. A block that Page-ECC recovers does not stop the pass, nor does one whose
+parity alone is damaged: the digest recorded is that of the intact bytes.
+
+| Error | Meaning | What to do |
+|-------|---------|------------|
+| `CopyMismatch` | The copy holds other content; the tree's file is untouched | Use another copy. A checkpoint's hard link of the damaged file shares its damage |
+| `FileNotInTree` | The version names no such file. Before an open, also a table of a flush made after the last manifest write | Check the id, or restore on the open tree |
+| `DescriptorPinned` | The open tree reads the old file for good: it runs with `use_descriptor_table(None)`, or a tight-space pass cut the file since the open and its view keeps a descriptor of its own | Close the tree and use `Config::restore_file` |
+| `RestoreOutcomeUnknown` | The file is in place, its name is not known to be durable | Repeat the call |
+| `Io` | Reading the copy or writing failed, or the heal attestation does not read; the tree's file is untouched | Act on the cause |
+
+Without an intact copy, see salvage below.
+
 ## Out-of-band verification & repair
 
 - **`verify::verify_integrity(tree) -> IntegrityReport`**: walk the whole tree and

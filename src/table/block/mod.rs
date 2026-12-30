@@ -2196,16 +2196,52 @@ impl Block {
     /// Works purely at the framed-bytes level: the checksum and parity cover the
     /// on-disk (post-compression, post-encryption) data bytes, so no decompress /
     /// decrypt is needed — `transform` is consulted only for the parity scheme.
-    #[cfg(feature = "page_ecc")]
     ///
     /// `table_id` is the table the block belongs to: its stored checksum is
     /// bound to that table and to the block's offset.
+    #[cfg(feature = "page_ecc")]
     pub(crate) fn heal_frame(
         file: &dyn FsFile,
         handle: BlockHandle,
         table_id: u64,
         transform: &BlockTransform<'_>,
     ) -> crate::Result<Option<(alloc::vec::Vec<u8>, EccRecoveryKind)>> {
+        // Clean read: nothing to persist. NOTE this is a FRAME-level clean
+        // (header + payload checksum + trailer verified), not a full decode —
+        // a header-only fault such as a bad `uncompressed_length` is not caught
+        // here. A caller that needs full-integrity detection must pair this
+        // with a decoding read; the in-place heal
+        // (`Table::heal_data_blocks_in_place`) verifies each block via the scrub
+        // read path first and only uses `heal_frame` to fetch the corrected
+        // bytes for a block that read path already flagged as recovered.
+        //
+        // A PARITY-ONLY fault (payload + payload checksum intact, ECC trailer
+        // rotted) is deliberately NOT this function's job: the read path reads
+        // it as clean, so `heal_frame` is never called for it. That case is
+        // repaired earlier in `heal_data_blocks_in_place` by
+        // `Table::raw_block_parity_delta`, which recomputes the parity over the
+        // verified payload and rewrites the trailer when it diverges (proven by
+        // `heal_in_place_restores_a_rotted_parity_trailer`). So a clean frame
+        // reaching here has an intact trailer already — returning `None` leaves
+        // no damaged parity on disk.
+        Ok(Self::intact_frame(file, handle, table_id, transform)?
+            .and_then(|(frame, recovery)| recovery.map(|kind| (frame, kind))))
+    }
+
+    /// This block's frame as it was written, whether its payload, its parity or
+    /// neither is damaged on disk, and how the payload was recovered if it had
+    /// to be. `Ok(None)` when the block carries no recognized parity.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::heal_frame`].
+    #[cfg(feature = "page_ecc")]
+    pub(crate) fn intact_frame(
+        file: &dyn FsFile,
+        handle: BlockHandle,
+        table_id: u64,
+        transform: &BlockTransform<'_>,
+    ) -> crate::Result<Option<(alloc::vec::Vec<u8>, Option<EccRecoveryKind>)>> {
         let block_size = handle.size() as usize;
         if block_size < Header::MIN_LEN {
             return Err(crate::Error::InvalidHeader("Block"));
@@ -2276,28 +2312,7 @@ impl Block {
             ecc_params,
             &mut |cursor, len| Ok(Slice::from_reader(cursor, len)?),
         )?;
-        let Some(kind) = recovery else {
-            // Clean read: nothing to persist. NOTE this is a FRAME-level clean
-            // (header + payload checksum + trailer verified), not a full decode —
-            // a header-only fault such as a bad `uncompressed_length` is not caught
-            // here. A caller that needs full-integrity detection must pair this
-            // with a decoding read; the in-place heal
-            // (`Table::heal_data_blocks_in_place`) verifies each block via the scrub
-            // read path first and only uses `heal_frame` to fetch the corrected
-            // bytes for a block that read path already flagged as recovered.
-            //
-            // A PARITY-ONLY fault (payload + payload checksum intact, ECC trailer
-            // rotted) is deliberately NOT this function's job: the read path reads
-            // it as clean, so `heal_frame` is never called for it. That case is
-            // repaired earlier in `heal_data_blocks_in_place` by
-            // `Table::raw_block_parity_delta`, which recomputes the parity over the
-            // verified payload and rewrites the trailer when it diverges (proven by
-            // `heal_in_place_restores_a_rotted_parity_trailer`). So a clean frame
-            // reaching here has an intact trailer already — returning `None` leaves
-            // no damaged parity on disk.
-            return Ok(None);
-        };
-        // Recompute the parity over the corrected data so the rewritten frame is
+        // Recompute the parity over the intact data so the rewritten frame is
         // canonical regardless of whether the fault hit a data or a parity shard.
         let parity = if matches!(ecc_params, EccParams::Secded) {
             crate::secded::encode_block_parity(&data)
@@ -2321,7 +2336,7 @@ impl Block {
                 "in-place heal: rebuilt frame length differs from the on-disk block",
             ));
         }
-        Ok(Some((frame, kind)))
+        Ok(Some((frame, recovery)))
     }
 
     /// Reads a data block's verified COMPRESSED payload (the zstd frame)

@@ -3520,8 +3520,6 @@ impl Table {
     ) -> Result<Box<dyn crate::fs::FsFile>, alloc::string::String> {
         use std::io::{Seek, SeekFrom, Write};
 
-        static HEAL_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
         let len = source
             .metadata()
             .map_err(|e| alloc::format!("metadata: {e}"))?
@@ -3542,18 +3540,7 @@ impl Table {
             .punch_offset()
             .map_err(|e| alloc::format!("punch offset: {e}"))?;
         let sparse = punch > 0 && self.fs.capabilities(&self.path).punch_hole;
-        let seq = HEAL_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let tmp_path = self.path.with_extension(alloc::format!("healtmp-{seq}"));
-        let mut tmp = self
-            .fs
-            .open(
-                &tmp_path,
-                &FsOpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .write_origin(crate::fs::WriteOrigin::Repair),
-            )
+        let (tmp_path, mut tmp) = crate::file::create_replacement(&*self.fs, &self.path, self.id())
             .map_err(|e| alloc::format!("create heal copy: {e}"))?;
 
         // Any failure past this point must take the copy with it (see above).
@@ -11513,6 +11500,85 @@ impl Table {
         let restricted_checksum = crate::Checksum::from_raw(
             crate::repair::compute_table_checksum_from(&*self.fs, &self.path, punch_offset)?,
         );
+        self.reopen_with_digest(lower, restricted_checksum, descriptors)
+    }
+
+    /// [`Self::reopen_restricted`] for a cut the manifest is to record: the
+    /// digest of the rest is taken only over intact blocks, since one taken
+    /// over damage would name the damage as the table's content and turn an
+    /// intact copy away.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::CutOverDamage`] when the rest is damaged, and those of
+    /// [`Self::reopen_restricted`].
+    #[cfg(feature = "std")]
+    pub(crate) fn cut_to(&self, lower: UserKey) -> crate::Result<Self> {
+        let start = self
+            .restrict_lower_bound()
+            .map_or(Ok(0), |bound| self.punch_offset_for(bound))?;
+        let cut = self.punch_offset_for(&lower)?;
+        let (recorded, rest) =
+            crate::repair::compute_checksums_from_and_past(&*self.fs, &self.path, start, cut)?;
+        // The blocks are looked at only when the bytes are not the recorded
+        // ones. The digest recorded for the cut is then that of the content,
+        // not of the damage the parity makes up for, so an intact copy goes on
+        // matching it. That it is the content takes proof, as no checksum of
+        // its own covers some parts of the file: with the blocks as they were
+        // written, the bytes from `start` on are the recorded ones, or those a
+        // heal in place attests.
+        let mut digest = rest;
+        if crate::Checksum::from_raw(recorded) != self.checksum() {
+            use crate::verify::RestBlocks;
+
+            let damaged = match crate::verify::check_rest(self, start)? {
+                RestBlocks::Damaged(offset) => Some(offset.unwrap_or(cut)),
+                RestBlocks::Readable(intact) => {
+                    let digest_past = |from| {
+                        crate::file::checksum_from_with_overrides(
+                            &*self.fs, &self.path, from, &intact,
+                        )
+                    };
+                    let content = crate::Checksum::from_raw(digest_past(start)?);
+                    if content == self.checksum()
+                        || crate::scrub::heal_attest::healed_digest(
+                            &*self.fs,
+                            &self.path,
+                            self.encryption.as_deref(),
+                            self.id(),
+                            self.checksum(),
+                        )? == Some(content)
+                    {
+                        digest = digest_past(cut)?;
+                        None
+                    } else {
+                        Some(cut)
+                    }
+                }
+            };
+            if let Some(offset) = damaged {
+                log::error!(
+                    "table {} is not cut at {cut}: its rest is damaged at {offset}",
+                    self.id(),
+                );
+                return Err(crate::Error::CutOverDamage {
+                    file: crate::TreeFile::Table(self.id()),
+                    offset,
+                });
+            }
+        }
+        self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)
+    }
+
+    /// The view [`Self::reopen_restricted_with`] opens, whose rest from `lower`
+    /// on has the digest `restricted_checksum`.
+    #[cfg(feature = "std")]
+    fn reopen_with_digest(
+        &self,
+        lower: UserKey,
+        restricted_checksum: crate::Checksum,
+        descriptors: Option<(Arc<crate::DescriptorTable>, crate::tree::inner::TreeId)>,
+    ) -> crate::Result<Self> {
         let reopened = {
             let mut params = RecoverParams::new(
                 (*self.path).clone(),

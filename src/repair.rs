@@ -353,6 +353,43 @@ pub(crate) fn compute_table_checksum_from(
     compute_table_checksum_with_overrides(fs, path, start, &[])
 }
 
+/// The digests of `path` from byte `start` and from byte `cut` to the end, in
+/// one read of the file; `cut` is at or past `start`.
+pub(crate) fn compute_checksums_from_and_past(
+    fs: &dyn crate::fs::Fs,
+    path: &std::path::Path,
+    start: u64,
+    cut: u64,
+) -> crate::Result<(u128, u128)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    debug_assert!(start <= cut, "a cut only ever moves up");
+    let mut file = fs.open(path, &crate::fs::FsOpenOptions::new().read(true))?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut from_start = crate::xxh3::Hasher::new();
+    let mut from_cut = crate::xxh3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut offset = start;
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            return Ok((from_start.digest128(), from_cut.digest128()));
+        };
+        from_start.update(chunk);
+        // Bytes of the chunk below the cut: none once the cut is behind, and
+        // the whole chunk while the cut is past it.
+        let skip = usize::try_from(cut.saturating_sub(offset)).unwrap_or(usize::MAX);
+        if let Some(kept) = chunk.get(skip..) {
+            from_cut.update(kept);
+        }
+        offset += read as u64;
+    }
+}
+
 /// Streams `path` start to end through XXH3-128, matching the digest a normal
 /// table write accumulates via `ChecksummedWriter`.
 pub(crate) fn compute_table_checksum(
@@ -975,7 +1012,7 @@ fn blob_file_dictionary(
 /// after its file was written, so neither can be read back from the file.
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
-struct ManifestPosition {
+pub(crate) struct ManifestPosition {
     global_seqno: SeqNo,
     recency: TableId,
 }
@@ -1010,7 +1047,7 @@ impl ManifestPosition {
 /// correct only for a manifest-loss rebuild; a zero offset is genuine (the
 /// first ingestion on a fresh counter commits it), not a stand-in for absence.
 #[cfg(feature = "std")]
-fn repair_recover_params(
+pub(crate) fn repair_recover_params(
     config: &Config,
     file_path: PathBuf,
     checksum: crate::Checksum,
