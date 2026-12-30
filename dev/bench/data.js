@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798590759671,
+  "lastUpdate": 1798590765168,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -160420,6 +160420,852 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / compaction bytes per written byte",
             "value": 2.3233972844827586,
+            "unit": "x",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / tables per merge",
+            "value": 14.68421052631579,
+            "unit": "tables",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / output tables per merge",
+            "value": 11.368421052631579,
+            "unit": "tables",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / peak debt",
+            "value": 5634311,
+            "unit": "bytes",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / mean debt",
+            "value": 1801223,
+            "unit": "bytes",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / compaction bytes per step p99",
+            "value": 6627327,
+            "unit": "bytes",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5294e618f4bfab638ac800996d21842e5a35de9c",
+          "message": "perf(vlog): hand out a cached chunked value whole (#1197)\n\n## Summary\n\n- A value stored in chunks and read whole is cached whole, as one entry\nat its head's place, so a cached read of it is a view: no allocation and\nno copy of the value. The entry weighs the memory it holds, the value's\ntable of chunks included where it keeps that.\n- A range read of a chunked value reads only the chunks it covers, those\nmissing in one request, hands the bytes out of that request where they\nare stored as is, and reads ahead of a reader that goes on in order.\n- The checksum of a long input no longer depends on where the linker\nplaces its secret.\n\n## Changes\n\n- `vlog::Accessor`: a whole read under `BlobCacheFill::Always` builds\nthe value once, out of the cached chunks and one read of the others, and\ncaches it; the chunks it took in leave the cache. A value heavier than\nthe cache keeps an entry of stays in chunks, cached out of the same read\nwhere the value was read whole. A head read beside it never takes its\nplace in the cache.\n- `multi_get`: a value stored in chunks is cached whole as a single read\ncaches it; one too heavy for that is handed out without a copy and not\ncached. A value another read is loading is taken from that read, and\nother reads take theirs from a `multi_get`, so parallel readers of one\nseparated value read and decode it once. A reader waiting on a\n`multi_get`, batched or single, decodes a value the `multi_get` has read\nand not yet decoded.\n- `multi_get`, work per key: whether any range tombstone exists is asked\nonce a batch, not once a key; a small value read on its own is no longer\nentered into the table of frames being read; an indirection is decoded\nfrom its slice, a one-byte varint without the loop, and a load is\nclaimed and closed with one hash lookup each.\n- Range reads: a run of missing chunks is one request; concurrent misses\nof a chunk share its read; a range of one cached chunk is read with no\nlist and no second lookup.\n- `vlog::read_streams`: follows the values read in order, one atomic\nword each, without a lock. Scattered reads ask for nothing ahead, one\nthat lands inside the chunk after the last one read included, and\nnothing is asked for where the page cache already holds the file. A run\nof chunks read on in order out of the page cache looks up none of its\npages: the first chunk that has to wait asks for the rest. Where a file\nsystem refuses reads that do not wait, the pages are looked up instead,\none call a read.\n- `sharded_cache`: a large entry refused and asked for again at once may\nreplace an unread one, so a few large values read over and over get into\na full cache.\n- `xxh3`: the long-input secret, the default and the seeded one, lies\nwithin one page. Placed across two, a checksum of 256 KiB took 31.5 us\ninstead of 12.3 us on a Xeon E5-2697 v4, and any change to the binary\ncould move it there.\n- `fs`: the read that must not wait (`preadv2`, `RWF_NOWAIT`) is one\nfunction for the standard and the `io_uring` backends, on 32-bit targets\ntoo.\n- The race tests of the in-memory file system run on two threads in all,\nnot two a round, which ran cross-target emulators out of memory.\n- New bench `blob_range_reads`: ranges read in order and at random, cold\nand warm.\n\n## Measurements\n\nAgainst `main` and against v8.2.0, each in runs of its own: both sides\nbuilt alike and run on the same Linux host in alternating pairs. A\ndifference is the median of the pairs' differences; \"slower in 9/16\"\ncounts the pairs in which this PR was slower. Only the two tables of\nsmall separated values were taken with the savings in `multi_get`'s work\nper key; every other table is from before them.\n\n### Whole reads\n\n`cache_census`, 512 MiB of values. The bench writes them before each\nmeasurement, and during these runs one to two cores of the host were\nbusy with work that belongs to no process of the bench, most likely the\nkernel writing that data out. It fell on both sides alike, but\ndifferences of a few percent here are weak evidence.\n\n1 MiB values, stored in chunks, against `main` (8 pairs, runner1), read\nin us:\n\n| Cache | At random, median | Difference | At random, p99 | Hot set,\nmedian | Difference |\n|---|---:|---:|---:|---:|---:|\n| 4 MiB | 321 to 213 | -33.5% | -30.6% | 79 to 0.88 | -98.9% |\n| 16 MiB | 327 to 214 | -35.2% | -33.9% | 77 to 0.88 | -98.9% |\n| 64 MiB | 343 to 217 | -37.4% | -34.0% | 77 to 0.89 | -98.9% |\n| 256 MiB | 200 to 214 | +7.9%, slower in 6/8 | -25.0% | 78 to 0.90 |\n-98.9% |\n| 1 GiB | 139 to 1.5 | -98.9% | -98.6% | 78 to 0.90 | -98.9% |\n\nWith 256 MiB the cache holds about half of the values. In `main` the\nmedian read finds some of a value's chunks cached and reads the others;\nhere a value is cached whole or not at all, and the median read is a\nmiss.\n\nThe mean of the random reads, from runs of its own (8 pairs each,\nrunner1), is lower in every pair:\n\n| Cache | Mean, `main` to PR, us | Difference | Mean, v8.2.0 to PR, us |\nDifference |\n|---|---:|---:|---:|---:|\n| 4 MiB | 329 to 217 | -34.8% | 329 to 213 | -34.5% |\n| 16 MiB | 324 to 204 | -37.5% | 326 to 200 | -38.0% |\n| 64 MiB | 337 to 170 | -48.8% | 339 to 170 | -49.4% |\n| 256 MiB | 238 to 130 | -44.7% | 238 to 132 | -43.9% |\n| 1 GiB | 139 to 1.5 | -98.9% | 137 to 1.5 | -98.9% |\n\nThe same against v8.2.0 (8 pairs, runner1):\n\n| Cache | At random, median | Difference | At random, p99 | Hot set,\nmedian | Difference |\n|---|---:|---:|---:|---:|---:|\n| 4 MiB | 318 to 210 | -34.2% | -36.7% | 79 to 0.87 | -98.9% |\n| 16 MiB | 329 to 212 | -35.0% | -33.3% | 76 to 0.87 | -98.9% |\n| 64 MiB | 353 to 211 | -39.7% | -35.9% | 76 to 0.88 | -98.9% |\n| 256 MiB | 202 to 219 | +7.6%, slower in 8/8 | -25.0% | 79 to 0.89 |\n-98.9% |\n| 1 GiB | 138 to 1.5 | -98.9% | -98.5% | 79 to 0.90 | -98.9% |\n\n128 KiB values, one frame each, against `main` (12 pairs, runner2),\nmedian read:\n\n| Cache | At random | Hot set |\n|---|---:|---:|\n| 4 MiB | -0.2% | -1.0% |\n| 16 MiB | +2.2%, slower in 9/12 | -1.5% |\n| 64 MiB | +1.0%, slower in 8/12 | -1.3% |\n| 256 MiB | -1.2% | -1.9% |\n| 1 GiB | -2.1% | -2.0% |\n\nThe same against v8.2.0, 12 pairs on each of two hosts:\n\n| Cache | At random, runner1 | At random, runner2 | Hot set, runner1 |\nHot set, runner2 |\n|---|---:|---:|---:|---:|\n| 4 MiB | +0.7%, slower in 8/12 | -0.1% | -0.8% | -1.6% |\n| 16 MiB | +1.5%, slower in 7/12 | +4.7%, slower in 7/12 | -1.0% | -1.7%\n|\n| 64 MiB | +1.0%, slower in 8/12 | -1.2% | -1.8% | -1.8% |\n| 256 MiB | -0.2% | -3.4% | -1.8% | -2.9% |\n| 1 GiB | -1.4% | -1.6% | -1.5% | -1.7% |\n\nWith 16 MiB the difference is above zero in all three runs, though no\nrun has more than 9 of its 12 pairs slower; the p99 there is 5.3% and\n6.8% higher than in v8.2.0. Both sides refuse the same share of entries\nin every round of the three runs at every cache size, so the cache\ndecides alike, and with 4 MiB, where no fewer reads miss, the difference\ndoes not repeat. No cause in the code is known.\n\n### Range reads\n\n`blob_range_reads`, values of 32 MiB, 16 pairs, runner2, glibc's\nthresholds raised so that it keeps its memory: with its defaults it\nreturns the buffers of chunks to the kernel, and how often it does moves\nthe times of warm reads more than the code does.\n\nValues cached:\n\n| Reads | Mean, `main` to PR, us | Difference | p99 | Mean, v8.2.0 to\nPR, us | Difference | p99 |\n|---|---:|---:|---:|---:|---:|---:|\n| 4 KiB in order, cold | 23 to 14 | -37.4% | -41.4% | 26 to 17 | -32.2%\n| -39.8% |\n| 4 KiB in order, warm | 2.49 to 2.51 | +0.3%, slower in 8/16 | +0.7%,\nslower in 11/16 | 2.51 to 2.49 | -0.9% | -0.4% |\n| 4 KiB at random, cold | 643 to 631 | -0.3% | -1.9% | 712 to 726 |\n+1.0%, slower in 8/16 | -2.5% |\n| 4 KiB at random, warm | 53 to 53 | -0.3% | 0.0% | 53 to 52 | -1.6% |\n-4.1% |\n| 1 MiB in order, cold | 5956 to 2775 | -54.1% | -24.4% | 6202 to 3724 |\n-38.7% | -7.2%, slower in 6/16 |\n| 1 MiB in order, warm | 414 to 420 | +1.0%, slower in 9/16 | +0.9%,\nslower in 8/16 | 434 to 429 | -1.2% | -4.0% |\n| 512 KiB at random, cold | 844 to 750 | -12.3% | -14.8% | 929 to 789 |\n-16.8% | -19.6% |\n| 512 KiB at random, warm | 173 to 174 | +0.3%, slower in 9/16 | +1.6%,\nslower in 8/16 | 177 to 182 | +1.1%, slower in 12/16 | +2.3%, slower in\n12/16 |\n\nValues not cached, the default:\n\n| Reads | Mean, `main` to PR, us | Difference | p99 | Mean, v8.2.0 to\nPR, us | Difference | p99 |\n|---|---:|---:|---:|---:|---:|---:|\n| 4 KiB in order, cold | 71 to 54 | -22.7% | -71.8% | 69 to 54 | -22.3%\n| -71.0% |\n| 4 KiB in order, warm | 48 to 47 | -0.1% | +0.5% | 48 to 47 | -0.2% |\n-0.1% |\n| 128 KiB in order, cold | 736 to 575 | -33.7% | -3.5%, slower in 7/16 |\n715 to 479 | -34.0% | -7.6%, slower in 7/16 |\n| 128 KiB in order, warm | 60 to 61 | +0.9%, slower in 11/16 | -4.5% |\n60 to 60 | +0.8%, slower in 10/16 | +0.7% |\n| 4 KiB at random, cold | 698 to 732 | +3.5%, slower in 9/16 | +1.8% |\n655 to 669 | +0.8%, slower in 10/16 | +1.7%, slower in 10/16 |\n| 4 KiB at random, warm | 71 to 71 | -0.6% | -0.5% | 69 to 69 | -0.5% |\n-0.7% |\n\nThe p99.9 of cold reads is left out: single stalls of 0.1 s and more\nfall on either side and decide it. The median of the warm 128 KiB reads\nis left out too: two reads fall into each chunk, the times form two\ngroups of equal size, and the median is the border between them.\n\n### Values too heavy to be cached whole, and chunks the cache does not\nhold\n\n16 pairs, runner1, glibc's thresholds raised, mean per call:\n\n| Reads | `main` to PR, us | Difference | v8.2.0 to PR, us | Difference\n|\n|---|---:|---:|---:|---:|\n| 10 MiB LZ4 value, cache 16 MiB | 2261 to 2125 | -5.4%, faster in every\npair | 2184 to 2130 | -3.2% |\n| Range of two chunks | 160.5 to 161.6 | +0.6%, slower in 10/16 | 198.5\nto 160.1 | -18.8% |\n| First 4 KiB of a value | 67.4 to 67.7 | -0.6% | 85.5 to 65.8 | -22.2%\n|\n| `multi_get` of a 10 MiB value and two small ones, stored as is | 2173\nto 2177 | +0.4%, slower in 9/16 | 2956 to 2138 | -27.8% |\n| The same, LZ4, text | 7003 to 6897 | -1.2% | 8409 to 6905 | -18.9% |\n| The same, LZ4, long runs of repeated bytes | 1573 to 1578 | -0.9% |\n1452 to 1563 | +5.5%, slower in 15/16 |\n| The same, one value again and again | 1565 to 1517 | -1.6% | 1445 to\n1532 | +6.2%, slower in 16/16 |\n\nThe gains and the losses against v8.2.0 that are absent against `main`\nare in `main` already; the last two came with `lz4_flex` 1.\n\n### `multi_get` of small separated values\n\n1 KiB values in blob files, one thread, values in the page cache and not\nin the block cache, the default settings; 40 pairs a run, against `main`\non runner2 and against v8.2.0 on runner1. The host was not confirmed\nquiet during the run against `main`.\n\n| Keys a batch | Median, `main` to PR, us | Difference | p90 | Median,\nv8.2.0 to PR, us | Difference | p90 |\n|---|---:|---:|---:|---:|---:|---:|\n| 100 | 980 to 968 | -1.8%, slower in 14/40 | -2.1% | 884 to 872 |\n-1.3%, slower in 11/40 | -1.7% |\n| 1000 | 7425 to 7313 | -0.6%, slower in 17/40 | -0.8% | 7178 to 6950 |\n-2.3%, slower in 8/40 | -1.9% |\n| 4000 | 20908 to 20531 | -2.6%, slower in 9/40 | -2.8% | 20395 to 19504\n| -3.2%, slower in 2/40 | -4.0% |\n\nUnder callgrind a batch of 1000 keys takes 13437 instructions a key,\n13866 in `main`: 3.1% fewer, with 7.5 fewer L1 data misses and 6.2 more\nL1 instruction misses a key. With sharing of loads forced on from the\nfirst one it takes 15329, 14533 in `main`: 5.5% more, the price of the\ntickets other readers wait on, which `main` does not issue inside a\n`multi_get`. By default loads are shared only once they take long enough\nto be worth it, which reads out of the page cache do not, so small\nvalues read from there gain nothing from parallel readers.\n\nThe same reads with sharing forced on, which a cache does with a\ncoalescing threshold of zero; median call, 10 pairs, against `main` on\nrunner2 and against v8.2.0 on runner1:\n\n| Readers | Keys a batch | `main` to PR, us | Difference | v8.2.0 to PR,\nus | Difference |\n|---|---:|---:|---:|---:|---:|\n| One thread | 100 | 1040 to 1035 | -0.8% | 980 to 987 | +2.1%, slower\nin 6/10 |\n| One thread | 1000 | 8662 to 9009 | +2.9%, slower in 8/10 | 8559 to\n8794 | +2.3%, slower in 8/10 |\n| One thread | 4000 | 21161 to 22567 | +8.3%, slower in 10/10 | 20171 to\n22861 | +10.5%, slower in 10/10 |\n| Two threads, the same keys | 100 | 1481 to 1368 | -7.9% | 1355 to 1316\n| -2.5% |\n| Two threads, the same keys | 1000 | 8339 to 7855 | -7.8% | 8095 to\n7292 | -8.7% |\n| Two threads, the same keys | 4000 | 27093 to 21971 | -19.5% | 25796 to\n21391 | -16.3% |\n| Eight threads, the same keys | 100 | 2629 to 2044 | -21.9% | 2618 to\n1989 | -23.6% |\n| Eight threads, the same keys | 1000 | 17013 to 11450 | -32.1% | 16615\nto 10933 | -34.0% |\n| Eight threads, the same keys | 4000 | 47372 to 23725 | -49.6% | 46771\nto 23192 | -50.4% |\n\nA lone batch of 4000 keys pays for sharing with nobody to share with: up\nto 0.7 us a key. Under the default threshold loads are shared once a\nread takes 64 us or more, about 1% of it. The likely cause is that all\n4000 loads are registered at once, more than a queue takes at a time;\n#1196 takes up what a `multi_get` costs a key.\n\n### Parallel `multi_get`\n\nFour 1 MiB LZ4 values out of 256, cache 64 MiB, 8 pairs. runner4, which\nother work shared during the runs; mean per call.\n\nglibc's defaults, this PR faster in every pair:\n\n| Readers | `main` to PR, us | Difference | p99 | v8.2.0 to PR, us |\nDifference | p99 |\n|---|---:|---:|---:|---:|---:|---:|\n| One thread | 3985 to 1982 | -50.7% | -42.5% | 4029 to 1902 | -53.8% |\n-43.4% |\n| Eight threads asking for the same batches at once | 6972 to 1354 |\n-80.6% | -82.7% | 6482 to 1338 | -79.4% | -77.9% |\n| Eight threads, half of them reading the same values one by one | 4359\nto 2096 | -52.3% | -59.2% | 4429 to 1953 | -53.8% | -46.3% |\n\nglibc's thresholds raised:\n\n| Readers | `main` to PR, us | Difference | p99 | v8.2.0 to PR, us |\nDifference | p99 |\n|---|---:|---:|---:|---:|---:|---:|\n| One thread | 2066 to 1883 | -10.9% | +9.5%, slower in 6/8 | 2492 to\n1861 | -25.5% | -9.0% |\n| Eight threads, the same batches | 3830 to 1275 | -67.1% | -62.9% |\n4380 to 1263 | -71.0% | -65.3% |\n| Eight threads, half one by one | 3427 to 2003 | -40.0% | -6.4%, slower\nin 4/8 | 3850 to 2187 | -45.5% | -24.4% |\n\nTwo losses with the thresholds raised:\n\n- One thread: the median call is 8.2% slower than in `main`, in every\npair. `main` does not cache a chunked value a `multi_get` reads; caching\nit writes a miss into the memory of an evicted value.\n- The last row on another host, runner1, against v8.2.0: mean -37.4%,\np99 +13.3%, slower in 7 pairs of 8. The likely cause is that a value's\nmemory goes back to the arena of the thread that allocated it, and the\nnext thread to lead a load takes page faults for its own. With one\narena, on runner4, the p99 is 27.5% lower than in `main` and 43% lower\nthan in v8.2.0.\n\nOther allocators are not measured.\n\n### Against RocksDB\n\nValues of 4 MiB, 8 pairs, runner1, our time over RocksDB's, below 1 is\nfaster:\n\n| Reads | `main` to PR | v8.2.0 to PR |\n|---|---:|---:|\n| `multi_get`, blob files | 0.381 to 0.379 | 0.379 to 0.380 |\n| `multi_get`, in the tree, in memory | 0.986 to 0.990 | 0.976 to 0.999\n|\n| Point read, blob files | 0.172 to 0.172 | 0.171 to 0.171 |\n| Point read, in the tree | 0.722 to 0.727 | 0.722 to 0.728 |\n\nThe in-memory `multi_get` is 1.7% slower than in v8.2.0 (16 pairs,\nslower in 14), about 0.2 us a call. With functions and blocks aligned\nalike on both sides the difference is 0.2%, slower in 8 pairs of 16: it\nis the placement of the code, not work it does.\n\nSmall records kept in the tree (1 GiB of them, cache 256 MiB, 12 pairs,\nrunner1):\n\n| Reads | Mean against `main` | Mean against v8.2.0 | Time over\nRocksDB's |\n|---|---:|---:|---:|\n| Batches of 100 keys | -0.6% | +0.8%, slower in 8/12 | 1.21 to 1.22 |\n| Ranges of 100 rows | -1.0% | +0.3%, slower in 8/12 | 0.66 |\n\nBatches of 100 small keys stay about 21% behind RocksDB, as before.\n\n## Testing\n\nThe unit tests of the changed modules and the integration tests of\n`multi_get` and of range tombstones pass, formatting and lints with\nevery feature too; the full suite, doc tests included, on every platform\nis CI's. The documentation builds without warnings on the latest stable\nRust; the `no_std` build compiles for `thumbv7em-none-eabihf`.\n\nReplaces #1191.\n\nCloses #1166\n\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Range reads of large values can reuse and cache covered chunks, with\nread-ahead for sequential access. Full reads can cache the complete\nvalue when it fits.\n* Related reads can share in-progress or cached data, reducing duplicate\nreads.\n* Added a benchmark for blob range-read performance; cache census\nresults now include average read time.\n\n* **Bug Fixes**\n* Improved cache handling to avoid retaining a full value and its chunks\nunnecessarily.\n* Added safeguards for partial reads, checksums, and concurrent read\nbehavior.\n\n* **Documentation**\n* Clarified chunked-value caching and memory retention during range\nreads.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-30T00:46:34+02:00",
+          "tree_id": "f913e08af9451007c5144f19b2fd0cbcdc827cb6",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/5294e618f4bfab638ac800996d21842e5a35de9c"
+        },
+        "date": 1798590763546,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / narrow-records bytes read per row",
+            "value": 40.536285,
+            "unit": "B/row",
+            "extra": "keys: 200000 | rows: 200000 | read: 8107257 B | decoded: 8021523 B | copied: 9000000 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 345.744694ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / narrow-records bytes decoded per row",
+            "value": 40.107615,
+            "unit": "B/row",
+            "extra": "keys: 200000 | rows: 200000 | read: 8107257 B | decoded: 8021523 B | copied: 9000000 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 345.744694ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / narrow-records bytes copied per row",
+            "value": 45,
+            "unit": "B/row",
+            "extra": "keys: 200000 | rows: 200000 | read: 8107257 B | decoded: 8021523 B | copied: 9000000 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 345.744694ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-records-full-read bytes read per row",
+            "value": 4215,
+            "unit": "B/row",
+            "extra": "keys: 50000 | rows: 50000 | read: 210750000 B | decoded: 209100000 B | copied: 33368178 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 350.99128ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-records-full-read bytes decoded per row",
+            "value": 4182,
+            "unit": "B/row",
+            "extra": "keys: 50000 | rows: 50000 | read: 210750000 B | decoded: 209100000 B | copied: 33368178 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 350.99128ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-records-full-read bytes copied per row",
+            "value": 668.93714,
+            "unit": "B/row",
+            "extra": "keys: 50000 | rows: 50000 | read: 210750000 B | decoded: 209100000 B | copied: 33446857 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 417.175402ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / mixed-value-sizes bytes read per row",
+            "value": 865.41186,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 86541186 B | decoded: 86211153 B | copied: 35087118 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 249.556178ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / mixed-value-sizes bytes decoded per row",
+            "value": 862.11153,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 86541186 B | decoded: 86211153 B | copied: 35087118 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 249.556178ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / mixed-value-sizes bytes copied per row",
+            "value": 351.34298,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 86541186 B | decoded: 86211153 B | copied: 35134298 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.361701ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base bytes read per row",
+            "value": 214.95729,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21495729 B | decoded: 20883678 B | copied: 18800094 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 788.792629ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base bytes decoded per row",
+            "value": 208.83678,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21495729 B | decoded: 20883678 B | copied: 18800094 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 788.792629ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base bytes copied per row",
+            "value": 188.00094,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21495729 B | decoded: 20883678 B | copied: 18800094 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 788.792629ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan bytes read per row",
+            "value": 211.01705,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 158.338385ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan bytes decoded per row",
+            "value": 206.48351,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 158.338385ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan bytes copied per row",
+            "value": 149.31016,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 158.338385ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan bytes materialized per row",
+            "value": 149.31016,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 158.338385ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan retained payload",
+            "value": 177136,
+            "unit": "B",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 158.338385ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan bytes read to first batch",
+            "value": 269587,
+            "unit": "B",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 158.338385ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / versions-deletes-tombstones bytes read per row",
+            "value": 130.81034210526315,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 76000 | read: 9941586 B | decoded: 9846513 B | copied: 10013359 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 265.053212ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / versions-deletes-tombstones bytes decoded per row",
+            "value": 129.55938157894738,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 76000 | read: 9941586 B | decoded: 9846513 B | copied: 10013359 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 265.053212ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / versions-deletes-tombstones bytes copied per row",
+            "value": 131.75472368421052,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 76000 | read: 9941586 B | decoded: 9846513 B | copied: 10013359 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 265.053212ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-sparse bytes read per row",
+            "value": 4249.199806013579,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1031 | read: 4380925 B | decoded: 4210810 B | copied: 293835 B | materialized: 293835 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 114.007598ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-sparse bytes decoded per row",
+            "value": 4084.199806013579,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1031 | read: 4380925 B | decoded: 4210810 B | copied: 293835 B | materialized: 293835 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 114.007598ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-sparse bytes copied per row",
+            "value": 285,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1031 | read: 4380925 B | decoded: 4210810 B | copied: 293835 B | materialized: 293835 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 114.007598ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-sparse bytes materialized per row",
+            "value": 285,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1031 | read: 4380925 B | decoded: 4210810 B | copied: 293835 B | materialized: 293835 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 114.007598ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-near-full bytes read per row",
+            "value": 340.1047555555555,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 30609428 B | decoded: 29737733 B | copied: 24990376 B | materialized: 24990376 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 245.302867ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-near-full bytes decoded per row",
+            "value": 330.41925555555554,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 30609428 B | decoded: 29737733 B | copied: 24990376 B | materialized: 24990376 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 245.302867ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-near-full bytes copied per row",
+            "value": 277.67084444444447,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 30609428 B | decoded: 29737733 B | copied: 24990376 B | materialized: 24990376 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 245.302867ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / selective-scan-near-full bytes materialized per row",
+            "value": 277.67084444444447,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 30609428 B | decoded: 29737733 B | copied: 24990376 B | materialized: 24990376 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 245.302867ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment bytes read per row",
+            "value": 286.70793,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 198.631506ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment bytes decoded per row",
+            "value": 281.58666,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 198.631506ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment bytes copied per row",
+            "value": 0,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 198.631506ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment bytes materialized per row",
+            "value": 277.55176,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 198.631506ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment retained payload",
+            "value": 16098,
+            "unit": "B",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 198.631506ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment bytes read to first batch",
+            "value": 16629,
+            "unit": "B",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 198.631506ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 bytes read per row",
+            "value": 298.36368,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.026489ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 bytes decoded per row",
+            "value": 290.9664,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.026489ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 bytes copied per row",
+            "value": 277.55168,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.026489ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 bytes materialized per row",
+            "value": 277.55168,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.026489ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 retained payload",
+            "value": 132496,
+            "unit": "B",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.026489ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 bytes read to first batch",
+            "value": 138440,
+            "unit": "B",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 248.026489ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed bytes read per row",
+            "value": 8316.1323,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 10000 | read: 83161323 B | decoded: 82408881 B | copied: 82501749 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 82981701 B | elapsed: 44.730093ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed bytes decoded per row",
+            "value": 8240.8881,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 10000 | read: 83161323 B | decoded: 82408881 B | copied: 82501749 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 82981701 B | elapsed: 44.730093ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed bytes copied per row",
+            "value": 8250.1749,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 10000 | read: 83161323 B | decoded: 82408881 B | copied: 82501749 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 82981701 B | elapsed: 44.730093ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered bytes read per row",
+            "value": 8330.3205,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 10000 | read: 83303205 B | decoded: 82548882 B | copied: 61882500 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 62242500 B | elapsed: 72.279032ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered bytes decoded per row",
+            "value": 8254.8882,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 10000 | read: 83303205 B | decoded: 82548882 B | copied: 61882500 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 62242500 B | elapsed: 72.279032ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered bytes copied per row",
+            "value": 6188.25,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 10000 | read: 83303205 B | decoded: 82548882 B | copied: 61882500 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 62242500 B | elapsed: 72.279032ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn bytes read per row",
+            "value": 8316.15161111111,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690729 B | decoded: 148336307 B | copied: 147973434 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 148834266 B | elapsed: 109.801554ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn bytes decoded per row",
+            "value": 8240.905944444445,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690729 B | decoded: 148336307 B | copied: 147973434 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 148834266 B | elapsed: 109.801554ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn bytes copied per row",
+            "value": 8220.746333333333,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690729 B | decoded: 148336307 B | copied: 147973434 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 148834266 B | elapsed: 109.801554ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn relocated bytes per reclaimed byte",
+            "value": 0,
+            "unit": "B/B",
+            "extra": "keys: 18000 | relocated: 0 B | reclaimed: 58093000 B | blob files: 11\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn-one-group bytes read per row",
+            "value": 8316.153222222223,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690758 B | decoded: 148336336 B | copied: 147989936 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 148850864 B | elapsed: 108.54189ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn-one-group bytes decoded per row",
+            "value": 8240.907555555556,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690758 B | decoded: 148336336 B | copied: 147989936 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 148850864 B | elapsed: 108.54189ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn-one-group bytes copied per row",
+            "value": 8221.663111111111,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690758 B | decoded: 148336336 B | copied: 147989936 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 148850864 B | elapsed: 108.54189ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-well-placed-churn-one-group relocated bytes per reclaimed byte",
+            "value": 0.42857142857142855,
+            "unit": "B/B",
+            "extra": "keys: 18000 | relocated: 24897000 B | reclaimed: 58093000 B | blob files: 10\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn bytes read per row",
+            "value": 8316.154722222222,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690785 B | decoded: 148336363 B | copied: 143773675 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 144610075 B | elapsed: 111.697031ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn bytes decoded per row",
+            "value": 8240.909055555556,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690785 B | decoded: 148336363 B | copied: 143773675 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 144610075 B | elapsed: 111.697031ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn bytes copied per row",
+            "value": 7987.426388888889,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690785 B | decoded: 148336363 B | copied: 143773675 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 144610075 B | elapsed: 111.697031ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn relocated bytes per reclaimed byte",
+            "value": 0.10717836548021475,
+            "unit": "B/B",
+            "extra": "keys: 18000 | relocated: 13419483 B | reclaimed: 125207013 B | blob files: 14\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn-one-group bytes read per row",
+            "value": 8316.143277777777,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690579 B | decoded: 148336157 B | copied: 146950310 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 147805190 B | elapsed: 110.774638ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn-one-group bytes decoded per row",
+            "value": 8240.897611111111,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690579 B | decoded: 148336157 B | copied: 146950310 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 147805190 B | elapsed: 110.774638ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn-one-group bytes copied per row",
+            "value": 8163.906111111111,
+            "unit": "B/row",
+            "extra": "keys: 18000 | rows: 18000 | read: 149690579 B | decoded: 148336157 B | copied: 146950310 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 147805190 B | elapsed: 110.774638ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-scattered-churn-one-group relocated bytes per reclaimed byte",
+            "value": 0.29411764705882354,
+            "unit": "B/B",
+            "extra": "keys: 18000 | relocated: 41495000 B | reclaimed: 141083000 B | blob files: 13\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-filtered-before-fetch bytes read per row",
+            "value": 16361.564356435643,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 101 | read: 1652518 B | decoded: 1585477 B | copied: 8040 B | materialized: 834145 B | payload useful: 1409 B | payload incidental: 106995 B | blob prefetched: 0 B | elapsed: 18.65362ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-filtered-before-fetch bytes decoded per row",
+            "value": 15697.79207920792,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 101 | read: 1652518 B | decoded: 1585477 B | copied: 8040 B | materialized: 834145 B | payload useful: 1409 B | payload incidental: 106995 B | blob prefetched: 0 B | elapsed: 18.65362ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-filtered-before-fetch bytes copied per row",
+            "value": 79.60396039603961,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 101 | read: 1652518 B | decoded: 1585477 B | copied: 8040 B | materialized: 834145 B | payload useful: 1409 B | payload incidental: 106995 B | blob prefetched: 0 B | elapsed: 18.65362ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-filtered-before-fetch bytes materialized per row",
+            "value": 8258.861386138615,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 101 | read: 1652518 B | decoded: 1585477 B | copied: 8040 B | materialized: 834145 B | payload useful: 1409 B | payload incidental: 106995 B | blob prefetched: 0 B | elapsed: 18.65362ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-filtered-before-fetch payload bytes useful per row",
+            "value": 13.950495049504951,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 101 | read: 1652518 B | decoded: 1585477 B | copied: 8040 B | materialized: 834145 B | payload useful: 1409 B | payload incidental: 106995 B | blob prefetched: 0 B | elapsed: 18.65362ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / blobs-filtered-before-fetch payload bytes incidental per row",
+            "value": 1059.3564356435643,
+            "unit": "B/row",
+            "extra": "keys: 10000 | rows: 101 | read: 1652518 B | decoded: 1585477 B | copied: 8040 B | materialized: 834145 B | payload useful: 1409 B | payload incidental: 106995 B | blob prefetched: 0 B | elapsed: 18.65362ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-cells-projected bytes read per row",
+            "value": 64.75121,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 6475121 B | decoded: 6033482 B | copied: 5700319 B | materialized: 2508452 B | payload useful: 6201 B | payload incidental: 2344 B | blob prefetched: 0 B | elapsed: 144.5436ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-cells-projected bytes decoded per row",
+            "value": 60.33482,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 6475121 B | decoded: 6033482 B | copied: 5700319 B | materialized: 2508452 B | payload useful: 6201 B | payload incidental: 2344 B | blob prefetched: 0 B | elapsed: 144.5436ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-cells-projected bytes copied per row",
+            "value": 57.00319,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 6475121 B | decoded: 6033482 B | copied: 5700319 B | materialized: 2508452 B | payload useful: 6201 B | payload incidental: 2344 B | blob prefetched: 0 B | elapsed: 144.5436ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-cells-projected bytes materialized per row",
+            "value": 25.08452,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 6475121 B | decoded: 6033482 B | copied: 5700319 B | materialized: 2508452 B | payload useful: 6201 B | payload incidental: 2344 B | blob prefetched: 0 B | elapsed: 144.5436ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-cells-projected payload bytes useful per row",
+            "value": 0.06201,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 6475121 B | decoded: 6033482 B | copied: 5700319 B | materialized: 2508452 B | payload useful: 6201 B | payload incidental: 2344 B | blob prefetched: 0 B | elapsed: 144.5436ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / wide-cells-projected payload bytes incidental per row",
+            "value": 0.02344,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 6475121 B | decoded: 6033482 B | copied: 5700319 B | materialized: 2508452 B | payload useful: 6201 B | payload incidental: 2344 B | blob prefetched: 0 B | elapsed: 144.5436ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / metadata-only-update bytes read per row",
+            "value": 92.77101,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 9277101 B | decoded: 8603043 B | copied: 18396410 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 1.214728656s\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / metadata-only-update bytes decoded per row",
+            "value": 86.03043,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 9277101 B | decoded: 8603043 B | copied: 18396410 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 1.214728656s\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / metadata-only-update bytes copied per row",
+            "value": 183.9641,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | read: 9277101 B | decoded: 8603043 B | copied: 18396410 B | materialized: 0 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 1.214728656s\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / metadata-only-update payload bytes written per row",
+            "value": 0,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 100000 | payload written: 0 B\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-clustered bytes read per row",
+            "value": 4485.195454545455,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 4933715 B | decoded: 4238471 B | copied: 166732 B | materialized: 146812 B | payload useful: 82992 B | payload incidental: 22672 B | blob prefetched: 0 B | elapsed: 174.587087ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-clustered bytes decoded per row",
+            "value": 3853.1554545454546,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 4933715 B | decoded: 4238471 B | copied: 166732 B | materialized: 146812 B | payload useful: 82992 B | payload incidental: 22672 B | blob prefetched: 0 B | elapsed: 174.587087ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-clustered bytes copied per row",
+            "value": 151.57454545454544,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 4933715 B | decoded: 4238471 B | copied: 166732 B | materialized: 146812 B | payload useful: 82992 B | payload incidental: 22672 B | blob prefetched: 0 B | elapsed: 174.587087ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-clustered bytes materialized per row",
+            "value": 133.46545454545455,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 4933715 B | decoded: 4238471 B | copied: 166732 B | materialized: 146812 B | payload useful: 82992 B | payload incidental: 22672 B | blob prefetched: 0 B | elapsed: 174.587087ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-clustered payload bytes useful per row",
+            "value": 75.44727272727273,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 4933715 B | decoded: 4238471 B | copied: 166732 B | materialized: 146812 B | payload useful: 82992 B | payload incidental: 22672 B | blob prefetched: 0 B | elapsed: 174.587087ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-clustered payload bytes incidental per row",
+            "value": 20.61090909090909,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 4933715 B | decoded: 4238471 B | copied: 166732 B | materialized: 146812 B | payload useful: 82992 B | payload incidental: 22672 B | blob prefetched: 0 B | elapsed: 174.587087ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page bytes read per row",
+            "value": 4175.1585,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16700634 B | decoded: 15533655 B | copied: 685206 B | materialized: 562824 B | payload useful: 416 B | payload incidental: 8344 B | blob prefetched: 0 B | elapsed: 199.239146ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page bytes decoded per row",
+            "value": 3883.41375,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16700634 B | decoded: 15533655 B | copied: 685206 B | materialized: 562824 B | payload useful: 416 B | payload incidental: 8344 B | blob prefetched: 0 B | elapsed: 199.239146ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page bytes copied per row",
+            "value": 171.3015,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16700634 B | decoded: 15533655 B | copied: 685206 B | materialized: 562824 B | payload useful: 416 B | payload incidental: 8344 B | blob prefetched: 0 B | elapsed: 199.239146ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page bytes materialized per row",
+            "value": 140.706,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16700634 B | decoded: 15533655 B | copied: 685206 B | materialized: 562824 B | payload useful: 416 B | payload incidental: 8344 B | blob prefetched: 0 B | elapsed: 199.239146ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page payload bytes useful per row",
+            "value": 0.104,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16700634 B | decoded: 15533655 B | copied: 685206 B | materialized: 562824 B | payload useful: 416 B | payload incidental: 8344 B | blob prefetched: 0 B | elapsed: 199.239146ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page payload bytes incidental per row",
+            "value": 2.086,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16700634 B | decoded: 15533655 B | copied: 685206 B | materialized: 562824 B | payload useful: 416 B | payload incidental: 8344 B | blob prefetched: 0 B | elapsed: 199.239146ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page-eager bytes read per row",
+            "value": 4175.31275,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 257.429875ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page-eager bytes decoded per row",
+            "value": 3883.54325,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 257.429875ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page-eager bytes copied per row",
+            "value": 3781.40175,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 257.429875ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page-eager bytes materialized per row",
+            "value": 3334.756,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 257.429875ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page-eager payload bytes useful per row",
+            "value": 2.296,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 257.429875ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-sparse-one-per-page-eager payload bytes incidental per row",
+            "value": 0.172,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 4000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 257.429875ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full bytes read per row",
+            "value": 185.56945555555555,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 13618291 B | materialized: 12009024 B | payload useful: 7592 B | payload incidental: 1624 B | blob prefetched: 0 B | elapsed: 297.649974ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full bytes decoded per row",
+            "value": 172.6019222222222,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 13618291 B | materialized: 12009024 B | payload useful: 7592 B | payload incidental: 1624 B | blob prefetched: 0 B | elapsed: 297.649974ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full bytes copied per row",
+            "value": 151.31434444444446,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 13618291 B | materialized: 12009024 B | payload useful: 7592 B | payload incidental: 1624 B | blob prefetched: 0 B | elapsed: 297.649974ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full bytes materialized per row",
+            "value": 133.4336,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 13618291 B | materialized: 12009024 B | payload useful: 7592 B | payload incidental: 1624 B | blob prefetched: 0 B | elapsed: 297.649974ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full payload bytes useful per row",
+            "value": 0.08435555555555556,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 13618291 B | materialized: 12009024 B | payload useful: 7592 B | payload incidental: 1624 B | blob prefetched: 0 B | elapsed: 297.649974ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full payload bytes incidental per row",
+            "value": 0.018044444444444443,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 13618291 B | materialized: 12009024 B | payload useful: 7592 B | payload incidental: 1624 B | blob prefetched: 0 B | elapsed: 297.649974ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full-eager bytes read per row",
+            "value": 185.56945555555555,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 281.183618ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full-eager bytes decoded per row",
+            "value": 172.6019222222222,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 281.183618ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full-eager bytes copied per row",
+            "value": 168.0623,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 281.183618ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full-eager bytes materialized per row",
+            "value": 148.21137777777778,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 281.183618ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full-eager payload bytes useful per row",
+            "value": 0.10204444444444444,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 281.183618ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-near-full-eager payload bytes incidental per row",
+            "value": 0.007644444444444444,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 90000 | read: 16701251 B | decoded: 15534173 B | copied: 15125607 B | materialized: 13339024 B | payload useful: 9184 B | payload incidental: 688 B | blob prefetched: 0 B | elapsed: 281.183618ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered bytes read per row",
+            "value": 10308.785454545454,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 11339664 B | decoded: 6458034 B | copied: 359622 B | materialized: 146796 B | payload useful: 93177 B | payload incidental: 2092716 B | blob prefetched: 4828080 B | elapsed: 703.723107ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered bytes decoded per row",
+            "value": 5870.94,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 11339664 B | decoded: 6458034 B | copied: 359622 B | materialized: 146796 B | payload useful: 93177 B | payload incidental: 2092716 B | blob prefetched: 4828080 B | elapsed: 703.723107ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered bytes copied per row",
+            "value": 326.9290909090909,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 11339664 B | decoded: 6458034 B | copied: 359622 B | materialized: 146796 B | payload useful: 93177 B | payload incidental: 2092716 B | blob prefetched: 4828080 B | elapsed: 703.723107ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered bytes materialized per row",
+            "value": 133.45090909090908,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 11339664 B | decoded: 6458034 B | copied: 359622 B | materialized: 146796 B | payload useful: 93177 B | payload incidental: 2092716 B | blob prefetched: 4828080 B | elapsed: 703.723107ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered payload bytes useful per row",
+            "value": 84.70636363636363,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 11339664 B | decoded: 6458034 B | copied: 359622 B | materialized: 146796 B | payload useful: 93177 B | payload incidental: 2092716 B | blob prefetched: 4828080 B | elapsed: 703.723107ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered payload bytes incidental per row",
+            "value": 1902.469090909091,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 11339664 B | decoded: 6458034 B | copied: 359622 B | materialized: 146796 B | payload useful: 93177 B | payload incidental: 2092716 B | blob prefetched: 4828080 B | elapsed: 703.723107ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered-eager bytes read per row",
+            "value": 20393.49,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 22432839 B | decoded: 17236521 B | copied: 16396252 B | materialized: 13339024 B | payload useful: 9509 B | payload incidental: 1032 B | blob prefetched: 4828080 B | elapsed: 283.144565ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered-eager bytes decoded per row",
+            "value": 15669.564545454545,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 22432839 B | decoded: 17236521 B | copied: 16396252 B | materialized: 13339024 B | payload useful: 9509 B | payload incidental: 1032 B | blob prefetched: 4828080 B | elapsed: 283.144565ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered-eager bytes copied per row",
+            "value": 14905.683636363636,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 22432839 B | decoded: 17236521 B | copied: 16396252 B | materialized: 13339024 B | payload useful: 9509 B | payload incidental: 1032 B | blob prefetched: 4828080 B | elapsed: 283.144565ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered-eager bytes materialized per row",
+            "value": 12126.385454545454,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 22432839 B | decoded: 17236521 B | copied: 16396252 B | materialized: 13339024 B | payload useful: 9509 B | payload incidental: 1032 B | blob prefetched: 4828080 B | elapsed: 283.144565ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered-eager payload bytes useful per row",
+            "value": 8.644545454545455,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 22432839 B | decoded: 17236521 B | copied: 16396252 B | materialized: 13339024 B | payload useful: 9509 B | payload incidental: 1032 B | blob prefetched: 4828080 B | elapsed: 283.144565ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-ref-filtered-eager payload bytes incidental per row",
+            "value": 0.9381818181818182,
+            "unit": "B/row",
+            "extra": "keys: 100000 | rows: 1100 | read: 22432839 B | decoded: 17236521 B | copied: 16396252 B | materialized: 13339024 B | payload useful: 9509 B | payload incidental: 1032 B | blob prefetched: 4828080 B | elapsed: 283.144565ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / compaction-one-segment encoded share of output",
+            "value": 0,
+            "unit": "B/B",
+            "extra": "keys: 100000 | rows: 100000 | output: 31521190 B | copied: 31521190 B\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / compaction-overlap-8 encoded share of output",
+            "value": 1,
+            "unit": "B/B",
+            "extra": "keys: 100000 | rows: 100000 | output: 31544948 B | copied: 0 B\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / compaction-row-updates-over-columnar-base encoded share of output",
+            "value": 1,
+            "unit": "B/B",
+            "extra": "keys: 100000 | rows: 100000 | output: 23279247 B | copied: 0 B\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / compaction-wide-cells encoded share of output",
+            "value": 0,
+            "unit": "B/B",
+            "extra": "keys: 100000 | rows: 100000 | output: 9665444 B | copied: 9665444 B\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / compaction bytes per written byte",
+            "value": 2.184361465517241,
+            "unit": "x",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / tables per merge",
+            "value": 5.280701754385965,
+            "unit": "tables",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / output tables per merge",
+            "value": 4.368421052631579,
+            "unit": "tables",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / peak debt",
+            "value": 5780497,
+            "unit": "bytes",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / mean debt",
+            "value": 2032537.7826086956,
+            "unit": "bytes",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / compaction bytes per step p99",
+            "value": 5926911,
+            "unit": "bytes",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / compaction bytes per written byte",
+            "value": 2.3234019396551724,
             "unit": "x",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           },
