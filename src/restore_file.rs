@@ -10,7 +10,7 @@
 
 use crate::file::{BLOBS_FOLDER, BlobDirEntry, RESTORE_MARKER_FILE, TableDirEntry};
 use crate::fs::{Fs, FsFile, FsOpenOptions, SyncMode};
-use crate::table::Table;
+use crate::table::{RecoverParams, Table};
 use crate::version::recovery::{RecoveredTable, Recovery};
 use crate::vlog::BlobFileId;
 use crate::{AbstractTree, Checksum, Config, Error, TableId, UserKey};
@@ -87,7 +87,8 @@ impl Target<'_> {
             Covered::FromKey(_, None) => return Ok(0),
             Covered::FromKey(id, Some(bound)) => (id, bound),
         };
-        match open_table(self.config, fs, path, id).and_then(|t| t.punch_offset_for(bound)) {
+        let table = Table::recover(table_params(self.config, fs, path, id));
+        match table.and_then(|table| table.punch_offset_for(bound)) {
             Ok(offset) => Ok(offset),
             Err(e) => graded_as_damage(e).map(|_| 0),
         }
@@ -170,7 +171,8 @@ impl Target<'_> {
     /// Carries over the part below `start`, which no digest covers: a view of
     /// the file from before the cut may still be read, and what was punched
     /// out of the live file must not take up space again. So it is the live
-    /// file's where that reads, and the copy's where it does not.
+    /// file's where that reads, and the copy's where it does not, up to the end
+    /// of a copy that is too short: the digest tells it.
     fn write_uncovered(
         &self,
         source: &dyn FsFile,
@@ -186,19 +188,20 @@ impl Target<'_> {
         while offset < start {
             let want =
                 usize::try_from(start - offset).map_or(buf.len(), |left| left.min(buf.len()));
-            let Some(chunk) = buf.get_mut(..want) else {
-                break;
-            };
+            let (chunk, _) = buf.split_at_mut(want);
             let from_live = live
                 .as_ref()
                 .is_some_and(|live| matches!(live.read_at(chunk, offset), Ok(n) if n == want));
-            if !from_live && source.read_at(chunk, offset)? != want {
-                return Err(Error::from(crate::io::Error::from(
-                    crate::io::ErrorKind::UnexpectedEof,
-                )));
+            let read = if from_live {
+                want
+            } else {
+                source.read_at(chunk, offset)?
+            };
+            if read == 0 {
+                break;
             }
-            write_but_holes(out, chunk, offset)?;
-            offset += want as u64;
+            write_but_holes(out, chunk.split_at(read).0, offset)?;
+            offset += read as u64;
         }
         Ok(())
     }
@@ -255,8 +258,8 @@ fn digest_from(
     }
 }
 
-/// Writes `chunk` at `offset`, a multiple of [`PAGE`], but for its pages of
-/// zeros: past the end written so far, or over a length set, those are holes.
+/// Writes `chunk` at `offset` but for its [`PAGE`]s of zeros: past the end
+/// written so far, or over a length set, those are holes.
 fn write_but_holes(out: &mut dyn FsFile, chunk: &[u8], offset: u64) -> crate::Result<()> {
     let mut write = |from: usize, to: usize| -> crate::Result<()> {
         if let Some(run) = chunk.get(from..to).filter(|run| !run.is_empty()) {
@@ -277,9 +280,10 @@ fn write_but_holes(out: &mut dyn FsFile, chunk: &[u8], offset: u64) -> crate::Re
     write(run, at)
 }
 
-/// Opens the table at `path` apart from any tree: its reads go to a cache of
-/// its own, so blocks of an unverified copy reach no other reader.
-fn open_table(config: &Config, fs: &Arc<dyn Fs>, path: &Path, id: TableId) -> crate::Result<Table> {
+/// To open the table at `path` apart from any tree: under a tree id of its
+/// own, so the blocks of an unverified file reach no other reader. The cache is
+/// the configured one: by what it admits an open decides which blocks to read.
+fn table_params(config: &Config, fs: &Arc<dyn Fs>, path: &Path, id: TableId) -> RecoverParams {
     let mut params = crate::repair::repair_recover_params(
         config,
         path.to_path_buf(),
@@ -288,8 +292,8 @@ fn open_table(config: &Config, fs: &Arc<dyn Fs>, path: &Path, id: TableId) -> cr
         Arc::clone(fs),
         None,
     );
-    params.cache = Arc::new(crate::Cache::with_capacity_bytes(0));
-    Table::recover(params)
+    params.tree_id = crate::tree::inner::get_next_tree_id();
+    params
 }
 
 /// `Ok` with a failure that says the file is damaged or gone, `Err` with one
@@ -671,13 +675,12 @@ fn restore_closed(targets: &[Target<'_>], copy: &Path) -> crate::Result<bool> {
             return Ok(false);
         }
     }
-    let Some(target) = targets.first() else {
-        return Ok(false);
-    };
-    let staged = target.stage(copy)?;
-    target.publish(&staged)?;
-    target.sync_folder()?;
-    Ok(true)
+    targets.first().map_or(Ok(false), |target| {
+        let staged = target.stage(copy)?;
+        target.publish(&staged)?;
+        target.sync_folder()?;
+        Ok(true)
+    })
 }
 
 /// [`Config::unreadable_files`].
@@ -693,11 +696,21 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
         let (folder, fs) = config.tables_folder_for_level(level);
         let places = tables.take(table.id, &folder, &fs);
         let bound = recovery.restrictions.get(&table.id);
-        // What an open reads of a table: its end, and of a cut one the index
-        // up to the cut.
+        let several = places.len() > 1;
+        // What an open reads of a table: its end, with the filter and index
+        // it pins at this level, and of a cut one the index up to the cut.
         let failure = first_unreadable(places, table.checksum, |path, fs| {
-            let opened = open_table(config, fs, path, table.id)?;
-            bound.map_or(Ok(0), |bound| opened.punch_offset_for(bound))
+            let mut params = table_params(config, fs, path, table.id);
+            params.pin_filter = config.filter_block_pinning_policy.get(level.into());
+            params.pin_index = config.index_block_pinning_policy.get(level.into());
+            let opened = Table::recover(params)?;
+            match bound.map_or(Ok(0), |bound| opened.punch_offset_for(bound)) {
+                // The open needs the cut to tell several files apart. Of a
+                // single one it only reclaims the prefix by it, and goes on
+                // without.
+                Err(e) if !several && !e.is_environmental() => Ok(0),
+                start => start,
+            }
         })?;
         if let Some(((path, fs), cause)) = failure {
             unreadable.push(UnreadableFile {

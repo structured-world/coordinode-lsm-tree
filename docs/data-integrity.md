@@ -300,10 +300,11 @@ blocks all stay.
   `TreeFile::BlobFile(id)`. Reads go on; one already on the old file may still
   report its damage, and those that start after the call read the new one.
 - **The tree does not open:** `Config::unreadable_files()` lists the files the
-  manifest names that are missing or whose metadata or index does not read, each
-  with its path, the digest a copy has to have, and what the open fails with. It
-  reads no file whole, except where several files bear one id and an open would tell
-  them apart by their digests too. `Config::restore_file(file, copy)` puts each back.
+  manifest names that are missing or damaged where the open reads them: in their
+  metadata, or in a filter or index the open pins. Each comes with its path, the
+  digest a copy has to have, and what the open fails with. The call reads no file
+  whole, except where several files bear one id and an open would tell them apart by
+  their digests too. `Config::restore_file(file, copy)` puts each back.
 
 One call handles one file: it reads the live file and the copy and writes the file
 once, whatever the size of the tree. The answer is `true` for a replaced file and

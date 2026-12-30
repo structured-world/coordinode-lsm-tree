@@ -1872,13 +1872,14 @@ impl Config {
     }
 
     /// Lists the files the manifest of the closed tree at [`Self::path`] names
-    /// that an open cannot read: those that are missing, and those whose
-    /// metadata or index is damaged. Empty when no file keeps the tree from
-    /// opening.
+    /// that an open cannot read: those that are missing, and those damaged in
+    /// their metadata, or in a filter or index the open pins. Empty when no
+    /// file keeps the tree from opening.
     ///
     /// Each is put back from an intact copy with [`Self::restore_file`]. Reads
     /// what an open reads of each file, and none whole, so damage in the data
-    /// of a file is not listed: the open does not meet it either, and
+    /// of a file, or in a block left to the cache, is not listed: the open does
+    /// not meet it either, and
     /// [`verify_checksum`](crate::AbstractTree::verify_checksum) of the opened
     /// tree finds it. Only where several files bear one id, as an interrupted
     /// repair may leave them, are they read whole, as an open reads them: the

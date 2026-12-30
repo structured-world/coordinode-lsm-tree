@@ -10,9 +10,10 @@
 )]
 
 use super::*;
-use crate::config::BlockSizePolicy;
+use crate::config::{BlockSizePolicy, PinningPolicy};
 use crate::fs::{CrashFs, FaultFs, FaultInjector, MemFs};
 use crate::io::ErrorKind;
+use crate::table::BlockHandle;
 use crate::{AnyTree, KvSeparationOptions, SeqNo, SequenceNumberCounter};
 use test_log::test;
 
@@ -87,6 +88,21 @@ fn damage(fs: &dyn Fs, path: &Path, offset: u64) -> crate::Result<()> {
     let at = usize::try_from(offset).expect("a small file");
     *bytes.get_mut(at).expect("an offset in the file") ^= 0xFF;
     write(fs, path, &bytes)
+}
+
+fn damage_blocks(fs: &dyn Fs, path: &Path, blocks: &[BlockHandle]) -> crate::Result<()> {
+    for block in blocks {
+        damage(fs, path, block.offset().0 + u64::from(block.size()) / 2)?;
+    }
+    Ok(())
+}
+
+/// The index of `table` and its mirror, which is read for a damaged one.
+fn index_copies(table: &Table) -> Vec<BlockHandle> {
+    let regions = &table.regions;
+    core::iter::once(regions.tli)
+        .chain(regions.tli_tail)
+        .collect()
 }
 
 fn assert_latest(tree: &AnyTree, blobs: bool) -> crate::Result<()> {
@@ -329,6 +345,115 @@ fn restore_cut_file_refuses_a_copy_damaged_past_the_cut() -> crate::Result<()> {
             cut.tree.restore_file(cut.file, Path::new(WHOLE)),
             Err(Error::CopyMismatch { .. })
         ));
+    }
+    Ok(())
+}
+
+/// A copy that ends before the recorded part is other content, also where the
+/// prefix has to come from it for want of a live file.
+///
+/// On a blob file: where the part starts is recorded, not read from the copy.
+#[test]
+fn restore_missing_cut_file_refuses_a_copy_that_ends_before_the_cut() -> crate::Result<()> {
+    let Cut {
+        fs,
+        tree,
+        file,
+        path,
+        start,
+        ..
+    } = tree_with_cut_file(true)?;
+    drop(tree);
+    fs.remove_file(&path)?;
+    let whole = read(&*fs, Path::new(WHOLE))?;
+    let half = usize::try_from(start / 2).expect("a small file");
+    for len in [0, half] {
+        let copy = Path::new("/short");
+        write(&*fs, copy, whole.get(..len).expect("in the file"))?;
+        let refused = config_on(&fs, true).restore_file(file, copy);
+        assert!(
+            matches!(refused, Err(Error::CopyMismatch { .. })),
+            "{len} bytes: {refused:?}",
+        );
+        assert!(!fs.exists(&path)?);
+    }
+    Ok(())
+}
+
+/// An open reads the index of a cut table only to reclaim its prefix, and goes
+/// on without that where the index is damaged: such a table is not listed.
+#[test]
+fn unreadable_files_leaves_out_a_cut_table_the_open_takes() -> crate::Result<()> {
+    let Cut {
+        fs,
+        tree,
+        file,
+        path,
+        ..
+    } = tree_with_cut_file(false)?;
+    let version = tree.current_version();
+    let index = version
+        .iter_tables()
+        .find(|table| TreeFile::Table(table.id()) == file)
+        .map(index_copies)
+        .expect("the cut table");
+    drop(version);
+    drop(tree);
+    damage_blocks(&*fs, &path, &index)?;
+
+    let config = || {
+        config_on(&fs, false)
+            .use_cache(Arc::new(crate::Cache::with_capacity_bytes(16 << 20)))
+            .index_block_pinning_policy(PinningPolicy::all(false))
+    };
+    drop(config().open()?);
+    let listed = config().unreadable_files()?;
+    assert!(listed.is_empty(), "{listed:?}");
+    Ok(())
+}
+
+/// A filter or an index is read by an open only where it is pinned, so its
+/// damage is listed there and nowhere else.
+#[test]
+fn unreadable_files_lists_a_damaged_filter_or_index_where_the_open_pins_it() -> crate::Result<()> {
+    for pinned in [false, true] {
+        for of_filter in [false, true] {
+            let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+            let config = || {
+                config_on(&fs, false)
+                    .use_cache(Arc::new(crate::Cache::with_capacity_bytes(16 << 20)))
+                    .filter_block_partitioning_policy(PinningPolicy::all(false))
+                    .index_block_partitioning_policy(PinningPolicy::all(false))
+                    .filter_block_pinning_policy(PinningPolicy::all(pinned))
+                    .index_block_pinning_policy(PinningPolicy::all(pinned))
+            };
+            let tree = config().open()?;
+            for i in 0..KEYS {
+                tree.insert(key(i), value(i, 2), SeqNo::from(i));
+            }
+            tree.flush_active_memtable(0)?;
+            let version = tree.current_version();
+            let table = version.iter_tables().next().expect("a table");
+            let (id, path) = (table.id(), (*table.path).clone());
+            let blocks = if of_filter {
+                alloc::vec![table.regions.filter.expect("a full filter")]
+            } else {
+                index_copies(table)
+            };
+            drop(version);
+            drop(tree);
+            damage_blocks(&*fs, &path, &blocks)?;
+
+            let context = format!("pinned: {pinned}, filter: {of_filter}");
+            assert_eq!(pinned, config().open().is_err(), "{context}");
+            let listed: Vec<_> = config()
+                .unreadable_files()?
+                .iter()
+                .map(|entry| entry.file)
+                .collect();
+            let expected: &[TreeFile] = if pinned { &[TreeFile::Table(id)] } else { &[] };
+            assert_eq!(expected, listed, "{context}");
+        }
     }
     Ok(())
 }
