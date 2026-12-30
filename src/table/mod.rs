@@ -11521,25 +11521,39 @@ impl Table {
         let (recorded, rest) =
             crate::repair::compute_checksums_from_and_past(&*self.fs, &self.path, start, cut)?;
         // The blocks are looked at only when the bytes are not the recorded
-        // ones. Other bytes with every block intact are those of a table healed
-        // in place since this view was opened, which takes Page-ECC; without
-        // it, what changed is a part of the file no block checksum covers.
+        // ones. The digest recorded for the cut is then that of the content,
+        // not of the damage the parity makes up for, so an intact copy goes on
+        // matching it. That it is the content takes proof, as no checksum of
+        // its own covers some parts of the file: with the blocks as they were
+        // written, the bytes from `start` on are the recorded ones, or those a
+        // heal in place attests.
         let mut digest = rest;
         if crate::Checksum::from_raw(recorded) != self.checksum() {
             use crate::verify::RestBlocks;
 
-            let damaged = match crate::verify::check_rest(self, cut)? {
+            let damaged = match crate::verify::check_rest(self, start)? {
                 RestBlocks::Damaged(offset) => Some(offset),
-                RestBlocks::Readable(_) if self.metadata.ecc_params.is_none() => Some(cut),
-                RestBlocks::Readable(recovered) => {
-                    // The digest of the content, not of the damage the parity
-                    // makes up for: an intact copy goes on matching it.
-                    if !recovered.is_empty() {
-                        digest = crate::file::checksum_from_with_overrides(
-                            &*self.fs, &self.path, cut, &recovered,
-                        )?;
+                RestBlocks::Readable(intact) => {
+                    let digest_past = |from| {
+                        crate::file::checksum_from_with_overrides(
+                            &*self.fs, &self.path, from, &intact,
+                        )
+                    };
+                    let content = crate::Checksum::from_raw(digest_past(start)?);
+                    if content == self.checksum()
+                        || crate::scrub::heal_attest::healed_digest(
+                            &*self.fs,
+                            &self.path,
+                            self.encryption.as_deref(),
+                            self.id(),
+                            self.checksum(),
+                        )? == Some(content)
+                    {
+                        digest = digest_past(cut)?;
+                        None
+                    } else {
+                        Some(cut)
                     }
-                    None
                 }
             };
             if let Some(offset) = damaged {

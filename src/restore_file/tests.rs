@@ -384,8 +384,19 @@ fn tight_pass_over_a_file_damaged_past_the_cut_leaves_it_restorable() -> crate::
 /// Bytes of a table no block checksum covers are part of its content as well.
 #[test]
 fn tight_pass_over_a_table_damaged_outside_its_blocks_is_refused() -> crate::Result<()> {
+    refused_outside_the_blocks(|fs| config_on(fs, false))
+}
+
+/// Nor does the parity cover them.
+#[cfg(feature = "page_ecc")]
+#[test]
+fn tight_pass_over_an_ecc_table_damaged_outside_its_blocks_is_refused() -> crate::Result<()> {
+    refused_outside_the_blocks(|fs| config_on(fs, false).page_ecc(true))
+}
+
+fn refused_outside_the_blocks(config: impl Fn(&Arc<dyn Fs>) -> Config) -> crate::Result<()> {
     let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
-    let tree = tree_short_of_space(|| config_on(&fs, false), false)?;
+    let tree = tree_short_of_space(|| config(&fs), false)?;
     let (file, path, _) = files_of(&tree, false)?.pop().expect("a table");
     write(&*fs, Path::new(WHOLE), &read(&*fs, &path)?)?;
     let mut opened = fs.open(&path, &FsOpenOptions::new().read(true))?;
@@ -403,8 +414,8 @@ fn tight_pass_over_a_table_damaged_outside_its_blocks_is_refused() -> crate::Res
         "{refused:?}",
     );
     drop(tree);
-    assert!(config_on(&fs, false).restore_file(file, Path::new(WHOLE))?);
-    assert_latest(&config_on(&fs, false).open()?, false)
+    assert!(config(&fs).restore_file(file, Path::new(WHOLE))?);
+    assert_latest(&config(&fs).open()?, false)
 }
 
 /// A block its parity recovers reads as written, so the pass goes on over it,
@@ -445,9 +456,20 @@ fn tight_pass_is_refused_only_over_a_block_its_parity_does_not_recover() -> crat
     Ok(())
 }
 
-/// The digest a cut records over a block its parity recovers is that of the
-/// recovered bytes: with the damaged ones, an intact copy would not be taken
-/// any more once the block decays past recovery.
+/// Flips the lowest bit of the byte at `offset`, which the parity corrects.
+#[cfg(feature = "page_ecc")]
+fn flip_bit(fs: &dyn Fs, path: &Path, offset: u64) -> crate::Result<()> {
+    let mut bytes = read(fs, path)?;
+    let at = usize::try_from(offset).expect("a small file");
+    *bytes.get_mut(at).expect("an offset in the file") ^= 0x01;
+    write(fs, path, &bytes)
+}
+
+/// The digest a cut records over a block its parity recovers, or over one
+/// whose parity alone is damaged, is that of the intact bytes: with the
+/// damaged ones, an intact copy would not be taken any more once the block
+/// decays past recovery. The block lies in the rest the cut keeps, or in what
+/// the pass has read and gives up.
 #[cfg(feature = "page_ecc")]
 #[test]
 fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate::Result<()> {
@@ -457,14 +479,62 @@ fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate
     let table = version.iter_tables().next().expect("a table");
     let bound = UserKey::from(key(KEYS / 2));
     let intact = table.cut_to(bound.clone())?.checksum();
+    let whole = read(&*fs, &table.path)?;
 
+    for damaged in [100, KEYS - 100] {
+        let block = table.punch_offset_for(&key(damaged))?;
+        let mut next = block;
+        for i in damaged..KEYS {
+            next = table.punch_offset_for(&key(i))?;
+            if next != block {
+                break;
+            }
+        }
+        assert!(next > block, "a block after the damaged one");
+        // The parity trails the payload: its last byte is the block's.
+        for (part, at) in [("payload", block + 100), ("parity", next - 1)] {
+            flip_bit(&*fs, &table.path, at)?;
+            assert_eq!(
+                intact,
+                table.cut_to(bound.clone())?.checksum(),
+                "{part} of the block of key {damaged}",
+            );
+            write(&*fs, &table.path, &whole)?;
+        }
+    }
+    Ok(())
+}
+
+/// Bytes other than the recorded ones are those of a heal only when its
+/// attestation says so.
+#[cfg(feature = "page_ecc")]
+#[test]
+fn cut_takes_other_content_only_from_an_attested_heal() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = tree_short_of_space(|| config_on(&fs, false).page_ecc(true), false)?;
+    let version = tree.current_version();
+    let table = version.iter_tables().next().expect("a table");
+    let (start, bound) = (UserKey::from(key(KEYS / 4)), UserKey::from(key(KEYS / 2)));
+    let healed = table.reopen_restricted(start.clone())?.checksum();
+    let intact = table.cut_to(bound.clone())?.checksum();
+
+    // A view whose recorded digest was taken before the block was healed.
     let block = table.punch_offset_for(&key(KEYS - 100))?;
-    let mut bytes = read(&*fs, &table.path)?;
-    let at = usize::try_from(block + 100).expect("a small file");
-    *bytes.get_mut(at).expect("in the block") ^= 0x01;
-    write(&*fs, &table.path, &bytes)?;
+    flip_bit(&*fs, &table.path, block + 100)?;
+    let view = table.reopen_restricted(start)?;
+    flip_bit(&*fs, &table.path, block + 100)?;
+    assert_ne!(healed, view.checksum());
 
-    assert_eq!(intact, table.cut_to(bound)?.checksum());
+    let refused = view.cut_to(bound.clone()).map(|_| ());
+    assert!(
+        matches!(
+            refused,
+            Err(Error::CutOverDamage { file: TreeFile::Table(id), .. }) if id == table.id()
+        ),
+        "{refused:?}",
+    );
+    crate::scrub::heal_attest::write(&*fs, &table.path, None, table.id(), view.checksum(), healed)?;
+    assert_eq!(intact, view.cut_to(bound)?.checksum());
     Ok(())
 }
 

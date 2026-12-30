@@ -330,7 +330,8 @@ A tight-space pass does not cut a file over damage in the rest it would keep: th
 manifest would then record the damage as the file's content, and an intact copy would
 be turned away. The compaction fails with `Error::CutOverDamage`, which names the file
 and the offset of the damaged table block or blob value. Put the file back and compact
-again. A block that Page-ECC recovers does not stop the pass.
+again. A block that Page-ECC recovers does not stop the pass, nor does one whose parity
+alone is damaged: the digest recorded is that of the intact bytes.
 
 | Error | Meaning | What to do |
 |-------|---------|------------|

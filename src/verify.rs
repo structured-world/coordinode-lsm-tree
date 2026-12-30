@@ -943,13 +943,13 @@ fn scan_one_table(
 pub(crate) enum RestBlocks {
     /// The block at this offset is the first one that does not.
     Damaged(u64),
-    /// All of them do; these frames, by their offset, only through their
-    /// parity, and are given as recovered.
+    /// All of them do. These frames, by their offset, are damaged on disk, in
+    /// their payload or in their parity, and are given as they were written.
     Readable(Vec<(u64, Vec<u8>)>),
 }
 
 /// Checks the data blocks of `table` from byte `data_start` on and every block
-/// of its other sections. An intact block whose parity is damaged reads.
+/// of its other sections.
 ///
 /// # Errors
 ///
@@ -969,8 +969,8 @@ pub(crate) fn check_rest(
     let mut recovered = Vec::new();
     for error in scan.errors {
         let offset = match error {
-            BlockVerifyError::EccParityMismatch { .. } => continue,
-            BlockVerifyError::DataCorrupted { offset, .. } => {
+            BlockVerifyError::EccParityMismatch { offset, .. }
+            | BlockVerifyError::DataCorrupted { offset, .. } => {
                 if let Some(frame) = recover_frame(table, offset)? {
                     recovered.push((offset, frame));
                     continue;
@@ -993,9 +993,9 @@ pub(crate) fn check_rest(
     Ok(RestBlocks::Readable(recovered))
 }
 
-/// The frame of `table`'s block at `offset`, whose header is intact and whose
-/// payload was not, as its Page-ECC parity recovers it: empty when it reads
-/// clean this time, `None` when it is not recovered.
+/// The frame of `table`'s block at `offset`, whose header is intact, as it was
+/// written: the payload recovered by its Page-ECC parity where it is damaged,
+/// and the parity of that payload. `None` when it is not recovered.
 #[cfg(all(feature = "std", feature = "page_ecc"))]
 fn recover_frame(table: &crate::table::Table, offset: u64) -> crate::Result<Option<Vec<u8>>> {
     use crate::table::BlockHandle;
@@ -1024,8 +1024,8 @@ fn recover_frame(table: &crate::table::Table, offset: u64) -> crate::Result<Opti
         None,
     )?
     .with_ecc(ecc);
-    match Block::heal_frame(&*file, handle, table.id(), &transform) {
-        Ok(healed) => Ok(Some(healed.map_or_else(Vec::new, |(frame, _)| frame))),
+    match Block::intact_frame(&*file, handle, table.id(), &transform) {
+        Ok(intact) => Ok(intact.map(|(frame, _)| frame)),
         Err(e) if e.is_environmental() => Err(e),
         Err(_) => Ok(None),
     }
