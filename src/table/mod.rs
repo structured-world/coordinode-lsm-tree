@@ -11532,7 +11532,7 @@ impl Table {
             use crate::verify::RestBlocks;
 
             let damaged = match crate::verify::check_rest(self, start)? {
-                RestBlocks::Damaged(offset) => Some(offset),
+                RestBlocks::Damaged(offset) => Some(offset.unwrap_or(cut)),
                 RestBlocks::Readable(intact) => {
                     let digest_past = |from| {
                         crate::file::checksum_from_with_overrides(

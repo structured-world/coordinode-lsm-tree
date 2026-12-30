@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::config::{BlockSizePolicy, PinningPolicy};
-use crate::fs::{CrashFs, FaultFs, FaultInjector, MemFs};
+use crate::fs::{CrashFs, Fault, FaultFs, FaultInjector, FaultOp, FaultRule, MemFs};
 use crate::io::ErrorKind;
 use crate::table::BlockHandle;
 use crate::{AnyTree, KvSeparationOptions, SeqNo, SequenceNumberCounter};
@@ -418,6 +418,132 @@ fn refused_outside_the_blocks(config: impl Fn(&Arc<dyn Fs>) -> Config) -> crate:
     assert_latest(&config(&fs).open()?, false)
 }
 
+/// Where the table of contents and the trailer after it start in the file at
+/// `path`, and where its section `name` does, if it has one.
+fn catalogue(fs: &dyn Fs, path: &Path, name: &[u8]) -> crate::Result<(u64, u64, Option<u64>)> {
+    // Its magic, two flag bytes, and the checksum, the position and the length
+    // of the table of contents.
+    const TRAILER_LEN: u64 = 4 + 2 + 16 + 8 + 8;
+    let mut file = fs.open(path, &FsOpenOptions::new().read(true))?;
+    let reader = crate::sfa::Reader::from_reader(&mut file)?;
+    let section = reader.toc().section(name).map(crate::sfa::TocEntry::pos);
+    Ok((
+        reader.toc_pos(),
+        fs.metadata(path)?.len - TRAILER_LEN,
+        section,
+    ))
+}
+
+/// Damage a cut finds is named by its file and its place whatever it hit: a
+/// block, a section, or the catalogue that tells where they lie, whose damage
+/// lies in none of them.
+#[test]
+fn cut_over_a_damaged_catalogue_or_section_names_the_file_and_the_place() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = tree_short_of_space(|| config_on(&fs, true), true)?;
+    let version = tree.current_version();
+
+    let table = version.iter_tables().next().expect("a table");
+    let bound = UserKey::from(key(KEYS / 2));
+    let cut = table.punch_offset_for(&bound)?;
+    let last = table.punch_offset_for(&key(KEYS - 1))?;
+    assert!(cut < last, "self-check: the cut leaves blocks");
+    let (toc, trailer, links) = catalogue(&*fs, &table.path, b"linked_blob_files")?;
+    let links = links.expect("the table refers to blob files");
+    let whole = read(&*fs, &table.path)?;
+    for (at, named) in [
+        (toc, cut),
+        (trailer, cut),
+        (links, links),
+        // In the header of the block.
+        (last + 5, last),
+    ] {
+        damage(&*fs, &table.path, at)?;
+        let refused = table.cut_to(bound.clone()).map(|_| ());
+        assert!(
+            matches!(
+                refused,
+                Err(Error::CutOverDamage { file: TreeFile::Table(id), offset })
+                    if id == table.id() && offset == named
+            ),
+            "table damaged at {at}, expected {named}: {refused:?}",
+        );
+        write(&*fs, &table.path, &whole)?;
+    }
+    table.cut_to(bound)?;
+
+    let blob = version.blob_files.iter().next().expect("a blob file");
+    let frames = &blob.0.frames;
+    let cut = *frames.get(frames.len() / 2).expect("a frame");
+    let (toc, trailer, meta) = catalogue(&*fs, blob.path(), b"meta")?;
+    let whole = read(&*fs, blob.path())?;
+    for at in [toc, trailer, meta.expect("the metadata") + 5] {
+        damage(&*fs, blob.path(), at)?;
+        let refused = blob.reopen_restricted(cut).map(|_| ());
+        assert!(
+            matches!(
+                refused,
+                Err(Error::CutOverDamage { file: TreeFile::BlobFile(id), offset })
+                    if id == blob.id() && offset == cut
+            ),
+            "blob file damaged at {at}: {refused:?}",
+        );
+        write(&*fs, blob.path(), &whole)?;
+    }
+    blob.reopen_restricted(cut)?;
+    Ok(())
+}
+
+/// A read the environment refuses says nothing about the bytes, whichever of
+/// the reads it is: the check of the rest passes the failure on as it is.
+#[test]
+fn check_of_the_rest_takes_no_refused_read_for_damage() -> crate::Result<()> {
+    let fault = FaultFs::new(MemFs::new());
+    let injector = fault.injector();
+    let fs: Arc<dyn Fs> = Arc::new(fault);
+    let tree = tree_short_of_space(|| config_on(&fs, false), false)?;
+    let version = tree.current_version();
+    let table = version.iter_tables().next().expect("a table");
+    let refuse = |op, skip| {
+        injector.arm(
+            FaultRule::new(op, Fault::Error(ErrorKind::PermissionDenied))
+                .skip(skip)
+                .once(),
+        );
+    };
+
+    let mut refused = 0;
+    loop {
+        refuse(FaultOp::Read, refused);
+        let checked = crate::verify::check_rest(table, 0);
+        injector.clear();
+        match checked {
+            Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied => refused += 1,
+            Ok(crate::verify::RestBlocks::Readable(_)) => break,
+            Ok(crate::verify::RestBlocks::Damaged(at)) => {
+                panic!("read {refused} is taken for damage at {at:?}")
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    assert!(refused > 2, "the catalogue and blocks, not {refused} reads");
+
+    // The digest before it is read on past an interrupted read, and passes a
+    // refused one on.
+    let bound = UserKey::from(key(KEYS / 2));
+    let intact = table.cut_to(bound.clone())?.checksum();
+    injector.arm(FaultRule::new(FaultOp::Read, Fault::Error(ErrorKind::Interrupted)).once());
+    assert_eq!(intact, table.cut_to(bound.clone())?.checksum());
+    injector.clear();
+    refuse(FaultOp::Read, 0);
+    let cut = table.cut_to(bound).map(|_| ());
+    assert!(
+        matches!(&cut, Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
+        "{cut:?}",
+    );
+    Ok(())
+}
+
 /// A block its parity recovers reads as written, so the pass goes on over it,
 /// and stops over one the parity does not recover.
 #[cfg(feature = "page_ecc")]
@@ -502,6 +628,16 @@ fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate
             write(&*fs, &table.path, &whole)?;
         }
     }
+
+    // A metadata block names its parity in its own header. This one is the
+    // mirror, which an open does not read while the other is intact.
+    let mirror = table.regions.metadata_mid.expect("a mirror");
+    flip_bit(
+        &*fs,
+        &table.path,
+        mirror.offset().0 + u64::from(mirror.size()) / 2,
+    )?;
+    assert_eq!(intact, table.cut_to(bound)?.checksum());
     Ok(())
 }
 

@@ -528,9 +528,10 @@ impl BlobFile {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::CutOverDamage`] when a frame from `frontier` on does not
-    /// check, whose damage the digest would record as the file's content; any
-    /// error from re-opening the file or hashing it.
+    /// [`crate::Error::CutOverDamage`] when a frame from `frontier` on, or what
+    /// follows the frames, does not check, whose damage the digest would record
+    /// as the file's content; any other error from re-opening the file or
+    /// hashing it.
     #[cfg(feature = "std")]
     pub(crate) fn reopen_restricted(&self, frontier: u64) -> crate::Result<Self> {
         let (recorded, rest) = crate::repair::compute_checksums_from_and_past(
@@ -543,7 +544,8 @@ impl BlobFile {
         // ones. With every frame of the rest intact the damage lies in the
         // consumed prefix, or past the frames, where the re-open below checks
         // each section it reads.
-        if crate::Checksum::from_raw(recorded) != self.checksum() {
+        let changed = crate::Checksum::from_raw(recorded) != self.checksum();
+        if changed {
             let file = self
                 .0
                 .fs
@@ -583,7 +585,20 @@ impl BlobFile {
             frontier,
             #[cfg(zstd_any)]
             &dicts,
-        )?;
+        )
+        .map_err(|e| {
+            if !changed || e.is_environmental() {
+                return e;
+            }
+            log::error!(
+                "blob file {} is not cut at {frontier}: it is damaged past its frames: {e}",
+                self.id(),
+            );
+            crate::Error::CutOverDamage {
+                file: crate::TreeFile::BlobFile(self.id()),
+                offset: frontier,
+            }
+        })?;
         // How far the file is punched is the file's, not a view's.
         let punched = self
             .0

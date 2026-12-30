@@ -718,9 +718,9 @@ pub enum Error {
     CutOverDamage {
         /// The damaged file.
         file: crate::TreeFile,
-        /// Where the first damaged block starts, or a blob file's value whose
-        /// frames are damaged; where the rest starts when the damage lies in
-        /// none of its blocks.
+        /// Where the first damaged block or section starts, or a blob file's
+        /// value whose frames are damaged; where the rest starts when the
+        /// damage lies in none of them, as that of the file's catalogue does.
         offset: u64,
     },
 
