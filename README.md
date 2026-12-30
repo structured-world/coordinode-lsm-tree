@@ -95,6 +95,12 @@ tree.flush_active_memtable(0)?;
   extra disk until the source files compact away. Compaction continues
   during the checkpoint (deletions are deferred), and the resulting
   directory opens as an independent tree.
+- Restore of a single damaged or missing table or blob file from an intact copy,
+  such as a checkpoint's: `AbstractTree::restore_file` on the open tree, with
+  reads running, and `Config::unreadable_files` with `Config::restore_file` for
+  a file that keeps the tree from opening. The copy has to match the digest the
+  tree records, so nothing written since is touched, and the cost is that of
+  the one file. See [docs/data-integrity.md](docs/data-integrity.md#putting-one-file-back).
 
 ### Introspection
 

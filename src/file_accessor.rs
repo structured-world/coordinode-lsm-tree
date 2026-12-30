@@ -172,10 +172,11 @@ impl FileAccessor {
                 if let Some(fd) = table.access_for_table(table_id) {
                     return Ok((fd, Some(true)));
                 }
+                let epoch = table.table_epoch();
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
                 read_ahead.advise(fd.as_ref());
-                table.insert_for_table(*table_id, fd.clone());
+                table.cache_opened_table(table_id, fd.clone(), epoch);
                 Ok((fd, Some(false)))
             }
             Self::Closed => Err(crate::io::Error::other("file accessor closed")),
@@ -205,9 +206,10 @@ impl FileAccessor {
                 if let Some(fd) = table.access_for_table_scan(table_id) {
                     return Ok((fd, Some(true)));
                 }
+                let epoch = table.table_epoch();
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
-                table.insert_for_table_scan(*table_id, fd.clone());
+                table.cache_opened_table_scan(table_id, fd.clone(), epoch);
                 Ok((fd, Some(false)))
             }
             _ => self.get_or_open_table(table_id, path),
@@ -283,10 +285,11 @@ impl FileAccessor {
                 if let Some(fd) = table.access_for_blob_file(table_id, read_ahead) {
                     return Ok((fd, Some(true)));
                 }
+                let epoch = table.blob_epoch();
                 let fd: Arc<dyn FsFile> =
                     Arc::from(fs.open(path, &FsOpenOptions::new().read(true))?);
                 read_ahead.advise(fd.as_ref());
-                table.insert_for_blob_file(*table_id, fd.clone(), read_ahead);
+                table.cache_opened_blob_file(table_id, fd.clone(), read_ahead, epoch);
                 Ok((fd, Some(false)))
             }
             Self::Closed => Err(crate::io::Error::other("file accessor closed")),

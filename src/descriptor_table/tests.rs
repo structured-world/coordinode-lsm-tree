@@ -34,6 +34,41 @@ fn a_small_table_keeps_as_many_descriptors_as_its_capacity() -> crate::Result<()
     Ok(())
 }
 
+/// A descriptor opened before its file was replaced and offered after the
+/// replacement's removal is not kept: later reads would go on through the old
+/// file. One opened after the removal is.
+#[test]
+fn cache_opened_descriptor_from_before_a_removal_is_not_kept() -> crate::Result<()> {
+    let item = descriptor()?;
+    let table = DescriptorTable::new(16);
+    let id = GlobalTableId::from((0, 1));
+
+    let seen = table.table_epoch();
+    table.remove_for_table(&id);
+    table.cache_opened_table(&id, Arc::clone(&item), seen);
+    assert!(table.access_for_table(&id).is_none());
+    table.cache_opened_table_scan(&id, Arc::clone(&item), seen);
+    assert!(table.access_for_table_scan(&id).is_none());
+
+    let seen = table.table_epoch();
+    table.cache_opened_table(&id, Arc::clone(&item), seen);
+    table.cache_opened_table_scan(&id, Arc::clone(&item), seen);
+    assert!(table.access_for_table(&id).is_some());
+    assert!(table.access_for_table_scan(&id).is_some());
+
+    for read_ahead in [ReadAhead::Kernel, ReadAhead::Off] {
+        let seen = table.blob_epoch();
+        table.remove_for_blob_file(&id);
+        table.cache_opened_blob_file(&id, Arc::clone(&item), read_ahead, seen);
+        assert!(table.access_for_blob_file(&id, read_ahead).is_none());
+
+        let seen = table.blob_epoch();
+        table.cache_opened_blob_file(&id, Arc::clone(&item), read_ahead, seen);
+        assert!(table.access_for_blob_file(&id, read_ahead).is_some());
+    }
+    Ok(())
+}
+
 /// Descriptors past the capacity take the place of others, whatever the
 /// number of shards: the table never holds more open than it was told to.
 #[test]

@@ -975,7 +975,7 @@ fn blob_file_dictionary(
 /// after its file was written, so neither can be read back from the file.
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
-struct ManifestPosition {
+pub(crate) struct ManifestPosition {
     global_seqno: SeqNo,
     recency: TableId,
 }
@@ -1010,7 +1010,7 @@ impl ManifestPosition {
 /// correct only for a manifest-loss rebuild; a zero offset is genuine (the
 /// first ingestion on a fresh counter commits it), not a stand-in for absence.
 #[cfg(feature = "std")]
-fn repair_recover_params(
+pub(crate) fn repair_recover_params(
     config: &Config,
     file_path: PathBuf,
     checksum: crate::Checksum,

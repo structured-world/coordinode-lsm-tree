@@ -3520,8 +3520,6 @@ impl Table {
     ) -> Result<Box<dyn crate::fs::FsFile>, alloc::string::String> {
         use std::io::{Seek, SeekFrom, Write};
 
-        static HEAL_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
         let len = source
             .metadata()
             .map_err(|e| alloc::format!("metadata: {e}"))?
@@ -3542,18 +3540,7 @@ impl Table {
             .punch_offset()
             .map_err(|e| alloc::format!("punch offset: {e}"))?;
         let sparse = punch > 0 && self.fs.capabilities(&self.path).punch_hole;
-        let seq = HEAL_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let tmp_path = self.path.with_extension(alloc::format!("healtmp-{seq}"));
-        let mut tmp = self
-            .fs
-            .open(
-                &tmp_path,
-                &FsOpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .write_origin(crate::fs::WriteOrigin::Repair),
-            )
+        let (tmp_path, mut tmp) = crate::file::create_replacement(&*self.fs, &self.path)
             .map_err(|e| alloc::format!("create heal copy: {e}"))?;
 
         // Any failure past this point must take the copy with it (see above).

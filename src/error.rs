@@ -676,6 +676,41 @@ pub enum Error {
     /// [`Config::open_or_repair`](crate::Config::open_or_repair) hands the
     /// report out; when it does not, its own repair answers with a fresh one.
     InstallOutcomeUnknown(alloc::boxed::Box<Self>),
+
+    /// A file to be restored is not one the tree's current version names: its
+    /// id is wrong, or a compaction has replaced the file since.
+    ///
+    /// Before an open, the tables of a flush made after the last manifest
+    /// write are not named yet either.
+    #[cfg(feature = "std")]
+    FileNotInTree(crate::TreeFile),
+
+    /// The copy offered for a file does not hold the content the tree records
+    /// for it. The tree's own file is untouched.
+    #[cfg(feature = "std")]
+    CopyMismatch {
+        /// The file the copy was offered for.
+        file: crate::TreeFile,
+        /// Digest of the copy.
+        got: Checksum,
+        /// Digest the tree records.
+        expected: Checksum,
+    },
+
+    /// A file cannot be replaced under an open tree that reads it through a
+    /// descriptor held for as long as the tree is open, which a replacement
+    /// would never reach. Close the tree and restore the file with
+    /// [`Config::restore_file`](crate::Config::restore_file), or open the tree
+    /// with a [descriptor table](crate::Config::use_descriptor_table).
+    #[cfg(feature = "std")]
+    DescriptorPinned(crate::TreeFile),
+
+    /// A restored file is in its place, but the sync of its folder failed, so
+    /// a power loss may still bring back the file that was there before.
+    ///
+    /// Repeating the call settles it. The payload is the sync's failure.
+    #[cfg(feature = "std")]
+    RestoreOutcomeUnknown(alloc::boxed::Box<Self>),
 }
 
 impl core::fmt::Display for Error {
@@ -728,7 +763,9 @@ impl core::error::Error for Error {
             // logging and transient-retry classifiers must be able to reach
             // the post-commit step's own failure through the standard chain.
             #[cfg(feature = "std")]
-            Self::RepairedButUnopened { cause, .. } => Some(&**cause),
+            Self::RepairedButUnopened { cause, .. } | Self::RestoreOutcomeUnknown(cause) => {
+                Some(&**cause)
+            }
             Self::SalvageOutput(cause) | Self::InstallOutcomeUnknown(cause) => Some(&**cause),
             _ => None,
         }

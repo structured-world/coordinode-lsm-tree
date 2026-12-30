@@ -148,7 +148,7 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    fn global_id(&self) -> GlobalTableId {
+    pub(crate) fn global_id(&self) -> GlobalTableId {
         GlobalTableId::from((self.tree_id, self.id))
     }
 }

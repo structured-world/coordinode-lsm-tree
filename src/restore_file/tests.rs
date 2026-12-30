@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026-present, Dmitry Prudnikov
+
+//! What the integration tests cannot reach from outside: files whose consumed
+//! prefix was reclaimed, and tables a heal left ahead of the manifest.
+
+#![expect(
+    clippy::expect_used,
+    reason = "a fixture without the file it is about fails the test"
+)]
+
+use super::*;
+use crate::config::BlockSizePolicy;
+use crate::fs::{CrashFs, FaultFs, MemFs};
+use crate::io::ErrorKind;
+use crate::{AnyTree, KvSeparationOptions, SeqNo, SequenceNumberCounter};
+use test_log::test;
+
+const KEYS: u32 = 2_000;
+const ROOT: &str = "/db";
+const WHOLE: &str = "/whole";
+const WATERMARK: SeqNo = 4 * KEYS as SeqNo;
+
+fn key(i: u32) -> Vec<u8> {
+    format!("key{i:08}").into_bytes()
+}
+
+fn value(i: u32, generation: u8) -> Vec<u8> {
+    let mut v = alloc::vec![generation; 200];
+    for (byte, id) in v.iter_mut().zip(i.to_le_bytes()) {
+        *byte = id;
+    }
+    v
+}
+
+/// The generation key `i` reads: with KV separation the odd keys are left to
+/// the first one, whose blob files are half dead then.
+fn latest(i: u32, blobs: bool) -> u8 {
+    if blobs && i % 2 == 1 { 1 } else { 2 }
+}
+
+fn config_on(fs: &Arc<dyn Fs>, blobs: bool) -> Config {
+    let config = Config::new(
+        ROOT,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .data_block_size_policy(BlockSizePolicy::all(1_024))
+    .use_cache(Arc::new(crate::Cache::with_capacity_bytes(0)))
+    .with_shared_fs(Arc::clone(fs));
+    if blobs {
+        config.with_kv_separation(Some(
+            KvSeparationOptions::default()
+                .separation_threshold(64)
+                .age_cutoff(1.0)
+                .staleness_threshold(0.1)
+                .file_target_size(48 * 1_024),
+        ))
+    } else {
+        config
+    }
+}
+
+fn read(fs: &dyn Fs, path: &Path) -> crate::Result<Vec<u8>> {
+    let mut file = fs.open(path, &FsOpenOptions::new().read(true))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write(fs: &dyn Fs, path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    let options = FsOpenOptions::new().write(true).create(true).truncate(true);
+    let mut file = fs.open(path, &options)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Flips the byte at `offset` of the file at `path`.
+fn damage(fs: &dyn Fs, path: &Path, offset: u64) -> crate::Result<()> {
+    let mut bytes = read(fs, path)?;
+    let at = usize::try_from(offset).expect("a small file");
+    *bytes.get_mut(at).expect("an offset in the file") ^= 0xFF;
+    write(fs, path, &bytes)
+}
+
+fn assert_latest(tree: &AnyTree, blobs: bool) -> crate::Result<()> {
+    for i in 0..KEYS {
+        assert_eq!(
+            tree.get(key(i), SeqNo::MAX)?.as_deref(),
+            Some(value(i, latest(i, blobs)).as_slice()),
+            "key {i}",
+        );
+    }
+    Ok(())
+}
+
+/// A tree reopened after a power loss amid a tight-space pass, which left one
+/// of its files cut: its consumed prefix is punched out and the manifest
+/// records the digest of the rest.
+struct Cut {
+    fs: Arc<dyn Fs>,
+    tree: AnyTree,
+    file: TreeFile,
+    path: PathBuf,
+    /// Where the recorded part starts.
+    start: u64,
+}
+
+/// The first file of `tree` whose recorded digest starts past its beginning.
+fn cut_file(tree: &AnyTree, blobs: bool) -> crate::Result<Option<(TreeFile, PathBuf, u64)>> {
+    let version = tree.current_version();
+    if blobs {
+        return Ok(version
+            .blob_files
+            .iter()
+            .find(|blob| blob.live_data_start() > 0)
+            .map(|blob| {
+                (
+                    TreeFile::BlobFile(blob.id()),
+                    blob.path().to_path_buf(),
+                    blob.live_data_start(),
+                )
+            }));
+    }
+    for table in version.iter_tables() {
+        if let Some(bound) = table.restrict_lower_bound() {
+            let start = table.punch_offset_for(bound)?;
+            if start > 0 {
+                return Ok(Some((
+                    TreeFile::Table(table.id()),
+                    (*table.path).clone(),
+                    start,
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Cuts the pass at each of its syncs until one leaves such a file, whose
+/// whole content from before the pass is then at [`WHOLE`].
+fn tree_with_cut_file(blobs: bool) -> crate::Result<Cut> {
+    for kept in 0..200 {
+        let crash = CrashFs::new(MemFs::new());
+        let fault = Arc::new(FaultFs::new(crash.clone()));
+        let fs: Arc<dyn Fs> = fault.clone();
+        let tree = config_on(&fs, blobs).open()?;
+        let mut seqno = 0;
+        for generation in [1, 2] {
+            for i in (0..KEYS).filter(|i| generation == 1 || latest(*i, blobs) == 2) {
+                tree.insert(key(i), value(i, generation), seqno);
+                seqno += 1;
+            }
+            tree.flush_active_memtable(0)?;
+        }
+        if blobs {
+            tree.major_compact(64 * 1024 * 1024, WATERMARK)?;
+        }
+        let used = tree.storage_stats()?.used_bytes;
+        let limit = |c: &mut crate::runtime_config::RuntimeConfig| {
+            c.storage_admission_check = true;
+            c.storage_limit_bytes = Some(used + used / 4);
+            c.tight_space_compaction = true;
+        };
+        match &tree {
+            AnyTree::Standard(tree) => tree.update_runtime_config(limit)?,
+            AnyTree::Blob(tree) => tree.update_runtime_config(limit)?,
+        }
+
+        let mut before = Vec::new();
+        for folder in ["tables", "blobs"] {
+            let folder = Path::new(ROOT).join(folder);
+            if crash.exists(&folder)? {
+                for entry in crash.read_dir(&folder)? {
+                    let path = folder.join(&entry.file_name);
+                    // The inputs of the compaction above go in the background.
+                    match read(&crash, &path) {
+                        Ok(bytes) => before.push((path, bytes)),
+                        Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+
+        fault.injector().power_off_after_syncs(kept);
+        let finished = tree.major_compact(64 * 1024 * 1024, WATERMARK).is_ok();
+        drop(tree);
+        crash.crash();
+
+        let fs: Arc<dyn Fs> = Arc::new(crash.clone());
+        let tree = config_on(&fs, blobs).open()?;
+        if let Some((file, path, start)) = cut_file(&tree, blobs)? {
+            let (_, whole) = before
+                .iter()
+                .find(|(at, _)| *at == path)
+                .expect("the pass cuts a file from before it");
+            write(&crash, Path::new(WHOLE), whole)?;
+            return Ok(Cut {
+                fs,
+                tree,
+                file,
+                path,
+                start,
+            });
+        }
+        assert!(!finished, "no sync of the pass leaves a cut file");
+    }
+    panic!("the pass makes more syncs than expected");
+}
+
+/// A cut file is judged and put back by its recorded part: from the whole file
+/// of a checkpoint made before the cut, with the prefix left as the live file
+/// had it, so no reclaimed space is taken again.
+#[test]
+fn restore_cut_file_takes_the_whole_copy_and_keeps_the_prefix_reclaimed() -> crate::Result<()> {
+    for blobs in [false, true] {
+        let Cut {
+            fs,
+            tree,
+            file,
+            path,
+            start,
+        } = tree_with_cut_file(blobs)?;
+        let cut = read(&*fs, &path)?;
+        let whole = read(&*fs, Path::new(WHOLE))?;
+        assert!(cut != whole, "self-check: the prefix is reclaimed");
+        assert!(
+            !tree.restore_file(file, Path::new(WHOLE))?,
+            "the reclaimed prefix is no damage",
+        );
+
+        damage(&*fs, &path, start + 40)?;
+        assert!(tree.restore_file(file, Path::new(WHOLE))?);
+        assert!(cut == read(&*fs, &path)?, "blobs: {blobs}");
+        assert_latest(&tree, blobs)?;
+
+        // The closed form finds where the recorded part starts by itself.
+        drop(tree);
+        damage(&*fs, &path, start + 40)?;
+        assert!(config_on(&fs, blobs).restore_file(file, Path::new(WHOLE))?);
+        assert!(cut == read(&*fs, &path)?, "blobs: {blobs}");
+        assert_latest(&config_on(&fs, blobs).open()?, blobs)?;
+    }
+    Ok(())
+}
+
+/// A cut file that is gone, or whose own index no longer tells where the
+/// recorded part starts, is listed and put back whole.
+#[test]
+fn restore_cut_file_that_keeps_the_tree_closed_lets_it_open() -> crate::Result<()> {
+    for blobs in [false, true] {
+        for missing in [false, true] {
+            let Cut {
+                fs,
+                tree,
+                file,
+                path,
+                ..
+            } = tree_with_cut_file(blobs)?;
+            drop(tree);
+            if missing {
+                fs.remove_file(&path)?;
+            } else {
+                let bytes = read(&*fs, &path)?;
+                write(&*fs, &path, bytes.get(..bytes.len() / 2).expect("half"))?;
+            }
+
+            let listed = config_on(&fs, blobs).unreadable_files()?;
+            let files: Vec<_> = listed.iter().map(|entry| entry.file).collect();
+            assert_eq!(alloc::vec![file], files, "missing: {missing}");
+            assert!(config_on(&fs, blobs).restore_file(file, Path::new(WHOLE))?);
+            assert_latest(&config_on(&fs, blobs).open()?, blobs)?;
+        }
+    }
+    Ok(())
+}
+
+/// Damage past the cut in the copy is refused as in any other file.
+#[test]
+fn restore_cut_file_refuses_a_copy_damaged_past_the_cut() -> crate::Result<()> {
+    for blobs in [false, true] {
+        let cut = tree_with_cut_file(blobs)?;
+        damage(&*cut.fs, &cut.path, cut.start + 40)?;
+        damage(&*cut.fs, Path::new(WHOLE), cut.start + 40)?;
+        assert!(matches!(
+            cut.tree.restore_file(cut.file, Path::new(WHOLE)),
+            Err(Error::CopyMismatch { .. })
+        ));
+    }
+    Ok(())
+}
+
+/// A closed tree of one table, in memory, with the digest its manifest has.
+fn one_table() -> crate::Result<(Arc<dyn Fs>, TableId, PathBuf, Checksum)> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = config_on(&fs, false).open()?;
+    for i in 0..KEYS {
+        tree.insert(key(i), value(i, 2), SeqNo::from(i));
+    }
+    tree.flush_active_memtable(0)?;
+    let version = tree.current_version();
+    let table = version.iter_tables().next().expect("a table");
+    let found = (table.id(), (*table.path).clone(), table.checksum());
+    drop(version);
+    drop(tree);
+    let (id, path, checksum) = found;
+    Ok((fs, id, path, checksum))
+}
+
+/// A heal left the table ahead of the manifest and attests its new digest: the
+/// healed content is the one taken, and a copy from before the heal, which the
+/// stale digest would let through, is refused.
+#[test]
+fn restore_healed_table_goes_by_its_attestation() -> crate::Result<()> {
+    let (fs, id, path, recorded) = one_table()?;
+    let original = read(&*fs, &path)?;
+    let (before, after) = (Path::new("/before"), Path::new("/after"));
+    write(&*fs, before, &original)?;
+    write(&*fs, after, &original)?;
+    damage(&*fs, after, 300)?;
+    let healed = Checksum::from_raw(crate::file::checksum_from_with_overrides(
+        &*fs,
+        after,
+        0,
+        &[],
+    )?);
+    crate::scrub::heal_attest::write(&*fs, &path, None, id, recorded, healed)?;
+    damage(&*fs, &path, 900)?;
+
+    let file = TreeFile::Table(id);
+    match config_on(&fs, false).restore_file(file, before) {
+        Err(Error::CopyMismatch { got, expected, .. }) => {
+            assert_eq!((recorded, healed), (got, expected));
+        }
+        other => panic!("expected CopyMismatch, got {other:?}"),
+    }
+    assert!(config_on(&fs, false).restore_file(file, after)?);
+    assert!(read(&*fs, after)? == read(&*fs, &path)?);
+    assert!(!config_on(&fs, false).restore_file(file, before)?);
+    Ok(())
+}
+
+/// The open form goes by the attestation as well.
+#[test]
+fn restore_healed_table_of_an_open_tree_goes_by_its_attestation() -> crate::Result<()> {
+    let (fs, id, path, recorded) = one_table()?;
+    let before = Path::new("/before");
+    write(&*fs, before, &read(&*fs, &path)?)?;
+    let tree = config_on(&fs, false).open()?;
+    let healed = Checksum::from_raw(1);
+    crate::scrub::heal_attest::write(&*fs, &path, None, id, recorded, healed)?;
+    assert!(matches!(
+        tree.restore_file(TreeFile::Table(id), before),
+        Err(Error::CopyMismatch { expected, .. }) if expected == healed
+    ));
+    Ok(())
+}
+
+/// An attestation of some other digest says nothing about the recorded one.
+#[test]
+fn restore_table_ignores_an_attestation_of_another_digest() -> crate::Result<()> {
+    let (fs, id, path, recorded) = one_table()?;
+    let copy = Path::new("/copy");
+    write(&*fs, copy, &read(&*fs, &path)?)?;
+    let other = Checksum::from_raw(recorded.into_u128() ^ 1);
+    crate::scrub::heal_attest::write(&*fs, &path, None, id, other, Checksum::from_raw(7))?;
+    damage(&*fs, &path, 900)?;
+    assert!(config_on(&fs, false).restore_file(TreeFile::Table(id), copy)?);
+    Ok(())
+}
+
+/// An attestation that does not read may be a valid one: neither digest is
+/// known to be current, so nothing is replaced.
+#[test]
+fn restore_table_with_an_unreadable_attestation_changes_nothing() -> crate::Result<()> {
+    let (fs, id, path, _) = one_table()?;
+    let copy = Path::new("/copy");
+    write(&*fs, copy, &read(&*fs, &path)?)?;
+    let marker = crate::scrub::heal_attest::attest_path(&path);
+    write(&*fs, &marker, b"torn")?;
+    damage(&*fs, &path, 900)?;
+    let damaged = read(&*fs, &path)?;
+    assert!(matches!(
+        config_on(&fs, false).restore_file(TreeFile::Table(id), copy),
+        Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidData
+    ));
+    assert!(damaged == read(&*fs, &path)?);
+    Ok(())
+}

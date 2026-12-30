@@ -604,6 +604,76 @@ pub trait AbstractTree: sealed::Sealed {
     #[cfg(feature = "std")]
     fn create_checkpoint(&self, target_path: &crate::path::Path) -> crate::Result<CheckpointInfo>;
 
+    /// Puts one damaged or missing file of the open tree back from `copy`, an
+    /// intact copy of it such as the one in a
+    /// [checkpoint](Self::create_checkpoint). Returns whether the file was
+    /// replaced: `false` when it already held its content, which is then left
+    /// as it is.
+    ///
+    /// The copy is taken only if it holds the content the tree records for the
+    /// file, so nothing else changes: data written since the copy was made,
+    /// sequence numbers and snapshots stay as they are, and blocks cached from
+    /// the old file stay valid. The cost is reading the one file and its copy
+    /// and writing it once, whatever the size of the tree.
+    ///
+    /// Reads go on during the call. One already on the old file may still
+    /// report its damage; those that start after the call read the new one. A
+    /// crash leaves the old file or the intact one, and the next open removes
+    /// what was written beside it.
+    ///
+    /// `copy` is read through the tree's [`Fs`](crate::fs::Fs), may lie on
+    /// another file system, and is never written to. Hard links of the damaged
+    /// file, which a checkpoint consists of, share its damage and are refused.
+    ///
+    /// For a file that keeps the tree from opening, see
+    /// [`Config::restore_file`](crate::Config::restore_file).
+    ///
+    /// # Errors
+    ///
+    /// - [`FileNotInTree`](crate::Error::FileNotInTree): the current version
+    ///   names no such file.
+    /// - [`CopyMismatch`](crate::Error::CopyMismatch): the copy holds other
+    ///   content; the tree's file is untouched.
+    /// - [`DescriptorPinned`](crate::Error::DescriptorPinned): the tree runs
+    ///   without a descriptor table, so its reads would never reach a new file.
+    /// - [`RestoreOutcomeUnknown`](crate::Error::RestoreOutcomeUnknown): the
+    ///   file is in place, but a power loss may still undo it; repeat the call.
+    /// - [`Io`](crate::Error::Io): reading the copy or writing the file
+    ///   failed, or the file's heal attestation cannot be read; the tree's
+    ///   file is untouched.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Config, SeqNo, SequenceNumberCounter, TreeFile};
+    ///
+    /// let folder = tempfile::tempdir()?;
+    /// let seqno = SequenceNumberCounter::default();
+    /// let visible = SequenceNumberCounter::default();
+    /// let tree = Config::new(folder.path().join("tree"), seqno, visible).open()?;
+    /// tree.insert("a", "1", 0);
+    /// tree.flush_active_memtable(0)?;
+    /// let checkpoint = folder.path().join("checkpoint");
+    /// tree.create_checkpoint(&checkpoint)?;
+    ///
+    /// // The table's name is lost; the checkpoint's link to it is not.
+    /// std::fs::remove_file(folder.path().join("tree/tables/0"))?;
+    ///
+    /// let table = TreeFile::Table(0);
+    /// let copy = checkpoint.join("tables/0");
+    /// assert!(tree.restore_file(table, &copy)?);
+    /// assert!(!tree.restore_file(table, &copy)?, "already intact");
+    /// assert_eq!(tree.get("a", SeqNo::MAX)?.as_deref(), Some(&b"1"[..]));
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    #[cfg(feature = "std")]
+    fn restore_file(&self, file: crate::TreeFile, copy: &crate::path::Path) -> crate::Result<bool>
+    where
+        Self: Sized,
+    {
+        crate::restore_file::restore_in_tree(self, file, copy)
+    }
+
     /// Pins the tree's current state for a point-in-time copy that costs no
     /// file I/O: seals the active memtable and returns a
     /// [`PinnedVersion`](crate::PinnedVersion) holding the sealed memtables,

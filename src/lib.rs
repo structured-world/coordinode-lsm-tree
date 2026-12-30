@@ -434,6 +434,11 @@ pub mod repair;
 #[cfg(feature = "std")]
 pub mod restrict_bound;
 
+// std-only: its consumers are the open tree's and the config's file restores,
+// which take the directory lock and a path of the host.
+#[cfg(feature = "std")]
+mod restore_file;
+
 // The mark a replacing ingestion's install leaves in the tables folder, which
 // a repair without a manifest reads the install from.
 pub(crate) mod replace_mark;
@@ -592,6 +597,8 @@ pub use pinnable_slice::PinnableSlice;
 pub use recovery_progress::{RecoveryPhase, RecoveryProgress, RecoveryProgressSnapshot};
 #[cfg(feature = "std")]
 pub use repair::{RepairPolicy, RepairReport, WalReplayScope};
+#[cfg(feature = "std")]
+pub use restore_file::{TreeFile, UnreadableFile};
 pub use write_batch::WriteBatch;
 
 pub use {

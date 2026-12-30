@@ -91,8 +91,9 @@ pub const BLOB_SALVAGE_TMP_SUFFIX: &str = ".salvage-tmp";
 pub enum BlobDirEntry {
     /// `{id}`: a blob (value-log) file.
     Blob(crate::vlog::BlobFileId),
-    /// `{id}.salvage-tmp`: a repair's in-progress salvage copy. It is
-    /// published by an atomic rename, so a survivor is from a crashed repair
+    /// `{id}.salvage-tmp`: a repair's in-progress salvage copy, or
+    /// `{id}.healtmp-{n}`: a replacement of the file not yet in its place.
+    /// Each is published by an atomic rename, so a survivor is from a crash
     /// and is never referenced by any manifest. Disposable.
     SalvageTmp(crate::vlog::BlobFileId),
     /// None of the shapes the engine owns.
@@ -114,7 +115,56 @@ impl BlobDirEntry {
         if let Some(rest) = file_name.strip_suffix(BLOB_SALVAGE_TMP_SUFFIX) {
             return owned_id(rest, Self::SalvageTmp);
         }
+        if let Some((id, seq)) = file_name.split_once(HEAL_TMP_INFIX) {
+            // Both halves in the spelling the engine writes: anything else is
+            // an operator's file.
+            return match (canonical_id(id), canonical_id(seq)) {
+                (Some(id), Some(_)) => Self::SalvageTmp(id),
+                _ => Self::Foreign,
+            };
+        }
         owned_id(file_name, Self::Blob)
+    }
+}
+
+/// What joins a file's id and a sequence number in the name of a replacement
+/// of the file that is not in its place yet.
+pub(crate) const HEAL_TMP_INFIX: &str = ".healtmp-";
+
+/// Creates the file a replacement of `live` is built in: `{id}.healtmp-{n}`
+/// beside it, which an open sweeps when a crash leaves it behind.
+///
+/// `n` is the first of the process's sequence no file bears, so replacements
+/// built at once, and one a crash left, never share a file.
+///
+/// # Errors
+///
+/// Propagates the failure to create the file.
+#[cfg(feature = "std")]
+pub(crate) fn create_replacement(
+    fs: &dyn Fs,
+    live: &Path,
+) -> crate::io::Result<(crate::path::PathBuf, alloc::boxed::Box<dyn FsFile>)> {
+    use portable_atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = live.as_os_str().to_os_string();
+        name.push(HEAL_TMP_INFIX);
+        name.push(alloc::string::ToString::to_string(&seq));
+        let path = crate::path::PathBuf::from(name);
+        let options = crate::fs::FsOpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .write_origin(crate::fs::WriteOrigin::Repair);
+        match fs.open(&path, &options) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == crate::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -245,7 +295,7 @@ impl TableDirEntry {
         if let Some(rest) = file_name.strip_suffix(".heal-attest") {
             return owned_id(rest, Self::HealAttest);
         }
-        if let Some((id, seq)) = file_name.split_once(".healtmp-") {
+        if let Some((id, seq)) = file_name.split_once(HEAL_TMP_INFIX) {
             // BOTH halves must parse: `5.healtmp-backup` is not owned.
             if seq.parse::<u64>().is_ok() {
                 return owned_id(id, Self::HealTmp);
