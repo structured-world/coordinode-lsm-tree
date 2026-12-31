@@ -6,13 +6,13 @@
 use crate::UserKey;
 use crate::blob_tree::FragmentationMap;
 use crate::blob_tree::handle::BlobIndirection;
+use crate::coding::Decode;
 use crate::compaction::Input as CompactionPayload;
 use crate::compaction::worker::Options;
 use crate::range_tombstone::RangeTombstone;
 use crate::table::multi_writer::{MultiWriter, TombstonesOutside};
 use crate::time::Instant;
 use crate::version::{SuperVersions, Version};
-use crate::vlog::blob_file::reader::{check_copied, decode_copied};
 use crate::vlog::blob_file::scanner::ScanEntry;
 use crate::vlog::{BlobFileId, BlobFileMergeScanner, BlobFileWriter};
 use crate::{BlobFile, HashSet, InternalValue, Table};
@@ -945,8 +945,7 @@ pub(super) fn charge_installed(
 /// Returns the total number of output tables, or `None` when an input left the
 /// version while the compaction ran: the outputs were written from tables the
 /// tree no longer holds (a `clear` removed them), so they are declined, and the
-/// run removes them as it removes any output it did not install. So are outputs
-/// that record as lost what a restore has put back since.
+/// run removes them as it removes any output it did not install.
 ///
 /// `deferred` installs the version in memory only, the outputs unsynced, for
 /// the persist that next names them to sync and write to the manifest; their
@@ -965,14 +964,6 @@ pub(super) fn install_merge(
         payload.table_ids.iter().copied(),
     ) {
         log::warn!("Compaction inputs left the version before the install, declining the outputs");
-        return Ok(None);
-    }
-    // The caller holds the version's write lock, and a restore forgets a
-    // file's damage before it looks whether the version still names the file:
-    // either this sees the damage gone, or the restore sees the file gone.
-    let known_losses = opts.known_losses(&super_version.latest_version().version);
-    if !known_losses.still_lost(&super_version.latest_version().version, &payload.table_ids) {
-        log::info!("A file was put back while a compaction recorded its damage, declining it");
         return Ok(None);
     }
 
@@ -1059,16 +1050,6 @@ pub(super) fn install_merge(
     // compaction dropped goes with it, not with whichever install comes next,
     // which on a store gone quiet may never come.
     let current_version = super_version.latest_version();
-    let lost = charge_lost_blocks(
-        &known_losses,
-        payload
-            .table_ids
-            .iter()
-            .filter_map(|&id| current_version.version.get_table(id)),
-        &current_version.version,
-        &created_tables,
-        &mut blob_frag_map,
-    );
     for blob_file in current_version.version.blob_files.iter() {
         if blob_file.is_dead_after(current_version.version.gc_stats(), &blob_frag_map)
             && !blob_files_to_drop.contains(blob_file)
@@ -1215,13 +1196,12 @@ pub(super) fn install_merge(
     opts.work.installed(work);
     // Still under the write lock that published the version: a reference read
     // from an older version names an object this run let go of.
-    if !released_objects.is_empty() || !lost.objects.is_empty() {
+    if !released_objects.is_empty() {
         let published = super_version.latest_version().version.id();
         super_version
             .released()
-            .record(published, released_objects, lost.objects);
+            .record(published, released_objects, []);
     }
-    opts.damage.installed(lost.ranges);
     installed_files.charge();
     #[cfg(feature = "metrics")]
     charge_installed(&opts.metrics, relocated_bytes, carried);
@@ -1240,58 +1220,6 @@ pub(super) fn install_merge(
     drop(filter_sizings);
 
     Ok(Some(tables_out))
-}
-
-/// What the lost blocks of tables an edit takes out of the version leave to
-/// settle once it is installed.
-#[derive(Default)]
-pub(super) struct LostWithBlocks {
-    /// The blob objects their rows of cells owned, for the record of released
-    /// objects.
-    pub(super) objects: Vec<crate::blob_tree::released::OwnedObjects>,
-    /// How many of the ranges they held the tree goes on listing: a deleted
-    /// one is not recorded.
-    pub(super) ranges: usize,
-}
-
-/// Charges to `garbage` the blob objects the rows of the blocks of `replaced`
-/// `known` to be lost owned: the merge that replaces these tables read no row
-/// that could release them.
-///
-/// `outputs` are what this edit puts in `version`, which holds those of the
-/// slices before it already.
-pub(super) fn charge_lost_blocks<'a>(
-    known: &super::damage::KnownLosses,
-    replaced: impl IntoIterator<Item = &'a Table>,
-    version: &Version,
-    outputs: &[Table],
-    garbage: &mut FragmentationMap,
-) -> LostWithBlocks {
-    let mut settled = LostWithBlocks::default();
-    let mut listed: Option<Vec<crate::DamagedRange>> = None;
-    for (table, lost) in replaced
-        .into_iter()
-        .filter_map(|table| Some((table, known.blocks_of(table)?)))
-    {
-        let listed = listed.get_or_insert_with(|| {
-            version
-                .iter_tables()
-                .chain(outputs)
-                .flat_map(Table::listed_damaged_ranges)
-                .collect()
-        });
-        let comparator = table.comparator.as_ref();
-        settled.ranges += table
-            .ranges_of(lost)
-            .filter(|range| listed.iter().any(|part| range.has_part(part, comparator)))
-            .count();
-        let references = lost.references();
-        references.garbage.clone().merge_into(garbage);
-        if !references.cell_objects.is_empty() {
-            settled.objects.push(references.cell_objects.clone().into());
-        }
-    }
-    settled
 }
 
 /// Whether `version` still holds every table of `ids`: a compaction reads its
@@ -1425,13 +1353,6 @@ pub(crate) struct RelocatingCompaction {
     abandoned: HashSet<(BlobFileId, u32)>,
     /// The dead values the blocks copied whole carry into the new files.
     carried_garbage: FragmentationMap,
-    /// Where a failed read by handle notes the file it failed in; a scanned
-    /// one is noted by its scanner.
-    damage: alloc::sync::Arc<super::damage::DamageLedger>,
-    /// Whether frames copied as stored are decoded to check them: in a pass
-    /// that marks what is lost, which would otherwise carry an unreadable
-    /// value on unmarked.
-    check_copies: bool,
 }
 
 /// What a relocation has seen of one block of a rewritten file.
@@ -1749,20 +1670,6 @@ fn tally_block(
     }
 }
 
-/// What `read` makes of a value's frames read from `source`, whose file is
-/// noted in `damage` when they do not check or decode.
-fn or_suspect<T>(
-    read: crate::Result<T>,
-    source: &BlobFile,
-    damage: &super::damage::DamageLedger,
-) -> crate::Result<T> {
-    read.inspect_err(|e| {
-        if e.is_block_damage() {
-            damage.suspect(source.id());
-        }
-    })
-}
-
 /// What a relocating pass separates new values under: the tree's separation
 /// options and the blob codec of the compaction's runtime snapshot.
 pub(crate) struct FreshValues {
@@ -1824,22 +1731,7 @@ impl RelocatingCompaction {
             held: HeldRows::default(),
             abandoned: HashSet::default(),
             carried_garbage: FragmentationMap::default(),
-            damage: alloc::sync::Arc::default(),
-            check_copies: false,
         }
-    }
-
-    /// Notes the damage this pass meets in the run's `ledger`. With `salvage`
-    /// it looks for it in every payload it copies.
-    #[must_use]
-    pub(crate) fn with_damage_ledger(
-        mut self,
-        ledger: alloc::sync::Arc<super::damage::DamageLedger>,
-        salvage: bool,
-    ) -> Self {
-        self.damage = ledger;
-        self.check_copies = salvage;
-        self
     }
 
     /// Copies a block whole, its dead values with it, while the live share of
@@ -1984,13 +1876,7 @@ impl RelocatingCompaction {
                 *indirection = *copy;
                 continue;
             }
-            let copy = self
-                .copy_frame(&item.key.user_key, item.key.seqno, indirection)
-                .inspect_err(|e| {
-                    if e.is_block_damage() {
-                        self.damage.suspect(indirection.vhandle.blob_file_id);
-                    }
-                })?;
+            let copy = self.copy_frame(&item.key.user_key, item.key.seqno, indirection)?;
             self.cell_copies.insert(indirection.vhandle, copy);
             *indirection = copy;
         }
@@ -2054,13 +1940,10 @@ impl RelocatingCompaction {
         let verbatim = self.blob_writer.select_copy_output(blob_file, class)?;
         let copy = match &source {
             crate::vlog::blob_file::reader::CopySource::Frames { frames, .. } if !verbatim => {
-                let value = or_suspect(decode_copied(blob_file, frames), blob_file, &self.damage)?;
+                let value = crate::vlog::blob_file::reader::decode_copied(blob_file, frames)?;
                 self.blob_writer.write(key, seqno, &value)?
             }
             crate::vlog::blob_file::reader::CopySource::Frames { frames, value_len } => {
-                if self.check_copies {
-                    or_suspect(check_copied(blob_file, frames), blob_file, &self.damage)?;
-                }
                 // A row's objects may have been written at older sequence
                 // numbers than the row (one it borrows), and its copies follow
                 // one another at its key: listed at the row's own, they keep
@@ -2278,14 +2161,11 @@ impl RelocatingCompaction {
                 // Past the outputs holding a source's dictionary: decoded and
                 // written anew.
                 (Some(frames), _) if !verbatim => {
-                    let value = or_suspect(decode_copied(source, frames), source, &self.damage)?;
+                    let value = crate::vlog::blob_file::reader::decode_copied(source, frames)?;
                     self.blob_writer
                         .write(&item.key.user_key, item.key.seqno, &value)?
                 }
                 (Some(frames), _) => {
-                    if self.check_copies {
-                        or_suspect(check_copied(source, frames), source, &self.damage)?;
-                    }
                     // A value is listed at the seqno its table gives it. An
                     // ingestion writes its blob entries before it is given
                     // one, so its frames are relisted as they are copied; any
@@ -3022,7 +2902,10 @@ impl CompactionFlavour for StandardCompaction {
         }
 
         let indirection = if item.key.value_type.is_indirection() {
-            Some(BlobIndirection::decode_slice(&item.value)?)
+            Some({
+                let mut reader = &item.value[..];
+                BlobIndirection::decode_from(&mut reader)?
+            })
         } else {
             None
         };

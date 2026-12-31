@@ -3,7 +3,6 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 pub(crate) mod frame;
-pub(crate) mod lost_frames;
 pub(crate) mod merge;
 pub(crate) mod meta;
 pub(crate) mod multi_writer;
@@ -105,10 +104,6 @@ pub(crate) struct Inner {
     /// Held across each sync of a file a deferred flush wrote, and set once
     /// one failed. See `table::Inner::sync_failed`.
     pub(crate) sync_failed: crate::table::SyncFailed,
-
-    /// The frames a failed compaction found unreadable, for its next run.
-    /// Read by compactions alone.
-    pub(crate) lost_frames: crate::known_loss::KnownLoss<lost_frames::LostFrames>,
 
     /// Tree-wide file-deletion gate. Installed once by
     /// [`BlobFile::install_deletion_pause`] after the file is registered
@@ -531,11 +526,6 @@ impl BlobFile {
     /// wrote. The frontier rides on the view, so `diff` / the snapshot encoder
     /// persist it and integrity checks hash from there.
     ///
-    /// With `past_damage` a file whose frames from `frontier` on are damaged is
-    /// re-opened all the same: the digest is the one the file has once those
-    /// frames are punched out, whose places are returned with the view for the
-    /// caller to punch when the view is installed.
-    ///
     /// # Errors
     ///
     /// [`crate::Error::CutOverDamage`] when a frame from `frontier` on, or what
@@ -543,13 +533,8 @@ impl BlobFile {
     /// as the file's content; any other error from re-opening the file or
     /// hashing it.
     #[cfg(feature = "std")]
-    pub(crate) fn reopen_restricted(
-        &self,
-        frontier: u64,
-        past_damage: bool,
-    ) -> crate::Result<(Self, alloc::vec::Vec<(u64, u64)>)> {
-        let mut excised = alloc::vec::Vec::new();
-        let (recorded, mut rest) = crate::repair::compute_checksums_from_and_past(
+    pub(crate) fn reopen_restricted(&self, frontier: u64) -> crate::Result<Self> {
+        let (recorded, rest) = crate::repair::compute_checksums_from_and_past(
             &*self.0.fs,
             &self.0.path,
             self.live_data_start(),
@@ -568,29 +553,15 @@ impl BlobFile {
             if let Some((offset, damage)) =
                 crate::vlog::first_damaged_frame(&*file, &self.0.frames, frontier)?
             {
-                if past_damage {
-                    self.find_lost_frames()?;
-                    excised = self.lost_extents_from(frontier);
-                }
-                if excised.is_empty() {
-                    log::error!(
-                        "blob file {} is not cut at {frontier}: its frame at {offset} is \
-                         damaged: {damage}",
-                        self.id(),
-                    );
-                    return Err(crate::Error::CutOverDamage {
-                        file: crate::TreeFile::BlobFile(self.id()),
-                        offset,
-                    });
-                }
-                rest = crate::file::checksum_from_with_zeroed(
-                    &*self.0.fs,
-                    &self.0.path,
-                    frontier,
-                    // Frames carry no parity: one is intact or lost.
-                    &[],
-                    &excised,
-                )?;
+                log::error!(
+                    "blob file {} is not cut at {frontier}: its frame at {offset} is damaged: \
+                     {damage}",
+                    self.id(),
+                );
+                return Err(crate::Error::CutOverDamage {
+                    file: crate::TreeFile::BlobFile(self.id()),
+                    offset,
+                });
             }
         }
         let checksum = crate::Checksum::from_raw(rest);
@@ -637,8 +608,7 @@ impl BlobFile {
             .0
             .punched_through
             .get_or_init(|| Box::new(Arc::clone(punched)));
-        reopened.keep_lost_frames_of(self);
-        Ok((reopened, excised))
+        Ok(reopened)
     }
 
     /// Installs the tree-wide deletion pause used by checkpoints.

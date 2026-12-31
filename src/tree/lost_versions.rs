@@ -399,3 +399,13 @@ fn overlay_ends_above(
             depth == ReadDepth::NewestVersion || !version.key.value_type.is_merge_operand()
         })
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+mod tests;

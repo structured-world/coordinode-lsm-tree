@@ -636,10 +636,6 @@ pub trait AbstractTree: sealed::Sealed {
     ///   content; the tree's file is untouched.
     /// - [`DescriptorPinned`](crate::Error::DescriptorPinned): the tree runs
     ///   without a descriptor table, so its reads would never reach a new file.
-    /// - [`Excised`](crate::Error::Excised): a tight-space compaction under
-    ///   [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction)
-    ///   punched damaged blocks out of the file, and no copy brings them back;
-    ///   the tree's file is untouched.
     /// - [`RestoreOutcomeUnknown`](crate::Error::RestoreOutcomeUnknown): the
     ///   file is in place, but a power loss may still undo it; repeat the call.
     /// - [`Io`](crate::Error::Io): reading the copy or writing the file
@@ -1713,11 +1709,9 @@ pub trait AbstractTree: sealed::Sealed {
     /// ```
     fn oldest_retained_seqno(&self) -> SeqNo;
 
-    /// Returns what the tree records as lost to damage: the key ranges of the
-    /// blocks a compaction could not read back under
-    /// [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction),
-    /// and, as ranges of one key, the entries whose value, or a cell of it,
-    /// was lost.
+    /// Returns what the tree records as lost to damage: the key ranges its
+    /// tables list as lost, and, as ranges of one key, the entries whose
+    /// value, or a cell of it, was lost.
     ///
     /// A read that would have to answer with one of the versions lost fails
     /// with [`Error::Damaged`](crate::Error::Damaged). To fill a range again,
@@ -1726,7 +1720,7 @@ pub trait AbstractTree: sealed::Sealed {
     /// range leaves this list when a compaction whose watermark lies above the
     /// deletion rewrites its table.
     ///
-    /// Damage no compaction has met yet is not listed: see
+    /// Damage not recorded yet is not listed: see
     /// [`verify_integrity`](crate::verify::verify_integrity) for that. A tree
     /// that lost nothing answers without reading a block; tables holding
     /// damaged values are read whole.
@@ -1741,9 +1735,7 @@ pub trait AbstractTree: sealed::Sealed {
     /// # let folder = tempfile::tempdir()?;
     /// use lsm_tree::{AbstractTree, Config};
     ///
-    /// let tree = Config::new(folder, Default::default(), Default::default())
-    ///     .salvage_on_compaction(true)
-    ///     .open()?;
+    /// let tree = Config::new(folder, Default::default(), Default::default()).open()?;
     /// tree.insert("a", "1", 0);
     /// tree.major_compact(u64::MAX, 0)?;
     /// assert!(tree.damaged_ranges()?.is_empty());

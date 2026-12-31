@@ -17533,13 +17533,14 @@ fn a_wholly_zeroed_blob_section_without_holes_is_not_fully_consumed() -> crate::
     Ok(())
 }
 
-/// A hole past the reclaimed prefix is a damaged value punched out of the part
-/// still live: the frontier stays where the prefix ends, and a repair keeps the
-/// value between the holes, one in chunks here. Placed past the later hole, the
-/// frontier would drop that value with the consumed ones.
+/// A reclaim that crashed mid-way leaves holes with consumed values between
+/// them; the walk to the frontier steps over each intact value whole, a value
+/// in chunks as its head and the chunks its table lists, which carry no
+/// header of their own. Stepping frame by frame, it would read the first
+/// chunk as a frame that does not check and stop at the first hole.
 #[test]
 #[expect(clippy::expect_used, reason = "test code")]
-fn a_hole_past_the_reclaimed_prefix_leaves_the_frontier_before_it() -> crate::Result<()> {
+fn the_frontier_walk_steps_over_a_chunked_value_between_holes() -> crate::Result<()> {
     use crate::AbstractTree;
     use crate::fs::{Fs, MemFs};
     use crate::{Config, KvSeparationOptions, SequenceNumberCounter};
@@ -17586,34 +17587,18 @@ fn a_hole_past_the_reclaimed_prefix_leaves_the_frontier_before_it() -> crate::Re
     let data_start = entries.first().expect("a value").offset;
     let second = entries.get(1).expect("a second value");
     let fourth = entries.get(3).expect("a fourth value");
-    // Values 0 and 1 reclaimed, value 2 live, value 3 damaged and punched out.
+    // Values 0 and 1 reclaimed, value 2 consumed but not yet, value 3
+    // reclaimed: the shape a reclaim that punches value by value leaves.
     memfs.punch_hole(&blob_path, data_start, second.frame_end - data_start)?;
     memfs.punch_hole(&blob_path, fourth.offset, fourth.frame_end - fourth.offset)?;
 
     let derived = super::derive_blob_frontier(&fs, &blob_path)?;
     assert!(
-        matches!(derived, super::BlobFrontier::Punched(at) if at == second.frame_end),
-        "the frontier ends with the first hole: {derived:?}, want {}",
-        second.frame_end,
+        matches!(derived, super::BlobFrontier::Punched(at) if at == fourth.frame_end),
+        "the frontier ends with the last hole, past the value in chunks between them: \
+         {derived:?}, want {}",
+        fourth.frame_end,
     );
-
-    remove_manifest(&*memfs, &root)?;
-    let config = Config::new(
-        &root,
-        SequenceNumberCounter::default(),
-        SequenceNumberCounter::default(),
-    )
-    .with_shared_fs(memfs)
-    .with_kv_separation(Some(KvSeparationOptions::default()));
-    config.repair()?;
-    let tree = config.open()?;
-    for i in 0..6u32 {
-        let read = tree.get(format!("k{i:04}"), crate::SeqNo::MAX)?;
-        let expected = [2, 4, 5]
-            .contains(&i)
-            .then(|| alloc::vec![b'a' + u8::try_from(i).expect("small i"); 12 * 1024]);
-        assert_eq!(read.as_deref(), expected.as_deref(), "key {i}");
-    }
     Ok(())
 }
 
@@ -18152,7 +18137,7 @@ fn a_clean_manifest_frontier_survives_a_backend_that_cannot_probe_holes() -> cra
                 .pos()
         };
         memfs.punch_hole(blob.path(), data_start, frontier - data_start)?;
-        let (restricted, _) = blob.reopen_restricted(frontier, false)?;
+        let restricted = blob.reopen_restricted(frontier)?;
         let tables: Vec<_> = version.iter_tables().cloned().collect();
         let mut map = crate::HashMap::default();
         map.insert(restricted.id(), restricted);
@@ -18263,7 +18248,7 @@ fn a_committed_frontier_at_the_data_end_is_a_consumed_blob_file() -> crate::Resu
                 .pos()
         };
         memfs.punch_hole(blob.path(), data_start, frontier - data_start)?;
-        let (restricted, _) = blob.reopen_restricted(frontier, false)?;
+        let restricted = blob.reopen_restricted(frontier)?;
         let tables: Vec<_> = version.iter_tables().cloned().collect();
         let mut map = crate::HashMap::default();
         map.insert(restricted.id(), restricted);
@@ -22859,11 +22844,13 @@ fn repair_propagates_a_transport_failure() -> crate::Result<()> {
 /// has to be bound to where it lands, after the re-emitted block.
 #[test]
 fn repair_with_salvage_keeps_every_block_after_a_lost_first_block_readable() -> crate::Result<()> {
-    // Two keys a block: the lost one holds k0000 and the newer version of
-    // k0001. The older one opens the next block, which is re-emitted without
-    // it.
+    // Two keys a block: the lost one holds k0000 and k0001, and k0002, the
+    // first key after the lost range, goes with it as its possible boundary.
     let first_read = salvage_after_a_lost_first_unit(false)?;
-    assert_eq!(first_read, 2, "only the keys of the first block are lost");
+    assert_eq!(
+        first_read, 3,
+        "only the first block and its boundary key are lost"
+    );
     Ok(())
 }
 
@@ -22916,10 +22903,8 @@ fn salvage_after_a_lost_first_unit(columnar: bool) -> crate::Result<u32> {
             standard.update_runtime_config(|c| c.columnar = true)?;
         }
         for i in 0..n {
-            tree.insert(format!("k{i:04}").as_bytes(), value(i), u64::from(i) + 1);
+            tree.insert(format!("k{i:04}").as_bytes(), value(i), u64::from(i));
         }
-        // An older version, which the loss of the newer must not bring back.
-        tree.insert(b"k0001", value(25), 0);
         tree.flush_active_memtable(0)?;
     }
     // The empty files the folder keeps for tables to come are no tables.

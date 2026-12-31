@@ -175,49 +175,6 @@ fn a_file_that_refuses_reads_that_do_not_wait_is_told_apart() -> crate::Result<(
     Ok(())
 }
 
-/// The digest taken before extents are punched out is the one the file has
-/// afterwards, for extents within one read of the file, across the edge of
-/// two, over several, and at both ends. A cut records it before the punch, so
-/// one that differs would leave the file refused as damaged.
-#[test]
-fn checksum_with_zeroed_extents_is_that_of_the_punched_file() -> crate::Result<()> {
-    const READ: u64 = 256 * 1_024;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("extents.bin");
-    let bytes: Vec<u8> = (0..900_001_u32).map(|i| (i % 251) as u8 | 1).collect();
-    let len = bytes.len() as u64;
-    File::create(&path)?.write_all(&bytes)?;
-
-    for start in [0, 777] {
-        for extents in [
-            &[][..],
-            &[(start, 1)],
-            &[(start + READ - 5, 10)],
-            &[(1_000, 40), (start + READ, READ)],
-            &[(5_000, 2 * READ + 7), (len - 3, 3)],
-            &[(0, len)],
-        ] {
-            let mut punched = bytes.clone();
-            for (at, byte) in (0..).zip(&mut punched) {
-                if extents
-                    .iter()
-                    .any(|&(from, count)| (from..from + count).contains(&at))
-                {
-                    *byte = 0;
-                }
-            }
-            let live = punched.split_off(usize::try_from(start).unwrap());
-            assert_eq!(
-                checksum_from_with_zeroed(&StdFs, &path, start, &[], extents)?,
-                crate::hash::hash128(&live),
-                "{extents:?} from {start}"
-            );
-        }
-    }
-    assert_eq!(std::fs::read(&path)?, bytes, "the file is only read");
-    Ok(())
-}
-
 #[test]
 fn atomic_rewrite() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;

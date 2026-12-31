@@ -616,45 +616,6 @@ pub(crate) fn lost_value(key: &[u8]) -> Error {
     )))
 }
 
-/// A row some of whose objects were lost (see [`mark_lost_cells`]).
-pub(crate) struct MarkedRow {
-    /// The row with those cells marked as lost.
-    pub row: Vec<u8>,
-    /// A row of the references it no longer holds, for the blob accounting.
-    pub released: Vec<u8>,
-}
-
-/// `row` with every reference `is_lost` answers for marked as lost, `None`
-/// when it holds no such reference.
-///
-/// # Errors
-///
-/// Returns an error if the row is malformed (see [`decode_row`]).
-pub(crate) fn mark_lost_cells(
-    row: &[u8],
-    mut is_lost: impl FnMut(&BlobIndirection) -> bool,
-) -> crate::Result<Option<MarkedRow>> {
-    let mut fields = decode_row(row)?;
-    let mut released = Vec::new();
-    for field in &mut fields {
-        if let RowCell::Ref { indirection, .. } = field.cell
-            && is_lost(&indirection)
-        {
-            released.push(*field);
-            field.cell = RowCell::Lost {
-                size: indirection.size,
-            };
-        }
-    }
-    if released.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(MarkedRow {
-        row: encode_row(&fields)?,
-        released: encode_row(&released)?,
-    }))
-}
-
 /// Whether a cell of `row` is lost to damage.
 ///
 /// # Errors

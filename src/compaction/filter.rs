@@ -140,25 +140,12 @@ impl AccessorShared<'_> {
             None,
         );
 
-        self.noting_damage(
+        accessor.get(
+            self.opts.tree_id,
+            user_key,
             vhandle,
-            accessor.get(
-                self.opts.tree_id,
-                user_key,
-                vhandle,
-                &self.opts.config.cache,
-            ),
+            &self.opts.config.cache,
         )
-    }
-
-    /// `read`, of the object `vhandle` names, noting its file when it failed
-    /// on what the file holds.
-    fn noting_damage<T>(&self, vhandle: &ValueHandle, read: crate::Result<T>) -> crate::Result<T> {
-        read.inspect_err(|e| {
-            if e.is_block_damage() {
-                self.opts.damage.suspect(vhandle.blob_file_id);
-            }
-        })
     }
 }
 
@@ -169,21 +156,18 @@ impl crate::blob_tree::field_row::ObjectSource for AccessorShared<'_> {
     /// a block packing several objects the others are not decoded.
     fn object(&self, key: &[u8], indirection: &BlobIndirection) -> crate::Result<UserValue> {
         // Not counted, as every read of a compaction's input.
-        let accessor = Accessor::new(
+        Accessor::new(
             &self.version.blob_files,
             self.opts.runtime_config.load().blob_cache_fill,
             #[cfg(feature = "metrics")]
             None,
-        );
-        self.noting_damage(
+        )
+        .get_stored(
+            self.opts.tree_id,
+            key,
             &indirection.vhandle,
-            accessor.get_stored(
-                self.opts.tree_id,
-                key,
-                &indirection.vhandle,
-                indirection.stored,
-                &self.opts.config.cache,
-            ),
+            indirection.stored,
+            &self.opts.config.cache,
         )?
         .ok_or(crate::Error::InvalidHeader(
             "field row: a reference names a blob file the version does not hold",

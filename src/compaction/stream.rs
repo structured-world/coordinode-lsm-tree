@@ -2,7 +2,6 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use super::damage::LostObjects;
 use crate::active_tombstone_set::ActiveTombstoneSet;
 use crate::blob_tree::field_row::holds_lost_cell;
 use crate::comparator::SharedComparator;
@@ -311,13 +310,6 @@ pub(crate) struct CompactionStream<'a, I: Iterator<Item = Item>, F: StreamFilter
 
     /// The ranges of keys the tree lost versions of, `None` when it lost none.
     damage: Option<DamageSweep>,
-
-    /// The values in blob files that cannot be read back, `None` when none is
-    /// known.
-    lost_objects: Option<LostObjects>,
-
-    /// Whether the row last taken from the input was rewritten as lost.
-    taken_lost: bool,
 }
 
 impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
@@ -344,8 +336,6 @@ impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
             key_ended: false,
             cell_merge: false,
             damage: None,
-            lost_objects: None,
-            taken_lost: false,
         }
     }
 }
@@ -373,57 +363,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             key_ended: self.key_ended,
             cell_merge: self.cell_merge,
             damage: self.damage,
-            lost_objects: self.lost_objects,
-            taken_lost: self.taken_lost,
         }
-    }
-
-    /// Declares the values in blob files that cannot be read back: a row
-    /// pointing at one is rewritten to say so.
-    #[must_use]
-    pub(crate) fn with_lost_objects(mut self, lost: Option<LostObjects>) -> Self {
-        self.lost_objects = lost;
-        self
-    }
-
-    /// The next entry of the input, rewritten where it points at a value that
-    /// is lost.
-    fn take_next(&mut self) -> Option<Item> {
-        let mut next = self.inner.next()?;
-        if let Some(lost) = &self.lost_objects
-            && let Ok(row) = &mut next
-        {
-            self.taken_lost = false;
-            match lost.mark(row) {
-                Ok(None) => {}
-                Ok(Some(released)) => {
-                    self.taken_lost = true;
-                    if let Some(watcher) = &mut self.dropped_callback {
-                        watcher.on_dropped(&released);
-                    }
-                    self.note_transform();
-                }
-                Err(e) => return Some(Err(e)),
-            }
-        }
-        Some(next)
-    }
-
-    /// Whether `emitted`, the row last emitted, was rewritten as lost by this
-    /// stream, rather than read so from the input.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the row of cells is malformed.
-    pub(crate) fn emitted_newly_lost(&self, emitted: &InternalValue) -> crate::Result<bool> {
-        // Nothing is taken past a rewritten row until it is emitted, dropped or
-        // folded away: a declined chain ends with it in `pending`, ahead of the
-        // input. What replaces a dropped one holds nothing lost.
-        Ok(self.taken_lost
-            && self.pending.is_empty()
-            && (emitted.key.value_type.is_damaged()
-                || (emitted.key.value_type == ValueType::CellRow
-                    && holds_lost_cell(&emitted.value)?)))
     }
 
     /// Declares the ranges of keys the tree lost versions of, whether the lost
@@ -754,7 +694,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             }
 
             #[expect(clippy::expect_used, reason = "we just checked peek is Some")]
-            let next = self.take_next().expect("peeked value should exist")?;
+            let next = self.inner.next().expect("peeked value should exist")?;
 
             match next.key.value_type {
                 ValueType::MergeOperand => {
@@ -1279,7 +1219,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             // a base queued behind it.
             let pending = self.pending.pop_front();
             let declined = pending.is_some();
-            let next = pending.map_or_else(|| self.take_next(), |e| Some(Ok(e)));
+            let next = pending.map_or_else(|| self.inner.next(), |e| Some(Ok(e)));
             let mut head = fail_iter!(next?);
             self.key_ended = false;
 

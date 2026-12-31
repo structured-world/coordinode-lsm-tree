@@ -130,60 +130,6 @@ fn properties_prints_expected_counts_and_key_range() {
     );
 }
 
-/// A table a salvaging compaction wrote is read like any other: `properties`
-/// counts what it lost, `verify` and `dump` pass over it.
-#[test]
-fn table_with_a_lost_range_is_counted_verified_and_dumped() {
-    let (dir, sst) = build_one_sst(2_000);
-    let mut bytes = std::fs::read(&sst).unwrap();
-    for byte in &mut bytes[100..140] {
-        *byte ^= 0xFF;
-    }
-    std::fs::write(&sst, bytes).unwrap();
-
-    let tree = Config::new(
-        dir.path(),
-        SequenceNumberCounter::default(),
-        SequenceNumberCounter::default(),
-    )
-    .data_block_compression_policy(CompressionPolicy::all(CompressionType::None))
-    .salvage_on_compaction(true)
-    .open()
-    .expect("open tree");
-    tree.major_compact(u64::MAX, 0).expect("compact");
-    assert_eq!(tree.damaged_ranges().expect("list").len(), 1);
-    drop(tree);
-
-    let sst = std::fs::read_dir(dir.path().join("tables"))
-        .expect("tables dir")
-        .filter_map(Result::ok)
-        .find(|e| e.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
-        .expect("the output")
-        .path();
-    let run = |command: &str| {
-        let out = Command::new(SST_DUMP_BIN)
-            .arg(&sst)
-            .arg(command)
-            .output()
-            .expect("spawn sst-dump");
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.status.success(), "{command}: {stdout}");
-        stdout
-    };
-    let properties = run("properties");
-    assert_eq!(
-        line_value(&properties, "damaged_ranges").as_deref(),
-        Some("1")
-    );
-    assert_eq!(
-        line_value(&properties, "damaged_values").as_deref(),
-        Some("0")
-    );
-    assert_eq!(line_value(&run("verify"), "status").as_deref(), Some("OK"));
-    let dumped = run("dump");
-    assert!(!dumped.contains("key-000000") && dumped.contains("key-001999"));
-}
-
 #[test]
 fn properties_fails_on_missing_file() {
     let bogus = tempfile::tempdir().expect("tempdir");

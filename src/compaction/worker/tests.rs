@@ -3816,7 +3816,7 @@ fn reclaimed_blob_file_verifies_against_its_live_suffix() -> crate::Result<()> {
     // punch the prefix it declares dead — the exact on-disk shape a completed
     // reclaim leaves behind.
     let frontier = blob.physical_size()? / 2;
-    let (restricted, _) = blob.reopen_restricted(frontier, false)?;
+    let restricted = blob.reopen_restricted(frontier)?;
     capfs.punch_hole(blob.path(), 0, frontier)?;
 
     let got = crate::verify::stream_checksum_from(restricted.path(), restricted.live_data_start())?;
@@ -3916,7 +3916,7 @@ fn a_reopened_blob_view_needs_binding_to_carry_the_deletion_pause() -> crate::Re
         "a flush-published blob file is bound when it is registered",
     );
 
-    let (reopened, _) = original.reopen_restricted(0, false)?;
+    let reopened = original.reopen_restricted(0)?;
     assert!(
         reopened.deletion_pause_for_test().is_none(),
         "the re-open starts from the file on disk, so it inherits nothing — \

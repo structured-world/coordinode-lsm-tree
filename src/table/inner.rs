@@ -181,10 +181,6 @@ pub struct Inner {
     /// stores. Loaded on open; empty in any other table.
     pub(crate) damaged_ranges: alloc::vec::Vec<crate::DamagedRange>,
 
-    /// The data blocks a failed compaction found unreadable, for its next run.
-    /// Read by compactions alone.
-    pub(crate) lost_blocks: crate::known_loss::KnownLoss<super::lost_blocks::LostBlocks>,
-
     /// Inner zstd-block layout index, loaded on open from the optional
     /// `block_layout` section. Empty (no entries) when the table has no
     /// multi-inner-block data blocks. Lets a range query partial-decode only

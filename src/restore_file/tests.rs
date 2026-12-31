@@ -468,7 +468,7 @@ fn cut_over_a_damaged_catalogue_or_section_names_the_file_and_the_place() -> cra
         (last + 5, last),
     ] {
         damage(&*fs, &table.path, at)?;
-        let refused = table.cut_to(bound.clone(), false).map(|_| ());
+        let refused = table.cut_to(bound.clone()).map(|_| ());
         assert!(
             matches!(
                 refused,
@@ -479,7 +479,7 @@ fn cut_over_a_damaged_catalogue_or_section_names_the_file_and_the_place() -> cra
         );
         write(&*fs, &table.path, &whole)?;
     }
-    table.cut_to(bound, false)?;
+    table.cut_to(bound)?;
 
     let blob = version.blob_files.iter().next().expect("a blob file");
     let frames = &blob.0.frames;
@@ -488,7 +488,7 @@ fn cut_over_a_damaged_catalogue_or_section_names_the_file_and_the_place() -> cra
     let whole = read(&*fs, blob.path())?;
     for at in [toc, trailer, meta.expect("the metadata") + 5] {
         damage(&*fs, blob.path(), at)?;
-        let refused = blob.reopen_restricted(cut, false).map(|_| ());
+        let refused = blob.reopen_restricted(cut).map(|_| ());
         assert!(
             matches!(
                 refused,
@@ -499,7 +499,7 @@ fn cut_over_a_damaged_catalogue_or_section_names_the_file_and_the_place() -> cra
         );
         write(&*fs, blob.path(), &whole)?;
     }
-    blob.reopen_restricted(cut, false)?;
+    blob.reopen_restricted(cut)?;
     Ok(())
 }
 
@@ -540,12 +540,12 @@ fn check_of_the_rest_takes_no_refused_read_for_damage() -> crate::Result<()> {
     // The digest before it is read on past an interrupted read, and passes a
     // refused one on.
     let bound = UserKey::from(key(KEYS / 2));
-    let intact = table.cut_to(bound.clone(), false)?.0.checksum();
+    let intact = table.cut_to(bound.clone())?.checksum();
     injector.arm(FaultRule::new(FaultOp::Read, Fault::Error(ErrorKind::Interrupted)).once());
-    assert_eq!(intact, table.cut_to(bound.clone(), false)?.0.checksum());
+    assert_eq!(intact, table.cut_to(bound.clone())?.checksum());
     injector.clear();
     refuse(FaultOp::Read, 0);
-    let cut = table.cut_to(bound, false).map(|_| ());
+    let cut = table.cut_to(bound).map(|_| ());
     assert!(
         matches!(&cut, Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
         "{cut:?}",
@@ -567,7 +567,7 @@ fn reopen_of_a_cut_blob_file_takes_no_refused_read_for_damage() -> crate::Result
     let first = *frames.first().expect("a frame");
     let cut = *frames.get(frames.len() / 2).expect("a frame");
     assert!(first < cut, "self-check: the cut leaves a prefix");
-    let intact = blob.reopen_restricted(cut, false)?.0.checksum();
+    let intact = blob.reopen_restricted(cut)?.checksum();
 
     for prefix_damaged in [false, true] {
         if prefix_damaged {
@@ -581,9 +581,7 @@ fn reopen_of_a_cut_blob_file_takes_no_refused_read_for_damage() -> crate::Result
                         .skip(skip)
                         .once(),
                 );
-                let reopened = blob
-                    .reopen_restricted(cut, false)
-                    .map(|(blob, _)| blob.checksum());
+                let reopened = blob.reopen_restricted(cut).map(|blob| blob.checksum());
                 injector.clear();
                 match reopened {
                     Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied => refused += 1,
@@ -664,7 +662,7 @@ fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate
     let version = tree.current_version();
     let table = version.iter_tables().next().expect("a table");
     let bound = UserKey::from(key(KEYS / 2));
-    let intact = table.cut_to(bound.clone(), false)?.0.checksum();
+    let intact = table.cut_to(bound.clone())?.checksum();
     let whole = read(&*fs, &table.path)?;
 
     for damaged in [100, KEYS - 100] {
@@ -682,7 +680,7 @@ fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate
             flip_bit(&*fs, &table.path, at)?;
             assert_eq!(
                 intact,
-                table.cut_to(bound.clone(), false)?.0.checksum(),
+                table.cut_to(bound.clone())?.checksum(),
                 "{part} of the block of key {damaged}",
             );
             write(&*fs, &table.path, &whole)?;
@@ -697,107 +695,7 @@ fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate
         &table.path,
         mirror.offset().0 + u64::from(mirror.size()) / 2,
     )?;
-    assert_eq!(intact, table.cut_to(bound, false)?.0.checksum());
-    Ok(())
-}
-
-/// So is the one of a cut that punches a lost block out, on either side of that
-/// block and past the data: a heal of the recoverable bytes would leave the
-/// file with another digest than recorded.
-#[cfg(feature = "page_ecc")]
-#[test]
-fn cut_past_a_lost_block_records_the_recoverable_bytes_as_written() -> crate::Result<()> {
-    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
-    let tree = tree_short_of_space(|| config_on(&fs, false).page_ecc(true), false)?;
-    let version = tree.current_version();
-    let table = version.iter_tables().next().expect("a table");
-    let bound = UserKey::from(key(KEYS / 2));
-    let cut = table.punch_offset_for(&bound)?;
-    let lost = table.punch_offset_for(&key(KEYS * 3 / 4))?;
-    let after = table.punch_offset_for(&key(KEYS - 1))?;
-    assert!(cut < lost && lost < after, "self-check: three blocks");
-    let mirror = table.regions.metadata_mid.expect("a mirror");
-    let whole = read(&*fs, &table.path)?;
-
-    // In the payload, and in the header, which says where the next one starts.
-    for at in [lost + 100, lost + 5] {
-        write(&*fs, &table.path, &whole)?;
-        damage(&*fs, &table.path, at)?;
-        let damaged = read(&*fs, &table.path)?;
-        let (view, excised) = table.cut_to(bound.clone(), true)?;
-        assert_eq!(excised.first().map(|&(at, _)| at), Some(lost));
-        assert_eq!(excised.len(), 1);
-        for (part, at) in [
-            ("block before", cut + 100),
-            ("parity before", lost - 1),
-            ("block after", after + 100),
-            ("mirror", mirror.offset().0 + u64::from(mirror.size()) / 2),
-        ] {
-            flip_bit(&*fs, &table.path, at)?;
-            assert_eq!(
-                view.checksum(),
-                table.cut_to(bound.clone(), true)?.0.checksum(),
-                "{part}",
-            );
-            write(&*fs, &table.path, &damaged)?;
-        }
-    }
-    Ok(())
-}
-
-/// A row group is several blocks, its directory and its pages, each with a
-/// parity of its own: beside a lost group those of the others are recorded as
-/// written, whichever of them is damaged.
-#[cfg(all(feature = "page_ecc", feature = "columnar"))]
-#[test]
-fn cut_past_a_lost_row_group_records_every_page_of_the_others_as_written() -> crate::Result<()> {
-    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
-    let runtime = crate::runtime_config::RuntimeConfig {
-        columnar: true,
-        ..Default::default()
-    };
-    let tree = config_on(&fs, false)
-        .page_ecc(true)
-        .columnar_row_group_size_policy(BlockSizePolicy::all(8_192))
-        .with_runtime_config(runtime)
-        .open()?;
-    for i in 0..KEYS {
-        tree.insert(key(i), value(i, 1), SeqNo::from(i));
-    }
-    tree.flush_active_memtable(0)?;
-    let version = tree.current_version();
-    let table = version.iter_tables().next().expect("a table");
-    let bound = UserKey::from(key(KEYS / 2));
-    let cut = table.punch_offset_for(&bound)?;
-    let groups: Vec<BlockHandle> = table
-        .untraced_index_walk()
-        .map(|keyed| keyed.map(|keyed| *keyed.as_ref()))
-        .filter(|group| group.as_ref().map_or(true, |group| group.offset().0 >= cut))
-        .collect::<crate::Result<_>>()?;
-    let [_, lost, .., last] = groups.as_slice() else {
-        panic!("self-check: {} groups past the cut", groups.len());
-    };
-    let pages = table.data_unit_blocks(last)?;
-    assert!(pages.len() > 2, "self-check: a directory and pages");
-
-    damage(&*fs, &table.path, lost.offset().0 + 5)?;
-    let damaged = read(&*fs, &table.path)?;
-    let (view, excised) = table.cut_to(bound.clone(), true)?;
-    assert_eq!(excised, [(lost.offset().0, u64::from(lost.size()))]);
-    for (page, role) in pages {
-        // The first byte of its payload, and the last of its parity.
-        let start = page.offset().0;
-        let header = u64::try_from(crate::table::block::Header::header_len(role)).expect("small");
-        for at in [start + header, start + u64::from(page.size()) - 1] {
-            flip_bit(&*fs, &table.path, at)?;
-            assert_eq!(
-                view.checksum(),
-                table.cut_to(bound.clone(), true)?.0.checksum(),
-                "{role:?} at {start}, byte {at}",
-            );
-            write(&*fs, &table.path, &damaged)?;
-        }
-    }
+    assert_eq!(intact, table.cut_to(bound)?.checksum());
     Ok(())
 }
 
@@ -812,7 +710,7 @@ fn cut_takes_other_content_only_from_an_attested_heal() -> crate::Result<()> {
     let table = version.iter_tables().next().expect("a table");
     let (start, bound) = (UserKey::from(key(KEYS / 4)), UserKey::from(key(KEYS / 2)));
     let healed = table.reopen_restricted(start.clone())?.checksum();
-    let intact = table.cut_to(bound.clone(), false)?.0.checksum();
+    let intact = table.cut_to(bound.clone())?.checksum();
 
     // A view whose recorded digest was taken before the block was healed.
     let block = table.punch_offset_for(&key(KEYS - 100))?;
@@ -821,7 +719,7 @@ fn cut_takes_other_content_only_from_an_attested_heal() -> crate::Result<()> {
     flip_bit(&*fs, &table.path, block + 100)?;
     assert_ne!(healed, view.checksum());
 
-    let refused = view.cut_to(bound.clone(), false).map(|_| ());
+    let refused = view.cut_to(bound.clone()).map(|_| ());
     assert!(
         matches!(
             refused,
@@ -830,7 +728,7 @@ fn cut_takes_other_content_only_from_an_attested_heal() -> crate::Result<()> {
         "{refused:?}",
     );
     crate::scrub::heal_attest::write(&*fs, &table.path, None, table.id(), view.checksum(), healed)?;
-    assert_eq!(intact, view.cut_to(bound, false)?.0.checksum());
+    assert_eq!(intact, view.cut_to(bound)?.checksum());
     Ok(())
 }
 

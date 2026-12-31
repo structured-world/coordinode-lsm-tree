@@ -11188,17 +11188,15 @@ fn salvage_keeps_row_group_tags_unique_when_copies_and_reencodes_mix() -> crate:
     for group in 0..4u32 {
         let entries: Vec<InternalValue> = (0..4u32)
             .map(|i| {
-                // The first group ends with a newer version of the second's
-                // first key.
-                let (row, seqno) = if (group, i) == (0, 3) {
-                    (4, 1)
-                } else {
-                    (group * 4 + i, 0)
-                };
-                InternalValue::from_components(key(row), b"x".to_vec(), seqno, ValueType::Value)
+                InternalValue::from_components(
+                    key(group * 4 + i),
+                    b"x".to_vec(),
+                    0,
+                    ValueType::Value,
+                )
             })
             .collect();
-        writer.write_columnar_block_verbatim(&entries_to_column_batch(&entries)?, &cmp)?;
+        writer.write_columnar_batch(&entries_to_column_batch(&entries)?, &cmp)?;
     }
     assert!(writer.finish()?.is_some(), "source is non-empty");
 
@@ -11259,13 +11257,6 @@ fn salvage_keeps_row_group_tags_unique_when_copies_and_reencodes_mix() -> crate:
         "row group tags must stay unique in the copy, got {tags:?}",
     );
     // Row 4 is the suppressed boundary key; every row after it survives.
-    let boundary = key(4);
-    assert!(
-        recovered
-            .get(&boundary, crate::MAX_SEQNO, crate::hash::hash64(&boundary))?
-            .is_none(),
-        "the older version of the key the lost group ended with"
-    );
     for i in 5..16u32 {
         let k = key(i);
         assert!(
@@ -11926,12 +11917,13 @@ fn salvage_keeps_suppressing_a_boundary_key_across_a_whole_shadowed_block() -> c
     Ok(())
 }
 
-/// A lost block whose header does not frame suppresses the key it ended with,
-/// which the index still names, not the last key seen. Naming the previous
-/// surviving block's key instead suppresses a key nothing shadowed while the
-/// key the lost block really covered is republished from its older version.
+/// A lost block whose KEY RANGE is unknown (no index separator survived) must
+/// arm the suppression as unknown, not with the last key seen. Naming the
+/// previous surviving block's key instead suppresses a key nothing shadowed
+/// while the key the lost block really covered is republished from its older
+/// version.
 #[test]
-fn salvage_drops_the_boundary_key_of_a_block_whose_header_is_lost() -> crate::Result<()> {
+fn salvage_arms_an_unknown_boundary_when_the_lost_block_has_no_range() -> crate::Result<()> {
     use crate::table::Writer;
     use crate::{InternalValue, ValueType};
 
@@ -11960,8 +11952,8 @@ fn salvage_drops_the_boundary_key_of_a_block_whose_header_is_lost() -> crate::Re
 
     // Smash the second block's header MAGIC so the physical walk cannot frame
     // it. The index stays intact, so the walk still trusts the following
-    // handle's boundary and emits it; the block itself is recorded as a lost
-    // region by the gap probe.
+    // handle's boundary and emits it — the block itself is recorded as a lost
+    // REGION by the gap probe, carrying no key range at all.
     let second_off = {
         let table = open(source.clone(), &fs)?;
         let offsets: Vec<u64> = table
@@ -11988,54 +11980,9 @@ fn salvage_drops_the_boundary_key_of_a_block_whose_header_is_lost() -> crate::Re
         recovered
             .get(b"k", crate::SeqNo::MAX, crate::hash::hash64(b"k"))?
             .is_none(),
-        "the older version of the key the lost block ended with: {report:?}",
+        "the lost region'\u{2019}s range is unknown, so the FOLLOWING block'\u{2019}s \
+         first key is the one it may have shadowed: {report:?}",
     );
-    Ok(())
-}
-
-/// The first key after a block whose header is lost survives when the index
-/// says the lost block ended with another key: nothing of it was in there.
-#[test]
-fn salvage_keeps_the_first_key_after_a_block_whose_header_is_lost() -> crate::Result<()> {
-    use crate::table::Writer;
-    use crate::{InternalValue, ValueType};
-
-    let dir = tempfile::tempdir()?;
-    let fs: Arc<dyn Fs> = Arc::new(StdFs);
-    let source = dir.path().join("source");
-    let dest = dir.path().join("dest");
-
-    let mut writer = Writer::new(source.clone(), 0, 0, Arc::clone(&fs))?.use_data_block_size(1);
-    for key in [b"a", b"k", b"m", b"z"] {
-        writer.write(InternalValue::from_components(
-            key,
-            b"v",
-            1,
-            ValueType::Value,
-        ))?;
-    }
-    assert!(writer.finish()?.is_some(), "source SST is non-empty");
-
-    let second_off = open(source.clone(), &fs)?
-        .data_block_handles()
-        .nth(1)
-        .map(|handle| handle.map(|handle| *handle.as_ref().offset()))
-        .transpose()?
-        .and_then(|offset| usize::try_from(offset).ok())
-        .unwrap_or(usize::MAX);
-    let mut bytes = std::fs::read(&source)?;
-    if let Some(b) = bytes.get_mut(second_off) {
-        *b ^= 0xFF;
-    }
-    std::fs::write(&source, &bytes)?;
-
-    let report = salvage_sst(&source, dest.clone(), &fs)?;
-    assert_eq!(report.dropped.len(), 1, "one block is lost: {report:?}");
-    let recovered = open(dest, &fs)?;
-    for (key, survives) in [(b"a", true), (b"k", false), (b"m", true), (b"z", true)] {
-        let read = recovered.get(key, crate::SeqNo::MAX, crate::hash::hash64(key))?;
-        assert_eq!(read.is_some(), survives, "{key:?}: {report:?}");
-    }
     Ok(())
 }
 

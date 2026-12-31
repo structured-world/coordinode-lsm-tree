@@ -2558,12 +2558,13 @@ enum BlobFrontier {
 /// `frontier`.
 ///
 /// Anchoring is structural, never length-based: a zeroed run counts only when a
-/// frame decodes cleanly at its end. The run at the data start is the only one
-/// that places the frontier: a hole further in is a damaged frame punched out of
-/// the part still live (`Config::salvage_on_compaction`), and the frames before
-/// it are read. It surfaces through validation, as any lost frame does, and so
-/// does a prefix only partly reclaimed: the consumed frames it still holds are
-/// superseded by their relocated copies, as those of an unpunched prefix are.
+/// frame decodes cleanly at its end, so a zero-filled value payload inside the
+/// live suffix (stepped over by frame framing) can never move the frontier. A
+/// partially completed punch (a crash mid-reclaim can leave intact-but-consumed
+/// frames between holes) is walked hole-by-hole, and the frontier is the end of
+/// the LAST zeroed run the anchored walk reaches. Non-zero bytes that fail to
+/// decode end the walk at the last anchored frontier: content corruption is not
+/// punch geometry, and it surfaces exactly as it would on an unpunched file.
 ///
 /// Returns [`BlobFrontier::Whole`] when the first data byte is non-zero: the
 /// punch always starts at the data start, so an unpunched file — including one
@@ -2645,29 +2646,31 @@ fn derive_blob_frontier(
     // Whether frame `at` reads as zeros through, as a punched frame does.
     let zeroed =
         |at: usize| -> crate::Result<bool> { Ok(frame_bytes(at)?.iter().all(|b| *b == 0)) };
-    // Whether the value at `at` checks as stored, its codec not needed for
-    // that: a head with its chunks, which follow it as frames of the index and
-    // check by its table.
-    let intact = |at: usize| -> crate::Result<bool> {
+    // How many frames the value at `at` takes when it checks as stored, its
+    // codec not needed for that: a head with its chunks, which follow it as
+    // frames of the index and check by its table; `None` when it does not.
+    let intact = |at: usize| -> crate::Result<Option<usize>> {
         use crate::vlog::blob_file::frame::{FrameKind, check_chunk, head_chunks, verify_frame};
         // A chunk is its value's bytes with no header: what it checks as is
         // the writer's payload, never a frame of the file to anchor on.
         if starts.is_chunk(at) {
-            return Ok(false);
+            return Ok(None);
         }
         let bytes = frame_bytes(at)?;
         let checked = verify_frame(&bytes).and_then(|header| {
-            if header.kind == FrameKind::Head {
-                for (n, spec) in head_chunks(&bytes)?.iter().enumerate() {
-                    check_chunk(spec, &frame_bytes(at + 1 + n)?)?;
-                }
+            if header.kind != FrameKind::Head {
+                return Ok(1);
             }
-            Ok(())
+            let table = head_chunks(&bytes)?;
+            for (n, spec) in table.iter().enumerate() {
+                check_chunk(spec, &frame_bytes(at + 1 + n)?)?;
+            }
+            Ok(1 + table.len())
         });
         match checked {
-            Ok(()) => Ok(true),
+            Ok(frames) => Ok(Some(frames)),
             Err(e) if is_environmental(&e) => Err(e),
-            Err(_) => Ok(false),
+            Err(_) => Ok(None),
         }
     };
 
@@ -2692,25 +2695,71 @@ fn derive_blob_frontier(
         Ok(fs.extent_contains_hole(path, from, to - from)? == Some(true))
     };
 
+    // The last structure-anchored frontier: committed only once a frame has
+    // decoded cleanly at a zeroed run's end. Zero = no run was ever anchored,
+    // which reports the file whole (an unproven punch is content, not
+    // geometry).
+    let committed = |c: u64| {
+        if c == 0 {
+            BlobFrontier::Whole
+        } else {
+            BlobFrontier::Punched(c)
+        }
+    };
     let mut at = 0;
-    while at < frames && zeroed(at)? {
-        at += 1;
+    let mut anchored: u64 = 0;
+    loop {
+        let run_start = start_of(at);
+        while at < frames && zeroed(at)? {
+            at += 1;
+        }
+        let run_end = start_of(at);
+        // An UNRECLAIMED run is destroyed content, not geometry: stop at the
+        // last proven frontier and let validation surface the damage exactly as
+        // it would on an unpunched file.
+        if !is_reclaimed(run_start, run_end)? {
+            return Ok(committed(anchored));
+        }
+        if at == frames {
+            // Zeros to the section end. Only a completed relocation when
+            // NOTHING was anchored below them: reclaim punches the consumed
+            // prefix top-down from the data start, so a zeroed tail that
+            // FOLLOWS intact anchored frames cannot be punch geometry; it is
+            // destroyed data. Reporting it as consumed would drop a file whose
+            // live frames are still referenced (and every table pointing at
+            // it); keeping the anchored frontier instead lets the damaged
+            // suffix surface through validation, exactly as the same damage
+            // would on an unpunched file.
+            return Ok(if anchored == 0 {
+                BlobFrontier::FullyConsumed
+            } else {
+                committed(anchored)
+            });
+        }
+        // The zeroed run is punch geometry only when the frame at its end
+        // checks: keep the last anchored frontier otherwise.
+        let Some(taken) = intact(at)? else {
+            return Ok(committed(anchored));
+        };
+        anchored = run_end;
+        at += taken;
+        // Chain frames from the anchor until the section ends cleanly or the
+        // chain breaks: another zeroed run continues the walk, a frame that
+        // does not check is content corruption and ends it at the last
+        // anchored frontier.
+        loop {
+            if at == frames {
+                return Ok(committed(anchored));
+            }
+            if zeroed(at)? {
+                break;
+            }
+            let Some(taken) = intact(at)? else {
+                return Ok(committed(anchored));
+            };
+            at += taken;
+        }
     }
-    let frontier = start_of(at);
-    // An UNRECLAIMED run is destroyed content, not geometry: validation
-    // surfaces the damage exactly as it would on an unpunched file.
-    if !is_reclaimed(data_start, frontier)? {
-        return Ok(BlobFrontier::Whole);
-    }
-    if at == frames {
-        return Ok(BlobFrontier::FullyConsumed);
-    }
-    // The run is punch geometry only when the frame at its end checks.
-    Ok(if intact(at)? {
-        BlobFrontier::Punched(frontier)
-    } else {
-        BlobFrontier::Whole
-    })
 }
 
 /// Records a recovered table the blob-dependency stage cannot publish: reported

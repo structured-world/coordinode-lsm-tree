@@ -13,6 +13,7 @@ use crate::io::BufReader;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::path::Path;
 use crate::{CompressionType, SeqNo, Slice, UserKey, UserValue, vlog::BlobFileId};
+#[cfg(zstd_any)]
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -88,12 +89,6 @@ pub(crate) struct Scanner {
     /// The single frame or block read last, whose values are yielded from
     /// it one by one.
     values: Option<FrameValues>,
-
-    /// Where a frame that does not check is noted.
-    damage: Option<Arc<crate::compaction::damage::DamageLedger>>,
-
-    /// The frames known to be unreadable, which the scan passes over.
-    lost: Option<Arc<super::lost_frames::LostFrames>>,
 
     /// Set when the chain walk resynchronized at a magic found by a byte-wise
     /// search after a damaged frame, and STICKY thereafter: every value read
@@ -286,32 +281,8 @@ impl Scanner {
             codec,
             decode: Decode::All,
             values: None,
-            damage: None,
-            lost: None,
             resync_tainted: false,
         })
-    }
-
-    /// Passes over the frames of `lost`, and tells `damage` of one that does
-    /// not check: for a copy that records what is damaged rather than carrying
-    /// it into the new file. The payload of a frame handed on as stored is the
-    /// copy's to check, which decodes it.
-    #[must_use]
-    pub(crate) fn passing_over(
-        mut self,
-        lost: Option<Arc<super::lost_frames::LostFrames>>,
-        damage: Arc<crate::compaction::damage::DamageLedger>,
-    ) -> Self {
-        self.lost = lost;
-        self.damage = Some(damage);
-        self
-    }
-
-    /// Has the compaction reading the file look for its unreadable frames.
-    fn note_damage(&self) {
-        if let Some(damage) = &self.damage {
-            damage.suspect(self.blob_file_id);
-        }
     }
 
     /// Repositions the reader at the next frame magic strictly AFTER
@@ -401,16 +372,7 @@ impl Scanner {
     /// Reads the frame at the current position whole: its bytes as stored and
     /// its number, checked and decoded.
     fn read_one(&mut self) -> Option<crate::Result<(u32, u64, Slice, DecodedFrame)>> {
-        let mut offset = fail_iter!(self.inner.stream_position());
-        while offset < self.data_end
-            && self
-                .lost
-                .as_ref()
-                .is_some_and(|lost| lost.contains(self.next_frame))
-        {
-            fail_iter!(self.skip_damaged(self.next_frame, offset));
-            offset = fail_iter!(self.inner.stream_position());
-        }
+        let offset = fail_iter!(self.inner.stream_position());
         if offset >= self.data_end {
             self.is_terminated = true;
             return None;
@@ -596,8 +558,7 @@ impl Scanner {
                 // blocks alone hands the chunks to a copy as stored, which
                 // carries each with its row in the head's checked table: one
                 // written anew under another codec is decoded, and checked,
-                // by the copy; one copied as stored is checked by its read,
-                // or by the copy too in a pass that records what is lost.
+                // by the copy; one copied as stored is checked by its read.
                 let mut stored = Vec::with_capacity(specs.len() + 1);
                 stored.push(bytes);
                 let mut decoded_chunk = Vec::new();
@@ -608,9 +569,9 @@ impl Scanner {
                     if !spec.fits(self.codec.compression) {
                         return failed(self, crate::Error::InvalidHeader("BlobFrame"));
                     }
-                    if self.decode == Decode::All {
+                    let checked = if self.decode == Decode::All {
                         decoded_chunk.resize(spec.raw_len as usize, 0);
-                        let checked = super::frame::decode_chunk_into(
+                        super::frame::decode_chunk_into(
                             spec,
                             &chunk,
                             self.codec.compression,
@@ -618,10 +579,12 @@ impl Scanner {
                             self.codec.dictionary.as_deref(),
                             &mut decoded_chunk,
                             &mut 0,
-                        );
-                        if let Err(e) = checked {
-                            return failed(self, e);
-                        }
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = checked {
+                        return failed(self, e);
                     }
                     stored.push(chunk);
                     from = to;
@@ -885,7 +848,6 @@ impl Iterator for Scanner {
                     // A value that does not decode ends its frame's values.
                     Some(Err(e)) => {
                         self.values = None;
-                        self.note_damage();
                         return Some(Err(e));
                     }
                     None => self.values = None,
@@ -897,10 +859,7 @@ impl Iterator for Scanner {
             match self.fill()? {
                 Ok(Some(entry)) => return Some(Ok(entry)),
                 Ok(None) => {}
-                Err(e) => {
-                    self.note_damage();
-                    return Some(Err(e));
-                }
+                Err(e) => return Some(Err(e)),
             }
         }
     }
