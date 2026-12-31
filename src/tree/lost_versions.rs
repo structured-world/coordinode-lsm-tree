@@ -4,9 +4,9 @@
 //! Point reads over the key ranges tables list as lost to damage: whether what
 //! a read of a key would answer with is newer than every version lost of it.
 
-use super::{TablePointLookup, TableValue, Tree};
+use super::{TableEntry, TableEntryWithBlock, TablePointLookup, TableValue, Tree};
 use crate::{
-    DamagedRange, InternalValue, SeqNo, Table, UserKey, comparator::UserComparator,
+    DamagedRange, InternalValue, PinnableSlice, SeqNo, Table, UserKey, comparator::UserComparator,
     memtable::Memtable, range::MergeWalk, version::SuperVersion,
 };
 use alloc::sync::Arc;
@@ -38,7 +38,7 @@ impl<T: TablePointLookup> TablePointLookup for WithTombstones<T> {
 
 /// The newest version of a key a read sees, a tombstone too, by where it was
 /// found.
-pub(super) enum NewestVersion<T> {
+enum NewestVersion<T> {
     InMemory(InternalValue),
     InTable(T),
 }
@@ -89,6 +89,112 @@ impl Tree {
         }
     }
 
+    /// [`Self::get_value`] of a key with a `lost` version. Like its siblings
+    /// below it stays out of line, so that a read of any other key does not pay
+    /// for its registers and stack.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::newest_version_above`].
+    #[cold]
+    #[inline(never)]
+    pub(super) fn value_above_lost(
+        super_version: &SuperVersion,
+        key: &[u8],
+        seqno: SeqNo,
+        comparator: &dyn UserComparator,
+        lost: LostVersion<'_>,
+    ) -> crate::Result<Option<TableValue>> {
+        let newest = match Self::newest_version_above::<TableValue>(
+            super_version,
+            key,
+            seqno,
+            comparator,
+            lost,
+        )? {
+            NewestVersion::InMemory(entry) => (entry.key.value_type, entry.key.seqno, entry.value),
+            NewestVersion::InTable(found) => found,
+        };
+        Ok(newest.filter_tombstone().filter(|(_, entry_seqno, _)| {
+            !Self::is_suppressed_by_range_tombstones(
+                super_version,
+                key,
+                *entry_seqno,
+                seqno,
+                comparator,
+            )
+        }))
+    }
+
+    /// [`Self::get_internal_entry_from_version`] of a key with a `lost` version.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::newest_version_above`].
+    #[cold]
+    #[inline(never)]
+    pub(super) fn entry_above_lost(
+        super_version: &SuperVersion,
+        key: &[u8],
+        seqno: SeqNo,
+        comparator: &dyn UserComparator,
+        lost: LostVersion<'_>,
+    ) -> crate::Result<Option<InternalValue>> {
+        let (NewestVersion::InMemory(entry) | NewestVersion::InTable(entry)) =
+            Self::newest_version_above::<TableEntry>(super_version, key, seqno, comparator, lost)?;
+        Ok(entry.filter_tombstone().filter(|entry| {
+            !Self::is_suppressed_by_range_tombstones(
+                super_version,
+                key,
+                entry.key.seqno,
+                seqno,
+                comparator,
+            )
+        }))
+    }
+
+    /// [`Self::resolve_or_passthrough_pinned`] of a key with a `lost` version.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::newest_version_above`], or whatever resolving the version
+    /// fails with.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn pinned_above_lost(
+        super_version: &SuperVersion,
+        key: &[u8],
+        seqno: SeqNo,
+        merge_operator: Option<&Arc<dyn crate::MergeOperator>>,
+        comparator: &dyn UserComparator,
+        blob_source: impl FnOnce() -> Option<crate::blob_tree::BlobSource>,
+        lost: LostVersion<'_>,
+    ) -> crate::Result<Option<PinnableSlice>> {
+        let (entry, block) = match Self::newest_version_above::<TableEntryWithBlock>(
+            super_version,
+            key,
+            seqno,
+            comparator,
+            lost,
+        )? {
+            NewestVersion::InMemory(entry) => (entry, None),
+            NewestVersion::InTable((entry, block)) => (entry, Some(block)),
+        };
+        Self::resolve_pinned_entry(
+            super_version,
+            key,
+            entry,
+            seqno,
+            merge_operator,
+            comparator,
+            |value| match block {
+                Some(block) => PinnableSlice::pinned(block, value),
+                None => PinnableSlice::owned(value),
+            },
+            blob_source,
+        )
+    }
+
     /// The newest version of `key` a read at `seqno` sees, a tombstone too,
     /// when it is newer than the `lost` one. The one lookup the read makes: the
     /// version is both what is judged and what answers.
@@ -97,8 +203,7 @@ impl Tree {
     ///
     /// [`Error::Damaged`](crate::Error::Damaged) when it is not newer or there
     /// is none, or whatever reading it fails with.
-    #[cold]
-    pub(super) fn newest_version_above<T: TablePointLookup>(
+    fn newest_version_above<T: TablePointLookup>(
         super_version: &SuperVersion,
         key: &[u8],
         seqno: SeqNo,

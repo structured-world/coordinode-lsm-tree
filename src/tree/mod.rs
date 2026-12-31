@@ -41,7 +41,6 @@ use alloc::sync::Arc;
 use alloc::{boxed::Box, string::ToString, vec::Vec};
 use core::ops::{Bound, RangeBounds};
 use inner::{FlushGuard, TreeId, TreeInner, VersionsWriteGuard};
-use lost_versions::NewestVersion;
 // no-std: spin mirrors parking_lot's Mutex/RwLock API without an allocator.
 // parking_lot wins on the std hot path, so keep it for std.
 #[cfg(feature = "std")]
@@ -4173,28 +4172,14 @@ impl Tree {
         use crate::PinnableSlice;
 
         if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
-            let (entry, block) = match Self::newest_version_above::<TableEntryWithBlock>(
+            return Self::pinned_above_lost(
                 super_version,
                 key,
-                seqno,
-                comparator,
-                lost,
-            )? {
-                NewestVersion::InMemory(entry) => (entry, None),
-                NewestVersion::InTable((entry, block)) => (entry, Some(block)),
-            };
-            return Self::resolve_pinned_entry(
-                super_version,
-                key,
-                entry,
                 seqno,
                 merge_operator,
                 comparator,
-                |value| match block {
-                    Some(block) => PinnableSlice::pinned(block, value),
-                    None => PinnableSlice::owned(value),
-                },
                 blob_source,
+                lost,
             );
         }
 
@@ -4408,23 +4393,7 @@ impl Tree {
         comparator: &dyn crate::comparator::UserComparator,
     ) -> crate::Result<Option<InternalValue>> {
         if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
-            let (NewestVersion::InMemory(entry) | NewestVersion::InTable(entry)) =
-                Self::newest_version_above::<TableEntry>(
-                    super_version,
-                    key,
-                    seqno,
-                    comparator,
-                    lost,
-                )?;
-            return Ok(ignore_tombstone_value(entry).filter(|entry| {
-                !Self::is_suppressed_by_range_tombstones(
-                    super_version,
-                    key,
-                    entry.key.seqno,
-                    seqno,
-                    comparator,
-                )
-            }));
+            return Self::entry_above_lost(super_version, key, seqno, comparator, lost);
         }
         // Search order: active → sealed → SST (newest first). A point
         // tombstone in a newer source is authoritative — no older source
@@ -4502,27 +4471,7 @@ impl Tree {
         comparator: &dyn crate::comparator::UserComparator,
     ) -> crate::Result<Option<(ValueType, SeqNo, crate::Slice)>> {
         if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
-            let newest = match Self::newest_version_above::<TableValue>(
-                super_version,
-                key,
-                seqno,
-                comparator,
-                lost,
-            )? {
-                NewestVersion::InMemory(entry) => {
-                    (entry.key.value_type, entry.key.seqno, entry.value)
-                }
-                NewestVersion::InTable(found) => found,
-            };
-            return Ok(newest.filter_tombstone().filter(|(_, entry_seqno, _)| {
-                !Self::is_suppressed_by_range_tombstones(
-                    super_version,
-                    key,
-                    *entry_seqno,
-                    seqno,
-                    comparator,
-                )
-            }));
+            return Self::value_above_lost(super_version, key, seqno, comparator, lost);
         }
         if let Some(entry) = super_version.active_memtable.get(key, seqno) {
             let Some(entry) = ignore_tombstone_value(entry) else {
