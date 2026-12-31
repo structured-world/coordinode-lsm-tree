@@ -42,7 +42,13 @@ slice `[lower, boundary)`:
 2. **Install** one atomic, durable version edit that adds the output and either
    restricts each input that extends past the boundary to `[boundary, hi)` or
    drops an input the slice fully consumed. This edit is the slice's commit
-   point: nothing before it is durable, everything after it is.
+   point: nothing before it is durable, everything after it is. The edit
+   records a digest of the part of each restricted file that stays, so that part
+   is checked first: a damaged block or blob frame in it fails the compaction with
+   `Error::CutOverDamage`, and the slice is not installed. Slices already
+   installed stay. Put the file back from an intact copy
+   (`AbstractTree::restore_file`) and compact again; see
+   [Putting one file back](data-integrity.md#putting-one-file-back).
 3. **Mark** each restricted input's exact bound in a small sibling
    `.restrict-bound` sidecar, written *strictly after* the install commits. The
    sidecar is the only record of the exact bound that survives a lost manifest,
@@ -164,8 +170,10 @@ file).
 - **Reads**: zero steady-state overhead. A restricted view costs one branch on
   the point-read path, taken only on the rare restricted table.
 - **Writes**: the rewrite re-opens each input once per slice (re-reading its
-  footer and block index) — heavier than a single-pass merge, which is the
-  intended trade-off for an emergency, opt-in path.
+  footer and block index) and reads what is left of it once for its digest. That
+  is heavier than a single-pass merge, which is the intended trade-off for an
+  emergency, opt-in path. Blocks are checked one by one only when the digest
+  shows that a file changed.
 - **Correctness**: identical to an ordinary merge. Every key is preserved, the
   latest version wins, and the result round-trips through a reopen.
 - **GC is deferred, not performed here.** Slice merges run without bottommost GC

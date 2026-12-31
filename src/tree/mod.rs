@@ -7605,6 +7605,7 @@ impl Tree {
         // manifest's digest, so it opens the stale generation just as happily.
         // Ids sighted once cannot be ambiguous, and hashing them would turn
         // every open into a full read of the tree.
+        // Counted once the pending swaps below are made.
         let mut folder_sightings: crate::HashMap<TableId, usize> = crate::HashMap::default();
         for (table_base_folder, folder_fs) in &all_folders {
             if !folder_fs.exists(table_base_folder)? {
@@ -7629,20 +7630,8 @@ impl Tree {
                     crate::file::TableDirEntry::RepairTmp(_)
                 )
             });
-            for dirent in &dirents {
-                if let crate::file::TableDirEntry::Table(id) =
-                    crate::file::TableDirEntry::classify(&dirent.file_name)
-                {
-                    *folder_sightings.entry(id).or_insert(0) += 1;
-                }
-            }
             folder_scans.push((table_base_folder, folder_fs, dirents));
         }
-        let ambiguous_ids: crate::HashSet<TableId> = folder_sightings
-            .into_iter()
-            .filter(|(_, count)| *count > 1)
-            .map(|(id, _)| id)
-            .collect();
 
         // A repair's replacements still at their temp names. The manifest is
         // the authority on what each is, but it names the id in BOTH crash
@@ -7710,8 +7699,38 @@ impl Tree {
                 }
             }
             crate::repair::finish_published_swaps(config, &recovery.restrictions, &swaps)?;
+            // Where the file a swap replaces was missing, the listing taken
+            // before it does not name the table.
+            for swap in &swaps {
+                for (folder, _, dirents) in &mut folder_scans {
+                    if swap.table_path.parent() == Some(folder.as_path())
+                        && dirents.iter().all(|dirent| dirent.path != swap.table_path)
+                    {
+                        dirents.push(crate::fs::FsDirEntry {
+                            path: swap.table_path.clone(),
+                            file_name: swap.id.to_string(),
+                            is_dir: false,
+                        });
+                    }
+                }
+            }
             swaps
         };
+
+        for (_, _, dirents) in &folder_scans {
+            for dirent in dirents {
+                if let crate::file::TableDirEntry::Table(id) =
+                    crate::file::TableDirEntry::classify(&dirent.file_name)
+                {
+                    *folder_sightings.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+        let ambiguous_ids: crate::HashSet<TableId> = folder_sightings
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(id, _)| id)
+            .collect();
 
         // The empty table files no version names, per folder: the pool each
         // folder kept, adopted by the tree.

@@ -4,6 +4,31 @@ use std::fs::File;
 use std::io::Write;
 use test_log::test;
 
+/// The replacement a restore writes beside a blob file is the engine's, so an
+/// open sweeps the one a crash left; a name that only resembles it is not.
+#[test]
+fn blob_dir_entry_owns_the_exact_replacement_name_alone() {
+    assert_eq!(
+        BlobDirEntry::classify("7.healtmp-0"),
+        BlobDirEntry::SalvageTmp(7),
+    );
+    for name in [
+        "7.healtmp-",
+        "7.healtmp-x",
+        "7.healtmp-01",
+        "07.healtmp-1",
+        "notes.healtmp-1",
+        "7.healtmp-1.bak",
+        ".healtmp-1",
+    ] {
+        assert_eq!(
+            BlobDirEntry::classify(name),
+            BlobDirEntry::Foreign,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn dict_dir_entry_classifies_the_shapes_the_engine_owns() {
     assert_eq!(DictDirEntry::classify("7"), DictDirEntry::Dict(7));

@@ -593,6 +593,50 @@ pub(crate) fn verify_frames(
     file: &dyn crate::fs::FsFile,
     frames: &blob_file::writer::FrameIndex,
 ) -> crate::Result<()> {
+    // The last start is the data end, not a frame; a file holds one frame at
+    // least, as the writer writes one only for a value.
+    if frames.len() < 2 {
+        return Err(crate::Error::InvalidHeader("BlobFile"));
+    }
+    match first_damaged_frame(file, frames, 0)? {
+        Some((_, damage)) => Err(damage),
+        None => Ok(()),
+    }
+}
+
+/// Where the first frame of `file` that does not check starts, among those
+/// `frames` places at `from` or later, and how it fails; a damaged chunk
+/// counts as its head's damage.
+///
+/// # Errors
+///
+/// An environmental failure, which says nothing about the frame.
+pub(crate) fn first_damaged_frame(
+    file: &dyn crate::fs::FsFile,
+    frames: &blob_file::writer::FrameIndex,
+    from: u64,
+) -> crate::Result<Option<(u64, crate::Error)>> {
+    // The last frame the latest head's table lists.
+    let mut listed_through: Option<usize> = None;
+    let first = frames.partition_point(|&start| start < from);
+    for at in first..frames.len().saturating_sub(1) {
+        match check_frame_at(file, frames, at, &mut listed_through) {
+            Ok(()) => {}
+            Err(e) if e.is_environmental() => return Err(e),
+            Err(e) => return Ok(Some((frames.get(at).copied().unwrap_or(from), e))),
+        }
+    }
+    Ok(None)
+}
+
+/// Checks frame `at` of `file`, and the chunks its table lists when it is a
+/// head; `listed_through` is the last frame the latest head listed.
+fn check_frame_at(
+    file: &dyn crate::fs::FsFile,
+    frames: &blob_file::writer::FrameIndex,
+    at: usize,
+    listed_through: &mut Option<usize>,
+) -> crate::Result<()> {
     use blob_file::frame::{FrameKind, check_chunk, check_frame, head_chunks};
     let bytes_of = |at: usize| -> crate::Result<crate::Slice> {
         let (Some(&from), Some(&to)) = (frames.get(at), frames.get(at + 1)) else {
@@ -608,36 +652,27 @@ pub(crate) fn verify_frames(
         // boundary an untrusted file crosses.
         Ok(crate::file::read_exact(file, from, len)?)
     };
-    // The last start is the data end, not a frame; a file holds one frame at
-    // least, as the writer writes one only for a value.
-    let Some(count) = frames.len().checked_sub(1).filter(|&count| count > 0) else {
-        return Err(crate::Error::InvalidHeader("BlobFile"));
-    };
-    // The last frame the latest head's table lists.
-    let mut listed_through: Option<usize> = None;
-    for at in 0..count {
-        // A chunk is checked by its head's table; one no head lists would be
-        // read by nothing, so it is refused.
-        if frames.is_chunk(at) {
-            if listed_through.is_none_or(|last| at > last) {
+    // A chunk is checked by its head's table; one no head lists would be
+    // read by nothing, so it is refused.
+    if frames.is_chunk(at) {
+        if listed_through.is_none_or(|last| at > last) {
+            return Err(crate::Error::InvalidHeader("BlobFile"));
+        }
+        return Ok(());
+    }
+    let bytes = bytes_of(at)?;
+    let (header, _) = check_frame(&bytes)?;
+    if header.kind == FrameKind::Head {
+        let chunks = head_chunks(&bytes)?;
+        *listed_through = Some(at + chunks.len());
+        for (n, spec) in chunks.iter().enumerate() {
+            let stored = bytes_of(at + 1 + n)?;
+            // A reader takes a span the index does not mark as a chunk for
+            // a frame of its own.
+            if !frames.is_chunk(at + 1 + n) {
                 return Err(crate::Error::InvalidHeader("BlobFile"));
             }
-            continue;
-        }
-        let bytes = bytes_of(at)?;
-        let (header, _) = check_frame(&bytes)?;
-        if header.kind == FrameKind::Head {
-            let chunks = head_chunks(&bytes)?;
-            listed_through = Some(at + chunks.len());
-            for (n, spec) in chunks.iter().enumerate() {
-                let stored = bytes_of(at + 1 + n)?;
-                // A reader takes a span the index does not mark as a chunk for
-                // a frame of its own.
-                if !frames.is_chunk(at + 1 + n) {
-                    return Err(crate::Error::InvalidHeader("BlobFile"));
-                }
-                check_chunk(spec, &stored)?;
-            }
+            check_chunk(spec, &stored)?;
         }
     }
     Ok(())

@@ -364,6 +364,38 @@ pub(crate) fn attests_post(
     }
 }
 
+/// The digest a heal gave table `table_id` whose manifest entry still records
+/// `manifest`, when a completed marker beside it says so; `None` when none
+/// does.
+///
+/// # Errors
+///
+/// An `InvalidData` I/O error for a marker that is there but cannot be read:
+/// it may be a valid one, so `manifest` cannot be told to be current.
+pub(crate) fn healed_digest(
+    fs: &dyn Fs,
+    table_path: &Path,
+    encryption: Option<&dyn EncryptionProvider>,
+    table_id: u64,
+    manifest: Checksum,
+) -> crate::Result<Option<Checksum>> {
+    match read_sidecar(fs, table_path, encryption) {
+        SidecarRead::Present(kind, id, pre, post)
+            if kind == KIND_COMPLETED && id == table_id && pre == manifest.into_u128() =>
+        {
+            Ok(Some(Checksum::from_raw(post)))
+        }
+        SidecarRead::Present(..) | SidecarRead::Missing => Ok(None),
+        SidecarRead::Inconclusive => Err(crate::Error::from(crate::io::Error::new(
+            crate::io::ErrorKind::InvalidData,
+            alloc::format!(
+                "the heal attestation {} cannot be read",
+                attest_path(table_path).display()
+            ),
+        ))),
+    }
+}
+
 /// Removes the attestation (best-effort), syncing the parent so the removal is
 /// durable — an un-synced unlink can resurrect the sidecar after a power loss,
 /// where it would otherwise linger in `tables/` across opens. Called both when a

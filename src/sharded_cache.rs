@@ -1940,7 +1940,6 @@ where
     /// the key cannot slip between the two. `merge` returning `None` leaves
     /// the entry as it is; a derived value heavier than a shard is refused,
     /// as by [`Self::insert_with_priority`].
-    #[cfg(feature = "zstd")]
     #[expect(
         clippy::significant_drop_tightening,
         reason = "`release_insert` takes the shard's lock and drops it, which the lint does not follow"

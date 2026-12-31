@@ -39,7 +39,12 @@ pub struct DescriptorTable {
     /// a descriptor it resolved under an earlier epoch takes it afresh, so a
     /// descriptor removed because its path now names another inode (an
     /// in-place heal's detached copy) is not read through again.
+    ///
+    /// Advanced before the removal too, for [`Self::cache_opened`].
     table_epoch: portable_atomic::AtomicU64,
+    /// Advanced before every blob file descriptor removed, for
+    /// [`Self::cache_opened`].
+    blob_epoch: portable_atomic::AtomicU64,
 }
 
 impl DescriptorTable {
@@ -59,7 +64,33 @@ impl DescriptorTable {
         Self {
             inner,
             table_epoch: portable_atomic::AtomicU64::new(0),
+            blob_epoch: portable_atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Caches `item`, opened by path after `epoch` read `seen`, unless a
+    /// descriptor was removed since: the path may name another inode by now,
+    /// and the removal that followed its replacement would have missed this
+    /// entry.
+    ///
+    /// The epoch advances before the removal takes the shard's lock, and is
+    /// read here under that lock. Unchanged, it therefore puts the insert
+    /// before the removal, which takes the entry with it.
+    fn cache_opened(
+        &self,
+        key: CacheKey,
+        item: Item,
+        epoch: &portable_atomic::AtomicU64,
+        seen: u64,
+    ) {
+        self.inner.insert_merged(key, |_| {
+            (epoch.load(portable_atomic::Ordering::Acquire) == seen).then_some(item)
+        });
+    }
+
+    /// The blob file descriptor epoch, see [`Self::cache_opened`].
+    pub(crate) fn blob_epoch(&self) -> u64 {
+        self.blob_epoch.load(portable_atomic::Ordering::Acquire)
     }
 
     /// The table descriptor epoch, see [`Self::remove_for_table`].
@@ -111,6 +142,13 @@ impl DescriptorTable {
         self.inner.insert(key, item);
     }
 
+    /// Caches the lookups' descriptor of a table, opened after
+    /// [`Self::table_epoch`] read `seen`, unless one was removed since.
+    pub(crate) fn cache_opened_table(&self, id: &GlobalTableId, item: Item, seen: u64) {
+        let key = CacheKey(TAG_BLOCK, id.tree_id(), id.table_id());
+        self.cache_opened(key, item, &self.table_epoch, seen);
+    }
+
     /// The descriptor a scan of the table reads through, the kernel reading
     /// ahead of it, when the table's lookups read through one advised random
     /// access.
@@ -127,9 +165,10 @@ impl DescriptorTable {
             .peek(&CacheKey(TAG_TABLE_SCAN, id.tree_id(), id.table_id()))
     }
 
-    pub(crate) fn insert_for_table_scan(&self, id: GlobalTableId, item: Item) {
-        self.inner
-            .insert(CacheKey(TAG_TABLE_SCAN, id.tree_id(), id.table_id()), item);
+    /// [`Self::cache_opened_table`] for the scans' descriptor.
+    pub(crate) fn cache_opened_table_scan(&self, id: &GlobalTableId, item: Item, seen: u64) {
+        let key = CacheKey(TAG_TABLE_SCAN, id.tree_id(), id.table_id());
+        self.cache_opened(key, item, &self.table_epoch, seen);
     }
 
     /// The key of a blob file's descriptor read as `read_ahead` says: a file
@@ -161,10 +200,24 @@ impl DescriptorTable {
         self.inner.insert(Self::blob_key(&id, read_ahead), item);
     }
 
+    /// Caches a blob file's descriptor, opened after [`Self::blob_epoch`]
+    /// read `seen`, unless one was removed since.
+    pub(crate) fn cache_opened_blob_file(
+        &self,
+        id: &GlobalTableId,
+        item: Item,
+        read_ahead: ReadAhead,
+        seen: u64,
+    ) {
+        let key = Self::blob_key(id, read_ahead);
+        self.cache_opened(key, item, &self.blob_epoch, seen);
+    }
+
     /// Closes the table's cached descriptors, its lookups' and its scans',
     /// and advances the table descriptor epoch, so no scan reads through
     /// either again.
     pub fn remove_for_table(&self, id: &GlobalTableId) {
+        self.advance_table_epoch();
         for tag in [TAG_BLOCK, TAG_TABLE_SCAN] {
             self.inner
                 .remove(&CacheKey(tag, id.tree_id(), id.table_id()));
@@ -174,6 +227,8 @@ impl DescriptorTable {
 
     /// Closes the blob file's cached descriptors, however they are read.
     pub fn remove_for_blob_file(&self, id: &GlobalTableId) {
+        self.blob_epoch
+            .fetch_add(1, portable_atomic::Ordering::Release);
         for read_ahead in [ReadAhead::Kernel, ReadAhead::Off] {
             self.inner.remove(&Self::blob_key(id, read_ahead));
         }
