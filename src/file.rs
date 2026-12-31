@@ -420,6 +420,75 @@ pub(crate) fn checksum_from_with_overrides(
     start: u64,
     overrides: &[(u64, alloc::vec::Vec<u8>)],
 ) -> crate::Result<u128> {
+    checksum_spliced(fs, path, start, |chunk_start, chunk| {
+        // Splice every override overlapping this chunk. Overrides are few (one
+        // per corrupt block), so scanning them per chunk is negligible.
+        for (off, bytes) in overrides {
+            let len = bytes.len() as u64;
+            let Some((dst, src)) = overlap(chunk_start, chunk.len(), (*off, len)) else {
+                continue;
+            };
+            if let (Some(dst), Some(src)) = (chunk.get_mut(dst), bytes.get(src)) {
+                dst.copy_from_slice(src);
+            }
+        }
+    })
+}
+
+/// The digest `path` has from byte `start` to its end once every extent of
+/// `zeroed`, an offset and a length each, reads as zeros.
+///
+/// # Errors
+///
+/// Propagates the open / read failures of `path`.
+#[cfg(feature = "std")]
+pub(crate) fn checksum_from_with_zeroed(
+    fs: &dyn Fs,
+    path: &Path,
+    start: u64,
+    zeroed: &[(u64, u64)],
+) -> crate::Result<u128> {
+    checksum_spliced(fs, path, start, |chunk_start, chunk| {
+        for &extent in zeroed {
+            if let Some((dst, _)) = overlap(chunk_start, chunk.len(), extent)
+                && let Some(dst) = chunk.get_mut(dst)
+            {
+                dst.fill(0);
+            }
+        }
+    })
+}
+
+/// The bytes the chunk of `chunk_len` bytes at `chunk_start` shares with the
+/// extent at `offset` of `len` bytes, counted within the chunk and within the
+/// extent. `None` when they share none.
+fn overlap(
+    chunk_start: u64,
+    chunk_len: usize,
+    (offset, len): (u64, u64),
+) -> Option<(core::ops::Range<usize>, core::ops::Range<usize>)> {
+    let lo = offset.max(chunk_start);
+    let hi = (offset + len).min(chunk_start + chunk_len as u64);
+    if lo >= hi {
+        return None;
+    }
+    // `chunk_start <= lo < hi <= chunk end` and `offset <= lo < hi`, so no
+    // difference is negative; one past `usize` is of an extent no buffer holds.
+    let within = |base: u64| {
+        let lo = usize::try_from(lo - base).ok()?;
+        Some(lo..usize::try_from(hi - base).ok()?)
+    };
+    Some((within(chunk_start)?, within(offset)?))
+}
+
+/// Streams `path` from byte `start` to its end through XXH3-128, each chunk
+/// handed to `splice` with its file offset before it is hashed.
+fn checksum_spliced(
+    fs: &dyn Fs,
+    path: &Path,
+    start: u64,
+    mut splice: impl FnMut(u64, &mut [u8]),
+) -> crate::Result<u128> {
     // `FsFile` inherits whichever `Read`/`Seek` the build has: std's under the
     // `std` feature, the crate's own under `no_std`.
     #[cfg(not(feature = "std"))]
@@ -442,41 +511,10 @@ pub(crate) fn checksum_from_with_overrides(
         if n == 0 {
             break; // EOF
         }
-        let chunk_end = chunk_start + n as u64;
         let Some(chunk) = buf.get_mut(..n) else { break };
-        // Splice every override overlapping this chunk. Overrides are few (one
-        // per corrupt block), so scanning them per chunk is negligible.
-        for (off, bytes) in overrides {
-            let ov_end = *off + bytes.len() as u64;
-            let lo = (*off).max(chunk_start);
-            let hi = ov_end.min(chunk_end);
-            // Skip a non-overlapping override BEFORE computing relative offsets:
-            // the bound subtractions below are unsigned, and an override ending
-            // before this chunk (or starting after it) would otherwise underflow
-            // (a debug panic). Once `lo < hi` holds, `chunk_start <= lo < hi <=
-            // chunk_end` and `off <= lo < hi <= ov_end`, so all four differences
-            // are non-negative.
-            if lo >= hi {
-                continue;
-            }
-            // The overlap lies inside a `<= 256 KiB` chunk, so every difference
-            // fits `usize`; `try_from` handles the 32-bit target without a cast.
-            let (Ok(dst_lo), Ok(dst_hi), Ok(src_lo), Ok(src_hi)) = (
-                usize::try_from(lo - chunk_start),
-                usize::try_from(hi - chunk_start),
-                usize::try_from(lo - *off),
-                usize::try_from(hi - *off),
-            ) else {
-                continue;
-            };
-            if let (Some(dst), Some(src)) =
-                (chunk.get_mut(dst_lo..dst_hi), bytes.get(src_lo..src_hi))
-            {
-                dst.copy_from_slice(src);
-            }
-        }
+        splice(chunk_start, chunk);
         hasher.update(&*chunk);
-        chunk_start = chunk_end;
+        chunk_start += n as u64;
     }
     Ok(hasher.digest128())
 }

@@ -249,6 +249,66 @@ fn seek_to_repeated_jumps_stay_consistent() -> lsm_tree::Result<()> {
     Ok(())
 }
 
+/// A reposition starts the walk of a table's block index over, whatever form
+/// the index is read in: one left where the scan before stood skips the blocks
+/// up to there. Small blocks make each walk cross several.
+#[test]
+fn repeated_jumps_match_fresh_ranges_whatever_the_index_layout() -> lsm_tree::Result<()> {
+    use lsm_tree::config::{BlockSizePolicy, PinningPolicy};
+
+    for partitioned in [false, true] {
+        for pinned in [false, true] {
+            let folder = get_tmp_folder();
+            let tree = Config::new(
+                &folder,
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .data_block_size_policy(BlockSizePolicy::all(128))
+            .index_block_partition_size_policy(BlockSizePolicy::all(256))
+            .index_block_partitioning_policy(PinningPolicy::all(partitioned))
+            .index_block_pinning_policy(PinningPolicy::all(pinned))
+            .open()?;
+            for i in 0..300u32 {
+                tree.insert(key(i), val(i), 0);
+            }
+            tree.flush_active_memtable(0)?;
+
+            let mut it = tree.range_seekable::<&[u8], _>(.., SeqNo::MAX, None);
+            for at in [10u32, 100, 33, 250, 299, 500, 5, 33] {
+                it.seek_to(&key(at));
+                let got: Vec<_> = std::iter::from_fn(|| it.next()).take(40).map(kv).collect();
+                let expected: Vec<_> = tree
+                    .range(key(at).., SeqNo::MAX, None)
+                    .take(40)
+                    .map(kv)
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "from k{at} (partitioned={partitioned}, pinned={pinned})"
+                );
+
+                it.seek_to_for_prev(&key(at));
+                let got: Vec<_> = std::iter::from_fn(|| it.next_back())
+                    .take(40)
+                    .map(kv)
+                    .collect();
+                let expected: Vec<_> = tree
+                    .range(..=key(at), SeqNo::MAX, None)
+                    .rev()
+                    .take(40)
+                    .map(kv)
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "back from k{at} (partitioned={partitioned}, pinned={pinned})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn seek_to_for_prev_matches_reverse_range() -> lsm_tree::Result<()> {
     for kv_sep in [false, true] {

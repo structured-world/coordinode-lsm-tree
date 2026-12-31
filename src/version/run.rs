@@ -13,11 +13,12 @@ pub trait Ranged {
     fn key_range(&self) -> &KeyRange;
 }
 
-/// An item that knows whether it holds range tombstones. Kept apart from
-/// [`Ranged`] with no default, so no item answers "none" without being asked:
-/// a read skips a run by this answer.
-pub trait HoldsRangeTombstones {
+/// An item that knows whether it holds range tombstones and damaged ranges.
+/// Kept apart from [`Ranged`] with no default, so no item answers "none"
+/// without being asked: a read skips a run by this answer.
+pub trait HoldsRanges {
     fn holds_range_tombstones(&self) -> bool;
+    fn holds_damaged_ranges(&self) -> bool;
 }
 
 /// Item inside a run
@@ -69,6 +70,9 @@ pub struct Run<T: Ranged> {
     /// once per run rather than once per reader; every change of the items
     /// clears it.
     range_tombstones: OnceBool,
+
+    /// Whether an item holds a damaged range, kept as `range_tombstones` is.
+    damaged_ranges: OnceBool,
 }
 
 impl<T: Ranged + Clone> Clone for Run<T> {
@@ -76,6 +80,7 @@ impl<T: Ranged + Clone> Clone for Run<T> {
         Self {
             items: self.items.clone(),
             range_tombstones: OnceBool::new(),
+            damaged_ranges: OnceBool::new(),
         }
     }
 }
@@ -121,14 +126,17 @@ where
     s.get(start..end).expect("should be in range")
 }
 
-impl<T: Ranged + HoldsRangeTombstones> Run<T> {
+impl<T: Ranged + HoldsRanges> Run<T> {
     /// Whether any item holds a range tombstone.
     pub fn holds_range_tombstones(&self) -> bool {
-        self.range_tombstones.get_or_init(|| {
-            self.items
-                .iter()
-                .any(HoldsRangeTombstones::holds_range_tombstones)
-        })
+        self.range_tombstones
+            .get_or_init(|| self.items.iter().any(HoldsRanges::holds_range_tombstones))
+    }
+
+    /// Whether any item holds a damaged range.
+    pub fn holds_damaged_ranges(&self) -> bool {
+        self.damaged_ranges
+            .get_or_init(|| self.items.iter().any(HoldsRanges::holds_damaged_ranges))
     }
 }
 
@@ -140,6 +148,7 @@ impl<T: Ranged> Run<T> {
             Some(Self {
                 items,
                 range_tombstones: OnceBool::new(),
+                damaged_ranges: OnceBool::new(),
             })
         }
     }
@@ -147,6 +156,7 @@ impl<T: Ranged> Run<T> {
     /// The items to change in place; what they hold is asked anew afterwards.
     pub fn inner_mut(&mut self) -> &mut Vec<T> {
         self.range_tombstones = OnceBool::new();
+        self.damaged_ranges = OnceBool::new();
         &mut self.items
     }
 

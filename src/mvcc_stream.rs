@@ -463,6 +463,10 @@ impl<
                     found_base = true;
                     break;
                 }
+                ValueType::DamagedValue => {
+                    self.skip_front = Some(user_key.clone());
+                    return Err(next.key.damaged());
+                }
                 ValueType::Tombstone | ValueType::WeakTombstone => {
                     // Tombstone kills base
                     found_base = true;
@@ -551,6 +555,7 @@ impl<
                     base_value = Some(self.value_log.read(entry)?);
                     break;
                 }
+                ValueType::DamagedValue => return Err(entry.key.damaged()),
                 ValueType::Tombstone | ValueType::WeakTombstone => {
                     break;
                 }

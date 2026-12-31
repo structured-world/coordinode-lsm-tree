@@ -1822,6 +1822,10 @@ fn salvage_blocks(
     // unframeable gap is reported dropped, never silently skipped. The index
     // handles that DID enumerate still contribute their end keys.
     let mut items: Vec<(crate::table::BlockHandle, Option<UserKey>)> = Vec::new();
+    // The last key of a lost region a trusted index names, by the offset of
+    // the block after it: a hole punched below a restriction's bound, or a
+    // block whose header does not frame.
+    let mut lost_region_ends: crate::HashMap<u64, UserKey> = crate::HashMap::default();
     let data_section = {
         let mut file = table
             .fs
@@ -2005,8 +2009,13 @@ fn salvage_blocks(
         // later offset is reachable only past unprovable bytes, so it is
         // surrendered rather than trusted.
         let mut chain_anchored = true;
+        // Where the previous handle ends, and its last key.
+        let mut before: Option<(u64, UserKey)> = None;
         for keyed in indexed {
             let off = *keyed.as_ref().offset();
+            let end = off.checked_add(u64::from(keyed.as_ref().size()));
+            let before =
+                core::mem::replace(&mut before, end.map(|end| (end, keyed.end_key().clone())));
             // A handle whose offset is at or beyond the section end points
             // outside the data region (a checksum-repatched / forged index).
             // Probing the gap up to it would scan past the section, potentially
@@ -2037,6 +2046,14 @@ fn salvage_blocks(
                     chain_anchored = false;
                     drop_unanchored_handle(off, &mut dropped);
                     continue;
+                }
+                // A trusted index names the last key of the lost bytes when
+                // the block it lists before this one ends here.
+                if !reached
+                    && let Some((end, last_key)) = before
+                    && end == off
+                {
+                    lost_region_ends.insert(off, last_key);
                 }
                 // The gap tiled cleanly, OR the trusted index proves `off` is an
                 // original boundary regardless of the intervening (now dropped)
@@ -2166,14 +2183,14 @@ fn salvage_blocks(
         dropped_seen = dropped.len();
         let offset = *block_handle.offset();
         // A resynced-past region lying before this block shadows it just as a
-        // lost block would, and its own key range is unknown by construction:
-        // the gap probe never framed it, so nothing named its keys.
+        // lost block would. The gap probe never framed it, so only a trusted
+        // index names its last key; without one its key range is unknown.
         let mut passed_lost_region = false;
         while lost_regions.next_if(|start| *start < offset).is_some() {
             passed_lost_region = true;
         }
         if passed_lost_region {
-            lost_boundary = Some(None);
+            lost_boundary = Some(lost_region_ends.remove(&offset));
         }
         // For the NEXT iteration: this block's own separator, or `None` when the
         // walk framed it without one.
@@ -2961,7 +2978,15 @@ fn salvage_blocks(
         columns_salvaged,
     );
 
-    let wrote = blocks_salvaged > 0;
+    // What a compaction recorded as lost before stays recorded: without the
+    // ranges the copy would let older versions of those keys show.
+    let mut lists_damage = false;
+    for range in table.listed_damaged_ranges() {
+        writer.write_damaged_range(range);
+        lists_damage = true;
+    }
+
+    let wrote = blocks_salvaged > 0 || lists_damage;
     if wrote {
         // Blob links: EXACTLY the derived map. A dropped block's indirections
         // do not exist in the copy, so no id beyond the recovered rows can be

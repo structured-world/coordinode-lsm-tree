@@ -33,12 +33,25 @@ impl core::fmt::Debug for InternalKey {
                 ValueType::MergeOperand => "M",
                 ValueType::Indirection => "Vb",
                 ValueType::CellRow => "Vc",
+                ValueType::DamagedValue => "Vd",
             },
         )
     }
 }
 
 impl InternalKey {
+    /// The error a read of this entry fails with when its value was lost to
+    /// damage.
+    #[cold]
+    pub(crate) fn damaged(&self) -> crate::Error {
+        crate::Error::Damaged(alloc::boxed::Box::new(crate::DamagedRange::new(
+            self.user_key.clone(),
+            self.user_key.clone(),
+            self.seqno,
+            self.seqno,
+        )))
+    }
+
     pub fn new<K: Into<UserKey>>(user_key: K, seqno: SeqNo, value_type: ValueType) -> Self {
         let user_key = user_key.into();
 

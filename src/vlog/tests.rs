@@ -501,10 +501,10 @@ fn successive_blob_views_punch_only_above_what_the_last_one_finished() -> crate:
         #[cfg(zstd_any)]
         &no_dicts(),
     )?;
-    let second = first.reopen_restricted(f1)?;
+    let (second, _) = first.reopen_restricted(f1, false)?;
     first.mark_punch_on_drop(f1);
     drop(first);
-    let third = second.reopen_restricted(f2)?;
+    let (third, _) = second.reopen_restricted(f2, false)?;
     second.mark_punch_on_drop(f2);
     drop(second);
     drop(third);

@@ -2,7 +2,10 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use super::frame::{DecodedFrame, FRAME_MAGIC, FrameKind, decode_frame, undecoded_frame};
+use super::frame::{
+    Check, DecodedFrame, FRAME_MAGIC, FrameKind, check_chunk, check_frame, decode_frame,
+    undecoded_frame,
+};
 use crate::{BlobFile, Slice, UserValue, fs::FsFile, vlog::ValueHandle};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -69,6 +72,21 @@ impl<'a> Reader<'a> {
             blob_file.0.zstd_dictionary.as_deref(),
             decoded,
         )
+    }
+
+    /// [`Self::decode`] of `bytes`, read from where frame `frame` lies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode`], and [`crate::Error::Excised`] for a frame that was
+    /// punched out.
+    pub(crate) fn decode_at(
+        blob_file: &BlobFile,
+        frame: u32,
+        bytes: &Slice,
+        decoded: &mut usize,
+    ) -> crate::Result<DecodedFrame> {
+        Self::decode(blob_file, bytes, decoded).map_err(|e| excised_or(e, blob_file, frame, bytes))
     }
 
     /// Checks and decodes `stored`, chunk `at` of the value `head` names in
@@ -141,7 +159,8 @@ impl<'a> Reader<'a> {
     }
 
     /// What a copy of the value `vhandle` names under `key` into another file
-    /// writes, each frame read checked, and the bytes read for it.
+    /// writes, each frame read checked, and the bytes read for it. `check`
+    /// says whether the payloads copied as stored are checked too.
     ///
     /// # Errors
     ///
@@ -150,6 +169,7 @@ impl<'a> Reader<'a> {
         &self,
         key: &[u8],
         vhandle: &ValueHandle,
+        check: Check,
     ) -> crate::Result<(CopySource, u64)> {
         let compression = self.blob_file.0.meta.compression;
         let first = self.read_frame_bytes(vhandle.frame)?;
@@ -166,9 +186,12 @@ impl<'a> Reader<'a> {
             Some(Ok(FrameKind::Single))
         );
         let frame = if single {
+            if check == Check::Whole {
+                check_frame(&first)?;
+            }
             undecoded_frame(&first, compression)?
         } else {
-            Self::decode(self.blob_file, &first, &mut 0)?
+            Self::decode_at(self.blob_file, vhandle.frame, &first, &mut 0)?
         };
         check_key(&frame, vhandle.index, key)?;
         let value_len = frame.list.first().map_or(0, |e| e.value_len);
@@ -190,13 +213,17 @@ impl<'a> Reader<'a> {
                 for (spec, chunk) in frame.chunks()?.zip(all) {
                     let bytes = self.read_frame_bytes(chunk)?;
                     read += bytes.len() as u64;
-                    // Copied as stored, neither decoded nor hashed: its
-                    // checksum is the row of the checked table the copy
-                    // carries, which a read of the copy checks it by. Its
-                    // length places the copy's frames, so that is checked.
+                    // Copied as stored, not decoded, and hashed only on
+                    // request: its checksum is the row of the checked table
+                    // the copy carries, which a read of the copy checks it
+                    // by. Its length places the copy's frames, so that is
+                    // checked.
                     let spec = spec?;
                     if !spec.fits(compression) || bytes.len() != spec.stored_len as usize {
                         return Err(crate::Error::InvalidHeader("Blob"));
+                    }
+                    if check == Check::Whole {
+                        check_chunk(&spec, &bytes)?;
                     }
                     frames.push(bytes);
                 }
@@ -204,6 +231,24 @@ impl<'a> Reader<'a> {
             }
         };
         Ok((source, read))
+    }
+}
+
+/// Why `bytes`, read out of frame `frame`, were refused with `error`: the
+/// frame was punched out when they are all zeros, as no frame or record that
+/// checks is.
+#[cold]
+pub(crate) fn excised_or(
+    error: crate::Error,
+    blob_file: &BlobFile,
+    frame: u32,
+    bytes: &[u8],
+) -> crate::Error {
+    match blob_file.frame_span(frame) {
+        Some((offset, _)) if error.is_block_damage() && bytes.iter().all(|&byte| byte == 0) => {
+            crate::Error::Excised { offset }
+        }
+        _ => error,
     }
 }
 
@@ -339,7 +384,7 @@ pub(crate) fn assemble_stored(
     #[cfg(zstd_any)] dictionary: Option<&crate::compression::ZstdDictionary>,
     decoded: &mut usize,
 ) -> crate::Result<UserValue> {
-    use super::frame::{check_chunk, decode_chunk_into};
+    use super::frame::decode_chunk_into;
 
     let malformed = || crate::Error::InvalidHeader("Blob");
     let total = head.list.first().map_or(0, |e| u64::from(e.value_len));

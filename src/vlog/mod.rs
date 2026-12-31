@@ -11,6 +11,7 @@ pub use blob_file::BlobFile;
 
 pub(crate) use {
     accessor::{Accessor, PrefetchInto, Prefetched, ValueRead},
+    blob_file::lost_frames::LostFrames,
     blob_file::merge::MergeScanner as BlobFileMergeScanner,
     blob_file::multi_writer::MultiWriter as BlobFileWriter,
     blob_file::scanner::Scanner as BlobFileScanner,
@@ -292,6 +293,7 @@ pub(crate) fn recover_blob_files(
                 tree_id,
                 fs: fs.clone(),
                 sync_failed: crate::table::SyncFailed::new(false),
+                lost_frames: blob_file::LostFramesFound::new(None),
                 deletion_pause: once_cell::race::OnceBox::new(),
 
                 #[cfg(feature = "std")]
@@ -493,6 +495,7 @@ pub(crate) fn recover_blob_file_cached(
         tree_id,
         fs: fs.clone(),
         sync_failed: crate::table::SyncFailed::new(false),
+        lost_frames: blob_file::LostFramesFound::new(None),
         deletion_pause: once_cell::race::OnceBox::new(),
 
         #[cfg(feature = "std")]

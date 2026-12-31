@@ -1006,6 +1006,8 @@ fn past(now: &SliceMeasure, quota: Cost, widths: &Widths) -> SliceMeasure {
         },
         range_tombstones: n.range_tombstones,
         range_tombstone_bytes: n.range_tombstone_bytes,
+        damaged_ranges: n.damaged_ranges,
+        damaged_range_bytes: n.damaged_range_bytes,
         linked_blob_files: n.linked_blob_files,
         owned_blob_objects: n.owned_blob_objects + entries,
         cell_columns: n.cell_columns,

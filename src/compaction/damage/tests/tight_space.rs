@@ -1,0 +1,386 @@
+//! Tight-space passes over inputs damaged past the cut: the damage is punched
+//! out with the part a slice took over, and marked by the slice that gets
+//! there.
+
+use super::*;
+use crate::{TreeFile, fs::CrashFs};
+use test_log::test;
+
+const VALUE_LEN: usize = 600;
+
+/// Where the damage lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Table,
+    BlobFile,
+}
+
+const TARGETS: [Target; 2] = [Target::Table, Target::BlobFile];
+
+fn config(fs: &Arc<dyn Fs>, target: Target) -> Config {
+    let config = config_on(fs, Layout::Row);
+    match target {
+        Target::Table => config,
+        Target::BlobFile => config.with_kv_separation(Some(
+            KvSeparationOptions::default()
+                .separation_threshold(64)
+                .age_cutoff(1.0)
+                .staleness_threshold(0.1),
+        )),
+    }
+}
+
+fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
+    let used = tree.storage_stats()?.used_bytes;
+    let limit = |c: &mut crate::runtime_config::RuntimeConfig| {
+        c.storage_admission_check = true;
+        c.storage_limit_bytes = Some(used + used / 4);
+        c.tight_space_compaction = true;
+    };
+    match tree {
+        AnyTree::Standard(tree) => tree.update_runtime_config(limit),
+        AnyTree::Blob(tree) => tree.update_runtime_config(limit),
+    }
+}
+
+/// A tree whose next major compaction runs in slices, over damage near the
+/// end of its keys. Returns the keys whose latest value is lost, and the
+/// damaged file.
+fn damaged_and_short_of_space(
+    fs: Arc<dyn Fs>,
+    injector: Arc<FaultInjector>,
+    target: Target,
+) -> crate::Result<(Scene, BTreeSet<u32>, TreeFile)> {
+    let mut scene = Scene::on(fs, injector, move |fs| config(fs, target))?;
+    for i in 0..KEYS {
+        scene.put(i, VALUE_LEN);
+    }
+    scene.flush()?;
+    for i in (0..KEYS).step_by(2) {
+        scene.put(i, VALUE_LEN);
+    }
+    scene.flush()?;
+    if target == Target::BlobFile {
+        scene.compact_all()?;
+    }
+
+    // The close names the flushed tables in the manifest: one it does not name
+    // is taken back after a crash only while it reads whole.
+    scene.reopen()?;
+    make_space_tight(scene.tree())?;
+
+    let (lost, file) = match target {
+        Target::Table => {
+            let version = scene.tree().current_version();
+            // The newer table: what lies under its lost rows is older.
+            let table = version
+                .iter_tables()
+                .max_by_key(|table| table.id())
+                .unwrap()
+                .clone();
+            let lost = scene.damage_block(&table, KEYS - 20)?;
+            (lost, TreeFile::Table(table.id()))
+        }
+        Target::BlobFile => {
+            // An odd key's value lies in a file the pass relocates.
+            let i = KEYS - 21;
+            let (file, _) = frame_of(scene.tree(), i).unwrap();
+            (damage_frame(&scene, i), TreeFile::BlobFile(file))
+        }
+    };
+    Ok((scene, lost, file))
+}
+
+fn on_faulty_memory(target: Target) -> crate::Result<(Scene, BTreeSet<u32>, TreeFile)> {
+    let fault = FaultFs::new(MemFs::new());
+    let injector = fault.injector();
+    damaged_and_short_of_space(Arc::new(fault), injector, target)
+}
+
+/// Whether the version of `i` a read is to return is known to be lost: a block
+/// may have held any key of its range, and held the even ones.
+fn wrote_lost(i: u32, target: Target) -> bool {
+    target == Target::BlobFile || i % 2 == 0
+}
+
+/// How many losses are recorded: a block of a table is one range, a frame of a
+/// blob file one a value.
+fn marks_of(lost: &BTreeSet<u32>, target: Target) -> usize {
+    match target {
+        Target::Table => 1,
+        Target::BlobFile => lost.len(),
+    }
+}
+
+/// Every key outside `lost` reads its latest value, and one whose latest value
+/// was lost reads no older one. The damage may not be marked yet: until it is,
+/// a value of a packed block whose own record checks still reads.
+fn assert_lost_alone_fails(scene: &Scene, lost: &BTreeSet<u32>, target: Target, case: &str) {
+    let mut failed = 0;
+    for i in 0..KEYS {
+        let read = match scene.tree().get(key(i), SeqNo::MAX) {
+            Err(_) if lost.contains(&i) => {
+                failed += 1;
+                continue;
+            }
+            read => read.unwrap(),
+        };
+        assert!(
+            !(target == Target::Table && lost.contains(&i) && wrote_lost(i, target)),
+            "{case}: lost key {i} reads {read:?}"
+        );
+        let version = scene.written[&i]
+            .iter()
+            .position(|(_, value)| value.as_deref() == read.as_deref());
+        assert_eq!(
+            version,
+            Some(scene.written[&i].len() - 1),
+            "{case}: the version key {i} reads"
+        );
+    }
+    assert!(failed > 0, "{case}: no read met the damage");
+}
+
+/// The pass runs to its end, where the same damage refuses it with the option
+/// off, and marks what was lost.
+#[test]
+fn tight_pass_over_damage_past_the_cut_completes_and_marks_it() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, lost, _) = on_faulty_memory(target)?;
+        let result = scene.compact_all()?;
+        assert!(
+            scene.injector.punches_for("").len() > 2,
+            "self-check: the pass runs in slices ({target:?})"
+        );
+        assert_eq!(
+            result.damage_recorded,
+            marks_of(&lost, target),
+            "{target:?}"
+        );
+        scene.check(SeqNo::MAX, &lost)?;
+        scene.reopen()?;
+        scene.check(SeqNo::MAX, &lost)?;
+        assert_eq!(
+            scene.tree().damaged_ranges()?.len(),
+            marks_of(&lost, target)
+        );
+    }
+    Ok(())
+}
+
+/// A file whose last frame is lost too is taken over whole: nothing past the
+/// last frame read keeps it in the tree.
+#[test]
+fn tight_pass_over_a_lost_last_frame_lets_go_of_the_file() -> crate::Result<()> {
+    let (mut scene, mut lost, _) = on_faulty_memory(Target::BlobFile)?;
+    let (last, _) = frame_of(scene.tree(), KEYS - 1).unwrap();
+    lost.extend(damage_frame(&scene, KEYS - 1));
+
+    let result = scene.compact_all()?;
+    assert_eq!(result.damage_recorded, lost.len());
+    let version = scene.tree().current_version();
+    assert!(version.blob_files.get(last).is_none(), "blob file {last}");
+    drop(version);
+    scene.check(SeqNo::MAX, &lost)?;
+    scene.reopen()?;
+    scene.check(SeqNo::MAX, &lost)
+}
+
+/// Between the slice that cuts a damaged file and the one that reaches the
+/// damage, a read of it fails as of data punched out, a copy cannot put the
+/// file back, on the open tree or the closed one, and the tree opens.
+#[test]
+fn damage_punched_by_a_slice_reads_as_excised_until_it_is_marked() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, lost, file) = on_faulty_memory(target)?;
+        let path = match file {
+            TreeFile::Table(id) => {
+                let version = scene.tree().current_version();
+                (*version.get_table(id).unwrap().path).clone()
+            }
+            TreeFile::BlobFile(id) => {
+                let version = scene.tree().current_version();
+                version.blob_files.get(id).unwrap().path().to_path_buf()
+            }
+        };
+        let copy = std::path::absolute("/copy").unwrap();
+        write_file(&*scene.fs, &copy, &read_file(&*scene.fs, &path));
+
+        scene
+            .tree()
+            .tree_config()
+            .fail_tight_after_first_slice
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(scene.compact_all().is_err(), "the pass stops");
+        assert!(!scene.injector.punches_for("").is_empty(), "{target:?}");
+
+        for reopened in [false, true] {
+            for &i in lost.iter().filter(|&&i| wrote_lost(i, target)) {
+                let read = scene.tree().get(key(i), SeqNo::MAX);
+                assert!(
+                    matches!(read, Err(Error::Excised { .. })),
+                    "{target:?}, reopened: {reopened}: {read:?}"
+                );
+            }
+            assert_lost_alone_fails(&scene, &lost, target, "cut");
+            let restored = scene.tree().restore_file(file, &copy);
+            assert!(
+                matches!(restored, Err(Error::Excised { .. })),
+                "{target:?}, reopened: {reopened}: {restored:?}"
+            );
+            // The digest of what is left is the one the version records.
+            assert_verified_digests(&scene)?;
+            scene.reopen()?;
+        }
+        scene.tree = None;
+        let restored = (scene.config)(&scene.fs).restore_file(file, &copy);
+        assert!(
+            matches!(restored, Err(Error::Excised { .. })),
+            "{target:?}, closed: {restored:?}"
+        );
+        scene.reopen()?;
+
+        scene.compact_all()?;
+        scene.check(SeqNo::MAX, &lost)?;
+        assert_eq!(
+            scene.tree().damaged_ranges()?.len(),
+            marks_of(&lost, target),
+            "{target:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The manifest lost between the slices, a salvaging repair rebuilds a tree
+/// that opens with every key outside the damage, the first ones after the
+/// punched prefix and after the lost block among them.
+#[test]
+fn salvaging_repair_between_slices_keeps_every_other_key() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, lost, _) = on_faulty_memory(target)?;
+        scene
+            .tree()
+            .tree_config()
+            .fail_tight_after_first_slice
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(scene.compact_all().is_err(), "the pass stops");
+        scene.tree = None;
+        other_paths::remove_manifest(&scene)?;
+        let report = (scene.config)(&scene.fs).repair_with_salvage(true)?;
+        scene.reopen()?;
+        for i in (0..KEYS).filter(|i| !lost.contains(i)) {
+            assert_eq!(
+                scene.tree().get(key(i), SeqNo::MAX)?.as_deref(),
+                scene.truth(i, SeqNo::MAX).map(Vec::as_slice),
+                "{target:?}: key {i}, {report:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A checkpoint between the slices reads as the tree, and the pass finishes
+/// on it as on the tree.
+#[test]
+fn checkpoint_between_slices_finishes_the_pass_on_its_own() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, lost, _) = on_faulty_memory(target)?;
+        scene
+            .tree()
+            .tree_config()
+            .fail_tight_after_first_slice
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(scene.compact_all().is_err(), "the pass stops");
+        let checkpoint = std::path::absolute("/checkpoint").unwrap();
+        scene.tree().create_checkpoint(&checkpoint)?;
+
+        scene.compact_all()?;
+        scene.check(SeqNo::MAX, &lost)?;
+        let mut config = (scene.config)(&scene.fs);
+        config.path = checkpoint;
+        scene.tree = Some(config.open()?);
+        assert_lost_alone_fails(&scene, &lost, target, "checkpoint");
+        scene.compact_all()?;
+        scene.check(SeqNo::MAX, &lost)?;
+    }
+    Ok(())
+}
+
+/// Every live file holds what the version records of it.
+fn assert_verified_digests(scene: &Scene) -> crate::Result<()> {
+    let version = scene.tree().current_version();
+    for table in version.iter_tables() {
+        let start = match table.restrict_lower_bound() {
+            Some(bound) => table.punch_offset_for(bound)?,
+            None => 0,
+        };
+        let bytes = read_file(&*scene.fs, &table.path);
+        let live = &bytes[usize::try_from(start).unwrap()..];
+        assert_eq!(digest_of(live), table.checksum(), "table {}", table.id());
+    }
+    for blob in version.blob_files.iter() {
+        let bytes = read_file(&*scene.fs, blob.path());
+        let live = &bytes[usize::try_from(blob.live_data_start()).unwrap()..];
+        assert_eq!(digest_of(live), blob.checksum(), "blob file {}", blob.id());
+    }
+    Ok(())
+}
+
+fn digest_of(bytes: &[u8]) -> crate::Checksum {
+    crate::Checksum::from_raw(crate::hash::hash128(bytes))
+}
+
+/// The power going out at any sync of the pass leaves a tree that opens, reads
+/// everything but what was lost, and finishes the work.
+#[test]
+fn power_loss_at_any_sync_of_a_pass_over_damage_leaves_a_tree_that_opens() -> crate::Result<()> {
+    for target in TARGETS {
+        let (scene, ..) = on_faulty_memory(target)?;
+        drop(scene.injector.take_syncs());
+        scene.compact_all()?;
+        let syncs = scene.injector.take_syncs().len();
+        drop(scene);
+
+        for kept in 0..=syncs {
+            let case = format!("{target:?}, sync {kept} of {syncs}");
+            let crash = CrashFs::new(MemFs::new());
+            let fault = FaultFs::new(crash.clone());
+            let injector = fault.injector();
+            let (mut scene, lost, _) =
+                damaged_and_short_of_space(Arc::new(fault), injector, target)?;
+            if kept < syncs {
+                scene.injector.power_off_after_syncs(kept);
+            }
+            // The power going out fails the pass; what it left is what this
+            // checks.
+            drop(scene.compact_all());
+            scene.tree = None;
+            crash.crash();
+
+            scene.fs = Arc::new(crash);
+            scene.reopen()?;
+            assert_lost_alone_fails(&scene, &lost, target, &case);
+            scene.compact_all()?;
+            scene.check(SeqNo::MAX, &lost)?;
+        }
+    }
+    Ok(())
+}
+
+/// With the option off the pass is refused as before.
+#[test]
+fn tight_pass_over_damage_past_the_cut_is_refused_with_the_option_off() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, lost, file) = on_faulty_memory(target)?;
+        scene.config = Box::new(move |fs| config(fs, target).salvage_on_compaction(false));
+        scene.reopen()?;
+        make_space_tight(scene.tree())?;
+        let refused = scene.compact_all();
+        assert!(
+            matches!(&refused, Err(Error::CutOverDamage { file: named, .. }) if *named == file),
+            "{target:?}: {refused:?}"
+        );
+        assert_lost_alone_fails(&scene, &lost, target, "refused");
+    }
+    Ok(())
+}

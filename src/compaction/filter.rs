@@ -140,12 +140,25 @@ impl AccessorShared<'_> {
             None,
         );
 
-        accessor.get(
-            self.opts.tree_id,
-            user_key,
+        self.noting_damage(
             vhandle,
-            &self.opts.config.cache,
+            accessor.get(
+                self.opts.tree_id,
+                user_key,
+                vhandle,
+                &self.opts.config.cache,
+            ),
         )
+    }
+
+    /// `read`, of the object `vhandle` names, noting its file when it failed
+    /// on what the file holds.
+    fn noting_damage<T>(&self, vhandle: &ValueHandle, read: crate::Result<T>) -> crate::Result<T> {
+        read.inspect_err(|e| {
+            if e.is_block_damage() {
+                self.opts.damage.suspect(vhandle.blob_file_id);
+            }
+        })
     }
 }
 
@@ -156,18 +169,21 @@ impl crate::blob_tree::field_row::ObjectSource for AccessorShared<'_> {
     /// a block packing several objects the others are not decoded.
     fn object(&self, key: &[u8], indirection: &BlobIndirection) -> crate::Result<UserValue> {
         // Not counted, as every read of a compaction's input.
-        Accessor::new(
+        let accessor = Accessor::new(
             &self.version.blob_files,
             self.opts.runtime_config.load().blob_cache_fill,
             #[cfg(feature = "metrics")]
             None,
-        )
-        .get_stored(
-            self.opts.tree_id,
-            key,
+        );
+        self.noting_damage(
             &indirection.vhandle,
-            indirection.stored,
-            &self.opts.config.cache,
+            accessor.get_stored(
+                self.opts.tree_id,
+                key,
+                &indirection.vhandle,
+                indirection.stored,
+                &self.opts.config.cache,
+            ),
         )?
         .ok_or(crate::Error::InvalidHeader(
             "field row: a reference names a blob file the version does not hold",
@@ -232,8 +248,11 @@ impl<'a> ItemAccessor<'a> {
                 }
             }
             crate::ValueType::CellRow => {
-                let value = crate::blob_tree::field_row::resolve_row(&self.item.value, |vptr| {
-                    self.shared
+                let value = crate::blob_tree::field_row::resolve_row(
+                    &self.item.key,
+                    &self.item.value,
+                    |vptr| {
+                        self.shared
                         .get_indirect_value(&self.item.key.user_key, &vptr.vhandle)?
                         .ok_or_else(|| {
                             log::error!(
@@ -242,11 +261,14 @@ impl<'a> ItemAccessor<'a> {
                             );
                             crate::Error::Unrecoverable
                         })
-                })?;
+                    },
+                )?;
                 Ok(UserValue::from(value))
             }
-            crate::ValueType::WeakTombstone | crate::ValueType::Tombstone => {
-                unreachable!("tombstones are filtered out before calling filter")
+            crate::ValueType::WeakTombstone
+            | crate::ValueType::Tombstone
+            | crate::ValueType::DamagedValue => {
+                unreachable!("tombstones and lost values never reach the filter")
             }
         }
     }
@@ -539,6 +561,13 @@ impl<'a, 'b: 'a> StreamFilter for StreamFilterAdapter<'a, 'b> {
         let Some(filter) = self.filter.as_mut() else {
             return Ok(StreamFilterVerdict::Keep);
         };
+        // A row that lost a cell has no whole value to show, as a value lost
+        // to damage has none, and stays as it is.
+        if item.key.value_type.is_cell_row()
+            && crate::blob_tree::field_row::holds_lost_cell(&item.value)?
+        {
+            return Ok(StreamFilterVerdict::Keep);
+        }
 
         let verdict = filter.filter_item(
             ItemAccessor {

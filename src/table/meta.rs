@@ -222,6 +222,10 @@ pub struct ParsedMeta {
 
     pub weak_tombstone_count: u64,
     pub weak_tombstone_reclaimable: u64,
+    /// The key ranges the table lists as lost to damage.
+    pub damaged_range_count: u64,
+    /// The table's rows whose value, or a cell of it, was lost to damage.
+    pub damaged_value_count: u64,
 
     /// Sum of user-key byte lengths across all entries in this table (every
     /// version), or `None` for tables written before this field existed.
@@ -588,16 +592,24 @@ impl ParsedMeta {
         // Metadata keys are always lexicographic, so use the default comparator.
         let cmp = default_comparator();
 
-        {
+        // The version of a table that lost something to damage, and it alone,
+        // comes with the counts of what it lost.
+        let (damaged_range_count, damaged_value_count) = {
             let table_version = block
                 .point_read(b"table_version", SeqNo::MAX, &cmp)?
                 .ok_or(crate::Error::InvalidHeader("TableMeta"))?
                 .value;
 
-            if *table_version != [3u8] {
+            if *table_version == [crate::table::writer::TABLE_VERSION] {
+                (0, 0)
+            } else if *table_version == [crate::table::writer::TABLE_VERSION_WITH_DAMAGE] {
+                let ranges = read_u64!(block, b"damaged_range_count", &cmp);
+                let values = read_u64!(block, b"damaged_value_count", &cmp);
+                (ranges, values)
+            } else {
                 return Err(crate::Error::InvalidHeader("TableMeta"));
             }
-        }
+        };
 
         {
             let hash_type = block
@@ -1044,6 +1056,8 @@ impl ParsedMeta {
             delete_bitmap_hash,
             weak_tombstone_count,
             weak_tombstone_reclaimable,
+            damaged_range_count,
+            damaged_value_count,
             sum_user_key_bytes,
             sum_value_bytes,
             longest_user_key,

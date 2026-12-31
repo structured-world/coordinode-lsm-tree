@@ -23,6 +23,7 @@ pub(crate) mod group_carry;
 mod id;
 mod index_block;
 mod inner;
+pub(crate) mod lost_blocks;
 #[cfg(feature = "std")]
 pub(crate) use inner::PUNCH_ALIGN;
 #[cfg(test)]
@@ -7482,8 +7483,6 @@ impl Table {
     where
         F: FnMut(&DecodedBlock) -> crate::Result<()>,
     {
-        use crate::table::block::ParsedItem as _;
-
         let punch = self.punch_offset()?;
         for handle in self.untraced_index_walk() {
             let handle = *handle?.as_ref();
@@ -7491,57 +7490,65 @@ impl Table {
                 continue;
             }
 
-            // Keep the block as it came off disk (`raw`) and derive the views
-            // from a CLONE: `from_loaded` strips the per-KV footer, and the
-            // digest gate needs the footered bytes. A `Block` clone is a
-            // header copy plus a refcount bump on the payload, not a copy.
-            #[cfg(feature = "columnar")]
-            let (raw, frame, row, batch) = if self.metadata.columnar {
-                let (raw, frame, batch) = self.load_row_group_from_disk(&handle)?;
-                (raw, frame, None, Some(batch))
-            } else {
-                let (raw, frame) = self.load_block_from_disk(&handle, BlockType::Data)?;
-                let row =
-                    DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
-                (raw, frame, Some(row), None)
-            };
-            #[cfg(not(feature = "columnar"))]
-            let (raw, frame, row) = {
-                let (raw, frame) = self.load_block_from_disk(&handle, BlockType::Data)?;
-                let row =
-                    DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
-                (raw, frame, Some(row))
-            };
-
-            // Materialize the entries from whichever view this table has. The
-            // columnar reconstruction is the same one `decode_block_entries`
-            // performs, so a malformed batch still fails here rather than
-            // truncating silently.
-            let entries: Vec<InternalValue> = match &row {
-                Some(block) => block
-                    .try_iter(self.comparator.clone())?
-                    .map(|p| p.materialize(block.as_slice()))
-                    .collect(),
-                #[cfg(feature = "columnar")]
-                None => match &batch {
-                    Some(batch) => crate::table::columnar::column_batch_to_entries(batch)?,
-                    None => Vec::new(),
-                },
-                #[cfg(not(feature = "columnar"))]
-                None => Vec::new(),
-            };
-
-            check(&DecodedBlock {
-                handle,
-                raw,
-                frame,
-                row,
-                #[cfg(feature = "columnar")]
-                batch,
-                entries,
-            })?;
+            check(&self.decode_from_disk(&handle)?)?;
         }
         Ok(())
+    }
+
+    /// Reads the data block `handle` names from the file, past the block
+    /// cache, and decodes every row of it.
+    fn decode_from_disk(&self, handle: &BlockHandle) -> crate::Result<DecodedBlock> {
+        use crate::table::block::ParsedItem as _;
+
+        // Keep the block as it came off disk (`raw`) and derive the views
+        // from a CLONE: `from_loaded` strips the per-KV footer, and the
+        // digest gate needs the footered bytes. A `Block` clone is a
+        // header copy plus a refcount bump on the payload, not a copy.
+        #[cfg(feature = "columnar")]
+        let (raw, frame, row, batch) = if self.metadata.columnar {
+            let (raw, frame, batch) = self.load_row_group_from_disk(handle)?;
+            (raw, frame, None, Some(batch))
+        } else {
+            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data)?;
+            let row =
+                DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
+            (raw, frame, Some(row), None)
+        };
+        #[cfg(not(feature = "columnar"))]
+        let (raw, frame, row) = {
+            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data)?;
+            let row =
+                DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
+            (raw, frame, Some(row))
+        };
+
+        // Materialize the entries from whichever view this table has. The
+        // columnar reconstruction is the same one `decode_block_entries`
+        // performs, so a malformed batch still fails here rather than
+        // truncating silently.
+        let entries: Vec<InternalValue> = match &row {
+            Some(block) => block
+                .try_iter(self.comparator.clone())?
+                .map(|p| p.materialize(block.as_slice()))
+                .collect(),
+            #[cfg(feature = "columnar")]
+            None => match &batch {
+                Some(batch) => crate::table::columnar::column_batch_to_entries(batch)?,
+                None => Vec::new(),
+            },
+            #[cfg(not(feature = "columnar"))]
+            None => Vec::new(),
+        };
+
+        Ok(DecodedBlock {
+            handle: *handle,
+            raw,
+            frame,
+            row,
+            #[cfg(feature = "columnar")]
+            batch,
+            entries,
+        })
     }
 
     /// Loads a columnar row group STRAIGHT FROM THE FILE, bypassing the block
@@ -10916,6 +10923,43 @@ impl Table {
             TableTombstones::default()
         };
 
+        // Strict like the tombstones: without the ranges a read would answer
+        // for a key the table lost.
+        let damaged_ranges = if let Some(handle) = regions.damaged_ranges {
+            let transform = match encryption.as_deref() {
+                Some(enc) => crate::table::block::BlockTransform::Encrypted(enc),
+                None => crate::table::block::BlockTransform::PLAIN,
+            };
+            let block = Block::from_file(
+                &reading,
+                handle,
+                crate::table::block::BlockIdentity {
+                    table_id: metadata.id,
+                    block_type: BlockType::DamagedRanges,
+                    dict_id: 0,
+                    window_log: 0,
+                },
+                &match metadata.ecc_params {
+                    Some(ecc) => transform.with_ecc(ecc),
+                    None => transform,
+                },
+            )?;
+            if block.header.block_type != BlockType::DamagedRanges {
+                return Err(crate::Error::InvalidTag((
+                    "BlockType",
+                    block.header.block_type.into(),
+                )));
+            }
+            crate::DamagedRange::decode_all(&block.data, comparator.as_ref())?
+        } else {
+            Vec::new()
+        };
+        if damaged_ranges.len() as u64 != metadata.damaged_range_count {
+            return Err(crate::Error::InvalidHeader(
+                "damaged_ranges: the section does not hold the ranges the metadata counts",
+            ));
+        }
+
         // Load the optional inner-block layout section (present only when the
         // table has data blocks that split into >= 2 inner zstd blocks). Mirrors
         // the range-tombstone loader: same Plain/Encrypted (+ optional ECC)
@@ -11371,6 +11415,8 @@ impl Table {
                 access_seen: AtomicU64::new(0),
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
+                damaged_ranges,
+                lost_blocks: inner::LostBlocksFound::new(None),
                 block_layout,
                 seqno_bounds,
                 zone_map,
@@ -11508,12 +11554,21 @@ impl Table {
     /// over damage would name the damage as the table's content and turn an
     /// intact copy away.
     ///
+    /// With `past_damage` a rest of which only data blocks are damaged is cut
+    /// all the same: the digest is the one the file has once those blocks are
+    /// punched out, whose places are returned with the view for the caller to
+    /// punch when the cut is installed.
+    ///
     /// # Errors
     ///
-    /// [`crate::Error::CutOverDamage`] when the rest is damaged, and those of
-    /// [`Self::reopen_restricted`].
+    /// [`crate::Error::CutOverDamage`] when the rest is damaged otherwise, and
+    /// those of [`Self::reopen_restricted`].
     #[cfg(feature = "std")]
-    pub(crate) fn cut_to(&self, lower: UserKey) -> crate::Result<Self> {
+    pub(crate) fn cut_to(
+        &self,
+        lower: UserKey,
+        past_damage: bool,
+    ) -> crate::Result<(Self, Vec<(u64, u64)>)> {
         let start = self
             .restrict_lower_bound()
             .map_or(Ok(0), |bound| self.punch_offset_for(bound))?;
@@ -11556,6 +11611,18 @@ impl Table {
                     }
                 }
             };
+            if damaged.is_some()
+                && past_damage
+                && let Some(lost) = self.lost_data_blocks_alone()?
+            {
+                let excised = lost.extents_from(cut).to_vec();
+                digest =
+                    crate::file::checksum_from_with_zeroed(&*self.fs, &self.path, cut, &excised)?;
+                let view =
+                    self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)?;
+                view.keep_lost_blocks_of(self);
+                return Ok((view, excised));
+            }
             if let Some(offset) = damaged {
                 log::error!(
                     "table {} is not cut at {cut}: its rest is damaged at {offset}",
@@ -11567,7 +11634,28 @@ impl Table {
                 });
             }
         }
-        self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)
+        let view = self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)?;
+        // Blocks an earlier cut punched out lie under the recorded digest.
+        view.keep_lost_blocks_of(self);
+        Ok((view, Vec::new()))
+    }
+
+    /// The live data blocks that cannot be read back, looked for now, when
+    /// they are all that is damaged in the live rest of the file: the rest of
+    /// its sections check. `None` when something else is, or nothing at all.
+    #[cfg(feature = "std")]
+    fn lost_data_blocks_alone(&self) -> crate::Result<Option<Arc<lost_blocks::LostBlocks>>> {
+        self.find_lost_blocks()?;
+        let Some(lost) = self.lost_blocks() else {
+            return Ok(None);
+        };
+        // Starting the data walk past every block leaves the other sections.
+        Ok(
+            match crate::verify::check_rest(self, self.data_section_len())? {
+                crate::verify::RestBlocks::Readable(_) => Some(lost),
+                crate::verify::RestBlocks::Damaged(_) => None,
+            },
+        )
     }
 
     /// The view [`Self::reopen_restricted_with`] opens, whose rest from `lower`

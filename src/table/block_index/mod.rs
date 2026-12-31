@@ -22,7 +22,11 @@ pub(crate) trait BlockIndex {
 pub(crate) trait BlockIndexIter:
     DoubleEndedIterator<Item = crate::Result<KeyedBlockHandle>>
 {
+    /// Starts the walk over at the first block that may hold `key`, without an
+    /// upper bound, wherever the walk stood.
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool;
+    /// Bounds the walk [`Self::seek_lower`] started, before anything is read
+    /// from it.
     fn seek_upper(&mut self, key: &[u8], seqno: SeqNo) -> bool;
 }
 

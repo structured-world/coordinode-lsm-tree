@@ -531,6 +531,10 @@ pub struct Iter {
 
     /// The data blocks this iteration reads from the file, read ahead.
     ahead: crate::table::util::ScanAhead,
+
+    /// The data blocks known to be unreadable, which the iteration passes
+    /// over: a compaction's alone, which records what they held as lost.
+    lost: Option<Arc<crate::table::lost_blocks::LostBlocks>>,
 }
 
 impl Iter {
@@ -608,16 +612,30 @@ impl Iter {
                 ahead.up_to(crate::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD);
                 ahead
             },
+            lost: None,
         }
+    }
+
+    /// Passes over the blocks of `lost` without reading them.
+    #[must_use]
+    pub(crate) fn passing_over(
+        mut self,
+        lost: Option<Arc<crate::table::lost_blocks::LostBlocks>>,
+    ) -> Self {
+        self.lost = lost;
+        self
+    }
+
+    /// Whether the block `handle` names is one the iteration passes over.
+    fn passes_over(&self, handle: &crate::table::KeyedBlockHandle) -> bool {
+        self.lost
+            .as_ref()
+            .is_some_and(|lost| lost.contains(handle.offset().0))
     }
 
     /// Tells `pace` about every block this iteration, and the index walk
     /// inside it, reads from the file.
     #[must_use]
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "its compaction consumer is std-gated")
-    )]
     pub(crate) fn with_pace(mut self, pace: crate::table::util::Pacer) -> Self {
         self.index_iter = self.index_iter.with_pace(alloc::sync::Arc::clone(&pace));
         self.pace = Some(pace);
@@ -656,10 +674,6 @@ impl Iter {
     /// as a sub-compaction's input: not a read a caller made, so it stays out
     /// of the read counters while its Page-ECC recoveries are still counted.
     #[must_use]
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "its compaction consumer is std-gated")
-    )]
     pub(crate) fn for_maintenance(self) -> Self {
         self.with_charge(ReadCharge::Maintenance)
     }
@@ -828,7 +842,12 @@ impl Iter {
                                 let _ = next;
                                 false
                             };
-                            read_elsewhere
+                            // A lost block is passed over unread.
+                            let lost = self
+                                .lost
+                                .as_ref()
+                                .is_some_and(|lost| lost.contains(next.offset().0));
+                            read_elsewhere || lost
                         },
                     )
                 } else {
@@ -1433,11 +1452,15 @@ impl Iter {
     }
 
     /// The reader of the data block `handle` names, clamped to the range;
-    /// `None` when a delete mask leaves nothing of it.
+    /// `None` when a delete mask leaves nothing of it, or it is passed over as
+    /// lost.
     fn open_front_block(
         &mut self,
         handle: &crate::table::KeyedBlockHandle,
     ) -> crate::Result<Option<BlockReader>> {
+        if self.passes_over(handle) {
+            return Ok(None);
+        }
         // Partial-decode fast path: for a large multi-inner-block zstd block
         // whose recorded layout lets us skip the inner blocks past the query
         // upper bound, decode only the covering prefix. Falls back to a full
@@ -1476,11 +1499,15 @@ impl Iter {
     }
 
     /// The reader of the data block `handle` names for the back, clamped to
-    /// the range; `None` when a delete mask leaves nothing of it.
+    /// the range; `None` when a delete mask leaves nothing of it, or it is
+    /// passed over as lost.
     fn open_back_block(
         &mut self,
         handle: &crate::table::KeyedBlockHandle,
     ) -> crate::Result<Option<BlockReader>> {
+        if self.passes_over(handle) {
+            return Ok(None);
+        }
         // Partial-decode fast path: for a large multi-inner-block zstd block
         // whose recorded layout lets us skip the inner blocks past the query
         // upper bound, decode only the covering prefix. Falls back to a full
@@ -1774,31 +1801,8 @@ impl DoubleEndedIterator for Iter {
         }
 
         if !self.index_initialized {
-            // Mirror forward iteration: initialize lazily so bounds can be applied up-front. The
-            // index only restricts which blocks we consider; tight bound enforcement happens in
-            // the data block readers below.
-            let mut ok = if let Some(bound) = &self.range.0 {
-                let key = match bound {
-                    Bound::Included(k) | Bound::Excluded(k) => k,
-                };
-                self.index_iter.seek_lower(key, u64::MAX)
-            } else {
-                true
-            };
-
-            if ok && let Some(bound) = &self.range.1 {
-                let key = match bound {
-                    Bound::Included(k) | Bound::Excluded(k) => k,
-                };
-                ok = self.index_iter.seek_upper(key, u64::MAX);
-            }
-
-            self.index_initialized = true;
-
-            if !ok {
-                // No index span overlaps the requested window; clear both buffers and finish early.
-                self.lo_data_block = None;
-                self.hi_data_block = None;
+            // As the front does; no index span overlaps the range when it fails.
+            if !self.init_index() {
                 return None;
             }
         }

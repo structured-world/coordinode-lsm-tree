@@ -885,6 +885,9 @@ pub(super) trait CompactionFlavour {
     /// `outside`'s that fall past them (see [`TombstonesOutside`]).
     fn write_range_tombstones(&mut self, tombstones: &[RangeTombstone], outside: TombstonesOutside);
 
+    /// Has the output tables list `ranges` as lost to damage.
+    fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>);
+
     /// Ends the keys this merge answers for before `end`, a key it found the
     /// end of only as it ran (a tight-space slice): no piece of a range
     /// tombstone written beside its outputs reaches `end`, the last output
@@ -1046,6 +1049,13 @@ pub(super) fn install_merge(
     // compaction dropped goes with it, not with whichever install comes next,
     // which on a store gone quiet may never come.
     let current_version = super_version.latest_version();
+    let lost = charge_lost_blocks(
+        payload
+            .table_ids
+            .iter()
+            .filter_map(|&id| current_version.version.get_table(id)),
+        &mut blob_frag_map,
+    );
     for blob_file in current_version.version.blob_files.iter() {
         if blob_file.is_dead_after(current_version.version.gc_stats(), &blob_frag_map)
             && !blob_files_to_drop.contains(blob_file)
@@ -1192,12 +1202,13 @@ pub(super) fn install_merge(
     opts.work.installed(work);
     // Still under the write lock that published the version: a reference read
     // from an older version names an object this run let go of.
-    if !released_objects.is_empty() {
+    if !released_objects.is_empty() || !lost.objects.is_empty() {
         let published = super_version.latest_version().version.id();
         super_version
             .released()
-            .record(published, released_objects, []);
+            .record(published, released_objects, lost.objects);
     }
+    opts.damage.installed(lost.ranges);
     installed_files.charge();
     #[cfg(feature = "metrics")]
     charge_installed(&opts.metrics, relocated_bytes, carried);
@@ -1216,6 +1227,36 @@ pub(super) fn install_merge(
     drop(filter_sizings);
 
     Ok(Some(tables_out))
+}
+
+/// What the lost blocks of tables an edit takes out of the version leave to
+/// settle once it is installed.
+#[derive(Default)]
+pub(super) struct LostWithBlocks {
+    /// The blob objects their rows of cells owned, for the record of released
+    /// objects.
+    pub(super) objects: Vec<crate::blob_tree::released::OwnedObjects>,
+    /// How many ranges the outputs list for them.
+    pub(super) ranges: usize,
+}
+
+/// Charges to `garbage` the blob objects the rows of lost blocks of
+/// `replaced` owned: the merge that replaces these tables read no row that
+/// could release them.
+pub(super) fn charge_lost_blocks<'a>(
+    replaced: impl IntoIterator<Item = &'a Table>,
+    garbage: &mut FragmentationMap,
+) -> LostWithBlocks {
+    let mut settled = LostWithBlocks::default();
+    for lost in replaced.into_iter().filter_map(Table::lost_blocks) {
+        settled.ranges += lost.range_count();
+        let references = lost.references();
+        references.garbage.clone().merge_into(garbage);
+        if !references.cell_objects.is_empty() {
+            settled.objects.push(references.cell_objects.clone().into());
+        }
+    }
+    settled
 }
 
 /// Whether `version` still holds every table of `ids`: a compaction reads its
@@ -1349,6 +1390,13 @@ pub(crate) struct RelocatingCompaction {
     abandoned: HashSet<(BlobFileId, u32)>,
     /// The dead values the blocks copied whole carry into the new files.
     carried_garbage: FragmentationMap,
+    /// Where a failed read by handle notes the file it failed in; a scanned
+    /// one is noted by its scanner.
+    damage: alloc::sync::Arc<super::damage::DamageLedger>,
+    /// What a cell row's frames copied as stored are checked for: their
+    /// payloads too in a pass that marks what is lost, which would otherwise
+    /// carry a damaged one on unmarked.
+    copy_check: crate::vlog::blob_file::frame::Check,
 }
 
 /// What a relocation has seen of one block of a rewritten file.
@@ -1727,7 +1775,24 @@ impl RelocatingCompaction {
             held: HeldRows::default(),
             abandoned: HashSet::default(),
             carried_garbage: FragmentationMap::default(),
+            damage: alloc::sync::Arc::default(),
+            copy_check: crate::vlog::blob_file::frame::Check::Listing,
         }
+    }
+
+    /// Notes the damage this pass meets in the run's `ledger`. With `salvage`
+    /// it looks for it in every payload it copies.
+    #[must_use]
+    pub(crate) fn with_damage_ledger(
+        mut self,
+        ledger: alloc::sync::Arc<super::damage::DamageLedger>,
+        salvage: bool,
+    ) -> Self {
+        self.damage = ledger;
+        if salvage {
+            self.copy_check = crate::vlog::blob_file::frame::Check::Whole;
+        }
+        self
     }
 
     /// Copies a block whole, its dead values with it, while the live share of
@@ -1872,7 +1937,13 @@ impl RelocatingCompaction {
                 *indirection = *copy;
                 continue;
             }
-            let copy = self.copy_frame(&item.key.user_key, item.key.seqno, indirection)?;
+            let copy = self
+                .copy_frame(&item.key.user_key, item.key.seqno, indirection)
+                .inspect_err(|e| {
+                    if e.is_block_damage() {
+                        self.damage.suspect(indirection.vhandle.blob_file_id);
+                    }
+                })?;
             self.cell_copies.insert(indirection.vhandle, copy);
             *indirection = copy;
         }
@@ -1919,7 +1990,7 @@ impl RelocatingCompaction {
             blob_file.0.meta.read_ahead(),
         )?;
         let (source, read) = crate::vlog::blob_file::reader::Reader::new(blob_file, file.as_ref())
-            .copy_source(key, &indirection.vhandle)?;
+            .copy_source(key, &indirection.vhandle, self.copy_check)?;
         self.frames_read += read;
 
         // Paced like a matched frame: see the whole-value path in `write`.
@@ -2455,6 +2526,10 @@ impl CompactionFlavour for RelocatingCompaction {
         self.inner.write_range_tombstones(tombstones, outside);
     }
 
+    fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>) {
+        self.inner.write_damaged_ranges(ranges);
+    }
+
     #[cfg(feature = "std")]
     fn end_before(&mut self, end: UserKey) {
         self.inner.end_before(end.clone());
@@ -2873,6 +2948,10 @@ impl CompactionFlavour for StandardCompaction {
     ) {
         self.table_writer.set_range_tombstones(tombstones.to_vec());
         self.table_writer.keep_tombstones_outside(outside);
+    }
+
+    fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>) {
+        self.table_writer.set_damaged_ranges(ranges);
     }
 
     #[cfg(feature = "std")]

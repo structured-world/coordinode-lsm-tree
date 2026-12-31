@@ -5,6 +5,7 @@
 use crate::{
     InternalValue,
     comparator::SharedComparator,
+    damaged_range::scan::{LostInScan, ScanPastLost, Side},
     key::InternalKey,
     memtable::Memtable,
     merge_operator::MergeOperator,
@@ -980,7 +981,13 @@ impl TreeIter {
             let tombstones = (!all_range_tombstones.is_empty())
                 .then(|| Arc::new(ScanTombstones::new(all_range_tombstones)));
             let comparator = lock.comparator.clone();
-            match lone {
+            let lost = LostInScan::of(
+                lock,
+                tombstones.as_ref().map_or(&[], |t| t.list()),
+                (&user_range.0, &user_range.1),
+                seqno,
+            );
+            let rows = match lone {
                 Some(Source::Table(table, answer)) if !groups_versions => {
                     lone_table_scan(answer, table, user_range, seqno, tombstones, comparator)
                 }
@@ -1021,6 +1028,10 @@ impl TreeIter {
                     tombstones,
                     comparator,
                 ),
+            };
+            match lost {
+                Some(lost) => Box::new(ScanPastLost { rows, lost }),
+                None => rows,
             }
         })
     }
@@ -1627,20 +1638,39 @@ self_cell!(
         owner: SeekableOwner,
 
         #[covariant]
-        dependent: SeekPipeline,
+        dependent: SeekScan,
     }
 );
 
+/// A seekable pipeline with the damaged ranges within its bounds.
+struct SeekScan<'a> {
+    rows: SeekPipeline<'a>,
+    lost: Option<LostInScan<'a>>,
+}
+
+impl SeekableOwner {
+    /// The damaged ranges a scan of `bounds` meets.
+    fn lost_within(&self, bounds: (&Bound<UserKey>, &Bound<UserKey>)) -> Option<LostInScan<'_>> {
+        LostInScan::of(
+            &self.state,
+            self.collected.range_tombstones.list(),
+            bounds,
+            self.seqno,
+        )
+    }
+}
+
 impl SeekableCell {
     fn build(owner: SeekableOwner) -> Self {
-        Self::new(owner, |o| {
-            build_seek_pipeline(
+        Self::new(owner, |o| SeekScan {
+            rows: build_seek_pipeline(
                 &o.state,
                 &o.collected,
                 o.lower.clone(),
                 o.upper.clone(),
                 o.seqno,
-            )
+            ),
+            lost: o.lost_within((&o.lower, &o.upper)),
         })
     }
 
@@ -1648,7 +1678,10 @@ impl SeekableCell {
     /// without rebuilding it. The owner (version snapshot + collected sources)
     /// is untouched.
     fn reseek(&mut self, ctx: &ReseekCtx) {
-        self.with_dependent_mut(|_, pipeline| pipeline.reseek(ctx));
+        self.with_dependent_mut(|owner, scan| {
+            scan.rows.reseek(ctx);
+            scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1));
+        });
     }
 }
 
@@ -1656,13 +1689,19 @@ impl Iterator for SeekableCell {
     type Item = crate::Result<InternalValue>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|_, iter| iter.next())
+        self.with_dependent_mut(|_, SeekScan { rows, lost }| match lost {
+            Some(lost) => lost.next(Side::Front, || rows.next()),
+            None => rows.next(),
+        })
     }
 }
 
 impl DoubleEndedIterator for SeekableCell {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|_, iter| iter.next_back())
+        self.with_dependent_mut(|_, SeekScan { rows, lost }| match lost {
+            Some(lost) => lost.next(Side::Back, || rows.next_back()),
+            None => rows.next_back(),
+        })
     }
 }
 

@@ -111,6 +111,12 @@ pub struct TableProperties {
     /// to report the per-block parity-trailer size a forensic dump would
     /// see following the payload.
     pub ecc_scheme: Option<EccSchemeInfo>,
+    /// Number of key ranges a compaction recorded as lost to damaged blocks
+    /// (see [`crate::DamagedRange`]).
+    pub damaged_range_count: u64,
+    /// Number of entries whose value, or a cell of it, was lost to a damaged
+    /// blob frame.
+    pub damaged_value_count: u64,
 }
 
 /// Page-ECC scheme of an SST, in a public form decoupled from the
@@ -269,6 +275,8 @@ pub fn read_table_properties(path: &Path) -> crate::Result<TableProperties> {
         page_ecc: meta.page_ecc,
         ecc_unrecognized: meta.ecc_unrecognized,
         ecc_scheme: meta.ecc_params.map(ecc_scheme_info),
+        damaged_range_count: meta.damaged_range_count,
+        damaged_value_count: meta.damaged_value_count,
     })
 }
 

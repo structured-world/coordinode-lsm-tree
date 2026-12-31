@@ -386,7 +386,16 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         // Asked once for the batch: each key would take the memtable's lock
         // and walk every level to find there is none.
         let holds_range_tombstones = Tree::holds_range_tombstones(&ctx.super_version);
+        let holds_damaged_ranges = ctx.version().holds_damaged_ranges();
         for idx in 0..self.entries.len() {
+            // A key that may have lost a version goes on the path of a single
+            // read, which looks its versions up again to tell.
+            if holds_damaged_ranges && self.may_have_lost(idx) {
+                self.entries[idx] = None;
+                self.jobs += 1;
+                out.job(Job::Checked { idx });
+                continue;
+            }
             let Some(entry) = self.entries[idx].take() else {
                 continue;
             };
@@ -430,6 +439,11 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 }
                 continue;
             }
+            if entry.key.value_type.is_damaged() {
+                self.jobs += 1;
+                self.value_done(idx, Err(entry.key.damaged()));
+                continue;
+            }
             // A cell row resolves its references from the value log as an
             // indirection does.
             let Values::Blob(source) = &ctx.values else {
@@ -449,6 +463,24 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 ValuePlan::Read(read) => self.queue_blob(idx, entry, read),
             }
         }
+    }
+
+    /// Whether a table lists a version of the key at `idx` the read would see
+    /// as lost to damage. A key asked again is answered from its
+    /// representative.
+    #[cold]
+    fn may_have_lost(&self, idx: usize) -> bool {
+        let ctx = self.ctx;
+        self.duplicates
+            .iter()
+            .all(|&(duplicate, _)| duplicate != idx)
+            && Tree::newest_lost_version(
+                &ctx.super_version,
+                ctx.key(idx),
+                ctx.seqno,
+                ctx.comparator.as_ref(),
+            )
+            .is_some()
     }
 
     /// Queues `read` for the value `item`, the newest version of the key at

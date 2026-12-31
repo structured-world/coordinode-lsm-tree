@@ -225,7 +225,7 @@ impl WriteBatch {
             .iter()
             .map(|field| match field.cell {
                 field_row::RowCell::Value(bytes) => bytes.len(),
-                field_row::RowCell::Ref { .. } => 0,
+                field_row::RowCell::Ref { .. } | field_row::RowCell::Lost { .. } => 0,
             })
             .sum();
         self.entries.push(WriteBatchEntry::CellRow {

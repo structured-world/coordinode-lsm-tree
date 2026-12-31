@@ -941,8 +941,9 @@ pub(crate) fn check_frame(bytes: &[u8]) -> crate::Result<(FrameHeader, FrameEntr
 
 /// What a check of a frame covers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Check {
-    /// Header, entries and payload: a read of the frame's values.
+pub(crate) enum Check {
+    /// Header, entries and payload: a read of the frame's values, or a copy
+    /// that is not to carry damage.
     Whole,
     /// Header and entries, and a head's chunk table: a copy as stored, whose
     /// payload goes on with its checksum.

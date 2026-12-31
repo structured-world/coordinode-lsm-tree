@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use super::projection::{self, ProjectedField, ProjectedRow};
 use super::{ColumnarScan, MISSING_BATCH_COLUMN, merge::COL_WHOLE_VALUE};
-use crate::blob_tree::field_row::{CELL_REFS_COLUMN, RowCell, RowField, decode_row};
+use crate::blob_tree::field_row::{CELL_REFS_COLUMN, RowCell, RowField, decode_row, lost_value};
 use crate::blob_tree::handle::BlobIndirection;
 use crate::coding::Decode;
 use crate::table::columnar::{
@@ -197,6 +197,10 @@ fn read_fields(
     // Rows holding a field other than the predicate's under another type than
     // declared: they fail the scan only if the predicate keeps them.
     let mut mistyped: Vec<u32> = Vec::new();
+    // Rows whose value of a declared field was lost to damage, and whether it
+    // is the one the predicate would judge: the others fail the scan only if
+    // the predicate keeps them.
+    let mut lost: Vec<(u32, bool)> = Vec::new();
     for row in 0..batch.row_count {
         let at = row as usize;
         rows.keys.push(Slice::from(bytes_column_row(
@@ -248,6 +252,7 @@ fn read_fields(
                     match held.cell {
                         RowCell::Value(bytes) => *slot = Some(Slice::from(bytes)),
                         RowCell::Ref { indirection, .. } => reference(index, indirection),
+                        RowCell::Lost { .. } => lost.push((row, judged == Some(index))),
                     }
                 }
                 out_types.push(u8::from(ValueType::Value));
@@ -269,8 +274,10 @@ fn read_fields(
                             mistyped.push(row);
                             continue;
                         }
-                        if let RowCell::Ref { indirection, .. } = held.cell {
-                            reference(index, indirection);
+                        match held.cell {
+                            RowCell::Ref { indirection, .. } => reference(index, indirection),
+                            RowCell::Lost { .. } => lost.push((row, judged == Some(index))),
+                            RowCell::Value(_) => {}
                         }
                     }
                 }
@@ -292,6 +299,10 @@ fn read_fields(
                     later.push(fetch);
                 }
                 out_types.push(u8::from(ValueType::Value));
+            }
+            (ValueType::DamagedValue, _) => {
+                lost.push((row, judged.is_some()));
+                out_types.push(byte);
             }
             (_, Some(value)) => {
                 rows.whole.push((at, Slice::from(value)));
@@ -342,6 +353,13 @@ fn read_fields(
     if mistyped.iter().any(returned) {
         return Err(projection::MISTYPED);
     }
+    if let Some((row, _)) = lost
+        .iter()
+        .find(|(row, unjudgeable)| *unjudgeable || returned(row))
+    {
+        let key = rows.keys.get(*row as usize).ok_or(MISSING_BATCH_COLUMN)?;
+        return Err(lost_value(key));
+    }
 
     read_objects(cells, &mut rows, later, prefetched)?;
     project(scan, declared, &mut rows)?;
@@ -361,10 +379,12 @@ fn without_values(batch: ColumnBatch) -> ColumnBatch {
     columns.retain(|c| c.column_id != COL_WHOLE_VALUE && c.column_id != CELL_REFS_COLUMN);
     if let Some(types) = columns.iter_mut().find(|c| c.column_id == COL_VALUE_TYPE) {
         let read_as_value = |byte: u8| {
-            if byte == u8::from(ValueType::CellRow) || byte == u8::from(ValueType::Indirection) {
-                u8::from(ValueType::Value)
-            } else {
-                byte
+            // A row whose value was lost is there all the same.
+            match ValueType::try_from(byte) {
+                Ok(ValueType::CellRow | ValueType::Indirection | ValueType::DamagedValue) => {
+                    u8::from(ValueType::Value)
+                }
+                _ => byte,
             }
         };
         if types.data.iter().any(|&byte| read_as_value(byte) != byte) {

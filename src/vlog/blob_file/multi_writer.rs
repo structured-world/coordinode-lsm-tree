@@ -1128,6 +1128,7 @@ impl MultiWriter {
                 },
                 fs: fs.clone(),
                 sync_failed: crate::table::SyncFailed::new(false),
+                lost_frames: super::LostFramesFound::new(None),
                 deletion_pause: once_cell::race::OnceBox::new(),
 
                 #[cfg(feature = "std")]

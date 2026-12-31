@@ -24,6 +24,7 @@ fn block_type_wire_tags_roundtrip_all_variants() {
         (14, BlockType::ColumnPage),
         (15, BlockType::ColumnZones),
         (16, BlockType::OwnedBlobObjects),
+        (17, BlockType::DamagedRanges),
     ] {
         assert_eq!(
             u8::from(variant),
@@ -42,9 +43,9 @@ fn block_type_wire_tags_roundtrip_all_variants() {
 fn block_type_rejects_unknown_wire_tag() {
     // Forward-incompatibility guard: a tag this build doesn't know
     // (newer writer, older reader) must surface as a typed error,
-    // not a silent coercion to a known variant. 17 is the first
+    // not a silent coercion to a known variant. 18 is the first
     // unused tag past the contiguous range.
-    assert!(BlockType::try_from(17).is_err());
+    assert!(BlockType::try_from(18).is_err());
     assert!(BlockType::try_from(255).is_err());
 }
 

@@ -45,6 +45,10 @@ pub(crate) struct RewriteLoad {
     pub(crate) range_tombstones: u64,
     /// Bytes of their start and end keys.
     pub(crate) range_tombstone_bytes: u64,
+    /// Ranges of keys lost to damage the tables list.
+    pub(crate) damaged_ranges: u64,
+    /// Bytes of their first and last keys.
+    pub(crate) damaged_range_bytes: u64,
     /// Blob files the tables' rows point into.
     pub(crate) linked_blob_files: u64,
     /// Blob objects the tables' cell rows own.
@@ -257,6 +261,16 @@ impl RewriteLoad {
         self.highest_seqno = self.highest_seqno.max(seqno);
     }
 
+    /// Takes in `range`, one the tables list as lost, registering
+    /// `filter_hashes` hashes, and the entry a table that holds nothing else
+    /// has for it.
+    pub(crate) fn take_damaged_range(&mut self, range: &crate::DamagedRange, filter_hashes: u64) {
+        let (start, end) = (range.start().len() as u64, range.end_key().len() as u64);
+        self.take_entry(start.max(end), 0, range.highest_seqno(), filter_hashes);
+        self.damaged_ranges += 1;
+        self.damaged_range_bytes += start + end;
+    }
+
     /// The bytes the varints of the entries' key and value lengths take.
     fn entry_length_bytes(&self) -> u64 {
         self.entry_lengths
@@ -286,6 +300,8 @@ impl RewriteLoad {
         self.highest_seqno = self.highest_seqno.max(other.highest_seqno);
         self.range_tombstones += other.range_tombstones;
         self.range_tombstone_bytes += other.range_tombstone_bytes;
+        self.damaged_ranges += other.damaged_ranges;
+        self.damaged_range_bytes += other.damaged_range_bytes;
         self.linked_blob_files += other.linked_blob_files;
         self.owned_blob_objects += other.owned_blob_objects;
         self.cell_columns = match (self.cell_columns, other.cell_columns) {
@@ -317,6 +333,10 @@ const INDEX_ENTRY_HEADER: u64 = 1 + 10 + 5 + 10 + (10 + 5 + 5) + 3 + 4;
 /// A range tombstone's bytes besides its two keys: its seqno and the keys'
 /// lengths, each varint at its widest.
 const RANGE_TOMBSTONE_HEADER: u64 = 10 + 3 + 3;
+
+/// A damaged range's bytes besides its two keys: their lengths, its flags and
+/// its three seqnos.
+const DAMAGED_RANGE_HEADER: u64 = 2 + 2 + 1 + 3 * 8;
 
 /// The bytes an intrinsic columnar row adds besides its key and value: an
 /// offset each for the key and the value, the seqno and the value type (see
@@ -545,7 +565,15 @@ impl Writer {
             sections += tables * count
                 + load.owned_blob_objects * (super::owned_blob_objects_len(1) - count);
         }
-        let section_blocks = tables * 8;
+        let mut section_blocks = tables * 8;
+        if load.damaged_ranges > 0 {
+            // As of the tombstones: each table holds at most every range,
+            // clipped to it.
+            section_blocks += tables;
+            sections += tables
+                * (load.damaged_range_bytes
+                    + load.damaged_ranges * (2 * (load.longest_key + 1) + DAMAGED_RANGE_HEADER));
+        }
         let sections = frames(sections, section_blocks, BlockType::Meta, none);
 
         // The locator: a retrieval ribbon over the keys, sized like a filter.

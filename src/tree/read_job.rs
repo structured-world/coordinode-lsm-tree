@@ -129,6 +129,9 @@ pub(super) enum Job {
     /// Resolves the merge operands of the key at `idx`, reading every
     /// version of it below the newest.
     Merge { idx: usize },
+    /// Reads the key at `idx` on its own, failing when its answer was lost to
+    /// damage.
+    Checked { idx: usize },
     /// Reads the value the indirection `item`, the newest version of the key
     /// at `idx`, points to in the value log.
     Blob { idx: usize, item: InternalValue },
@@ -288,6 +291,10 @@ impl Job {
                     None => Err(misplaced()),
                 },
             },
+            Self::Checked { idx } => JobDone::Value {
+                idx,
+                value: Self::read_alone(ctx, ctx.key(idx)),
+            },
             Self::Blob { idx, item } => JobDone::Value {
                 idx,
                 value: match &ctx.values {
@@ -334,6 +341,36 @@ impl Job {
                     None => Err(misplaced()),
                 },
             },
+        }
+    }
+
+    /// The value of `key` as a read of it alone answers.
+    fn read_alone<K: AsRef<[u8]>>(
+        ctx: &ReadCtx<K>,
+        key: &[u8],
+    ) -> crate::Result<Option<UserValue>> {
+        let Some(entry) = Tree::get_internal_entry_from_version(
+            &ctx.super_version,
+            key,
+            ctx.seqno,
+            ctx.comparator.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        match (&ctx.merge_operator, &ctx.values) {
+            (Some(merge_operator), _) if entry.key.value_type.is_merge_operand() => {
+                Tree::resolve_point_merge(
+                    &ctx.super_version,
+                    key,
+                    ctx.seqno,
+                    merge_operator,
+                    ctx.merge_base.as_ref(),
+                )
+            }
+            (_, Values::Blob(source)) => source.value(ctx.version(), entry).map(Some),
+            (_, Values::Inline) if entry.key.value_type.is_damaged() => Err(entry.key.damaged()),
+            (_, Values::Inline) => Ok(Some(entry.value)),
         }
     }
 }

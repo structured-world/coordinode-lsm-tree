@@ -3,8 +3,8 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 use super::frame::{
-    DecodedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameKind, decode_frame, parse_header,
-    undecoded_frame,
+    DecodedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameKind, check_chunk, check_frame, decode_frame,
+    parse_header, undecoded_frame,
 };
 use super::writer::FrameIndex;
 use crate::fs::{Fs, FsOpenOptions};
@@ -13,7 +13,6 @@ use crate::io::BufReader;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::path::Path;
 use crate::{CompressionType, SeqNo, Slice, UserKey, UserValue, vlog::BlobFileId};
-#[cfg(zstd_any)]
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -89,6 +88,13 @@ pub(crate) struct Scanner {
     /// The single frame or block read last, whose values are yielded from
     /// it one by one.
     values: Option<FrameValues>,
+
+    /// Where a frame that does not check is noted, for a scan that checks the
+    /// payload of the frames it hands on as stored too.
+    damage: Option<Arc<crate::compaction::damage::DamageLedger>>,
+
+    /// The frames known to be unreadable, which the scan passes over.
+    lost: Option<Arc<super::lost_frames::LostFrames>>,
 
     /// Set when the chain walk resynchronized at a magic found by a byte-wise
     /// search after a damaged frame, and STICKY thereafter: every value read
@@ -281,8 +287,32 @@ impl Scanner {
             codec,
             decode: Decode::All,
             values: None,
+            damage: None,
+            lost: None,
             resync_tainted: false,
         })
+    }
+
+    /// Passes over the frames of `lost`, and checks the payload of every frame
+    /// it hands on as stored, telling `damage` when one does not check: for a
+    /// copy that records what is damaged rather than carrying it into the new
+    /// file.
+    #[must_use]
+    pub(crate) fn passing_over(
+        mut self,
+        lost: Option<Arc<super::lost_frames::LostFrames>>,
+        damage: Arc<crate::compaction::damage::DamageLedger>,
+    ) -> Self {
+        self.lost = lost;
+        self.damage = Some(damage);
+        self
+    }
+
+    /// Has the compaction reading the file look for its unreadable frames.
+    fn note_damage(&self) {
+        if let Some(damage) = &self.damage {
+            damage.suspect(self.blob_file_id);
+        }
     }
 
     /// Repositions the reader at the next frame magic strictly AFTER
@@ -372,7 +402,16 @@ impl Scanner {
     /// Reads the frame at the current position whole: its bytes as stored and
     /// its number, checked and decoded.
     fn read_one(&mut self) -> Option<crate::Result<(u32, u64, Slice, DecodedFrame)>> {
-        let offset = fail_iter!(self.inner.stream_position());
+        let mut offset = fail_iter!(self.inner.stream_position());
+        while offset < self.data_end
+            && self
+                .lost
+                .as_ref()
+                .is_some_and(|lost| lost.contains(self.next_frame))
+        {
+            fail_iter!(self.skip_damaged(self.next_frame, offset));
+            offset = fail_iter!(self.inner.stream_position());
+        }
         if offset >= self.data_end {
             self.is_terminated = true;
             return None;
@@ -437,7 +476,12 @@ impl Scanner {
             Some(Ok(FrameKind::Single))
         );
         let parsed = if own && self.decode == Decode::Blocks {
-            undecoded_frame(&bytes, self.codec.compression)
+            let checked = if self.damage.is_some() {
+                check_frame(&bytes).map(drop)
+            } else {
+                Ok(())
+            };
+            checked.and_then(|()| undecoded_frame(&bytes, self.codec.compression))
         } else {
             decode_frame(
                 &bytes,
@@ -580,6 +624,8 @@ impl Scanner {
                             &mut decoded_chunk,
                             &mut 0,
                         )
+                    } else if self.damage.is_some() {
+                        check_chunk(spec, &chunk)
                     } else {
                         Ok(())
                     };
@@ -848,6 +894,7 @@ impl Iterator for Scanner {
                     // A value that does not decode ends its frame's values.
                     Some(Err(e)) => {
                         self.values = None;
+                        self.note_damage();
                         return Some(Err(e));
                     }
                     None => self.values = None,
@@ -859,7 +906,10 @@ impl Iterator for Scanner {
             match self.fill()? {
                 Ok(Some(entry)) => return Some(Ok(entry)),
                 Ok(None) => {}
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    self.note_damage();
+                    return Some(Err(e));
+                }
             }
         }
     }

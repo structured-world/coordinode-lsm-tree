@@ -22,6 +22,11 @@ fn reference(indirection: BlobIndirection) -> RowCell<'static> {
     }
 }
 
+/// The key of a row under test.
+fn row_key() -> crate::key::InternalKey {
+    crate::key::InternalKey::new(*b"k", 7, crate::ValueType::CellRow)
+}
+
 fn u64_le() -> TypeTag {
     TypeTag::Number(Number::new(NumberKind::Unsigned, 8, ByteOrder::Little).unwrap())
 }
@@ -354,7 +359,7 @@ fn a_row_resolves_to_its_fields_with_objects_in_place() {
         RowField::bytes(C + 2, reference(indirection(1, 0, 5))),
     ])
     .unwrap();
-    let value = resolve_row(&row, |_| Ok(object.clone())).unwrap();
+    let value = resolve_row(&row_key(), &row, |_| Ok(object.clone())).unwrap();
     assert_eq!(value, b"\x02\0\0\0ab\x07\0\0\0\0\0\0\0\x05\0\0\0ppppp");
     assert_eq!(logical_len(&row).unwrap() as usize, value.len());
 }
@@ -404,7 +409,82 @@ fn a_column_threshold_set_again_replaces_the_first() {
 #[test]
 fn an_object_of_another_size_is_an_error() {
     let row = encode_row(&[RowField::bytes(C, reference(indirection(1, 0, 5)))]).unwrap();
-    let result = resolve_row(&row, |_| Ok(crate::Slice::from(vec![b'p'; 4])));
+    let result = resolve_row(&row_key(), &row, |_| Ok(crate::Slice::from(vec![b'p'; 4])));
+    assert!(matches!(result, Err(Error::InvalidHeader(_))), "{result:?}");
+}
+
+/// Marking a row's lost objects leaves its other fields as they are, and hands
+/// out the references it gave up, once.
+#[test]
+fn mark_lost_cells_marks_the_lost_references_alone() {
+    let (lost, kept) = (indirection(1, 0, 5), indirection(1, 80, 6));
+    let owned = RowCell::Ref {
+        indirection: lost,
+        owner: true,
+    };
+    let row = encode_row(&[
+        RowField::bytes(C, RowCell::Value(b"ab")),
+        RowField::bytes(C + 1, owned),
+        RowField::bytes(C + 2, reference(kept)),
+    ])
+    .unwrap();
+    assert!(!holds_lost_cell(&row).unwrap());
+
+    let marked = mark_lost_cells(&row, |found| found.vhandle == lost.vhandle)
+        .unwrap()
+        .unwrap();
+    assert!(holds_lost_cell(&marked.row).unwrap());
+    let fields = decode_row(&marked.row).unwrap();
+    assert!(matches!(fields[0].cell, RowCell::Value(b"ab")));
+    assert!(matches!(fields[1].cell, RowCell::Lost { size: 5 }));
+    assert!(matches!(
+        fields[2].cell,
+        RowCell::Ref { indirection, owner: false } if indirection.vhandle == kept.vhandle
+    ));
+    // The row is as long as it was: its size is known without the object.
+    assert_eq!(
+        logical_len(&marked.row).unwrap(),
+        logical_len(&row).unwrap()
+    );
+    assert_eq!(row_refs(&marked.row).unwrap().len(), 1);
+    let released = row_refs(&marked.released).unwrap();
+    assert_eq!(released.len(), 1);
+    assert!(released[0].0.vhandle == lost.vhandle && released[0].1);
+
+    assert!(mark_lost_cells(&marked.row, |_| false).unwrap().is_none());
+}
+
+/// A row with a lost cell reads whole as damaged at its own key and seqno.
+#[test]
+fn resolve_row_over_a_lost_cell_fails_as_damaged() {
+    let row = encode_row(&[
+        RowField::bytes(C, RowCell::Value(b"ab")),
+        RowField::bytes(C + 1, RowCell::Lost { size: 5 }),
+    ])
+    .unwrap();
+    let result = resolve_row(&row_key(), &row, |_| unreachable!("no reference is left"));
+    let Err(Error::Damaged(range)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(range.start().as_ref(), b"k");
+    assert_eq!((range.lowest_seqno(), range.highest_seqno()), (7, 7));
+}
+
+/// A lost cell that is not one size, and a row cut inside its bitmaps, are
+/// refused.
+#[test]
+fn a_malformed_lost_cell_is_refused() {
+    let row = encode_row(&[RowField::bytes(C, RowCell::Lost { size: 5 })]).unwrap();
+    // One field: its count, a byte each of references and owners.
+    assert!(holds_lost_cell(&row).unwrap());
+    for cut in 0..4 {
+        let result = holds_lost_cell(&row[..cut]);
+        assert!(matches!(result, Err(Error::InvalidHeader(_))), "{cut}");
+    }
+    let mut short = encode_row(&[RowField::bytes(C, RowCell::Value(b"abc"))]).unwrap();
+    // The owner bit makes a lost cell of the three bytes.
+    short[3] |= 1;
+    let result = decode_row(&short);
     assert!(matches!(result, Err(Error::InvalidHeader(_))), "{result:?}");
 }
 

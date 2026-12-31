@@ -434,6 +434,7 @@ pub(crate) fn resolve_point_merge(
     merge_operator: &Arc<dyn MergeOperator>,
     blob_source: Option<&BlobSource>,
 ) -> crate::Result<Option<InternalValue>> {
+    check_operands_not_lost(super_version, key, seqno)?;
     let mut walk = MergeWalk::new(super_version, key, seqno);
     while let Some(next) = walk.next_table() {
         let filter = TableFilter::of(next.table, key);
@@ -452,6 +453,7 @@ pub(crate) fn resolve_point_merge_cells(
     merge_operator: &Arc<dyn MergeOperator>,
     blob_source: &BlobSource,
 ) -> crate::Result<Option<InternalValue>> {
+    check_operands_not_lost(super_version, key, seqno)?;
     let mut walk = MergeWalk::new(super_version, key, seqno);
     while let Some(next) = walk.next_table() {
         let filter = TableFilter::of(next.table, key);
@@ -464,6 +466,22 @@ pub(crate) fn resolve_point_merge_cells(
             source: blob_source,
             version: &super_version.version,
         }),
+    )
+}
+
+/// Fails when a merge of `key` at `seqno` reaches a version lost to damage: an
+/// operand or the base it folds may be missing.
+fn check_operands_not_lost(
+    super_version: &SuperVersion,
+    key: &[u8],
+    seqno: SeqNo,
+) -> crate::Result<()> {
+    crate::Tree::check_not_lost(
+        super_version,
+        key,
+        seqno,
+        super_version.active_memtable.comparator.as_ref(),
+        crate::tree::lost_versions::ReadDepth::ThroughOperands,
     )
 }
 

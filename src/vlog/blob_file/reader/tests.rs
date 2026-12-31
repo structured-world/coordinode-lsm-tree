@@ -1,4 +1,5 @@
 use super::*;
+use crate::vlog::blob_file::frame::Check;
 use crate::vlog::blob_file::writer::FrameSizes;
 use crate::{CompressionType, SequenceNumberCounter, fs::StdFs};
 use std::fs::File;
@@ -397,8 +398,13 @@ fn a_copy_carries_a_chunk_its_row_does_not_check_and_a_read_refuses_it() -> crat
 
     let file = File::open(&blob_file.0.path)?;
     let reader = Reader::new(&blob_file, &file);
-    let (source, _) = reader.copy_source(b"big", &handles[0])?;
+    let (source, _) = reader.copy_source(b"big", &handles[0], Check::Listing)?;
     assert!(matches!(source, CopySource::Frames { ref frames, .. } if frames.len() == 4));
+    // One that checks the payloads refuses them itself.
+    assert!(matches!(
+        reader.copy_source(b"big", &handles[0], Check::Whole),
+        Err(crate::Error::ChecksumMismatch { .. })
+    ));
     let head = reader.read_frame(handles[0].frame, &mut 0)?;
     assert!(matches!(
         read_chunk(&reader, &blob_file, &head, handles[0].frame + 1, 1),
@@ -419,15 +425,15 @@ fn a_copy_takes_frames_or_the_value() -> crate::Result<()> {
     let file = File::open(&blob_file.0.path)?;
     let reader = Reader::new(&blob_file, &file);
 
-    let (small, read) = reader.copy_source(b"a", &handles[0])?;
+    let (small, read) = reader.copy_source(b"a", &handles[0], Check::Listing)?;
     assert!(matches!(&small, CopySource::Value(v) if &**v == b"small"));
     let (start, end) = blob_file.frame_span(handles[0].frame).expect("frame");
     assert_eq!(read, end - start, "the block was read");
 
-    let (single, _) = reader.copy_source(b"c", &handles[2])?;
+    let (single, _) = reader.copy_source(b"c", &handles[2], Check::Listing)?;
     assert!(matches!(&single, CopySource::Frames { frames, value_len: 150 } if frames.len() == 1));
 
-    let (chunked, read) = reader.copy_source(b"d", &handles[3])?;
+    let (chunked, read) = reader.copy_source(b"d", &handles[3], Check::Listing)?;
     let CopySource::Frames { frames, value_len } = chunked else {
         panic!("a chunked value is copied by its frames");
     };
@@ -439,7 +445,9 @@ fn a_copy_takes_frames_or_the_value() -> crate::Result<()> {
     assert_eq!(read, frames.iter().map(|f| f.len() as u64).sum::<u64>());
 
     assert!(
-        reader.copy_source(b"x", &handles[3]).is_err(),
+        reader
+            .copy_source(b"x", &handles[3], Check::Listing)
+            .is_err(),
         "another key"
     );
     Ok(())
@@ -469,7 +477,7 @@ fn a_copy_refuses_chunks_that_do_not_fit_their_head() -> crate::Result<()> {
     let reader = Reader::new(&blob_file, &file);
     assert!(
         matches!(
-            reader.copy_source(b"d", &handles[3]),
+            reader.copy_source(b"d", &handles[3], Check::Listing),
             Err(crate::Error::InvalidHeader("Blob"))
         ),
         "the chunks do not fit the head",
@@ -518,7 +526,7 @@ fn a_copy_hands_over_frames_of_their_own_undecoded() -> crate::Result<()> {
     let file = File::open(&blob_file.0.path)?;
     let reader = Reader::new(&blob_file, &file);
     for (key, handle, frames) in [(b"c", &handles[0], 1), (b"d", &handles[1], 4)] {
-        let (source, _) = reader.copy_source(key, handle)?;
+        let (source, _) = reader.copy_source(key, handle, Check::Listing)?;
         assert!(
             matches!(&source, CopySource::Frames { frames: f, .. } if f.len() == frames),
             "copied as its frames"

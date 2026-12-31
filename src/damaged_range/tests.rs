@@ -1,0 +1,259 @@
+use super::*;
+use crate::comparator::default_comparator;
+use test_log::test;
+
+fn range(start: &str, end: &str, lowest: SeqNo, highest: SeqNo) -> DamagedRange {
+    DamagedRange::new(UserKey::from(start), UserKey::from(end), lowest, highest)
+}
+
+fn tombstone(start: &str, end: &str, seqno: SeqNo) -> RangeTombstone {
+    RangeTombstone::new(UserKey::from(start), UserKey::from(end), seqno)
+}
+
+fn lost_of(range: &DamagedRange, key: &str) -> Option<SeqNo> {
+    range.highest_lost_of(key.as_bytes(), default_comparator().as_ref())
+}
+
+/// Every key from the first through the last is lost, none outside.
+#[test]
+fn highest_lost_of_a_key_is_the_ranges_within_its_bounds_alone() {
+    let marked = range("b", "d", 3, 9);
+    assert_eq!(lost_of(&marked, "a"), None);
+    assert_eq!(lost_of(&marked, "b"), Some(9));
+    assert_eq!(lost_of(&marked, "c"), Some(9));
+    assert_eq!(lost_of(&marked, "d"), Some(9));
+    assert_eq!(lost_of(&marked, "da"), None);
+}
+
+/// Of a first key the block before still holds versions of, only those below
+/// them are lost, and none when the lowest lost seqno is not below them.
+#[test]
+fn highest_lost_of_the_first_key_stays_below_the_versions_read_back() {
+    let marked = |below| range("b", "d", 3, 9).with_start_below(below);
+    assert_eq!(lost_of(&marked(10), "b"), Some(9));
+    assert_eq!(lost_of(&marked(9), "b"), Some(8));
+    assert_eq!(lost_of(&marked(4), "b"), Some(3));
+    assert_eq!(lost_of(&marked(3), "b"), None);
+    assert_eq!(lost_of(&marked(0), "b"), None);
+    assert_eq!(lost_of(&marked(3), "c"), Some(9));
+}
+
+/// Bounds meet a range at their own ends only when both include the key.
+#[test]
+fn overlaps_respects_how_the_bounds_end() {
+    let comparator = default_comparator();
+    let marked = range("b", "d", 3, 9);
+    let overlaps = |lo: Bound<&'static str>, hi: Bound<&'static str>| {
+        marked.overlaps(
+            (lo.map(str::as_bytes), hi.map(str::as_bytes)),
+            comparator.as_ref(),
+        )
+    };
+    assert!(overlaps(Bound::Unbounded, Bound::Unbounded));
+    assert!(overlaps(Bound::Unbounded, Bound::Included("b")));
+    assert!(!overlaps(Bound::Unbounded, Bound::Excluded("b")));
+    assert!(overlaps(Bound::Included("d"), Bound::Unbounded));
+    assert!(!overlaps(Bound::Excluded("d"), Bound::Unbounded));
+    assert!(!overlaps(Bound::Included("e"), Bound::Unbounded));
+
+    let open_ended = marked
+        .part_before_key(&UserKey::from("d"), comparator.as_ref())
+        .unwrap();
+    assert_eq!(open_ended.end(), Bound::Excluded(&UserKey::from("d")));
+    assert!(!open_ended.overlaps(
+        (Bound::Included(b"d"), Bound::Unbounded),
+        comparator.as_ref()
+    ));
+}
+
+/// The one key a range holds within bounds is named; where another may lie
+/// between, none is.
+#[test]
+fn only_key_within_names_a_key_that_is_alone() {
+    let comparator = default_comparator();
+    let marked = range("b", "d", 3, 9);
+    let only = |lo: Bound<&'static [u8]>, hi: Bound<&'static [u8]>| {
+        marked
+            .only_key_within((lo, hi), comparator.as_ref())
+            .map(<[u8]>::to_vec)
+    };
+    assert_eq!(
+        only(Bound::Unbounded, Bound::Included(b"b")),
+        Some(b"b".to_vec())
+    );
+    assert_eq!(
+        only(Bound::Included(b"c"), Bound::Included(b"c")),
+        Some(b"c".to_vec())
+    );
+    assert_eq!(
+        only(Bound::Included(b"d"), Bound::Unbounded),
+        Some(b"d".to_vec())
+    );
+    assert_eq!(only(Bound::Unbounded, Bound::Unbounded), None);
+    assert_eq!(only(Bound::Excluded(b"b"), Bound::Included(b"c")), None);
+}
+
+/// Cutting a range leaves the two sides without a key between them, and keeps
+/// what is known of the first key only for the side that has it.
+#[test]
+fn parts_of_a_cut_range_cover_it_once() {
+    let comparator = default_comparator();
+    let marked = range("b", "f", 3, 9).with_start_below(5);
+    let at = UserKey::from("d");
+    let before = marked.part_before_key(&at, comparator.as_ref()).unwrap();
+    let after = marked.part_from_key(&at, comparator.as_ref()).unwrap();
+    assert_eq!(lost_of(&before, "b"), Some(4));
+    assert_eq!(lost_of(&before, "c"), Some(9));
+    assert_eq!(lost_of(&before, "d"), None);
+    assert_eq!(lost_of(&after, "c"), None);
+    assert_eq!(lost_of(&after, "d"), Some(9));
+    assert_eq!(lost_of(&after, "f"), Some(9));
+
+    assert_eq!(
+        marked.part_before_key(&UserKey::from("b"), comparator.as_ref()),
+        None
+    );
+    assert_eq!(
+        marked.part_from_key(&UserKey::from("g"), comparator.as_ref()),
+        None
+    );
+}
+
+/// A tombstone clears what it covers when it is newer than everything lost,
+/// and nothing when a lost version may be as new as it.
+#[test]
+fn not_deleted_by_a_tombstone_keeps_what_it_does_not_hide() {
+    let comparator = default_comparator();
+    let left = |tombstones: &[RangeTombstone]| {
+        range("b", "f", 3, 9).not_deleted_by(tombstones.iter(), comparator.as_ref())
+    };
+    assert_eq!(left(&[tombstone("a", "z", 9)]), [range("b", "f", 3, 9)]);
+    assert_eq!(left(&[tombstone("a", "z", 10)]), []);
+    assert_eq!(left(&[tombstone("g", "z", 10)]), [range("b", "f", 3, 9)]);
+    // Its end is not deleted.
+    assert_eq!(left(&[tombstone("a", "f", 10)]), [range("f", "f", 3, 9)]);
+
+    let parts = left(&[tombstone("c", "d", 10)]);
+    let [before, after] = parts.as_slice() else {
+        panic!("a range on each side of the tombstone, not {parts:?}");
+    };
+    assert_eq!(lost_of(before, "b"), Some(9));
+    assert_eq!(lost_of(before, "c"), None);
+    assert_eq!(lost_of(after, "d"), Some(9));
+    assert_eq!(
+        left(&[tombstone("a", "d", 10), tombstone("d", "g", 11)]),
+        []
+    );
+}
+
+/// A table with nothing but a range takes one of the lost versions for its
+/// row, and one that changes no read where neither bound lost any.
+#[test]
+fn stand_in_row_changes_no_read() {
+    let comparator = default_comparator();
+    let row = range("b", "d", 3, 9).stand_in_row();
+    assert_eq!(row.key.user_key.as_ref(), b"b");
+    assert_eq!(row.key.seqno, 3);
+    assert_eq!(row.key.value_type, ValueType::DamagedValue);
+
+    let start_kept = range("b", "d", 3, 9).with_start_below(3);
+    let row = start_kept.stand_in_row();
+    assert_eq!(row.key.user_key.as_ref(), b"d");
+    assert_eq!(row.key.value_type, ValueType::DamagedValue);
+
+    let neither = start_kept
+        .part_before_key(&UserKey::from("d"), comparator.as_ref())
+        .unwrap();
+    let row = neither.stand_in_row();
+    assert_eq!(row.key.seqno, 0);
+    assert_eq!(row.key.value_type, ValueType::Tombstone);
+}
+
+/// An ingested table's offset moves every seqno of a range but the one that
+/// says nothing of the first key.
+#[test]
+fn raised_by_an_offset_moves_the_known_seqnos() {
+    let raised = range("b", "d", 0, 2).raised_by(10);
+    assert_eq!(raised, range("b", "d", 10, 12));
+    let raised = range("b", "d", 0, 2).with_start_below(1).raised_by(10);
+    assert_eq!(raised, range("b", "d", 10, 12).with_start_below(11));
+}
+
+/// Ranges come back from a section as they were written.
+#[test]
+fn decode_all_gives_back_what_was_encoded() {
+    let comparator = default_comparator();
+    let written = [
+        range("b", "d", 3, 9).with_start_below(5),
+        range("d", "g", 0, SeqNo::MAX - 1)
+            .part_before_key(&UserKey::from("g"), comparator.as_ref())
+            .unwrap(),
+        range("", "", 0, 0),
+    ];
+    let mut bytes = Vec::new();
+    for range in &written {
+        range.encode_into(&mut bytes).unwrap();
+    }
+    assert_eq!(
+        DamagedRange::decode_all(&bytes, comparator.as_ref()).unwrap(),
+        written
+    );
+}
+
+/// A section that is empty, cut anywhere, carries an unknown flag or bounds
+/// out of order is refused, never read as fewer ranges.
+#[test]
+fn decode_all_refuses_a_malformed_section() {
+    let comparator = default_comparator();
+    let refused = |bytes: &[u8]| {
+        matches!(
+            DamagedRange::decode_all(bytes, comparator.as_ref()),
+            Err(crate::Error::InvalidHeader(_))
+        )
+    };
+    let encoded = |range: &DamagedRange| {
+        let mut bytes = Vec::new();
+        range.encode_into(&mut bytes).unwrap();
+        bytes
+    };
+    let whole = encoded(&range("b", "d", 3, 9));
+    for cut in 0..whole.len() {
+        assert!(refused(whole.get(..cut).unwrap()), "cut to {cut} bytes");
+    }
+    let mut unknown_flag = whole;
+    // The flags follow the two keys of one byte each.
+    *unknown_flag.get_mut(6).unwrap() |= 0x80;
+    assert!(refused(&unknown_flag));
+    assert!(refused(&encoded(&range("d", "b", 3, 9))));
+    assert!(refused(&encoded(&range("b", "d", 9, 3))));
+
+    // One key, not included: a range of nothing.
+    let mut nothing = encoded(&range("b", "b", 3, 9));
+    *nothing.get_mut(6).unwrap() = 0;
+    assert!(refused(&nothing));
+}
+
+/// A key longer than the format can say is an error, not a cut key.
+#[test]
+fn encode_into_refuses_a_key_too_long_for_its_length() {
+    let long = "k".repeat(usize::from(u16::MAX) + 1);
+    let result = range("b", &long, 3, 9).encode_into(&mut Vec::new());
+    assert!(matches!(result, Err(crate::Error::Io(_))), "{result:?}");
+}
+
+/// A sweep over keys in order answers as asking each range does, overlapping
+/// ranges and one inside another included.
+#[test]
+fn damage_sweep_answers_as_the_ranges_do() {
+    let ranges = vec![
+        range("d", "e", 1, 20),
+        range("b", "h", 3, 9),
+        range("h", "h", 1, 4).with_start_below(3),
+        range("k", "m", 2, 6),
+    ];
+    let mut sweep = DamageSweep::new(ranges.clone(), default_comparator());
+    for key in ["a", "b", "b", "c", "d", "e", "ea", "h", "i", "k", "m", "n"] {
+        let expected = ranges.iter().filter_map(|range| lost_of(range, key)).max();
+        assert_eq!(sweep.highest_lost_of(key.as_bytes()), expected, "{key}");
+    }
+}

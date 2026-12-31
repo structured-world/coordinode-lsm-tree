@@ -1021,6 +1021,8 @@ fn run_properties(path: &std::path::Path) -> ExitCode {
     println!("index_block_count:   {}", props.index_block_count);
     println!("data_compression:    {:?}", props.data_block_compression,);
     println!("index_compression:   {:?}", props.index_block_compression,);
+    println!("damaged_ranges:      {}", props.damaged_range_count);
+    println!("damaged_values:      {}", props.damaged_value_count);
 
     ExitCode::SUCCESS
 }
@@ -1221,6 +1223,7 @@ fn run_dump(
                 lsm_tree::ValueType::MergeOperand => "\t# merge-operand",
                 lsm_tree::ValueType::Indirection => "\t# indirection",
                 lsm_tree::ValueType::CellRow => "\t# cell-row",
+                lsm_tree::ValueType::DamagedValue => "\t# damaged-value",
             };
             writeln!(
                 out,

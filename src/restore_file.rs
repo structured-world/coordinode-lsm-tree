@@ -84,6 +84,36 @@ impl Target<'_> {
         }
     }
 
+    /// Refuses a live file that holds the recorded content when that is what
+    /// was left of it once a tight-space pass punched its damaged blocks or
+    /// frames out: no copy has that content, so nothing puts them back.
+    fn refuse_excised(&self) -> crate::Result<()> {
+        // Only a cut leaves a file with holes in the part its digest covers.
+        let excised = match self.covered {
+            Covered::FromKey(id, Some(bound)) => {
+                let table = Table::recover(table_params(self.config, self.fs, self.path, id))?;
+                table.first_excised_block(table.punch_offset_for(bound)?)?
+            }
+            Covered::FromByte(start) if start > 0 => {
+                let (TreeFile::Table(id) | TreeFile::BlobFile(id)) = self.file;
+                crate::vlog::recover_blob_file_from(
+                    self.path,
+                    id,
+                    self.expected,
+                    crate::tree::inner::get_next_tree_id(),
+                    self.fs,
+                    start,
+                    // No frame is decoded.
+                    #[cfg(zstd_any)]
+                    &crate::compression::ZstdDictionaries::new(),
+                )?
+                .first_excised_frame()?
+            }
+            Covered::FromKey(_, None) | Covered::FromByte(_) => None,
+        };
+        excised.map_or(Ok(()), |offset| Err(Error::Excised { offset }))
+    }
+
     /// Whether the live file already holds the recorded content.
     fn is_intact(&self) -> crate::Result<bool> {
         self.holds_recorded(|start| {
@@ -415,6 +445,7 @@ fn restore_live(
             }
             evict();
         }
+        target.refuse_excised()?;
         target.sync_folder()?;
         return Ok(Some(false));
     }
@@ -711,6 +742,7 @@ pub(crate) fn restore_in_folder(
 fn restore_closed(targets: &[Target<'_>], copy: &Path) -> crate::Result<bool> {
     for target in targets {
         if target.is_intact()? {
+            target.refuse_excised()?;
             target.sync_folder()?;
             return Ok(false);
         }
