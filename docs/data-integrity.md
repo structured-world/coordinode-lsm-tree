@@ -341,10 +341,10 @@ and values up, so that file can no longer be put back; see
 | Error | Meaning | What to do |
 |-------|---------|------------|
 | `CopyMismatch` | The copy holds other content; the tree's file is untouched | Use another copy. A checkpoint's hard link of the damaged file shares its damage |
-| `FileNotInTree` | The version names no such file. Before an open, also a table of a flush made after the last manifest write | Check the id, or restore on the open tree |
+| `FileNotInTree` | The version names no such file. Before an open, also a table of a flush made after the last manifest write. On the open tree, also a file that a compaction under `salvage_on_compaction` replaced during the call | Check the id, or restore on the open tree. After such a compaction, fill what `damaged_ranges()` lists |
 | `DescriptorPinned` | The open tree reads the old file for good: it runs with `use_descriptor_table(None)`, or a tight-space pass cut the file since the open and its view keeps a descriptor of its own | Close the tree and use `Config::restore_file` |
 | `RestoreOutcomeUnknown` | The file is in place, its name is not known to be durable | Repeat the call |
-| `Excised` | A tight-space pass under `salvage_on_compaction` punched damaged blocks or values out of the file, and the manifest records it without them; the file is untouched | No copy brings them back. The next compaction over the file records them as lost |
+| `Excised` | A tight-space pass under `salvage_on_compaction` punched damaged blocks or values out of the file, and the manifest records it without them. A copy taken since is refused with it too; the file is untouched | No copy brings them back. The next compaction over the file records them as lost |
 | `Io` | Reading the copy or writing failed, or the heal attestation does not read; the tree's file is untouched | Act on the cause |
 
 Without an intact copy, let the open tree compact over the damage (next section), or
@@ -392,8 +392,9 @@ Later compactions carry the record along. It goes once a newer range deletion co
 and the deletion lies below the compaction's GC watermark. A compaction filter is not
 asked about an entry whose value, or a cell of it, was lost: the entry is kept.
 
-**Finding and filling the gaps.** `CompactionResult::damage_recorded` counts what one
-compaction recorded, and each loss is logged with its file and offset.
+**Finding and filling the gaps.** `CompactionResult::damage_recorded` counts the ranges
+and values one compaction newly lost, each once. What it dropped in the same pass, as
+under a range deletion, is not counted. Each loss is logged with its file and offset.
 `AbstractTree::damaged_ranges()` lists what the tree holds as lost. A range is filled on
 the open tree, from a replica or from the source of the data: `remove_range` over it, then
 its rows written back at newer seqnos. A range that ends at a key includes that key, and
