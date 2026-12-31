@@ -759,6 +759,17 @@ pub enum Error {
     /// Repeating the call settles it. The payload is the sync's failure.
     #[cfg(feature = "std")]
     RestoreOutcomeUnknown(alloc::boxed::Box<Self>),
+
+    /// The answer was lost: the tree records the version that would give it as
+    /// damaged, see
+    /// [`AbstractTree::damaged_ranges`](crate::AbstractTree::damaged_ranges).
+    ///
+    /// What the read would otherwise answer with, an older version or nothing,
+    /// may be wrong. The error stays until the keys are written again: a point
+    /// read of a key answers once a newer version of it is written, and a scan
+    /// passes over the range once a
+    /// [`remove_range`](crate::AbstractTree::remove_range) covers it.
+    Damaged(alloc::boxed::Box<crate::DamagedRange>),
 }
 
 impl core::fmt::Display for Error {
@@ -797,6 +808,12 @@ impl core::fmt::Display for Error {
                 f,
                 ", but this release reads only format {expected}. The data is \
                  intact: open the store with the release that wrote it.",
+            );
+        }
+        if let Self::Damaged(range) = self {
+            return write!(
+                f,
+                "LsmTreeError: lost to damage, as a compaction recorded: keys {range}"
             );
         }
         write!(f, "LsmTreeError: {self:?}")

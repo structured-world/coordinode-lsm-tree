@@ -22,7 +22,9 @@
 //! A [`TypeTag::Bytes`] column whose cell lists a split row's references in
 //! column order, each as its little-endian `u16` column id, its type's wire
 //! tag and width byte, a byte that is `1` when the row owns the object, and
-//! the encoded blob indirection. A row without a reference is null.
+//! the encoded blob indirection. A field whose object was lost to damage is
+//! listed with `2` in that byte and the size of the object, a little-endian
+//! `u32`, for the indirection. A row without either is null.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -36,7 +38,7 @@ use crate::blob_tree::field_row::{
     is_field_column,
 };
 use crate::blob_tree::handle::BlobIndirection;
-use crate::coding::{Decode, Encode};
+use crate::coding::Encode;
 use crate::{Error, Result, Slice, ValueType, value::InternalValue};
 
 pub(crate) const CORRUPT: Error = Error::InvalidHeader("columnar: malformed cell-row columns");
@@ -180,7 +182,7 @@ fn fits(fields: &[RowField<'_>], tags: &BTreeMap<u16, TypeTag>) -> bool {
                     .tag
                     .fixed_width()
                     .is_none_or(|width| bytes.len() == usize::from(width)),
-                RowCell::Ref { .. } => true,
+                RowCell::Ref { .. } | RowCell::Lost { .. } => true,
             }
     })
 }
@@ -193,7 +195,7 @@ fn value_in<'a>(fields: &[RowField<'a>], column: u16) -> Option<&'a [u8]> {
         .ok()?;
     match fields.get(at)?.cell {
         RowCell::Value(bytes) => Some(bytes),
-        RowCell::Ref { .. } => None,
+        RowCell::Ref { .. } | RowCell::Lost { .. } => None,
     }
 }
 
@@ -224,17 +226,27 @@ fn nullable_column(column_id: u16, type_tag: TypeTag, cells: &[Option<&[u8]>]) -
     })
 }
 
-/// The references cell of a split row, `None` when it holds no reference.
+/// What a references cell says of a field whose object was lost to damage,
+/// where it says of a reference whether the row owns it.
+const LOST: u8 = 2;
+
+/// The references cell of a split row, `None` when it holds no reference and
+/// lost no object.
 fn encode_refs(fields: &[RowField<'_>]) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     for field in fields {
-        if let RowCell::Ref { indirection, owner } = field.cell {
-            let (tag, width) = field.tag.to_wire();
-            out.extend_from_slice(&field.column.to_le_bytes());
-            out.push(tag);
-            out.push(width);
-            out.push(u8::from(owner));
-            indirection.encode_into(&mut out)?;
+        let kind = match field.cell {
+            RowCell::Value(_) => continue,
+            RowCell::Ref { owner, .. } => u8::from(owner),
+            RowCell::Lost { .. } => LOST,
+        };
+        let (tag, width) = field.tag.to_wire();
+        out.extend_from_slice(&field.column.to_le_bytes());
+        out.extend_from_slice(&[tag, width, kind]);
+        match field.cell {
+            RowCell::Ref { indirection, .. } => indirection.encode_into(&mut out)?,
+            RowCell::Lost { size } => out.extend_from_slice(&size.to_le_bytes()),
+            RowCell::Value(_) => {}
         }
     }
     Ok((!out.is_empty()).then_some(out))
@@ -255,24 +267,32 @@ pub(crate) fn cell_refs(cell: &[u8]) -> Result<Vec<RowField<'static>>> {
 /// Appends the references a references cell lists to `fields`.
 fn decode_refs(mut cell: &[u8], fields: &mut Vec<RowField<'_>>) -> Result<()> {
     while !cell.is_empty() {
-        let Some((&[c0, c1, tag, width, owner], rest)) = cell.split_first_chunk::<5>() else {
+        let Some((&[c0, c1, tag, width, kind], rest)) = cell.split_first_chunk::<5>() else {
             return Err(CORRUPT);
-        };
-        let owner = match owner {
-            0 => false,
-            1 => true,
-            _ => return Err(CORRUPT),
         };
         let column = u16::from_le_bytes([c0, c1]);
         if !is_field_column(column) {
             return Err(CORRUPT);
         }
         let mut reader = rest;
-        let indirection = BlobIndirection::decode_from(&mut reader)?;
+        let held = match kind {
+            0 | 1 => RowCell::Ref {
+                indirection: BlobIndirection::take_from(&mut reader).ok_or(CORRUPT)?,
+                owner: kind == 1,
+            },
+            LOST => {
+                let (size, rest) = reader.split_first_chunk::<4>().ok_or(CORRUPT)?;
+                reader = rest;
+                RowCell::Lost {
+                    size: u32::from_le_bytes(*size),
+                }
+            }
+            _ => return Err(CORRUPT),
+        };
         fields.push(RowField {
             column,
             tag: TypeTag::from_wire(tag, width).map_err(|_| CORRUPT)?,
-            cell: RowCell::Ref { indirection, owner },
+            cell: held,
         });
         cell = reader;
     }

@@ -324,6 +324,7 @@ pub mod file_accessor;
 #[cfg(zstd_any)]
 pub(crate) mod dicts;
 
+mod damaged_range;
 mod double_ended_peekable;
 mod error;
 
@@ -592,6 +593,7 @@ pub use encryption::Aes256GcmProvider;
 #[doc(hidden)]
 #[cfg(feature = "std")]
 pub use background_deleter::BackgroundDeleter;
+pub use damaged_range::DamagedRange;
 pub use pinnable_slice::PinnableSlice;
 #[cfg(feature = "std")]
 pub use recovery_progress::{RecoveryPhase, RecoveryProgress, RecoveryProgressSnapshot};

@@ -56,14 +56,14 @@ use crate::coding::Encode;
 use crate::compaction::state::hidden_set::HiddenSet;
 use crate::version::recovery::Recovery;
 use crate::{
-    HashSet, KeyRange, Table, TableId,
+    HashSet, KeyRange, SeqNo, Table, TableId,
     comparator::UserComparator,
     vlog::{BlobFile, BlobFileId},
 };
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-use core::ops::Deref;
+use alloc::{boxed::Box, vec::Vec};
+use core::ops::{Bound, Deref};
 
 #[doc(hidden)]
 pub use optimize::optimize_key_ranges;
@@ -172,9 +172,13 @@ impl Ranged for Table {
     }
 }
 
-impl run::HoldsRangeTombstones for Table {
+impl run::HoldsRanges for Table {
     fn holds_range_tombstones(&self) -> bool {
         !self.range_tombstones().is_empty()
+    }
+
+    fn holds_damaged_ranges(&self) -> bool {
+        !self.damaged_ranges.is_empty()
     }
 }
 
@@ -348,6 +352,25 @@ pub struct VersionInner {
     /// version derived from this one: the read mix a compaction plans for.
     /// Not persisted.
     read_mix: Arc<ReadMix>,
+
+    /// Whether a table lists a damaged range: what a read asks before it pays
+    /// anything for them.
+    damaged_ranges: HoldsDamagedRanges,
+}
+
+/// Whether a table of a version lists a damaged range, and all they list, each
+/// worked out on the first ask. A copy asks anew: it is made to be given other
+/// tables.
+#[derive(Default)]
+struct HoldsDamagedRanges {
+    any: once_cell::race::OnceBool,
+    listed: once_cell::race::OnceBox<crate::damaged_range::sorted::SortedRanges>,
+}
+
+impl Clone for HoldsDamagedRanges {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// The queries a tree served since it opened: point lookups, each key of a
@@ -483,6 +506,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -697,6 +721,7 @@ impl Version {
                 dicts: Arc::from(dicts),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -750,6 +775,7 @@ impl Version {
                 dicts: Arc::from([]),
                 repair_report: None,
                 read_mix: Arc::default(),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -869,6 +895,7 @@ impl Version {
                 dicts: Arc::from([]),
                 repair_report: None,
                 read_mix: Arc::default(),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -898,6 +925,65 @@ impl Version {
             .iter()
             .flat_map(|x| x.iter())
             .flat_map(|x| x.iter())
+    }
+
+    /// Whether a table lists keys lost to damage.
+    #[inline]
+    pub(crate) fn holds_damaged_ranges(&self) -> bool {
+        self.damaged_ranges.any.get_or_init(|| {
+            self.iter_levels()
+                .flat_map(|level| level.iter())
+                .any(|run| run.holds_damaged_ranges())
+        })
+    }
+
+    /// The key ranges the tables list as lost to damage.
+    pub(crate) fn listed_damaged_ranges(&self) -> impl Iterator<Item = crate::DamagedRange> + '_ {
+        self.iter_levels()
+            .flat_map(|level| level.iter())
+            .filter(|run| run.holds_damaged_ranges())
+            .flat_map(|run| run.iter())
+            .flat_map(Table::listed_damaged_ranges)
+    }
+
+    /// [`Self::listed_damaged_ranges`] in the tree's key order, kept for the
+    /// reads of this version.
+    pub(crate) fn sorted_damaged_ranges(
+        &self,
+        comparator: &dyn UserComparator,
+    ) -> &crate::damaged_range::sorted::SortedRanges {
+        self.damaged_ranges.listed.get_or_init(|| {
+            Box::new(crate::damaged_range::sorted::SortedRanges::new(
+                self.listed_damaged_ranges().map(|range| (range, ())),
+                comparator,
+            ))
+        })
+    }
+
+    /// A range the tables list as lost with a key within `keys` and a version
+    /// that can have a seqno from `first` through `last`.
+    #[cold]
+    pub(crate) fn damaged_range_within(
+        &self,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        (first, last): (SeqNo, SeqNo),
+        comparator: &dyn UserComparator,
+    ) -> Option<crate::DamagedRange> {
+        self.sorted_damaged_ranges(comparator)
+            .near(keys, comparator)
+            .find(|range| {
+                range.lowest_seqno() <= last
+                    && range.highest_seqno() >= first
+                    && range.overlaps(keys, comparator)
+                    // A key alone may have lost only versions older than the
+                    // window: newer ones of a range's first key were read back.
+                    && range.only_key_within(keys, comparator).is_none_or(|key| {
+                        range
+                            .highest_lost_of(key, comparator)
+                            .is_some_and(|highest| highest >= first)
+                    })
+            })
+            .cloned()
     }
 
     pub(crate) fn get_table(&self, id: TableId) -> Option<&Table> {
@@ -992,6 +1078,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -1117,6 +1204,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         })
     }
@@ -1219,6 +1307,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -1328,6 +1417,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }
@@ -1388,6 +1478,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         })
     }
@@ -1500,6 +1591,7 @@ impl Version {
                 dicts: self.dicts.clone(),
                 repair_report: self.repair_report.clone(),
                 read_mix: Arc::clone(&self.read_mix),
+                damaged_ranges: HoldsDamagedRanges::default(),
             }),
         }
     }

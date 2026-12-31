@@ -14,6 +14,7 @@ pub mod columnar;
 pub mod columnar_cursor;
 #[cfg(feature = "columnar")]
 pub mod columnar_predicate;
+mod damage_marks;
 pub mod data_block;
 pub mod delete_bitmap;
 pub(crate) mod file_pool;
@@ -778,10 +779,13 @@ impl Table {
     #[must_use]
     pub fn seqno_range(&self) -> Option<(SeqNo, SeqNo)> {
         let base = self.global_seqno();
-        Some((
-            self.metadata.seqnos.0.checked_add(base)?,
-            self.metadata.seqnos.1.checked_add(base)?,
-        ))
+        let (mut lowest, highest) = self.metadata.seqnos;
+        if self.holds_marks_alone() {
+            // Of what was lost, as the highest one is.
+            let lost = self.0.damaged_ranges.iter();
+            lowest = lost.map(crate::DamagedRange::lowest_seqno).min()?;
+        }
+        Some((lowest.checked_add(base)?, highest.checked_add(base)?))
     }
 
     /// Classifies how this SST's rows are visible at query snapshot `seqno`,
@@ -7062,11 +7066,20 @@ impl Table {
         // start at that sole key and end past it, exceeding the one-key range the
         // coverage check enforces, and an empty point tombstone is rejected at
         // decode), so this never wrongly excludes a real entry.
-        let sentinel = tombstones
-            .as_deref()
-            .filter(|_| meta.item_count == 1)
-            .and_then(crate::range_tombstone::RangeTombstone::sentinel)
-            .map(|(k, s)| (k.clone(), s));
+        //
+        // The row a table of damaged ranges alone was given is told the same
+        // way: no write has its seqno.
+        let sentinel = match self.0.damaged_ranges.first() {
+            Some(range) if tombstones.is_none() => {
+                let row = range.stand_in_row().key;
+                Some((row.user_key, row.seqno))
+            }
+            _ => tombstones
+                .as_deref()
+                .and_then(crate::range_tombstone::RangeTombstone::sentinel)
+                .map(|(k, s)| (k.clone(), s)),
+        }
+        .filter(|_| meta.item_count == 1);
 
         // A restricted (tight-space) view's `[0, punch)` prefix blocks are
         // punched to zeros: the index still LISTS them (so counting index
@@ -7482,8 +7495,6 @@ impl Table {
     where
         F: FnMut(&DecodedBlock) -> crate::Result<()>,
     {
-        use crate::table::block::ParsedItem as _;
-
         let punch = self.punch_offset()?;
         for handle in self.untraced_index_walk() {
             let handle = *handle?.as_ref();
@@ -7491,57 +7502,70 @@ impl Table {
                 continue;
             }
 
-            // Keep the block as it came off disk (`raw`) and derive the views
-            // from a CLONE: `from_loaded` strips the per-KV footer, and the
-            // digest gate needs the footered bytes. A `Block` clone is a
-            // header copy plus a refcount bump on the payload, not a copy.
-            #[cfg(feature = "columnar")]
-            let (raw, frame, row, batch) = if self.metadata.columnar {
-                let (raw, frame, batch) = self.load_row_group_from_disk(&handle)?;
-                (raw, frame, None, Some(batch))
-            } else {
-                let (raw, frame) = self.load_block_from_disk(&handle, BlockType::Data)?;
-                let row =
-                    DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
-                (raw, frame, Some(row), None)
-            };
-            #[cfg(not(feature = "columnar"))]
-            let (raw, frame, row) = {
-                let (raw, frame) = self.load_block_from_disk(&handle, BlockType::Data)?;
-                let row =
-                    DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
-                (raw, frame, Some(row))
-            };
-
-            // Materialize the entries from whichever view this table has. The
-            // columnar reconstruction is the same one `decode_block_entries`
-            // performs, so a malformed batch still fails here rather than
-            // truncating silently.
-            let entries: Vec<InternalValue> = match &row {
-                Some(block) => block
-                    .try_iter(self.comparator.clone())?
-                    .map(|p| p.materialize(block.as_slice()))
-                    .collect(),
-                #[cfg(feature = "columnar")]
-                None => match &batch {
-                    Some(batch) => crate::table::columnar::column_batch_to_entries(batch)?,
-                    None => Vec::new(),
-                },
-                #[cfg(not(feature = "columnar"))]
-                None => Vec::new(),
-            };
-
-            check(&DecodedBlock {
-                handle,
-                raw,
-                frame,
-                row,
-                #[cfg(feature = "columnar")]
-                batch,
-                entries,
-            })?;
+            check(&self.decode_from_disk(&handle)?)?;
         }
         Ok(())
+    }
+
+    /// Reads the data block `handle` names from the file, past the block
+    /// cache, and decodes every row of it.
+    fn decode_from_disk(&self, handle: &BlockHandle) -> crate::Result<DecodedBlock> {
+        use crate::table::block::ParsedItem as _;
+
+        // Keep the block as it came off disk (`raw`) and derive the views
+        // from a CLONE: `from_loaded` strips the per-KV footer, and the
+        // digest gate needs the footered bytes. A `Block` clone is a
+        // header copy plus a refcount bump on the payload, not a copy.
+        #[cfg(feature = "columnar")]
+        let (raw, frame, row, batch) = if self.metadata.columnar {
+            let (raw, frame, batch) = self.load_row_group_from_disk(handle)?;
+            (raw, frame, None, Some(batch))
+        } else {
+            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data)?;
+            let row =
+                DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
+            (raw, frame, Some(row), None)
+        };
+        #[cfg(not(feature = "columnar"))]
+        let (raw, frame, row) = {
+            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data)?;
+            let row =
+                DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
+            (raw, frame, Some(row))
+        };
+
+        // Materialize the entries from whichever view this table has. The
+        // columnar reconstruction is the same one `decode_block_entries`
+        // performs, so a malformed batch still fails here rather than
+        // truncating silently.
+        let entries: Vec<InternalValue> = match &row {
+            Some(block) => {
+                let mut items = block.try_iter(self.comparator.clone())?;
+                let entries = items
+                    .by_ref()
+                    .map(|p| p.materialize(block.as_slice()))
+                    .collect();
+                items.check_front_reached_end()?;
+                entries
+            }
+            #[cfg(feature = "columnar")]
+            None => match &batch {
+                Some(batch) => crate::table::columnar::column_batch_to_entries(batch)?,
+                None => Vec::new(),
+            },
+            #[cfg(not(feature = "columnar"))]
+            None => Vec::new(),
+        };
+
+        Ok(DecodedBlock {
+            handle: *handle,
+            raw,
+            frame,
+            row,
+            #[cfg(feature = "columnar")]
+            batch,
+            entries,
+        })
     }
 
     /// Loads a columnar row group STRAIGHT FROM THE FILE, bypassing the block
@@ -9771,7 +9795,10 @@ impl Table {
             return Ok(false);
         };
         let local_target = target_seqno.saturating_sub(global_seqno);
-        if self.metadata.highest_kv_seqno < local_target || self.metadata.seqnos.0 > local_end {
+        if self.metadata.highest_kv_seqno < local_target
+            || self.metadata.seqnos.0 > local_end
+            || self.holds_marks_alone()
+        {
             return Ok(false);
         }
 
@@ -10916,6 +10943,43 @@ impl Table {
             TableTombstones::default()
         };
 
+        // Strict like the tombstones: without the ranges a read would answer
+        // for a key the table lost.
+        let damaged_ranges = if let Some(handle) = regions.damaged_ranges {
+            let transform = match encryption.as_deref() {
+                Some(enc) => crate::table::block::BlockTransform::Encrypted(enc),
+                None => crate::table::block::BlockTransform::PLAIN,
+            };
+            let block = Block::from_file(
+                &reading,
+                handle,
+                crate::table::block::BlockIdentity {
+                    table_id: metadata.id,
+                    block_type: BlockType::DamagedRanges,
+                    dict_id: 0,
+                    window_log: 0,
+                },
+                &match metadata.ecc_params {
+                    Some(ecc) => transform.with_ecc(ecc),
+                    None => transform,
+                },
+            )?;
+            if block.header.block_type != BlockType::DamagedRanges {
+                return Err(crate::Error::InvalidTag((
+                    "BlockType",
+                    block.header.block_type.into(),
+                )));
+            }
+            crate::DamagedRange::decode_all(&block.data, comparator.as_ref())?
+        } else {
+            Vec::new()
+        };
+        if damaged_ranges.len() as u64 != metadata.damaged_range_count {
+            return Err(crate::Error::InvalidHeader(
+                "damaged_ranges: the section does not hold the ranges the metadata counts",
+            ));
+        }
+
         // Load the optional inner-block layout section (present only when the
         // table has data blocks that split into >= 2 inner zstd blocks). Mirrors
         // the range-tombstone loader: same Plain/Encrypted (+ optional ECC)
@@ -11371,6 +11435,7 @@ impl Table {
                 access_seen: AtomicU64::new(0),
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
+                damaged_ranges,
                 block_layout,
                 seqno_bounds,
                 zone_map,

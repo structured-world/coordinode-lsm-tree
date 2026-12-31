@@ -166,7 +166,7 @@ impl BlobIndirection {
     /// The indirection off the front of `bytes`; `None` for one that does not
     /// decode.
     #[inline]
-    fn take_from(bytes: &mut &[u8]) -> Option<Self> {
+    pub(crate) fn take_from(bytes: &mut &[u8]) -> Option<Self> {
         use crate::coding::take_varint;
 
         let vhandle = ValueHandle::take_from(bytes)?;

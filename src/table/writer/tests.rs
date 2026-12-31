@@ -1360,6 +1360,49 @@ fn a_write_retried_after_its_extractor_panics_counts_the_key_once() -> crate::Re
     Ok(())
 }
 
+/// A refused malformed cell row leaves nothing in the table's metadata or
+/// filter: its writer goes on as if it had not been offered.
+#[test]
+fn a_refused_cell_row_is_not_counted() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("1");
+    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?;
+    writer.write(InternalValue::from_components(
+        "a",
+        "value",
+        0,
+        ValueType::Value,
+    ))?;
+    let hashes = writer.filter_hashes;
+    // It names more fields than its bytes can hold.
+    let refused = writer.write(InternalValue::from_components(
+        "a longer key",
+        [0xFF; 500],
+        0,
+        ValueType::CellRow,
+    ));
+    assert!(
+        matches!(refused, Err(crate::Error::InvalidHeader(_))),
+        "{refused:?}"
+    );
+    assert_eq!(writer.filter_hashes, hashes);
+    let Some((_, checksum)) = writer.finish()? else {
+        panic!("the table is written");
+    };
+    let table = crate::table::Table::recover(crate::table::RecoverParams::new(
+        path,
+        checksum,
+        1,
+        Arc::new(StdFs),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(1_000_000)),
+    ))?;
+    assert_eq!(table.metadata.item_count, 1);
+    assert_eq!(table.metadata.longest_user_key, Some(1));
+    assert_eq!(table.metadata.longest_value, Some(5));
+    Ok(())
+}
+
 /// A key whose prefix extractor panics, caught and the key left out, leaves
 /// nothing in a held partitioned filter: the next key, written in full, is
 /// still found. A hash left behind by the failed key would be taken for the

@@ -8,7 +8,7 @@ use crate::comparator::UserComparator;
 use crate::range_tombstone::RangeTombstone;
 use crate::version::{
     RetentionEffect, Version,
-    run::{HoldsRangeTombstones, Ranged},
+    run::{HoldsRanges, Ranged},
 };
 use crate::{HashMap, SeqNo, Table, TableId};
 #[cfg(not(feature = "std"))]
@@ -102,10 +102,10 @@ pub(crate) fn covered_tables(
 }
 
 /// Whether `rt` spans every key `table` answers for: its key range, and the
-/// range tombstones it holds, which can reach past that range (a compaction
-/// cuts them at the next output's first key without widening the range up to
-/// it). Dropping the table drops those tombstones, so `rt` must hide all they
-/// hid.
+/// range tombstones and damaged ranges it holds, which can reach past that
+/// range (a compaction cuts them at the next output's first key without
+/// widening the range up to it). Dropping the table drops both, so `rt` must
+/// hide all the tombstones hid and all that was lost.
 fn spans_whole(rt: &RangeTombstone, table: &Table, cmp: &dyn UserComparator) -> bool {
     use core::cmp::Ordering::Greater;
 
@@ -115,6 +115,9 @@ fn spans_whole(rt: &RangeTombstone, table: &Table, cmp: &dyn UserComparator) -> 
             cmp.compare(&rt.start, &own.start) != Greater
                 && cmp.compare(&own.end, &rt.end) != Greater
         })
+        && table
+            .listed_damaged_ranges()
+            .all(|own| own.not_deleted_by(core::iter::once(rt), cmp).is_empty())
 }
 
 #[cfg(test)]

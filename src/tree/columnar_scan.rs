@@ -434,6 +434,8 @@ impl Tree {
     /// declared fields, or when the data does not satisfy the projection.
     /// Returns an error on a block read
     /// or decode failure, or on a failed point read resolving a merge chain.
+    /// Returns [`Error::Damaged`] when a compaction recorded rows of `range` as
+    /// lost that the snapshot would see.
     ///
     /// # Examples
     ///
@@ -517,6 +519,9 @@ impl Tree {
         // since may have dropped the newest seqno, and a cap below a version
         // the pinned tables still hold would surface an older one.
         let super_version = self.get_version_for_snapshot(seqno)?;
+        // Rows come out in batches with no place among them for a failure, so
+        // the scan fails whole.
+        self.check_range_not_lost(&super_version, (&lo, &hi), seqno)?;
         // A projected scan is a scan of the read mix, as a row-major one is.
         super_version.version.read_mix().note_scan();
         let highest = super_version

@@ -1499,7 +1499,8 @@ pub(crate) fn record_block_load_cached(metrics: &Metrics, block_type: BlockType)
         | BlockType::SeqnoBounds
         | BlockType::ZoneMap
         | BlockType::DeleteBitmap
-        | BlockType::OwnedBlobObjects => return,
+        | BlockType::OwnedBlobObjects
+        | BlockType::DamagedRanges => return,
     };
     cached.fetch_add(1, Relaxed);
 }
@@ -1532,7 +1533,8 @@ pub(crate) fn record_block_read(metrics: &Metrics, block_type: BlockType, on_dis
         | BlockType::SeqnoBounds
         | BlockType::ZoneMap
         | BlockType::DeleteBitmap
-        | BlockType::OwnedBlobObjects => return,
+        | BlockType::OwnedBlobObjects
+        | BlockType::DamagedRanges => return,
     };
     requested.fetch_add(on_disk, Relaxed);
 }
@@ -1558,7 +1560,8 @@ pub(crate) fn record_block_loaded(metrics: &Metrics, block_type: BlockType) {
         | BlockType::SeqnoBounds
         | BlockType::ZoneMap
         | BlockType::DeleteBitmap
-        | BlockType::OwnedBlobObjects => return,
+        | BlockType::OwnedBlobObjects
+        | BlockType::DamagedRanges => return,
     };
     loads.fetch_add(1, Relaxed);
 }

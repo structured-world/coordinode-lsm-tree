@@ -119,6 +119,55 @@ fn a_table_records_its_longest_key_and_value() -> crate::Result<()> {
     Ok(())
 }
 
+/// The ranges a table lists as lost count into its bound: each takes both its
+/// keys and its seqnos, and the entry a table holding nothing else has for it.
+/// Left out, a rewrite of a table with many of them would outgrow its bound.
+#[test]
+fn the_rewrite_bound_holds_for_a_table_that_lists_damaged_ranges() -> crate::Result<()> {
+    let rows = entries(1_000, 200, 10);
+    let ranges: Vec<_> = rows
+        .iter()
+        .step_by(2)
+        .zip(rows.iter().skip(1).step_by(2))
+        .map(|(first, last)| {
+            let (first, last) = (&first.key.user_key, &last.key.user_key);
+            crate::DamagedRange::new(first.clone(), last.clone(), 0, 1_000)
+        })
+        .collect();
+    let mut load = load_of(&rows);
+    for range in &ranges {
+        load.take_damaged_range(range, 1);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let probe = Writer::new(dir.path().join("probe"), 1, 0, Arc::new(StdFs))?;
+    let meta = probe.meta_payload_len()?;
+    let bound = probe.rewrite_bound(&load, 1, meta);
+    let without_ranges = probe.rewrite_bound(&load_of(&rows), 1, meta);
+    drop(probe);
+
+    let path = dir.path().join("table");
+    let mut writer = Writer::new(path.clone(), 2, 0, Arc::new(StdFs))?;
+    for row in &rows {
+        writer.write(row.clone())?;
+    }
+    for range in &ranges {
+        writer.write_damaged_range(range.clone());
+    }
+    assert!(writer.finish()?.is_some(), "the table is written");
+    let written = std::fs::metadata(&path)?.len();
+    assert!(
+        written > without_ranges,
+        "self-check: {written} bytes need the ranges counted, {without_ranges} do without"
+    );
+    assert!(written <= bound, "{written} bytes past the bound {bound}");
+    assert!(
+        bound <= 3 * written,
+        "a bound of {bound} for a table of {written} bytes is too loose to use"
+    );
+    Ok(())
+}
+
 /// Rows written as cells of several shapes, each opening other field columns:
 /// a group of them holds every column any of its rows opens, a fixed-width
 /// one padded with zeros in the rows without it, and the bound counts them
@@ -178,6 +227,54 @@ fn the_rewrite_bound_holds_for_rows_written_as_cells() -> crate::Result<()> {
         },
         dir.path(),
     )?;
+    let table = recover_recording(path, checksum, &load)?;
+    assert_eq!(table.metadata.cell_columns, Some(shapes));
+    Ok(())
+}
+
+/// A lost cell stays in the references column of its group and opens no field
+/// column: counted as a value, it would leave a group of lost cells alone
+/// without its references column in the bound.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_lost_cell_opens_the_references_column_alone() -> crate::Result<()> {
+    use crate::blob_tree::field_row::{RowCell, RowField, encode_row};
+
+    let rows = [
+        [
+            RowField::bytes(3, RowCell::Value(b"note")),
+            RowField::bytes(4, RowCell::Lost { size: 100 }),
+        ],
+        [
+            RowField::bytes(3, RowCell::Value(b"other")),
+            RowField::bytes(5, RowCell::Lost { size: 100 }),
+        ],
+    ]
+    .iter()
+    .zip(["a", "b"])
+    .map(|(fields, key)| {
+        let row = encode_row(fields)?;
+        Ok(InternalValue::from_components(
+            key,
+            row,
+            1,
+            ValueType::CellRow,
+        ))
+    })
+    .collect::<crate::Result<Vec<_>>>()?;
+    let mut shapes = CellShapes::default();
+    for row in &rows {
+        shapes.take_row(&row.value);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let load = RewriteLoad {
+        cell_columns: shapes.columns_with(&CellShapes::default()),
+        ..load_of(&rows)
+    };
+    let configure = |w: Writer| w.use_columnar(true).use_cell_rows(true);
+    let (path, checksum) =
+        assert_bound_holds_for("lost cells", &rows, &load, configure, dir.path())?;
     let table = recover_recording(path, checksum, &load)?;
     assert_eq!(table.metadata.cell_columns, Some(shapes));
     Ok(())

@@ -158,6 +158,21 @@ matching entry (and add one for a new subsystem).
   are gathered from every level, not just this compaction's inputs. Enforced in the
   bottommost seqno-zeroer (`src/compaction/seqno_zeroer.rs`).
 
+- **What a table records as lost stays recorded.** A table can list key ranges
+  whose rows were lost to damage, with the seqnos they can have had, and hold an
+  entry whose value was lost as one of `ValueType::DamagedValue`; a read that
+  would answer with a lost version, or anything older, fails with
+  `Error::Damaged`. The ranges are looked up in every table of the version, as
+  range tombstones are, so they hold whatever level the older version lies in.
+  Rows under a range are kept by the merge's own drops and their seqnos are not
+  zeroed, since a read compares them with the range's. A range leaves only
+  through a newer range tombstone below the GC watermark. A table with either
+  kind of loss is written with `table_version` 4, which older releases refuse;
+  they would ignore the record and answer with older data. Enforced in
+  `src/compaction/worker.rs`, `src/compaction/stream.rs`,
+  `src/tree/lost_versions.rs` and `src/damaged_range.rs` (tests
+  `src/tree/lost_versions/tests.rs`).
+
 - **L0 compaction is triggered by run count, with a separate table-count guard,
   and pending-compaction debt and the L0 backpressure axis use the same signal.**
   A run's tables are disjoint, so a read pays at most one table per run: the run

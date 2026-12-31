@@ -118,6 +118,14 @@ pub(crate) struct MultiWriter {
     /// last zones open-ended so they still cover keys in older SSTs.
     range_tombstones: Vec<RangeTombstone>,
 
+    /// The ranges of keys lost to damage that the outputs list, each the parts
+    /// from its share's start up to the next output's first key.
+    damaged_ranges: Vec<crate::DamagedRange>,
+
+    /// Where the current output's share of `damaged_ranges` starts, `None` for
+    /// the first output.
+    damage_lower: Option<UserKey>,
+
     /// When true, range tombstones are clipped to each output table's KV key range
     /// via `intersect_opt`. This is correct for compaction where the inputs held
     /// every key a tombstone covers (the pieces past the outputs' keys that a
@@ -584,6 +592,8 @@ impl MultiWriter {
             linked_blobs: LinkedBlobFiles::default(),
             owned_objects: Vec::new(),
             range_tombstones: Vec::new(),
+            damaged_ranges: Vec::new(),
+            damage_lower: None,
             clip_range_tombstones: false,
             outside: None,
             first_output_key: None,
@@ -857,6 +867,12 @@ impl MultiWriter {
         self.slice_end = Some(end);
     }
 
+    /// Has the outputs list `ranges` as lost to damage, each output the parts
+    /// up to the next one's first key.
+    pub(crate) fn set_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>) {
+        self.damaged_ranges = ranges;
+    }
+
     /// Sets range tombstones to be distributed across output tables.
     pub(crate) fn set_range_tombstones(&mut self, mut tombstones: Vec<RangeTombstone>) {
         let comparator = self.comparator.as_ref();
@@ -1111,8 +1127,6 @@ impl MultiWriter {
     /// Returns an error if a row tagged as an indirection or a cell row does
     /// not decode as one.
     pub(crate) fn register_carried_rows(&mut self, rows: &[InternalValue]) -> crate::Result<()> {
-        use crate::coding::Decode;
-
         for row in rows {
             let key = &row.key.user_key;
             if row.key.value_type.is_cell_row() {
@@ -1132,7 +1146,7 @@ impl MultiWriter {
                     }
                 }
             } else if row.key.value_type.is_indirection() {
-                let indirection = BlobIndirection::decode_from(&mut &row.value[..])?;
+                let indirection = BlobIndirection::decode_slice(&row.value)?;
                 self.linked_blobs.register(
                     indirection.vhandle.blob_file_id,
                     u64::from(indirection.size),
@@ -1992,6 +2006,31 @@ impl MultiWriter {
         Ok(new_writer)
     }
 
+    /// Has `writer` list the parts of `ranges` within `[lower, upper)`, `None`
+    /// for an end of the key space. The outputs' shares meet, so that none of
+    /// what was lost between two of them goes unlisted.
+    fn write_damaged_ranges_within(
+        ranges: &[crate::DamagedRange],
+        lower: Option<&UserKey>,
+        upper: Option<&UserKey>,
+        writer: &mut Writer,
+        cmp: &dyn crate::comparator::UserComparator,
+    ) {
+        for range in ranges {
+            let part = match lower {
+                Some(lower) => range.part_from_key(lower, cmp),
+                None => Some(range.clone()),
+            };
+            let part = match upper {
+                Some(upper) => part.and_then(|part| part.part_before_key(upper, cmp)),
+                None => part,
+            };
+            if let Some(part) = part {
+                writer.write_damaged_range(part);
+            }
+        }
+    }
+
     /// Writes out `old_writer`, the output a rotation just closed, its share
     /// of the range tombstones ending at `upper` when given, else at the next
     /// output's first key.
@@ -2029,6 +2068,16 @@ impl MultiWriter {
                 upper.or(self.pinned_key.as_ref()),
                 self.comparator.as_ref(),
             );
+        }
+        if !self.damaged_ranges.is_empty() {
+            Self::write_damaged_ranges_within(
+                &self.damaged_ranges,
+                self.damage_lower.as_ref(),
+                self.pinned_key.as_ref(),
+                &mut old_writer,
+                self.comparator.as_ref(),
+            );
+            self.damage_lower.clone_from(&self.pinned_key);
         }
         // Past the swap the writer is the next output's, and every rotation
         // pinned the key that output starts at.
@@ -2992,6 +3041,14 @@ impl MultiWriter {
                 self.comparator.as_ref(),
             );
         }
+
+        Self::write_damaged_ranges_within(
+            &self.damaged_ranges,
+            self.damage_lower.as_ref(),
+            None,
+            &mut self.writer,
+            self.comparator.as_ref(),
+        );
 
         for linked in self.linked_blobs.take() {
             self.writer.link_blob_file(linked);

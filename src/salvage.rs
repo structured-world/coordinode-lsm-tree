@@ -2115,6 +2115,13 @@ fn salvage_blocks(
         }
     }
 
+    // The row of a table of damaged ranges alone is made up: no loss when it is
+    // damaged, and the copy, which lists the ranges, is given its own.
+    if table.holds_marks_alone() {
+        items.clear();
+        dropped.clear();
+    }
+
     // Drops recorded BEFORE the emit loop (a corrupt index entry and every
     // `probe_gap` region: a header-corrupt block the tiling walk resynced past)
     // never enter `items`, so the per-item increment below would miss them.
@@ -2961,7 +2968,15 @@ fn salvage_blocks(
         columns_salvaged,
     );
 
-    let wrote = blocks_salvaged > 0;
+    // What a compaction recorded as lost before stays recorded: without the
+    // ranges the copy would let older versions of those keys show.
+    let mut lists_damage = false;
+    for range in table.listed_damaged_ranges() {
+        writer.write_damaged_range(range);
+        lists_damage = true;
+    }
+
+    let wrote = blocks_salvaged > 0 || lists_damage;
     if wrote {
         // Blob links: EXACTLY the derived map. A dropped block's indirections
         // do not exist in the copy, so no id beyond the recovered rows can be

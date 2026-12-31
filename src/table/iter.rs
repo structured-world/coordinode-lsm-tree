@@ -1028,11 +1028,9 @@ impl Iter {
             self.ahead.forget();
         }
         self.poisoned = false;
-        // Rewind the front (and back) index cursor to the first block. An empty
-        // needle is `<=` every key, so `seek_lower` positions at the start and
-        // resets both caches; an unbounded-lower re-seek then starts fresh, and
-        // a bounded-lower one re-seeks over this in init.
-        self.index_iter.seek_lower(&[], u64::MAX);
+        // Not a seek to the empty key, which a custom comparator may order
+        // after other keys. A bounded-lower re-seek seeks over this in init.
+        self.index_iter.rewind();
     }
 
     /// The upper bound of the range, when the partial tier may take a block
@@ -1774,31 +1772,8 @@ impl DoubleEndedIterator for Iter {
         }
 
         if !self.index_initialized {
-            // Mirror forward iteration: initialize lazily so bounds can be applied up-front. The
-            // index only restricts which blocks we consider; tight bound enforcement happens in
-            // the data block readers below.
-            let mut ok = if let Some(bound) = &self.range.0 {
-                let key = match bound {
-                    Bound::Included(k) | Bound::Excluded(k) => k,
-                };
-                self.index_iter.seek_lower(key, u64::MAX)
-            } else {
-                true
-            };
-
-            if ok && let Some(bound) = &self.range.1 {
-                let key = match bound {
-                    Bound::Included(k) | Bound::Excluded(k) => k,
-                };
-                ok = self.index_iter.seek_upper(key, u64::MAX);
-            }
-
-            self.index_initialized = true;
-
-            if !ok {
-                // No index span overlaps the requested window; clear both buffers and finish early.
-                self.lo_data_block = None;
-                self.hi_data_block = None;
+            // As the front does; no index span overlaps the range when it fails.
+            if !self.init_index() {
                 return None;
             }
         }

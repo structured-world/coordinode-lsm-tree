@@ -25,6 +25,7 @@ use crate::{
     Checksum, CompressionType, InternalValue, TableId, UserKey, ValueType,
     checksum::{ChecksumType, ChecksummedWriter},
     coding::Encode,
+    damaged_range::DamagedRange,
     encryption::EncryptionProvider,
     fs::{Fs, FsFile, FsOpenOptions, SyncMode},
     prefix::PrefixExtractor,
@@ -73,7 +74,7 @@ struct HandleMeta {
 const META_SEPARATOR_LEN: usize = 4_096;
 
 /// Every section a table can carry, which bounds its table of contents.
-const TABLE_SECTIONS: [&str; 18] = [
+const TABLE_SECTIONS: [&str; 19] = [
     "data",
     "index",
     "tli",
@@ -86,6 +87,7 @@ const TABLE_SECTIONS: [&str; 18] = [
     "owned_blob_objects",
     "locator",
     "range_tombstones",
+    "damaged_ranges",
     "meta_mid",
     "linked_blob_files",
     "table_version",
@@ -93,6 +95,30 @@ const TABLE_SECTIONS: [&str; 18] = [
     "tli_tail",
     "meta",
 ];
+
+/// The version a table is written at. One that lost rows or values to damage
+/// must not be read by a build that knows nothing of the marks: it would answer
+/// with an older version, or with nothing. Every other table keeps the version
+/// those builds read.
+fn table_version(damaged_ranges: u64, damaged_values: u64) -> u8 {
+    if damaged_ranges > 0 || damaged_values > 0 {
+        TABLE_VERSION_WITH_DAMAGE
+    } else {
+        TABLE_VERSION
+    }
+}
+
+/// Whether a row's value, or a cell of it, was lost to damage.
+#[inline]
+fn holds_lost_value(value_type: ValueType, value: &[u8]) -> crate::Result<bool> {
+    Ok(value_type.is_damaged()
+        || (value_type.is_cell_row() && crate::blob_tree::field_row::holds_lost_cell(value)?))
+}
+
+/// The version of a table that lost nothing.
+pub(crate) const TABLE_VERSION: u8 = 3;
+/// The version of a table that lists damaged ranges or holds damaged values.
+pub(crate) const TABLE_VERSION_WITH_DAMAGE: u8 = 4;
 
 /// Bytes every table ends with besides its two meta copies: the version
 /// byte, the separator, and its table of contents and trailer, from above.
@@ -672,6 +698,8 @@ pub struct Writer {
     /// Their least start and greatest end under the tree's comparator, set by
     /// the caller for a table that may hold no record.
     range_tombstone_coverage: Option<(UserKey, UserKey)>,
+    /// The key ranges whose rows were lost to damage in the table's inputs.
+    damaged_ranges: Vec<DamagedRange>,
 
     /// Inner zstd-block layout per data block, accumulated in write order and
     /// serialized into the optional `block_layout` SST section at finish. Only
@@ -1389,6 +1417,7 @@ impl Writer {
             owned_blob_objects: Vec::new(),
             range_tombstones: Vec::new(),
             range_tombstone_coverage: None,
+            damaged_ranges: Vec::new(),
 
             encryption: None,
 
@@ -1693,6 +1722,8 @@ impl Writer {
             tombstone_count: self.meta.tombstone_count as u64,
             weak_tombstone_count: self.meta.weak_tombstone_count as u64,
             weak_tombstone_reclaimable: self.meta.weak_tombstone_reclaimable_count as u64,
+            damaged_ranges: self.damaged_ranges.len() as u64,
+            damaged_values: self.meta.damaged_value_count,
             key_count: self.meta.key_count as u64,
             filter_hashes: self.meta.filter_hashes,
             filter_bits: Some(crate::filter_budget::bits_of(self.bloom_policy)),
@@ -3021,6 +3052,20 @@ impl Writer {
         self.range_tombstones.push(rt);
     }
 
+    /// Adds a range whose rows were lost to damage, for the table's
+    /// `damaged_ranges` section. The table's seqno bounds take in the lost
+    /// versions', so that whatever passes a table over by them does not pass
+    /// over what it lost.
+    pub(crate) fn write_damaged_range(&mut self, range: DamagedRange) {
+        self.meta.lowest_seqno = self.meta.lowest_seqno.min(range.lowest_seqno());
+        self.meta.highest_seqno = self.meta.highest_seqno.max(range.highest_seqno());
+        self.meta.highest_kv_seqno = self.meta.highest_kv_seqno.max(range.highest_seqno());
+        self.damaged_ranges.push(range);
+        // The inputs no longer yield these rows: a manifest repair must not
+        // take them back in the table's place.
+        self.mark_lineage_transformed();
+    }
+
     /// The least start and greatest end of the tombstones written, under the
     /// tree's comparator: the key range of a table that holds no record, which
     /// this writer, knowing only byte order, cannot take from them itself.
@@ -3077,6 +3122,8 @@ impl Writer {
     fn write_entry(&mut self, item: InternalValue, new_key: bool) -> crate::Result<()> {
         let value_type = item.key.value_type;
         let seqno = item.key.seqno;
+        // A malformed cell row is refused before anything counts it.
+        let holds_lost = holds_lost_value(value_type, &item.value)?;
         // Borrow the key for the bookkeeping below; `item` moves into the
         // chunk as-is at the end, so no per-entry handle clone is needed.
         let user_key = &item.key.user_key;
@@ -3130,6 +3177,10 @@ impl Writer {
 
         if value_type == ValueType::WeakTombstone {
             self.meta.weak_tombstone_count += 1;
+        }
+
+        if holds_lost {
+            self.meta.damaged_value_count += 1;
         }
 
         if value_type.is_put()
@@ -4361,10 +4412,18 @@ impl Writer {
             .use_zone_map
             .then(|| entries.first().map(|e| e.key.user_key.clone()))
             .flatten();
+        // A malformed cell row refuses the batch before any row is counted.
+        let mut damaged_values = 0;
+        for e in entries {
+            if holds_lost_value(e.key.value_type, &e.value)? {
+                damaged_values += 1;
+            }
+        }
 
         // The validation above ran first, so an invalid batch never forces a
         // spill.
         self.settle_pending_blocks()?;
+        self.meta.damaged_value_count += damaged_values;
 
         // Per-row shape / seqno / key accounting, mirroring `write()` minus the
         // chunk push (the direct block holds all rows already). The locator
@@ -5055,10 +5114,27 @@ impl Writer {
         // and metadata are written.
         self.settle_pending_blocks()?;
 
-        // No items and no range tombstones — delete the empty table file.
+        // No items and no range tombstones: the table has only what was lost to
+        // list, and takes a made up row for its index, or it has nothing, and
+        // its file goes.
         if self.meta.item_count == 0 && self.range_tombstones.is_empty() {
-            self.fs.remove_file(&self.path)?;
-            return Ok(None);
+            let Some(row) = self.damaged_ranges.first().map(DamagedRange::stand_in_row) else {
+                self.fs.remove_file(&self.path)?;
+                return Ok(None);
+            };
+            let highest = self.meta.highest_seqno;
+            let highest_kv = self.meta.highest_kv_seqno;
+            self.write(row)?;
+            self.settle_pending_blocks()?;
+            // No snapshot reaches the row's seqno, and as the lowest one of the
+            // table it has every read pass the table by, see
+            // `Table::holds_marks_alone`.
+            self.meta.lowest_seqno = crate::SeqNo::MAX;
+            self.meta.highest_seqno = highest;
+            self.meta.highest_kv_seqno = highest_kv;
+            // Nobody asked for this deletion.
+            self.meta.tombstone_count = 0;
+            self.meta.weak_tombstone_count = 0;
         }
 
         // If we have range tombstones but no KV items, write a synthetic
@@ -5483,6 +5559,39 @@ impl Writer {
             )?;
         }
 
+        if !self.damaged_ranges.is_empty() {
+            start_section(
+                &mut self.file_writer,
+                &mut self.written_back,
+                &mut self.writeback_bytes,
+                "damaged_ranges",
+            )?;
+            self.block_buffer.clear();
+            for range in &self.damaged_ranges {
+                range.encode_into(&mut self.block_buffer)?;
+            }
+            let at = next_block_at(self.table_id, &self.file_writer);
+            let transform = match self.encryption.as_deref() {
+                Some(enc) => crate::table::block::BlockTransform::Encrypted(enc),
+                None => crate::table::block::BlockTransform::PLAIN,
+            };
+            Block::write_into(
+                &mut self.file_writer,
+                &self.block_buffer,
+                crate::table::block::BlockIdentity {
+                    table_id: self.table_id,
+                    block_type: crate::table::block::BlockType::DamagedRanges,
+                    dict_id: 0,
+                    window_log: 0,
+                },
+                &match self.ecc {
+                    Some(ecc) => transform.with_ecc(ecc),
+                    None => transform,
+                },
+                at,
+            )?;
+        }
+
         // Snapshot all meta fields once — reused for both MID and TAIL
         // copies. Borrowing `first_key` / `last_key` from `self.meta`
         // here is fine because neither the MID write nor any of the
@@ -5602,7 +5711,10 @@ impl Writer {
             &mut self.writeback_bytes,
             "table_version",
         )?;
-        self.file_writer.write_all(&[0x3])?;
+        self.file_writer.write_all(&[table_version(
+            self.damaged_ranges.len() as u64,
+            self.meta.damaged_value_count,
+        )])?;
 
         // 4 KiB padding section so MID copy and TAIL copy live on
         // different 4 KiB filesystem sectors. Without this, a single
@@ -5821,6 +5933,10 @@ struct MetaSectionParams<'a> {
     tombstone_count: u64,
     weak_tombstone_count: u64,
     weak_tombstone_reclaimable: u64,
+    /// The key ranges the table's `damaged_ranges` section lists.
+    damaged_ranges: u64,
+    /// The rows whose value, or a cell of it, was lost to damage.
+    damaged_values: u64,
     key_count: u64,
     /// Hashes the filter holds: `> 0` writes `filter_hashes`, zero (no
     /// filter) omits it.
@@ -6142,7 +6258,10 @@ fn encode_meta_payload(
         meta("seqno#max", &p.highest_seqno.to_le_bytes()),
         meta("seqno#min", &p.lowest_seqno.to_le_bytes()),
         meta("table_id", &p.table_id.to_le_bytes()),
-        meta("table_version", &[3u8]),
+        meta(
+            "table_version",
+            &[table_version(p.damaged_ranges, p.damaged_values)],
+        ),
         meta("tombstone_count", &p.tombstone_count.to_le_bytes()),
         meta("user_data_size", &p.uncompressed_size.to_le_bytes()),
         meta("value_bytes#max", &p.longest_value.to_le_bytes()),
@@ -6174,6 +6293,13 @@ fn encode_meta_payload(
     // repair, never by a read or a write of rows.
     if let Some(run) = p.ingested.replacing {
         meta_items.push(meta("descriptor#replacing", &run.to_le_bytes()));
+    }
+    // What the table lost: recorded in the tables that lost something alone,
+    // so any other is written as it always was. The range count tells a reader
+    // that a catalogue hides the section listing them.
+    if p.damaged_ranges > 0 || p.damaged_values > 0 {
+        meta_items.push(meta("damaged_range_count", &p.damaged_ranges.to_le_bytes()));
+        meta_items.push(meta("damaged_value_count", &p.damaged_values.to_le_bytes()));
     }
 
     // How a columnar table stores each row's value: the whole value and a

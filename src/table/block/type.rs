@@ -103,6 +103,9 @@ pub enum BlockType {
     /// read without reading its data. Absent when the table owns no cell-row
     /// object.
     OwnedBlobObjects,
+    /// Optional per-table list of the key ranges whose rows a compaction could
+    /// not read back. Absent unless the table took over a damaged block.
+    DamagedRanges,
 }
 
 // Wire tags are renumbered contiguously `0..=6` for V5. The previous
@@ -136,6 +139,7 @@ impl From<BlockType> for u8 {
             BlockType::ColumnPage => 14,
             BlockType::ColumnZones => 15,
             BlockType::OwnedBlobObjects => 16,
+            BlockType::DamagedRanges => 17,
         }
     }
 }
@@ -161,6 +165,7 @@ impl TryFrom<u8> for BlockType {
             14 => Ok(Self::ColumnPage),
             15 => Ok(Self::ColumnZones),
             16 => Ok(Self::OwnedBlobObjects),
+            17 => Ok(Self::DamagedRanges),
             _ => Err(crate::Error::InvalidTag(("BlockType", value))),
         }
     }

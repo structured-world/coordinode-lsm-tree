@@ -332,6 +332,7 @@ fn unchanged_by_merge(plan: &MergePlan<'_>, at: usize, table: &Table) -> bool {
     let (min, max) = (meta.key_range.min(), meta.key_range.max());
     let below = |a: &[u8], b: &[u8]| plan.comparator.compare(a, b) == core::cmp::Ordering::Less;
     !plan.user_code
+        && !table.lists_damage()
         && meta.tombstone_count == 0
         && meta.weak_tombstone_count == 0
         && meta.range_tombstone_count == 0

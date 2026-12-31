@@ -764,6 +764,11 @@ jobs:
     # cache. The limit leaves room for the cold build.
     timeout-minutes: 30
     runs-on: ubuntu-latest
+    env:
+      # nextest runs a process per test, and a profile takes megabytes: one
+      # file a process fills the runner's disk. `%4m` has the processes of a
+      # binary merge theirs into four files.
+      LLVM_PROFILE_FILE_NAME: "lsm-%4m.profraw"
     steps:
       - uses: actions/checkout@v7
         with:
