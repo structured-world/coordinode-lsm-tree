@@ -544,6 +544,55 @@ fn check_of_the_rest_takes_no_refused_read_for_damage() -> crate::Result<()> {
     Ok(())
 }
 
+/// Nor is a refused read taken for damage of a blob file to cut, also where its
+/// consumed prefix is damaged, for which each frame of the rest is looked at.
+#[test]
+fn reopen_of_a_cut_blob_file_takes_no_refused_read_for_damage() -> crate::Result<()> {
+    let fault = FaultFs::new(MemFs::new());
+    let injector = fault.injector();
+    let fs: Arc<dyn Fs> = Arc::new(fault);
+    let tree = tree_short_of_space(|| config_on(&fs, true), true)?;
+    let version = tree.current_version();
+    let blob = version.blob_files.iter().next().expect("a blob file");
+    let frames = &blob.0.frames;
+    let first = *frames.first().expect("a frame");
+    let cut = *frames.get(frames.len() / 2).expect("a frame");
+    assert!(first < cut, "self-check: the cut leaves a prefix");
+    let intact = blob.reopen_restricted(cut)?.checksum();
+
+    for prefix_damaged in [false, true] {
+        if prefix_damaged {
+            damage(&*fs, blob.path(), first + 60)?;
+        }
+        let mut refused = 0;
+        for op in [FaultOp::Read, FaultOp::ReadAt] {
+            for skip in 0.. {
+                injector.arm(
+                    FaultRule::new(op, Fault::Error(ErrorKind::PermissionDenied))
+                        .skip(skip)
+                        .once(),
+                );
+                let reopened = blob.reopen_restricted(cut).map(|blob| blob.checksum());
+                injector.clear();
+                match reopened {
+                    Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied => refused += 1,
+                    // Past the last read of this kind.
+                    Ok(checksum) => {
+                        assert_eq!(intact, checksum);
+                        break;
+                    }
+                    Err(e) => panic!("{op:?} {skip} is taken for damage: {e:?}"),
+                }
+            }
+        }
+        assert!(
+            refused > 1,
+            "the digest and the end of the file, not {refused} reads"
+        );
+    }
+    Ok(())
+}
+
 /// A block its parity recovers reads as written, so the pass goes on over it,
 /// and stops over one the parity does not recover.
 #[cfg(feature = "page_ecc")]
@@ -1050,6 +1099,83 @@ fn open_takes_a_committed_replacement_over_a_twin_of_the_missing_table() -> crat
     assert_latest(&config_on(&fs, false).open()?, false)?;
     assert!(bytes == read(&*fs, &path)?);
     Ok(())
+}
+
+/// What lies beside the blob files under other names stands for none of them: a
+/// missing one is listed though a salvage left its unfinished output there.
+#[test]
+fn unreadable_files_takes_no_other_file_for_a_missing_blob_file() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = tree_short_of_space(|| config_on(&fs, true), true)?;
+    let (file, path, _) = files_of(&tree, true)?.pop().expect("a blob file");
+    drop(tree);
+
+    let bytes = read(&*fs, &path)?;
+    let mut unfinished = path.clone().into_os_string();
+    unfinished.push(crate::file::BLOB_SALVAGE_TMP_SUFFIX);
+    write(&*fs, Path::new(&unfinished), &bytes)?;
+    write(&*fs, &path.with_file_name("notes"), &bytes)?;
+    assert!(config_on(&fs, true).unreadable_files()?.is_empty());
+
+    fs.remove_file(&path)?;
+    let listed: Vec<_> = config_on(&fs, true)
+        .unreadable_files()?
+        .into_iter()
+        .map(|listed| (listed.file, listed.path))
+        .collect();
+    assert_eq!(listed, [(file, path)]);
+    Ok(())
+}
+
+/// A folder that cannot be listed says nothing about the files in it: the call
+/// fails, and none is reported missing.
+#[test]
+fn unreadable_files_fails_over_a_folder_that_does_not_list() -> crate::Result<()> {
+    let (fs, ..) = one_table()?;
+    let folder = root().join(BLOBS_FOLDER);
+    if fs.exists(&folder)? {
+        fs.remove_dir(&folder)?;
+    }
+    assert!(config_on(&fs, false).unreadable_files()?.is_empty());
+
+    write(&*fs, &folder, b"a file in the folder's place")?;
+    let listed = config_on(&fs, false).unreadable_files();
+    assert!(
+        matches!(&listed, Err(Error::Io(e)) if e.kind() != ErrorKind::NotFound),
+        "{listed:?}",
+    );
+    Ok(())
+}
+
+/// A blob file that stores its dictionary needs none of the tree's to open.
+#[cfg(zstd_any)]
+#[test]
+fn unreadable_files_asks_no_dictionary_for_a_blob_file_with_its_own() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = config_on(&fs, false)
+        .with_kv_separation(Some(
+            KvSeparationOptions::default()
+                .separation_threshold(1)
+                .file_dictionary(4 * 1_024),
+        ))
+        .blob_compression(crate::CompressionType::Zstd(3))
+        .open()?;
+    for i in 0..KEYS {
+        tree.insert(key(i), value(i, 2), SeqNo::from(i));
+    }
+    tree.flush_active_memtable(0)?;
+    let own = tree
+        .current_version()
+        .blob_files
+        .iter()
+        .filter(|blob| blob.has_own_dictionary())
+        .count();
+    assert!(own > 0, "self-check: a blob file stores its dictionary");
+    drop(tree);
+
+    let listed = config_on(&fs, true).unreadable_files()?;
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_latest(&config_on(&fs, true).open()?, false)
 }
 
 /// A blob file whose dictionary the tree no longer holds keeps it closed, and

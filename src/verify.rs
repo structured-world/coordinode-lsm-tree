@@ -966,16 +966,16 @@ pub(crate) fn check_rest(
         ecc_unrecognized: table.metadata.ecc_unrecognized,
         data_start,
     };
-    let scan = match scan_sst_blocks(&*table.fs, &table.path, table.id(), layout, None) {
-        Ok(scan) => scan,
-        Err(e) if e.kind().is_environmental() => return Err(e.into()),
-        Err(e) => {
-            log::error!("the catalogue of table {} does not read: {e}", table.id());
-            return Ok(RestBlocks::Damaged(None));
-        }
+    let errors = match scan_sst_blocks(&*table.fs, &table.path, table.id(), layout, None) {
+        Ok(scan) => scan.errors,
+        Err(error) => alloc::vec![BlockVerifyError::SstFileUnreadable {
+            table_id: table.id(),
+            path: (*table.path).clone(),
+            error,
+        }],
     };
     let mut recovered = Vec::new();
-    for error in scan.errors {
+    for error in errors {
         let offset = match error {
             BlockVerifyError::EccParityMismatch { offset, .. }
             | BlockVerifyError::DataCorrupted { offset, .. } => {
@@ -991,7 +991,13 @@ pub(crate) fn check_rest(
             {
                 return Err(error.into());
             }
-            BlockVerifyError::SstFileUnreadable { .. } => None,
+            BlockVerifyError::SstFileUnreadable { error, .. } => {
+                log::error!(
+                    "the catalogue of table {} does not read: {error}",
+                    table.id(),
+                );
+                None
+            }
             BlockVerifyError::HeaderCorrupted { offset, .. }
             | BlockVerifyError::DataReadError { offset, .. } => Some(offset),
             BlockVerifyError::TocCorrupted { section_offset, .. } => Some(section_offset),
