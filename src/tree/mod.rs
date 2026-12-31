@@ -41,7 +41,7 @@ use alloc::sync::Arc;
 use alloc::{boxed::Box, string::ToString, vec::Vec};
 use core::ops::{Bound, RangeBounds};
 use inner::{FlushGuard, TreeId, TreeInner, VersionsWriteGuard};
-use lost_versions::ReadDepth;
+use lost_versions::NewestVersion;
 // no-std: spin mirrors parking_lot's Mutex/RwLock API without an allocator.
 // parking_lot wins on the std hot path, so keep it for std.
 #[cfg(feature = "std")]
@@ -4172,13 +4172,31 @@ impl Tree {
     ) -> crate::Result<Option<crate::PinnableSlice>> {
         use crate::PinnableSlice;
 
-        Self::check_not_lost(
-            super_version,
-            key,
-            seqno,
-            comparator,
-            ReadDepth::NewestVersion,
-        )?;
+        if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
+            let (entry, block) = match Self::newest_version_above::<TableEntryWithBlock>(
+                super_version,
+                key,
+                seqno,
+                comparator,
+                lost,
+            )? {
+                NewestVersion::InMemory(entry) => (entry, None),
+                NewestVersion::InTable((entry, block)) => (entry, Some(block)),
+            };
+            return Self::resolve_pinned_entry(
+                super_version,
+                key,
+                entry,
+                seqno,
+                merge_operator,
+                comparator,
+                |value| match block {
+                    Some(block) => PinnableSlice::pinned(block, value),
+                    None => PinnableSlice::owned(value),
+                },
+                blob_source,
+            );
+        }
 
         // Check memtables first — always Owned
         if let Some(entry) = super_version.active_memtable.get(key, seqno) {
@@ -4389,13 +4407,25 @@ impl Tree {
         seqno: SeqNo,
         comparator: &dyn crate::comparator::UserComparator,
     ) -> crate::Result<Option<InternalValue>> {
-        Self::check_not_lost(
-            super_version,
-            key,
-            seqno,
-            comparator,
-            ReadDepth::NewestVersion,
-        )?;
+        if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
+            let (NewestVersion::InMemory(entry) | NewestVersion::InTable(entry)) =
+                Self::newest_version_above::<TableEntry>(
+                    super_version,
+                    key,
+                    seqno,
+                    comparator,
+                    lost,
+                )?;
+            return Ok(ignore_tombstone_value(entry).filter(|entry| {
+                !Self::is_suppressed_by_range_tombstones(
+                    super_version,
+                    key,
+                    entry.key.seqno,
+                    seqno,
+                    comparator,
+                )
+            }));
+        }
         // Search order: active → sealed → SST (newest first). A point
         // tombstone in a newer source is authoritative — no older source
         // can contain a newer value, so returning None is correct.
@@ -4471,13 +4501,29 @@ impl Tree {
         seqno: SeqNo,
         comparator: &dyn crate::comparator::UserComparator,
     ) -> crate::Result<Option<(ValueType, SeqNo, crate::Slice)>> {
-        Self::check_not_lost(
-            super_version,
-            key,
-            seqno,
-            comparator,
-            ReadDepth::NewestVersion,
-        )?;
+        if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
+            let newest = match Self::newest_version_above::<TableValue>(
+                super_version,
+                key,
+                seqno,
+                comparator,
+                lost,
+            )? {
+                NewestVersion::InMemory(entry) => {
+                    (entry.key.value_type, entry.key.seqno, entry.value)
+                }
+                NewestVersion::InTable(found) => found,
+            };
+            return Ok(newest.filter_tombstone().filter(|(_, entry_seqno, _)| {
+                !Self::is_suppressed_by_range_tombstones(
+                    super_version,
+                    key,
+                    *entry_seqno,
+                    seqno,
+                    comparator,
+                )
+            }));
+        }
         if let Some(entry) = super_version.active_memtable.get(key, seqno) {
             let Some(entry) = ignore_tombstone_value(entry) else {
                 return Ok(None);

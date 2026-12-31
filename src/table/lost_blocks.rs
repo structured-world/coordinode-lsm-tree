@@ -87,18 +87,32 @@ impl Table {
     ///
     /// Fails, keeping nothing, when a read fails for a reason that is not the
     /// block's own bytes, or when the block index cannot be read.
+    #[cfg(feature = "std")]
     pub(crate) fn find_lost_blocks(&self) -> crate::Result<Option<Arc<LostBlocks>>> {
+        self.find_lost_blocks_counting(&|_| {})
+    }
+
+    /// [`Self::find_lost_blocks`], telling `read` the bytes of a block each
+    /// time it is read from the file, also when the search then fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::find_lost_blocks`].
+    pub(crate) fn find_lost_blocks_counting(
+        &self,
+        read: &dyn Fn(u64),
+    ) -> crate::Result<Option<Arc<LostBlocks>>> {
         loop {
             let mark = self.0.lost_blocks.begin_search();
-            let lost = self.search_lost_blocks()?.map(Arc::new);
+            let lost = self.search_lost_blocks(read)?.map(Arc::new);
             if self.0.lost_blocks.keep(lost.clone(), mark) {
                 return Ok(lost);
             }
         }
     }
 
-    /// The blocks that cannot be read back now.
-    fn search_lost_blocks(&self) -> crate::Result<Option<LostBlocks>> {
+    /// The blocks that cannot be read back now, `count` told what is read.
+    fn search_lost_blocks(&self, count: &dyn Fn(u64)) -> crate::Result<Option<LostBlocks>> {
         // Damage to a row nobody wrote loses nothing, and no merge reads it.
         if self.holds_marks_alone() {
             return Ok(None);
@@ -126,7 +140,15 @@ impl Table {
             // A compaction follows the rows' references too: a block with one
             // that does not decode is as lost to it as one that fails whole.
             let read = Self::twice_or_damage(|| {
-                let block = self.decode_from_disk(&handle)?;
+                let block = self.decode_from_disk(&handle);
+                // A damaged block was read too, a refused one was not.
+                if block
+                    .as_ref()
+                    .map_or_else(crate::Error::is_block_damage, |_| true)
+                {
+                    count(u64::from(handle.size()));
+                }
+                let block = block?;
                 let last = block.entries.last();
                 let ends_in_operand = last.is_some_and(|row| row.key.value_type.is_merge_operand());
                 let references = if links_blobs {

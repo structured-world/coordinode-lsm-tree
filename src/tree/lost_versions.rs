@@ -4,38 +4,63 @@
 //! Point reads over the key ranges tables list as lost to damage: whether what
 //! a read of a key would answer with is newer than every version lost of it.
 
-use super::{TablePointLookup, Tree};
+use super::{TablePointLookup, TableValue, Tree};
 use crate::{
-    DamagedRange, SeqNo, Table, UserKey, comparator::UserComparator, memtable::Memtable,
-    range::MergeWalk, version::SuperVersion,
+    DamagedRange, InternalValue, SeqNo, Table, UserKey, comparator::UserComparator,
+    memtable::Memtable, range::MergeWalk, version::SuperVersion,
 };
 use alloc::sync::Arc;
 #[cfg(feature = "columnar")]
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-/// The seqno of a version of a key as it is found: a tombstone too.
-struct VersionFound(SeqNo);
+/// A version of a key as a table lookup finds it, kept when it is a tombstone.
+struct WithTombstones<T>(T);
 
-impl TablePointLookup for VersionFound {
+impl<T: TablePointLookup> TablePointLookup for WithTombstones<T> {
     fn lookup(
         table: &Table,
         key: &[u8],
         seqno: SeqNo,
         key_hash: u64,
     ) -> crate::Result<Option<Self>> {
-        Ok(table
-            .get_value(key, seqno, key_hash)?
-            .map(|(_, seqno, _)| Self(seqno)))
+        Ok(T::lookup(table, key, seqno, key_hash)?.map(Self))
     }
 
     fn entry_seqno(&self) -> SeqNo {
-        self.0
+        self.0.entry_seqno()
     }
 
     fn filter_tombstone(self) -> Option<Self> {
         Some(self)
     }
+}
+
+/// The newest version of a key a read sees, a tombstone too, by where it was
+/// found.
+pub(super) enum NewestVersion<T> {
+    InMemory(InternalValue),
+    InTable(T),
+}
+
+impl<T: TablePointLookup> NewestVersion<T> {
+    fn seqno(&self) -> SeqNo {
+        match self {
+            Self::InMemory(entry) => entry.key.seqno,
+            Self::InTable(found) => found.entry_seqno(),
+        }
+    }
+}
+
+/// The newest version lost of a key a read asks for: the highest seqno it can
+/// have, and the range that lists it.
+pub(crate) type LostVersion<'a> = (SeqNo, &'a DamagedRange);
+
+/// The error of a read that would answer with a version no newer than a lost
+/// one `range` lists.
+#[cold]
+pub(crate) fn damaged(range: &DamagedRange) -> crate::Error {
+    crate::Error::Damaged(alloc::boxed::Box::new(range.clone()))
 }
 
 /// How far down its versions a read of a key goes.
@@ -48,26 +73,41 @@ pub(crate) enum ReadDepth {
 }
 
 impl Tree {
-    /// Fails when a read of `key` at `seqno` going to `depth` would answer
-    /// with a version no newer than one lost to damage.
+    /// [`Self::newest_lost_version`], for a read of any version: one that lists
+    /// no damaged range is told by a flag.
+    #[inline]
+    pub(crate) fn lost_version<'a>(
+        super_version: &'a SuperVersion,
+        key: &'a [u8],
+        seqno: SeqNo,
+        comparator: &'a dyn UserComparator,
+    ) -> Option<LostVersion<'a>> {
+        if super_version.version.holds_damaged_ranges() {
+            Self::newest_lost_version(super_version, key, seqno, comparator)
+        } else {
+            None
+        }
+    }
+
+    /// The newest version of `key` a read at `seqno` sees, a tombstone too,
+    /// when it is newer than the `lost` one. The one lookup the read makes: the
+    /// version is both what is judged and what answers.
     ///
     /// # Errors
     ///
-    /// [`Error::Damaged`](crate::Error::Damaged) then, or whatever reading the
-    /// versions of the key fails with.
-    #[inline]
-    pub(crate) fn check_not_lost(
+    /// [`Error::Damaged`](crate::Error::Damaged) when it is not newer or there
+    /// is none, or whatever reading it fails with.
+    #[cold]
+    pub(super) fn newest_version_above<T: TablePointLookup>(
         super_version: &SuperVersion,
         key: &[u8],
         seqno: SeqNo,
         comparator: &dyn UserComparator,
-        depth: ReadDepth,
-    ) -> crate::Result<()> {
-        if super_version.version.holds_damaged_ranges() {
-            Self::check_versions_not_lost(super_version, None, key, seqno, comparator, depth)
-        } else {
-            Ok(())
-        }
+        (newest_lost, range): LostVersion<'_>,
+    ) -> crate::Result<NewestVersion<T>> {
+        Self::newest_version::<T>(super_version, key, seqno, comparator)?
+            .filter(|newest| newest.seqno() > newest_lost)
+            .ok_or_else(|| damaged(range))
     }
 
     /// Fails when a scan of `bounds` at `seqno` would meet a version lost to
@@ -128,13 +168,14 @@ impl Tree {
     }
 
     /// The newest version of `key` lost to damage that a read at `seqno` would
-    /// see, by the highest seqno it can have, and the range that lists it.
+    /// see.
+    #[cold]
     pub(crate) fn newest_lost_version<'a>(
         super_version: &'a SuperVersion,
         key: &'a [u8],
         seqno: SeqNo,
         comparator: &'a dyn UserComparator,
-    ) -> Option<(SeqNo, &'a DamagedRange)> {
+    ) -> Option<LostVersion<'a>> {
         super_version
             .version
             .sorted_damaged_ranges(comparator)
@@ -157,12 +198,15 @@ impl Tree {
             .max_by_key(|(highest, _)| *highest)
     }
 
-    /// [`Self::check_not_lost`] of a version known to list damaged ranges,
-    /// read under `overlay`, a memtable with its own cutoff.
+    /// Fails when a scan at `seqno` that resolved `key` by going to `depth`,
+    /// under `overlay`, a memtable with its own cutoff, answers with a version
+    /// no newer than one lost to damage. A point read, which has the version it
+    /// answers with, asks no lookup for it ([`Self::newest_version_above`]).
     ///
     /// # Errors
     ///
-    /// As [`Self::check_not_lost`].
+    /// [`Error::Damaged`](crate::Error::Damaged) then, or whatever reading the
+    /// versions of the key fails with.
     #[cold]
     pub(crate) fn check_versions_not_lost(
         super_version: &SuperVersion,
@@ -183,8 +227,8 @@ impl Tree {
             overlay_ends_above(memtable, *cutoff, key, newest_lost, depth)
         }) || match depth {
             ReadDepth::NewestVersion => {
-                Self::newest_seqno_of(super_version, key, seqno, comparator)?
-                    .is_some_and(|newest| newest > newest_lost)
+                Self::newest_version::<TableValue>(super_version, key, seqno, comparator)?
+                    .is_some_and(|newest| newest.seqno() > newest_lost)
             }
             ReadDepth::ThroughOperands => {
                 MergeWalk::new(super_version, key, seqno).ends_above(newest_lost)?
@@ -193,33 +237,32 @@ impl Tree {
         if ends_above {
             Ok(())
         } else {
-            Err(crate::Error::Damaged(alloc::boxed::Box::new(range.clone())))
+            Err(damaged(range))
         }
     }
 
-    /// The seqno of the newest version of `key` a read at `seqno` sees, a
-    /// tombstone too.
-    fn newest_seqno_of(
+    /// The newest version of `key` a read at `seqno` sees, a tombstone too.
+    fn newest_version<T: TablePointLookup>(
         super_version: &SuperVersion,
         key: &[u8],
         seqno: SeqNo,
         comparator: &dyn UserComparator,
-    ) -> crate::Result<Option<SeqNo>> {
+    ) -> crate::Result<Option<NewestVersion<T>>> {
         let in_memory = super_version
             .active_memtable
             .get(key, seqno)
             .or_else(|| Self::get_internal_entry_from_sealed_memtables(super_version, key, seqno));
         if let Some(entry) = in_memory {
-            return Ok(Some(entry.key.seqno));
+            return Ok(Some(NewestVersion::InMemory(entry)));
         }
-        let found = Self::find_in_tables::<VersionFound>(
+        let found = Self::find_in_tables::<WithTombstones<T>>(
             &super_version.version,
             key,
             seqno,
             crate::hash::hash64(key),
             comparator,
         )?;
-        Ok(found.map(|found| found.0))
+        Ok(found.map(|found| NewestVersion::InTable(found.0)))
     }
 }
 

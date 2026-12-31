@@ -176,6 +176,60 @@ fn merge_chain_that_reaches_a_mark_fails() -> crate::Result<()> {
     Ok(())
 }
 
+/// A point read under a mark looks its key up once: the version found is what
+/// is held against the lost one, and what answers. A merge looks its newest
+/// operand up, then reads the chain, once as well.
+#[test]
+fn point_read_over_a_mark_reads_the_block_of_its_key_once() -> crate::Result<()> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    let (mut scene, lost) = with_a_mark_and(Concat)?;
+    let mut keys = lost.iter().copied();
+    let mut next = || keys.next().unwrap();
+    let (put, deleted, merged) = (next(), next(), next());
+    scene.put(put, 80);
+    scene.delete(deleted);
+    scene.put(merged, 80);
+    let mut chain = scene.truth(merged, SeqNo::MAX).unwrap().clone();
+    chain.extend_from_slice(b"+");
+    scene.tree().merge(key(merged), b"+", scene.seqno);
+    scene.flush()?;
+
+    let table = scene.table_in(0);
+    let block = table.punch_offset_for(&key(put))?;
+    assert_eq!(table.punch_offset_for(&key(merged))?, block, "self-check");
+    let reads = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&reads);
+    scene.injector.hook_read_at(
+        table.path.file_name().unwrap().to_str().unwrap(),
+        block,
+        Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let tree = scene.tree();
+    let all = SeqNo::MAX;
+    for (i, expected, lookups) in [
+        (put, scene.truth(put, all).cloned(), 1),
+        (deleted, None, 1),
+        (merged, Some(chain), 2),
+    ] {
+        reads.store(0, Ordering::SeqCst);
+        assert_eq!(tree.get(key(i), all)?.as_deref(), expected.as_deref());
+        assert_eq!(reads.swap(0, Ordering::SeqCst), lookups, "get of {i}");
+        let pinned = tree.get_pinned(key(i), all)?;
+        assert_eq!(pinned.as_ref().map(AsRef::as_ref), expected.as_deref());
+        assert_eq!(
+            reads.swap(0, Ordering::SeqCst),
+            lookups,
+            "get_pinned of {i}"
+        );
+        assert_eq!(tree.contains_key(key(i), all)?, expected.is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "contains_key of {i}");
+    }
+    Ok(())
+}
+
 /// The scene of [`with_a_mark`] read with `operator`.
 fn with_a_mark_and(
     operator: impl crate::MergeOperator + Clone,

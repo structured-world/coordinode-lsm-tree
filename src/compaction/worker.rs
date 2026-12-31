@@ -347,7 +347,7 @@ fn merge_noting_damage(
 /// Reads the inputs of `payload` back from their files and keeps what cannot
 /// be read as lost, noting whether the attempt that failed did not pass over
 /// some of it. Another compaction may have found that meanwhile, so it is the
-/// attempt's own losses that tell.
+/// attempt's own losses that tell. What the search reads is work of the run.
 ///
 /// # Errors
 ///
@@ -364,9 +364,10 @@ fn find_damage(opts: &Options, payload: &CompactionPayload) -> crate::Result<()>
         .clone();
     // Before the search adds to them.
     let passed_over = opts.known_losses(&version);
+    let read = |bytes| opts.work.read(bytes);
     for &id in &payload.table_ids {
         if let Some(table) = version.get_table(id)
-            && let Some(lost) = table.find_lost_blocks()?
+            && let Some(lost) = table.find_lost_blocks_counting(&read)?
             && !passed_over
                 .blocks_of(table)
                 .is_some_and(|known| known.include(&lost))
@@ -376,7 +377,7 @@ fn find_damage(opts: &Options, payload: &CompactionPayload) -> crate::Result<()>
     }
     for id in opts.damage.take_suspects() {
         if let Some(blob_file) = version.blob_files.get(id)
-            && let Some(lost) = blob_file.find_lost_frames()?
+            && let Some(lost) = blob_file.find_lost_frames_counting(&read)?
             && !passed_over
                 .frames_of(id)
                 .is_some_and(|known| known.include(&lost))

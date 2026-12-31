@@ -108,18 +108,32 @@ impl BlobFile {
     ///
     /// Fails, keeping nothing, when a read fails for a reason that is not the
     /// frame's own bytes.
+    #[cfg(feature = "std")]
     pub(crate) fn find_lost_frames(&self) -> crate::Result<Option<Arc<LostFrames>>> {
+        self.find_lost_frames_counting(&|_| {})
+    }
+
+    /// [`Self::find_lost_frames`], telling `read` the bytes of a frame each
+    /// time it is read from the file, also when the search then fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::find_lost_frames`].
+    pub(crate) fn find_lost_frames_counting(
+        &self,
+        read: &dyn Fn(u64),
+    ) -> crate::Result<Option<Arc<LostFrames>>> {
         loop {
             let mark = self.0.lost_frames.begin_search();
-            let lost = self.search_lost_frames()?.map(Arc::new);
+            let lost = self.search_lost_frames(read)?.map(Arc::new);
             if self.0.lost_frames.keep(lost.clone(), mark) {
                 return Ok(lost);
             }
         }
     }
 
-    /// The frames that cannot be read back now.
-    fn search_lost_frames(&self) -> crate::Result<Option<LostFrames>> {
+    /// The frames that cannot be read back now, `count` told what is read.
+    fn search_lost_frames(&self, count: &dyn Fn(u64)) -> crate::Result<Option<LostFrames>> {
         let known = self.lost_frames();
         let file = self
             .0
@@ -136,7 +150,7 @@ impl BlobFile {
             if !self.holds_frame(frame) {
                 continue;
             }
-            let Some(error) = self.damage_in(&*file, frame)? else {
+            let Some(error) = self.damage_in(&*file, frame, count)? else {
                 continue;
             };
             if !known.as_ref().is_some_and(|known| known.contains(frame)) {
@@ -156,10 +170,15 @@ impl BlobFile {
     /// Why frame `frame`, with the chunks it heads, cannot be read back,
     /// `None` when it can. One that fails once and is then read is not
     /// damaged.
-    fn damage_in(&self, file: &dyn FsFile, frame: u32) -> crate::Result<Option<crate::Error>> {
+    fn damage_in(
+        &self,
+        file: &dyn FsFile,
+        frame: u32,
+        count: &dyn Fn(u64),
+    ) -> crate::Result<Option<crate::Error>> {
         let mut damage = None;
         for _ in 0..2 {
-            match self.read_whole(file, frame) {
+            match self.read_whole(file, frame, count) {
                 Ok(()) => return Ok(None),
                 Err(e) if e.is_block_damage() => damage = Some(e),
                 Err(e) => return Err(e),
@@ -168,13 +187,17 @@ impl BlobFile {
         Ok(damage)
     }
 
-    /// Reads, checks and decodes frame `frame` and the chunks it heads.
-    fn read_whole(&self, file: &dyn FsFile, frame: u32) -> crate::Result<()> {
+    /// Reads, checks and decodes frame `frame` and the chunks it heads,
+    /// `count` told the bytes of each before they are checked.
+    fn read_whole(&self, file: &dyn FsFile, frame: u32, count: &dyn Fn(u64)) -> crate::Result<()> {
         let reader = Reader::new(self, file);
-        let decoded = Reader::decode(self, &reader.read_frame_bytes(frame)?, &mut 0)?;
+        let stored = reader.read_frame_bytes(frame)?;
+        count(stored.len() as u64);
+        let decoded = Reader::decode(self, &stored, &mut 0)?;
         if decoded.header.kind == FrameKind::Head {
             for (at, chunk) in (0_u32..).zip(chunk_frames(&decoded, frame, self.frame_count())?) {
                 let stored = reader.read_frame_bytes(chunk)?;
+                count(stored.len() as u64);
                 Reader::decode_chunk(self, &decoded, at, &stored, &mut 0)?;
             }
         }

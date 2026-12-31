@@ -106,7 +106,10 @@ impl WorkEstimate {
 ///
 /// A compaction run again past damage it met
 /// ([`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction))
-/// did the work of every attempt: both figures hold what the failed ones did.
+/// did the work of every attempt: both figures hold what the failed ones did,
+/// their reading the inputs back to find what is lost included. What a slice of
+/// a compaction in tight space reads to check the part of an input it keeps is
+/// in neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkReport {
     /// The estimate the compaction was planned against.

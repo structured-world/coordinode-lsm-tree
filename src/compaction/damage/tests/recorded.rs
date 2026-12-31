@@ -70,3 +70,51 @@ fn work_of_a_compaction_run_again_past_damage_holds_every_attempt() -> crate::Re
     assert_eq!(twice.error(), once.error(), "of the attempt that installed");
     Ok(())
 }
+
+/// The attempt that failed reads its inputs back to find what is lost, and that
+/// is work too. Told by its size: beside the attempt that installed, the run
+/// read more than the inputs hold, which one attempt alone cannot.
+#[test]
+fn work_of_a_compaction_run_again_past_damage_holds_the_search_for_it() -> crate::Result<()> {
+    let compact = |blobs: bool, known: bool| {
+        // Near the end, so that the attempt fails late.
+        let victim = KEYS - 2;
+        let scene = if blobs {
+            let scene = half_dead_blobs(Frames::Single, Layout::Row)?;
+            damage_frame(&scene, victim);
+            scene
+        } else {
+            let scene = two_levels(Layout::Row)?;
+            scene.damage_block(&scene.table_in(0), victim)?;
+            scene
+        };
+        let version = scene.tree().current_version();
+        let mut inputs = 0;
+        for table in version.iter_tables() {
+            inputs += read_file(&*scene.fs, &table.path).len();
+            if known && !blobs {
+                table.find_lost_blocks()?;
+            }
+        }
+        if blobs {
+            let (file, _) = frame_of(scene.tree(), victim).expect("a separated value");
+            let blob = version.blob_files.get(file).unwrap();
+            inputs += read_file(&*scene.fs, blob.path()).len();
+            if known {
+                assert!(blob.find_lost_frames()?.is_some(), "self-check");
+            }
+        }
+        drop(version);
+        let result = scene.compact_all()?;
+        assert_eq!(result.damage_recorded, 1);
+        crate::Result::Ok((result.work.measured.read, inputs as u64))
+    };
+    for blobs in [false, true] {
+        let ((unknown, inputs), (known, _)) = (compact(blobs, false)?, compact(blobs, true)?);
+        assert!(
+            unknown - known > inputs,
+            "blobs: {blobs}, {unknown} read past unknown damage, {known} past known, of {inputs}"
+        );
+    }
+    Ok(())
+}

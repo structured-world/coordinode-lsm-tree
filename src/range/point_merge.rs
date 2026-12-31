@@ -459,13 +459,7 @@ pub(crate) fn resolve_point_merge(
     merge_operator: &Arc<dyn MergeOperator>,
     blob_source: Option<&BlobSource>,
 ) -> crate::Result<Option<InternalValue>> {
-    check_operands_not_lost(super_version, key, seqno)?;
-    let mut walk = MergeWalk::new(super_version, key, seqno);
-    while let Some(next) = walk.next_table() {
-        let filter = TableFilter::of(next.table, key);
-        walk.take_table(filter.versions(next.table, key, seqno))?;
-    }
-    walk.finish(merge_operator, blob_source)
+    read_operands(super_version, key, seqno)?.finish(merge_operator, blob_source)
 }
 
 /// [`resolve_point_merge`] for a read that wants a row written as cells: a
@@ -478,12 +472,7 @@ pub(crate) fn resolve_point_merge_cells(
     merge_operator: &Arc<dyn MergeOperator>,
     blob_source: &BlobSource,
 ) -> crate::Result<Option<InternalValue>> {
-    check_operands_not_lost(super_version, key, seqno)?;
-    let mut walk = MergeWalk::new(super_version, key, seqno);
-    while let Some(next) = walk.next_table() {
-        let filter = TableFilter::of(next.table, key);
-        walk.take_table(filter.versions(next.table, key, seqno))?;
-    }
+    let walk = read_operands(super_version, key, seqno)?;
     walk.into_read().finish_with(
         super_version,
         merge_operator,
@@ -494,20 +483,42 @@ pub(crate) fn resolve_point_merge_cells(
     )
 }
 
-/// Fails when a merge of `key` at `seqno` reaches a version lost to damage: an
-/// operand or the base it folds may be missing.
-fn check_operands_not_lost(
-    super_version: &SuperVersion,
+/// The walk of the merge of `key` at `seqno`, every table it needs read.
+///
+/// # Errors
+///
+/// [`crate::Error::Damaged`] when the merge reaches a version lost to damage,
+/// as an operand or the base it folds may be missing, or whatever reading a
+/// version fails with.
+fn read_operands<'v>(
+    super_version: &'v SuperVersion,
     key: &[u8],
     seqno: SeqNo,
-) -> crate::Result<()> {
-    crate::Tree::check_not_lost(
+) -> crate::Result<MergeWalk<'v>> {
+    let lost = crate::Tree::lost_version(
         super_version,
         key,
         seqno,
         super_version.active_memtable.comparator.as_ref(),
-        crate::tree::lost_versions::ReadDepth::ThroughOperands,
-    )
+    );
+    let mut walk = MergeWalk::new(super_version, key, seqno);
+    while let Some(next) = walk.next_table() {
+        // A table is handed out while no base is newer than it, and every one
+        // left holds a highest seqno at most this one's.
+        if let Some((newest_lost, range)) = lost
+            && next.table.get_highest_seqno() <= newest_lost
+        {
+            return Err(crate::tree::lost_versions::damaged(range));
+        }
+        let filter = TableFilter::of(next.table, key);
+        walk.take_table(filter.versions(next.table, key, seqno))?;
+    }
+    match lost {
+        Some((newest_lost, range)) if walk.floor.is_none_or(|floor| floor <= newest_lost) => {
+            Err(crate::tree::lost_versions::damaged(range))
+        }
+        _ => Ok(walk),
+    }
 }
 
 /// Takes one source's versions of the key, newest first, down to its first

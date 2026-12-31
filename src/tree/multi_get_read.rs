@@ -518,9 +518,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 Some(LostAnswer::Merge)
             }
             Some(entry) if entry.key.seqno > newest_lost => None,
-            _ => Some(LostAnswer::Damaged(crate::Error::Damaged(
-                alloc::boxed::Box::new(range.clone()),
-            ))),
+            _ => Some(LostAnswer::Damaged(super::lost_versions::damaged(range))),
         }
     }
 
