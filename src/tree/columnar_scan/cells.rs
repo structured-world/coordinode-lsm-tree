@@ -25,7 +25,6 @@ use super::projection::{self, ProjectedField, ProjectedRow};
 use super::{ColumnarScan, MISSING_BATCH_COLUMN, merge::COL_WHOLE_VALUE};
 use crate::blob_tree::field_row::{CELL_REFS_COLUMN, RowCell, RowField, decode_row, lost_value};
 use crate::blob_tree::handle::BlobIndirection;
-use crate::coding::Decode;
 use crate::table::columnar::{
     COL_USER_KEY, COL_VALUE_TYPE, Column, ColumnBatch, bytes_column_row, cell_refs,
     frame_bytes_column,
@@ -284,8 +283,7 @@ fn read_fields(
                 out_types.push(u8::from(ValueType::Value));
             }
             (ValueType::Indirection, Some(stored)) => {
-                let mut reader = stored;
-                let indirection = BlobIndirection::decode_from(&mut reader)?;
+                let indirection = BlobIndirection::decode_slice(stored)?;
                 // A predicate on a declared field reads it out of the value,
                 // which has to be read for that.
                 let fetch = Fetch {

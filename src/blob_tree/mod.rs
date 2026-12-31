@@ -20,7 +20,6 @@ use crate::tree::inner::{FlushGuard, VersionsWriteGuard};
 use crate::{
     Config, Memtable, ScanSinceEvent, SeqNo, TableId, TreeId, UserKey, UserValue,
     abstract_tree::{AbstractTree, RangeItem},
-    coding::Decode,
     iter_guard::{IterGuard, IterGuardImpl},
     table::Table,
     tree::inner::MemtableId,
@@ -2769,9 +2768,7 @@ impl AbstractTree for BlobTree {
         };
 
         Ok(Some(if item.key.value_type.is_indirection() {
-            let mut cursor = crate::io::Cursor::new(item.value);
-            let vptr = BlobIndirection::decode_from(&mut cursor)?;
-            vptr.size
+            BlobIndirection::decode_slice(&item.value)?.size
         } else if item.key.value_type.is_cell_row() {
             field_row::logical_len(&item.value)?
         } else if item.key.value_type.is_damaged() {

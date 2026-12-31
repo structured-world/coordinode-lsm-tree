@@ -5,7 +5,7 @@
 use crate::path::Path;
 use crate::{
     BlobIndirection, InternalValue, KvSeparationOptions, SeqNo, UserKey, UserValue, ValueType,
-    coding::{Decode, Encode},
+    coding::Encode,
     compaction::{
         stream::{StreamFilter, StreamFilterVerdict},
         worker::Options,
@@ -229,8 +229,7 @@ impl<'a> ItemAccessor<'a> {
             crate::ValueType::Value | crate::ValueType::MergeOperand => Ok(self.item.value.clone()),
             crate::ValueType::Indirection => {
                 // Resolve and read the value from a blob file.
-                let mut reader = &self.item.value[..];
-                let indirection = BlobIndirection::decode_from(&mut reader)?;
+                let indirection = BlobIndirection::decode_slice(&self.item.value)?;
                 let vhandle = indirection.vhandle;
 
                 let value = self

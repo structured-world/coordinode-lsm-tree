@@ -208,7 +208,7 @@ fn checksum_with_zeroed_extents_is_that_of_the_punched_file() -> crate::Result<(
             }
             let live = punched.split_off(usize::try_from(start).unwrap());
             assert_eq!(
-                checksum_from_with_zeroed(&StdFs, &path, start, extents)?,
+                checksum_from_with_zeroed(&StdFs, &path, start, &[], extents)?,
                 crate::hash::hash128(&live),
                 "{extents:?} from {start}"
             );

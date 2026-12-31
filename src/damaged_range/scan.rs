@@ -6,13 +6,14 @@
 
 use super::DamagedRange;
 use crate::{
-    Error, InternalValue, SeqNo, UserKey,
+    Error, InternalValue, MergeOperator, SeqNo, UserKey, UserValue,
+    blob_tree::field_row::{BaseCells, MergedCell},
     range::IterState,
     range_tombstone::RangeTombstone,
     tree::{Tree, lost_versions::ReadDepth},
 };
-use alloc::{boxed::Box, vec::Vec};
-use core::{cmp::Ordering, ops::Bound};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::{cmp::Ordering, ops::Bound, panic::AssertUnwindSafe};
 
 /// The end of a scan a row is asked for from.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,6 +285,71 @@ fn check_versions(state: &IterState, key: &[u8], seqno: SeqNo) -> crate::Result<
             ReadDepth::NewestVersion
         },
     )
+}
+
+/// The merge operator of a scan over damaged ranges. A chain that reaches a
+/// lost version would be merged onto the wrong base, which an operator may
+/// refuse with an error of its own, so it is not asked: the scan drops the
+/// empty row returned instead, as [`LostInScan`] asks the same of its key.
+struct UnlessLost {
+    operator: Arc<dyn MergeOperator>,
+    /// Only read, so an unwind leaves nothing of it half-changed.
+    state: AssertUnwindSafe<IterState>,
+    seqno: SeqNo,
+}
+
+impl UnlessLost {
+    fn is_lost(&self, key: &[u8]) -> crate::Result<bool> {
+        match check_versions(&self.state, key, self.seqno) {
+            Ok(()) => Ok(false),
+            Err(Error::Damaged(_)) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl MergeOperator for UnlessLost {
+    fn merge(
+        &self,
+        key: &[u8],
+        base_value: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> crate::Result<UserValue> {
+        if self.is_lost(key)? {
+            return Ok(UserValue::empty());
+        }
+        self.operator.merge(key, base_value, operands)
+    }
+
+    fn merges_cells(&self) -> bool {
+        self.operator.merges_cells()
+    }
+
+    fn merge_cells(
+        &self,
+        key: &[u8],
+        base: Option<&BaseCells<'_>>,
+        operands: &[&[u8]],
+    ) -> crate::Result<Vec<MergedCell>> {
+        if self.is_lost(key)? {
+            return Ok(Vec::new());
+        }
+        self.operator.merge_cells(key, base, operands)
+    }
+}
+
+/// The operator a scan of `state` at `seqno`, whose rows pass through
+/// [`LostInScan`], merges with.
+pub(crate) fn scan_operator(state: &IterState, seqno: SeqNo) -> Option<Arc<dyn MergeOperator>> {
+    let operator = Arc::clone(state.merge_operator.as_ref()?);
+    if !state.version.version.holds_damaged_ranges() {
+        return Some(operator);
+    }
+    Some(Arc::new(UnlessLost {
+        operator,
+        state: AssertUnwindSafe(state.clone()),
+        seqno,
+    }))
 }
 
 /// A scan's pipeline with the damaged ranges it meets.

@@ -6,25 +6,16 @@
 
 use super::{TablePointLookup, Tree};
 use crate::{
-    DamagedRange, SeqNo, Table, ValueType, comparator::UserComparator, memtable::Memtable,
-    version::SuperVersion,
-};
-#[cfg(feature = "columnar")]
-use crate::{
-    UserKey,
-    damaged_range::scan::{LostInScan, Side},
+    DamagedRange, SeqNo, Table, UserKey, comparator::UserComparator, memtable::Memtable,
+    range::MergeWalk, version::SuperVersion,
 };
 use alloc::sync::Arc;
 #[cfg(feature = "columnar")]
 use alloc::vec::Vec;
-#[cfg(feature = "columnar")]
 use core::ops::Bound;
 
-/// A version of a key as it is found: a tombstone too.
-struct VersionFound {
-    value_type: ValueType,
-    seqno: SeqNo,
-}
+/// The seqno of a version of a key as it is found: a tombstone too.
+struct VersionFound(SeqNo);
 
 impl TablePointLookup for VersionFound {
     fn lookup(
@@ -35,11 +26,11 @@ impl TablePointLookup for VersionFound {
     ) -> crate::Result<Option<Self>> {
         Ok(table
             .get_value(key, seqno, key_hash)?
-            .map(|(value_type, seqno, _)| Self { value_type, seqno }))
+            .map(|(_, seqno, _)| Self(seqno)))
     }
 
     fn entry_seqno(&self) -> SeqNo {
-        self.seqno
+        self.0
     }
 
     fn filter_tombstone(self) -> Option<Self> {
@@ -131,8 +122,8 @@ impl Tree {
             #[cfg(feature = "metrics")]
             metrics: None,
         };
-        LostInScan::of(&state, &tombstones, bounds, seqno)
-            .and_then(|mut lost| lost.next(Side::Front, || None))
+        crate::damaged_range::scan::LostInScan::of(&state, &tombstones, bounds, seqno)
+            .and_then(|mut lost| lost.next(crate::damaged_range::scan::Side::Front, || None))
             .map_or(Ok(()), |found| found.map(|_| ()))
     }
 
@@ -185,38 +176,77 @@ impl Tree {
         else {
             return Ok(());
         };
-        let key_hash = crate::hash::hash64(key);
-        let mut below = seqno;
-        let mut below_in_overlay = overlay.map_or(seqno, |(_, cutoff)| *cutoff);
-        loop {
-            let overlaid = overlay.and_then(|(memtable, _)| memtable.get(key, below_in_overlay));
-            let found = match overlaid
-                .or_else(|| super_version.active_memtable.get(key, below))
-                .or_else(|| {
-                    Self::get_internal_entry_from_sealed_memtables(super_version, key, below)
-                }) {
-                Some(entry) => Some(VersionFound {
-                    value_type: entry.key.value_type,
-                    seqno: entry.key.seqno,
-                }),
-                None => Self::find_in_tables::<VersionFound>(
-                    &super_version.version,
-                    key,
-                    below,
-                    key_hash,
-                    comparator,
-                )?,
-            };
-            match found {
-                Some(found) if found.seqno > newest_lost => {
-                    if depth == ReadDepth::NewestVersion || !found.value_type.is_merge_operand() {
-                        return Ok(());
-                    }
-                    below = below.min(found.seqno);
-                    below_in_overlay = found.seqno;
-                }
-                _ => return Err(crate::Error::Damaged(alloc::boxed::Box::new(range))),
+        // What ends the read above the lost version may lie in any source, a
+        // base of the same seqno as an operand on top of it included.
+        let ends_above = overlay.is_some_and(|(memtable, cutoff)| {
+            overlay_ends_above(memtable, *cutoff, key, newest_lost, depth)
+        }) || match depth {
+            ReadDepth::NewestVersion => {
+                Self::newest_seqno_of(super_version, key, seqno, comparator)?
+                    .is_some_and(|newest| newest > newest_lost)
             }
+            ReadDepth::ThroughOperands => {
+                MergeWalk::new(super_version, key, seqno).ends_above(newest_lost)?
+            }
+        };
+        if ends_above {
+            Ok(())
+        } else {
+            Err(crate::Error::Damaged(alloc::boxed::Box::new(range)))
         }
     }
+
+    /// The seqno of the newest version of `key` a read at `seqno` sees, a
+    /// tombstone too.
+    fn newest_seqno_of(
+        super_version: &SuperVersion,
+        key: &[u8],
+        seqno: SeqNo,
+        comparator: &dyn UserComparator,
+    ) -> crate::Result<Option<SeqNo>> {
+        let in_memory = super_version
+            .active_memtable
+            .get(key, seqno)
+            .or_else(|| Self::get_internal_entry_from_sealed_memtables(super_version, key, seqno));
+        if let Some(entry) = in_memory {
+            return Ok(Some(entry.key.seqno));
+        }
+        let found = Self::find_in_tables::<VersionFound>(
+            &super_version.version,
+            key,
+            seqno,
+            crate::hash::hash64(key),
+            comparator,
+        )?;
+        Ok(found.map(|found| found.0))
+    }
+}
+
+/// Whether a read of `key` going to `depth` ends in `overlay`, read at
+/// `cutoff`, at something newer than `seqno`.
+fn overlay_ends_above(
+    overlay: &Memtable,
+    cutoff: SeqNo,
+    key: &[u8],
+    seqno: SeqNo,
+    depth: ReadDepth,
+) -> bool {
+    let mut deleted = false;
+    overlay.for_each_range_tombstone_containing(key, |rt| {
+        deleted |= rt.visible_at(cutoff) && rt.seqno > seqno;
+    });
+    if deleted {
+        return true;
+    }
+    let versions = crate::range::internal_bounds(
+        &Bound::Included(UserKey::from(key)),
+        &Bound::Included(UserKey::from(key)),
+    );
+    overlay
+        .range_internal(versions)
+        .take_while(|version| version.key.seqno > seqno)
+        .filter(|version| version.key.seqno < cutoff)
+        .any(|version| {
+            depth == ReadDepth::NewestVersion || !version.key.value_type.is_merge_operand()
+        })
 }

@@ -66,6 +66,21 @@ fn overlaps_respects_how_the_bounds_end() {
     ));
 }
 
+/// Bounds that hold no key meet no range, whatever it covers.
+#[test]
+fn overlaps_of_bounds_without_a_key_is_false() {
+    let comparator = default_comparator();
+    let marked = range("b", "d", 3, 9);
+    let overlaps = |lo: Bound<&'static [u8]>, hi: Bound<&'static [u8]>| {
+        marked.overlaps((lo, hi), comparator.as_ref())
+    };
+    assert!(overlaps(Bound::Included(b"c"), Bound::Included(b"c")));
+    assert!(!overlaps(Bound::Included(b"c"), Bound::Excluded(b"c")));
+    assert!(!overlaps(Bound::Excluded(b"c"), Bound::Included(b"c")));
+    assert!(!overlaps(Bound::Excluded(b"c"), Bound::Excluded(b"c")));
+    assert!(!overlaps(Bound::Included(b"d"), Bound::Included(b"b")));
+}
+
 /// The one key a range holds within bounds is named; where another may lie
 /// between, none is.
 #[test]

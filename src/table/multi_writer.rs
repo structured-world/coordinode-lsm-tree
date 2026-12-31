@@ -864,11 +864,6 @@ impl MultiWriter {
         {
             outside.upper = Some(end.clone());
         }
-        self.damaged_ranges = self
-            .damaged_ranges
-            .iter()
-            .filter_map(|range| range.part_before_key(&end, cmp))
-            .collect();
         self.slice_end = Some(end);
     }
 
@@ -1132,8 +1127,6 @@ impl MultiWriter {
     /// Returns an error if a row tagged as an indirection or a cell row does
     /// not decode as one.
     pub(crate) fn register_carried_rows(&mut self, rows: &[InternalValue]) -> crate::Result<()> {
-        use crate::coding::Decode;
-
         for row in rows {
             let key = &row.key.user_key;
             if row.key.value_type.is_cell_row() {
@@ -1153,7 +1146,7 @@ impl MultiWriter {
                     }
                 }
             } else if row.key.value_type.is_indirection() {
-                let indirection = BlobIndirection::decode_from(&mut &row.value[..])?;
+                let indirection = BlobIndirection::decode_slice(&row.value)?;
                 self.linked_blobs.register(
                     indirection.vhandle.blob_file_id,
                     u64::from(indirection.size),

@@ -3122,6 +3122,8 @@ impl Writer {
     fn write_entry(&mut self, item: InternalValue, new_key: bool) -> crate::Result<()> {
         let value_type = item.key.value_type;
         let seqno = item.key.seqno;
+        // A malformed cell row is refused before anything counts it.
+        let holds_lost = holds_lost_value(value_type, &item.value)?;
         // Borrow the key for the bookkeeping below; `item` moves into the
         // chunk as-is at the end, so no per-entry handle clone is needed.
         let user_key = &item.key.user_key;
@@ -3177,7 +3179,7 @@ impl Writer {
             self.meta.weak_tombstone_count += 1;
         }
 
-        if holds_lost_value(value_type, &item.value)? {
+        if holds_lost {
             self.meta.damaged_value_count += 1;
         }
 
@@ -4410,10 +4412,18 @@ impl Writer {
             .use_zone_map
             .then(|| entries.first().map(|e| e.key.user_key.clone()))
             .flatten();
+        // A malformed cell row refuses the batch before any row is counted.
+        let mut damaged_values = 0;
+        for e in entries {
+            if holds_lost_value(e.key.value_type, &e.value)? {
+                damaged_values += 1;
+            }
+        }
 
         // The validation above ran first, so an invalid batch never forces a
         // spill.
         self.settle_pending_blocks()?;
+        self.meta.damaged_value_count += damaged_values;
 
         // Per-row shape / seqno / key accounting, mirroring `write()` minus the
         // chunk push (the direct block holds all rows already). The locator
@@ -4431,9 +4441,6 @@ impl Writer {
             }
             if e.key.value_type == ValueType::WeakTombstone {
                 self.meta.weak_tombstone_count += 1;
-            }
-            if holds_lost_value(e.key.value_type, &e.value)? {
-                self.meta.damaged_value_count += 1;
             }
             if e.key.value_type.is_put()
                 && let Some(prev_key) = &self.previous_weak_tombstone_key

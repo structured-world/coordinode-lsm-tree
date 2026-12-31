@@ -38,7 +38,7 @@ use crate::blob_tree::field_row::{
     is_field_column,
 };
 use crate::blob_tree::handle::BlobIndirection;
-use crate::coding::{Decode, Encode};
+use crate::coding::Encode;
 use crate::{Error, Result, Slice, ValueType, value::InternalValue};
 
 pub(crate) const CORRUPT: Error = Error::InvalidHeader("columnar: malformed cell-row columns");
@@ -277,7 +277,7 @@ fn decode_refs(mut cell: &[u8], fields: &mut Vec<RowField<'_>>) -> Result<()> {
         let mut reader = rest;
         let held = match kind {
             0 | 1 => RowCell::Ref {
-                indirection: BlobIndirection::decode_from(&mut reader)?,
+                indirection: BlobIndirection::take_from(&mut reader).ok_or(CORRUPT)?,
                 owner: kind == 1,
             },
             LOST => {

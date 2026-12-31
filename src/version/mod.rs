@@ -955,6 +955,13 @@ impl Version {
             range.lowest_seqno() <= last
                 && range.highest_seqno() >= first
                 && range.overlaps(keys, comparator)
+                // A key alone may have lost only versions older than the
+                // window: newer ones of a range's first key were read back.
+                && range.only_key_within(keys, comparator).is_none_or(|key| {
+                    range
+                        .highest_lost_of(key, comparator)
+                        .is_some_and(|highest| highest >= first)
+                })
         })
     }
 

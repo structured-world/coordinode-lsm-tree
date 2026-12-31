@@ -6,7 +6,6 @@
 use crate::UserKey;
 use crate::blob_tree::FragmentationMap;
 use crate::blob_tree::handle::BlobIndirection;
-use crate::coding::Decode;
 use crate::compaction::Input as CompactionPayload;
 use crate::compaction::worker::Options;
 use crate::range_tombstone::RangeTombstone;
@@ -885,7 +884,8 @@ pub(super) trait CompactionFlavour {
     /// `outside`'s that fall past them (see [`TombstonesOutside`]).
     fn write_range_tombstones(&mut self, tombstones: &[RangeTombstone], outside: TombstonesOutside);
 
-    /// Has the output tables list `ranges` as lost to damage.
+    /// Has the output tables not finished yet list `ranges` as lost to damage,
+    /// in place of those given before.
     fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>);
 
     /// Ends the keys this merge answers for before `end`, a key it found the
@@ -944,7 +944,8 @@ pub(super) fn charge_installed(
 /// Returns the total number of output tables, or `None` when an input left the
 /// version while the compaction ran: the outputs were written from tables the
 /// tree no longer holds (a `clear` removed them), so they are declined, and the
-/// run removes them as it removes any output it did not install.
+/// run removes them as it removes any output it did not install. So are outputs
+/// that record as lost what a restore has put back since.
 ///
 /// `deferred` installs the version in memory only, the outputs unsynced, for
 /// the persist that next names them to sync and write to the manifest; their
@@ -963,6 +964,14 @@ pub(super) fn install_merge(
         payload.table_ids.iter().copied(),
     ) {
         log::warn!("Compaction inputs left the version before the install, declining the outputs");
+        return Ok(None);
+    }
+    // The caller holds the version's write lock, and a restore forgets a
+    // file's damage before it looks whether the version still names the file:
+    // either this sees the damage gone, or the restore sees the file gone.
+    let known_losses = opts.known_losses(&super_version.latest_version().version);
+    if !known_losses.still_lost(&super_version.latest_version().version, &payload.table_ids) {
+        log::info!("A file was put back while a compaction recorded its damage, declining it");
         return Ok(None);
     }
 
@@ -1050,10 +1059,13 @@ pub(super) fn install_merge(
     // which on a store gone quiet may never come.
     let current_version = super_version.latest_version();
     let lost = charge_lost_blocks(
+        &known_losses,
         payload
             .table_ids
             .iter()
             .filter_map(|&id| current_version.version.get_table(id)),
+        &current_version.version,
+        &created_tables,
         &mut blob_frag_map,
     );
     for blob_file in current_version.version.blob_files.iter() {
@@ -1236,20 +1248,42 @@ pub(super) struct LostWithBlocks {
     /// The blob objects their rows of cells owned, for the record of released
     /// objects.
     pub(super) objects: Vec<crate::blob_tree::released::OwnedObjects>,
-    /// How many ranges the outputs list for them.
+    /// How many of the ranges they held the tree goes on listing: a deleted
+    /// one is not recorded.
     pub(super) ranges: usize,
 }
 
-/// Charges to `garbage` the blob objects the rows of lost blocks of
-/// `replaced` owned: the merge that replaces these tables read no row that
-/// could release them.
+/// Charges to `garbage` the blob objects the rows of the blocks of `replaced`
+/// `known` to be lost owned: the merge that replaces these tables read no row
+/// that could release them.
+///
+/// `outputs` are what this edit puts in `version`, which holds those of the
+/// slices before it already.
 pub(super) fn charge_lost_blocks<'a>(
+    known: &super::damage::KnownLosses,
     replaced: impl IntoIterator<Item = &'a Table>,
+    version: &Version,
+    outputs: &[Table],
     garbage: &mut FragmentationMap,
 ) -> LostWithBlocks {
     let mut settled = LostWithBlocks::default();
-    for lost in replaced.into_iter().filter_map(Table::lost_blocks) {
-        settled.ranges += lost.range_count();
+    let mut listed: Option<Vec<crate::DamagedRange>> = None;
+    for (table, lost) in replaced
+        .into_iter()
+        .filter_map(|table| Some((table, known.blocks_of(table)?)))
+    {
+        let listed = listed.get_or_insert_with(|| {
+            version
+                .iter_tables()
+                .chain(outputs)
+                .flat_map(Table::listed_damaged_ranges)
+                .collect()
+        });
+        let comparator = table.comparator.as_ref();
+        settled.ranges += table
+            .ranges_of(lost)
+            .filter(|range| listed.iter().any(|part| range.has_part(part, comparator)))
+            .count();
         let references = lost.references();
         references.garbage.clone().merge_into(garbage);
         if !references.cell_objects.is_empty() {
@@ -1714,6 +1748,21 @@ fn tally_block(
     }
 }
 
+/// The value the `frames` read from `source` hold. Its file is noted in
+/// `damage` when they do not decode, which a checksum that matches does not
+/// rule out.
+fn decode_frames(
+    source: &BlobFile,
+    frames: &[crate::Slice],
+    damage: &super::damage::DamageLedger,
+) -> crate::Result<crate::UserValue> {
+    crate::vlog::blob_file::reader::decode_copied(source, frames).inspect_err(|e| {
+        if e.is_block_damage() {
+            damage.suspect(source.id());
+        }
+    })
+}
+
 /// What a relocating pass separates new values under: the tree's separation
 /// options and the blob codec of the compaction's runtime snapshot.
 pub(crate) struct FreshValues {
@@ -2007,10 +2056,13 @@ impl RelocatingCompaction {
         let verbatim = self.blob_writer.select_copy_output(blob_file, class)?;
         let copy = match &source {
             crate::vlog::blob_file::reader::CopySource::Frames { frames, .. } if !verbatim => {
-                let value = crate::vlog::blob_file::reader::decode_copied(blob_file, frames)?;
+                let value = decode_frames(blob_file, frames, &self.damage)?;
                 self.blob_writer.write(key, seqno, &value)?
             }
             crate::vlog::blob_file::reader::CopySource::Frames { frames, value_len } => {
+                if self.copy_check == crate::vlog::blob_file::frame::Check::Whole {
+                    decode_frames(blob_file, frames, &self.damage)?;
+                }
                 // A row's objects may have been written at older sequence
                 // numbers than the row (one it borrows), and its copies follow
                 // one another at its key: listed at the row's own, they keep
@@ -2228,11 +2280,14 @@ impl RelocatingCompaction {
                 // Past the outputs holding a source's dictionary: decoded and
                 // written anew.
                 (Some(frames), _) if !verbatim => {
-                    let value = crate::vlog::blob_file::reader::decode_copied(source, frames)?;
+                    let value = decode_frames(source, frames, &self.damage)?;
                     self.blob_writer
                         .write(&item.key.user_key, item.key.seqno, &value)?
                 }
                 (Some(frames), _) => {
+                    if self.copy_check == crate::vlog::blob_file::frame::Check::Whole {
+                        decode_frames(source, frames, &self.damage)?;
+                    }
                     // A value is listed at the seqno its table gives it. An
                     // ingestion writes its blob entries before it is given
                     // one, so its frames are relisted as they are copied; any
@@ -2969,10 +3024,7 @@ impl CompactionFlavour for StandardCompaction {
         }
 
         let indirection = if item.key.value_type.is_indirection() {
-            Some({
-                let mut reader = &item.value[..];
-                BlobIndirection::decode_from(&mut reader)?
-            })
+            Some(BlobIndirection::decode_slice(&item.value)?)
         } else {
             None
         };

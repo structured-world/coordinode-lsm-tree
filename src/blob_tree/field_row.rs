@@ -91,7 +91,6 @@
 use alloc::vec::Vec;
 
 use super::handle::BlobIndirection;
-use crate::coding::Decode;
 pub use crate::table::column_type::TypeTag;
 use crate::{Error, UserKey, vlog::BlobFileId};
 
@@ -905,7 +904,7 @@ pub(crate) fn decode_row(row: &[u8]) -> crate::Result<Vec<RowField<'_>>> {
         let owner = bit(owners, i);
         let cell = if bit(refs, i) {
             let mut reader = bytes;
-            let indirection = BlobIndirection::decode_from(&mut reader)?;
+            let indirection = BlobIndirection::take_from(&mut reader).ok_or(CORRUPT)?;
             if !reader.is_empty() {
                 return Err(CORRUPT);
             }

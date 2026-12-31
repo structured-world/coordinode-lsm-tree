@@ -113,6 +113,15 @@ struct MergeKey<'a> {
     holds_file: bool,
 }
 
+/// What answers a key a version of which was lost to damage.
+enum LostAnswer {
+    /// Nothing can: the lost version may be the newest.
+    Damaged(crate::Error),
+    /// A merge on its own path, which tells whether the base it stops at is
+    /// newer than the lost version.
+    Merge,
+}
+
 /// The multi-get of the keys of its context.
 pub(super) struct MultiGetRead<'a, K> {
     ctx: &'a ReadCtx<K>,
@@ -386,14 +395,21 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         // Asked once for the batch: each key would take the memtable's lock
         // and walk every level to find there is none.
         let holds_range_tombstones = Tree::holds_range_tombstones(&ctx.super_version);
-        let holds_damaged_ranges = ctx.version().holds_damaged_ranges();
+        let answered_elsewhere = ctx
+            .version()
+            .holds_damaged_ranges()
+            .then(|| self.duplicate_keys());
         for idx in 0..self.entries.len() {
-            // A key that may have lost a version goes on the path of a single
-            // read, which looks its versions up again to tell.
-            if holds_damaged_ranges && self.may_have_lost(idx) {
+            if let Some(answered_elsewhere) = &answered_elsewhere
+                && !answered_elsewhere[idx]
+                && let Some(lost) = self.lost_answer(idx)
+            {
                 self.entries[idx] = None;
                 self.jobs += 1;
-                out.job(Job::Checked { idx });
+                match lost {
+                    LostAnswer::Damaged(error) => self.value_done(idx, Err(error)),
+                    LostAnswer::Merge => out.job(Job::Merge { idx }),
+                }
                 continue;
             }
             let Some(entry) = self.entries[idx].take() else {
@@ -465,22 +481,47 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         }
     }
 
-    /// Whether a table lists a version of the key at `idx` the read would see
-    /// as lost to damage. A key asked again is answered from its
+    /// By key index, whether the key was asked before and is answered from its
     /// representative.
     #[cold]
-    fn may_have_lost(&self, idx: usize) -> bool {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a duplicate is an index of a key of the batch"
+    )]
+    fn duplicate_keys(&self) -> Vec<bool> {
+        let mut duplicate = alloc::vec![false; self.entries.len()];
+        for &(idx, _) in &self.duplicates {
+            duplicate[idx] = true;
+        }
+        duplicate
+    }
+
+    /// What answers the key at `idx` in place of the version found of it, when
+    /// a version lost to damage may stand in the way: `None` when the found
+    /// one is newer than every version lost, and is the answer. Told from the
+    /// version the batch found, never from another lookup, which could see a
+    /// write that landed while the read was suspended.
+    #[cold]
+    fn lost_answer(&self, idx: usize) -> Option<LostAnswer> {
         let ctx = self.ctx;
-        self.duplicates
-            .iter()
-            .all(|&(duplicate, _)| duplicate != idx)
-            && Tree::newest_lost_version(
-                &ctx.super_version,
-                ctx.key(idx),
-                ctx.seqno,
-                ctx.comparator.as_ref(),
-            )
-            .is_some()
+        let (newest_lost, range) = Tree::newest_lost_version(
+            &ctx.super_version,
+            ctx.key(idx),
+            ctx.seqno,
+            ctx.comparator.as_ref(),
+        )?;
+        match self.entries.get(idx).and_then(Option::as_ref) {
+            // The operands go down to a base, which may be the lost version.
+            Some(entry)
+                if entry.key.value_type.is_merge_operand() && ctx.merge_operator.is_some() =>
+            {
+                Some(LostAnswer::Merge)
+            }
+            Some(entry) if entry.key.seqno > newest_lost => None,
+            _ => Some(LostAnswer::Damaged(crate::Error::Damaged(
+                alloc::boxed::Box::new(range),
+            ))),
+        }
     }
 
     /// Queues `read` for the value `item`, the newest version of the key at

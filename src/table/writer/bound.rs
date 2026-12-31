@@ -109,15 +109,21 @@ impl CellShapes {
         let Some((refs, rest)) = rest.split_at_checked(bitmap) else {
             return false;
         };
-        let Some(descriptors) = rest.get(bitmap..).and_then(|rest| rest.get(..count * 4)) else {
+        let Some((owners, rest)) = rest.split_at_checked(bitmap) else {
+            return false;
+        };
+        let Some(descriptors) = rest.get(..count * 4) else {
             return false;
         };
         let mut grew = false;
         for (field, descriptor) in descriptors.as_chunks::<4>().0.iter().enumerate() {
             let [c0, c1, _, width] = *descriptor;
+            // A lost cell, an owner bit without its reference bit, is kept
+            // among the references too.
             if refs
                 .get(field / 8)
-                .is_some_and(|byte| byte & (1 << (field % 8)) != 0)
+                .zip(owners.get(field / 8))
+                .is_some_and(|(refs, owners)| (refs | owners) & (1 << (field % 8)) != 0)
             {
                 if !known.refs && !self.refs {
                     self.refs = true;

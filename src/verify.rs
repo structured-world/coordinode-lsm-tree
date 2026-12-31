@@ -1007,6 +1007,27 @@ pub(crate) fn check_rest(
     Ok(RestBlocks::Readable(recovered))
 }
 
+/// [`recover_frame`] for a block that may be intact: `None` as well when the
+/// file holds the frame as it was written.
+///
+/// # Errors
+///
+/// An environmental failure, or a header that does not decode.
+#[cfg(feature = "std")]
+pub(crate) fn recovered_frame(
+    table: &crate::table::Table,
+    offset: u64,
+) -> crate::Result<Option<Vec<u8>>> {
+    let Some(frame) = recover_frame(table, offset)? else {
+        return Ok(None);
+    };
+    let file = table
+        .fs
+        .open(&table.path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let on_disk = crate::file::read_exact(&*file, offset, frame.len())?;
+    Ok((*on_disk != *frame).then_some(frame))
+}
+
 /// The frame of `table`'s block at `offset`, whose header is intact, as it was
 /// written: the payload recovered by its Page-ECC parity where it is damaged,
 /// and the parity of that payload. `None` when it is not recovered.

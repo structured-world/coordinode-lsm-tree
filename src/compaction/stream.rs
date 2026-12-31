@@ -315,6 +315,9 @@ pub(crate) struct CompactionStream<'a, I: Iterator<Item = Item>, F: StreamFilter
     /// The values in blob files that cannot be read back, `None` when none is
     /// known.
     lost_objects: Option<LostObjects>,
+
+    /// Whether the row last taken from the input was rewritten as lost.
+    taken_lost: bool,
 }
 
 impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
@@ -342,6 +345,7 @@ impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
             cell_merge: false,
             damage: None,
             lost_objects: None,
+            taken_lost: false,
         }
     }
 }
@@ -370,6 +374,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             cell_merge: self.cell_merge,
             damage: self.damage,
             lost_objects: self.lost_objects,
+            taken_lost: self.taken_lost,
         }
     }
 
@@ -388,9 +393,11 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
         if let Some(lost) = &self.lost_objects
             && let Ok(row) = &mut next
         {
+            self.taken_lost = false;
             match lost.mark(row) {
                 Ok(None) => {}
                 Ok(Some(released)) => {
+                    self.taken_lost = true;
                     if let Some(watcher) = &mut self.dropped_callback {
                         watcher.on_dropped(&released);
                     }
@@ -400,6 +407,23 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             }
         }
         Some(next)
+    }
+
+    /// Whether `emitted`, the row last emitted, was rewritten as lost by this
+    /// stream, rather than read so from the input.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the row of cells is malformed.
+    pub(crate) fn emitted_newly_lost(&self, emitted: &InternalValue) -> crate::Result<bool> {
+        // Nothing is taken past a rewritten row until it is emitted, dropped or
+        // folded away: a declined chain ends with it in `pending`, ahead of the
+        // input. What replaces a dropped one holds nothing lost.
+        Ok(self.taken_lost
+            && self.pending.is_empty()
+            && (emitted.key.value_type.is_damaged()
+                || (emitted.key.value_type == ValueType::CellRow
+                    && holds_lost_cell(&emitted.value)?)))
     }
 
     /// Declares the ranges of keys the tree lost versions of, whether the lost

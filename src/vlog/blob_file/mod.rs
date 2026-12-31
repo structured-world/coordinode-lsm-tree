@@ -23,15 +23,6 @@ use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
 pub(crate) use meta::Metadata;
 
-/// The unreadable frames a compaction found, replaced whole by the next
-/// search.
-#[cfg(feature = "std")]
-pub(crate) type LostFramesFound = parking_lot::Mutex<Option<Arc<lost_frames::LostFrames>>>;
-/// The unreadable frames a compaction found, replaced whole by the next
-/// search.
-#[cfg(not(feature = "std"))]
-pub(crate) type LostFramesFound = spin::Mutex<Option<Arc<lost_frames::LostFrames>>>;
-
 /// A blob file is an immutable, sorted, contiguous file that contains large key-value pairs (blobs)
 //
 // `#[derive(Debug)]` cannot be used because [`Fs`] is not `Debug` (trait
@@ -117,7 +108,7 @@ pub(crate) struct Inner {
 
     /// The frames a failed compaction found unreadable, for its next run.
     /// Read by compactions alone.
-    pub(crate) lost_frames: LostFramesFound,
+    pub(crate) lost_frames: crate::known_loss::KnownLoss<lost_frames::LostFrames>,
 
     /// Tree-wide file-deletion gate. Installed once by
     /// [`BlobFile::install_deletion_pause`] after the file is registered
@@ -596,6 +587,8 @@ impl BlobFile {
                     &*self.0.fs,
                     &self.0.path,
                     frontier,
+                    // Frames carry no parity: one is intact or lost.
+                    &[],
                     &excised,
                 )?;
             }

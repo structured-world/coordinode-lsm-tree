@@ -92,6 +92,7 @@ fn checkpoint_of_a_tree_with_marks_reads_alike() -> crate::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Concat;
 
 impl crate::MergeOperator for Concat {
@@ -152,11 +153,14 @@ fn merge_chain_that_reaches_a_mark_fails() -> crate::Result<()> {
                     .any(|row| matches!(row, Err(Error::Damaged(_)))),
                 "{layout:?}, step {step}: {scanned:?}"
             );
-            assert!(
-                scanned
-                    .iter()
-                    .flatten()
-                    .all(|(k, _)| k.as_ref() != key(reaches)),
+            let rows: Vec<_> = scanned
+                .iter()
+                .flatten()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect();
+            assert_eq!(
+                rows,
+                [(key(put), expected.clone())],
                 "{layout:?}, step {step}: {scanned:?}"
             );
             if step == 0 {
@@ -165,6 +169,194 @@ fn merge_chain_that_reaches_a_mark_fails() -> crate::Result<()> {
                 scene.compact_all()?;
             }
         }
+    }
+    Ok(())
+}
+
+/// The scene of [`with_a_mark`] read with `operator`.
+fn with_a_mark_and(
+    operator: impl crate::MergeOperator + Clone,
+) -> crate::Result<(Scene, BTreeSet<u32>)> {
+    let (mut scene, lost) = with_a_mark(Layout::Row)?;
+    scene.config = Box::new(move |fs| {
+        config_on(fs, Layout::Row).with_merge_operator(Some(Arc::new(operator.clone())))
+    });
+    scene.reopen()?;
+    Ok((scene, lost))
+}
+
+/// What a forward and a backward scan and a repositioned one of the key `i`
+/// alone return.
+fn scans_of(
+    scene: &Scene,
+    i: u32,
+    overlay: Option<&(Arc<crate::Memtable>, SeqNo)>,
+) -> Vec<Vec<crate::Result<Vec<u8>>>> {
+    fn value(item: impl Guard) -> crate::Result<Vec<u8>> {
+        item.into_inner().map(|(_, value)| value.to_vec())
+    }
+    let tree = scene.tree();
+    let one = || key(i)..=key(i);
+    let mut moved = tree.range_seekable(one(), SeqNo::MAX, overlay.cloned());
+    moved.seek_to(&key(i));
+    vec![
+        tree.range(one(), SeqNo::MAX, overlay.cloned())
+            .map(value)
+            .collect(),
+        tree.range(one(), SeqNo::MAX, overlay.cloned())
+            .rev()
+            .map(value)
+            .collect(),
+        moved.map(value).collect(),
+    ]
+}
+
+/// An operand over a put of the same seqno in an older source merges onto it:
+/// both are newer than what was lost.
+#[test]
+fn merge_onto_a_base_of_the_same_seqno_reads_over_a_mark() -> crate::Result<()> {
+    let (mut scene, lost) = with_a_mark_and(Concat)?;
+    let i = *lost.first().unwrap();
+    let seqno = scene.seqno;
+    scene.put(i, 10);
+    scene.flush()?;
+    scene.tree().merge(key(i), b"+", seqno);
+    let mut expected = scene.truth(i, SeqNo::MAX).unwrap().clone();
+    expected.extend_from_slice(b"+");
+
+    assert_eq!(
+        scene.tree().get(key(i), SeqNo::MAX)?.as_deref(),
+        Some(expected.as_slice())
+    );
+    for scan in scans_of(&scene, i, None) {
+        assert!(
+            matches!(&scan[..], [Ok(value)] if *value == expected),
+            "{scan:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A base in an overlay above the overlay's own cutoff is not one the scan
+/// sees: what the tree's operand merges onto is still lost.
+#[test]
+fn overlay_base_above_its_cutoff_does_not_end_a_merge_over_a_mark() -> crate::Result<()> {
+    let (scene, lost) = with_a_mark_and(Concat)?;
+    let i = *lost.first().unwrap();
+    let overlay = Arc::new(crate::Memtable::new(
+        999,
+        crate::comparator::default_comparator(),
+    ));
+    overlay.insert(crate::InternalValue::from_components(
+        key(i),
+        b"unseen",
+        scene.seqno,
+        crate::ValueType::Value,
+    ));
+    scene.tree().merge(key(i), b"+", scene.seqno + 1);
+
+    for scan in scans_of(&scene, i, Some(&(Arc::clone(&overlay), scene.seqno))) {
+        assert!(matches!(&scan[..], [Err(Error::Damaged(_))]), "{scan:?}");
+    }
+    // Seen, it is what the operand merges onto.
+    for scan in scans_of(&scene, i, Some(&(overlay, scene.seqno + 1))) {
+        assert!(
+            matches!(&scan[..], [Ok(value)] if value == b"unseen+"),
+            "{scan:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A suspended multi-get over a mark answers from the versions it started
+/// with: a write landing below its ceiling meanwhile neither replaces a newer
+/// value than the lost one nor stands in for it. A key asked twice is answered
+/// twice.
+#[test]
+fn suspended_multi_get_over_a_mark_does_not_see_a_later_write() -> crate::Result<()> {
+    use crate::resumable::Step;
+
+    let (mut scene, lost) = with_a_mark(Layout::Row)?;
+    let (rewritten, still_lost) = (*lost.first().unwrap(), *lost.last().unwrap());
+    let seqno = scene.seqno;
+    scene.put(rewritten, 10);
+    // Leaves seqnos below the read's ceiling for the late writes.
+    scene.seqno += 10;
+    scene.put(KEYS - 1, 10);
+    scene.flush()?;
+    let AnyTree::Standard(tree) = scene.tree() else {
+        unreachable!("a standard tree");
+    };
+    let read = |asked: &[u32]| {
+        let mut step = tree.start_multi_get(asked.iter().map(|&i| key(i)), SeqNo::MAX)?;
+        assert!(matches!(step, Step::Pending(_)), "the read is suspended");
+        for &i in asked {
+            tree.insert(key(i), b"late", seqno + 1);
+        }
+        loop {
+            let mut read = match step {
+                Step::Done(values) => return values,
+                Step::Pending(read) => read,
+            };
+            for job in read.take_jobs() {
+                let outcome = job.run();
+                read.complete_job(outcome);
+            }
+            for mut block in read.take_reads() {
+                let result = block.buf.read_from(block.file.as_ref(), block.offset);
+                read.complete_read(block.tag, result, block.buf);
+            }
+            step = read.resume();
+        }
+    };
+
+    let expected = scene.truth(rewritten, SeqNo::MAX).unwrap().as_slice();
+    let values = read(&[rewritten, rewritten])?;
+    assert_eq!(
+        values.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        [Some(expected); 2]
+    );
+    assert_damaged_at(still_lost, &read(&[still_lost]));
+    Ok(())
+}
+
+/// Refuses a base it did not write, as an operator over typed values does.
+#[derive(Clone)]
+struct OntoNothing;
+
+impl crate::MergeOperator for OntoNothing {
+    fn merge(
+        &self,
+        key: &[u8],
+        base: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> crate::Result<crate::UserValue> {
+        match base {
+            Some(_) => Err(Error::MergeOperator),
+            None => Concat.merge(key, base, operands),
+        }
+    }
+}
+
+/// An operator is not asked to merge onto what lies below a lost version: the
+/// read fails as damaged, not with the operator's refusal of the wrong base.
+#[test]
+fn operator_is_not_asked_to_merge_past_a_mark() -> crate::Result<()> {
+    let (scene, lost) = with_a_mark_and(OntoNothing)?;
+    let i = *lost.first().unwrap();
+    scene.tree().merge(key(i), b"+", scene.seqno);
+    assert_damaged_at(i, &scene.tree().get(key(i), SeqNo::MAX));
+    for scan in scans_of(&scene, i, None) {
+        assert!(matches!(&scan[..], [Err(Error::Damaged(_))]), "{scan:?}");
+    }
+
+    // Where nothing was lost the refusal is the scan's.
+    let intact = (lost.last().unwrap() + 2..KEYS)
+        .find(|&i| scene.truth(i, SeqNo::MAX).is_some())
+        .unwrap();
+    scene.tree().merge(key(intact), b"+", scene.seqno + 1);
+    for scan in scans_of(&scene, intact, None) {
+        assert!(matches!(&scan[..], [Err(Error::MergeOperator)]), "{scan:?}");
     }
     Ok(())
 }

@@ -211,6 +211,15 @@ impl Iter {
 }
 
 impl BlockIndexIter for Iter {
+    fn rewind(&mut self) {
+        self.poisoned = false;
+        self.lo = None;
+        self.hi = None;
+        if let Some(inner) = &mut self.inner {
+            inner.rewind();
+        }
+    }
+
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool {
         self.poisoned = false;
         // A walk that has its block moves within it; one that has not is told

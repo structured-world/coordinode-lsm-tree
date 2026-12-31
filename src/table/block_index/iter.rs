@@ -122,6 +122,11 @@ impl OwnedIndexBlockIter {
         }
     }
 
+    /// Starts the walk over, at both ends of the block and without bounds.
+    pub(crate) fn rewind(&mut self) {
+        self.with_dependent_mut(|block, iter| iter.rewind(block));
+    }
+
     /// Full lower-bound re-seek: resets both front and back caches.
     ///
     /// Returns whether there is anything to walk: an entry, or the error of

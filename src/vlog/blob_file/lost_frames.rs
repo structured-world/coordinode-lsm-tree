@@ -25,6 +25,11 @@ impl LostFrames {
     pub(crate) fn contains(&self, frame: u32) -> bool {
         self.0.binary_search(&frame).is_ok()
     }
+
+    /// Whether every frame of `other` is one of these.
+    pub(crate) fn include(&self, other: &Self) -> bool {
+        other.0.iter().all(|&frame| self.contains(frame))
+    }
 }
 
 impl BlobFile {
@@ -32,7 +37,7 @@ impl BlobFile {
     /// view of it.
     #[cfg(feature = "std")]
     pub(crate) fn keep_lost_frames_of(&self, other: &Self) {
-        *self.0.lost_frames.lock() = other.lost_frames();
+        self.0.lost_frames.take_over(&other.0.lost_frames);
     }
 
     /// Where the lost frames from byte `from` on lie, each with the chunks it
@@ -93,7 +98,7 @@ impl BlobFile {
     /// The frames [`Self::find_lost_frames`] found, `None` when it was never
     /// asked or found none.
     pub(crate) fn lost_frames(&self) -> Option<Arc<LostFrames>> {
-        self.0.lost_frames.lock().clone()
+        self.0.lost_frames.get()
     }
 
     /// Reads every live frame from the file, past the cache, and keeps those
@@ -104,6 +109,18 @@ impl BlobFile {
     /// Fails, keeping nothing, when a read fails for a reason that is not the
     /// frame's own bytes.
     pub(crate) fn find_lost_frames(&self) -> crate::Result<bool> {
+        loop {
+            let mark = self.0.lost_frames.begin_search();
+            let (lost, found_new) = self.search_lost_frames()?;
+            if self.0.lost_frames.keep(lost, mark) {
+                return Ok(found_new);
+            }
+        }
+    }
+
+    /// The frames that cannot be read back now, and whether one of them was
+    /// not known before.
+    fn search_lost_frames(&self) -> crate::Result<(Option<LostFrames>, bool)> {
         let known = self.lost_frames();
         let file = self
             .0
@@ -136,8 +153,7 @@ impl BlobFile {
             }
             lost.push(frame);
         }
-        *self.0.lost_frames.lock() = (!lost.is_empty()).then(|| Arc::new(LostFrames(lost)));
-        Ok(found_new)
+        Ok(((!lost.is_empty()).then_some(LostFrames(lost)), found_new))
     }
 
     /// Why frame `frame`, with the chunks it heads, cannot be read back,

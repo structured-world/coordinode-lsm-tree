@@ -251,6 +251,180 @@ fn damage_punched_by_a_slice_reads_as_excised_until_it_is_marked() -> crate::Res
     Ok(())
 }
 
+/// An input whose rows end before a slice does is gone with that slice, though
+/// it lists keys past the cut as lost: they stay marked, and the older versions
+/// under them never read.
+#[test]
+fn slice_that_consumes_an_input_keeps_what_it_lost_past_the_cut() -> crate::Result<()> {
+    let mut scene = Scene::new(|fs| config(fs, Target::Table))?;
+    for i in 0..KEYS {
+        scene.put(i, VALUE_LEN);
+    }
+    scene.flush()?;
+    scene.pull_down(0, 6)?;
+    for i in (0..KEYS).step_by(2) {
+        scene.put(i, VALUE_LEN);
+    }
+    scene.flush()?;
+
+    // Everything but its first rows.
+    let table = scene.table_in(0);
+    let mut lost = BTreeSet::new();
+    let mut at = 20;
+    while at < KEYS - 1 {
+        let block = scene.damage_block(&table, at)?;
+        at = block.last().unwrap() + 1;
+        lost.extend(block);
+    }
+    // Past the table's last key, which is even.
+    lost.remove(&(KEYS - 1));
+    drop(table);
+    scene.pull_down(0, 3)?;
+    scene.check(SeqNo::MAX, &lost)?;
+
+    make_space_tight(scene.tree())?;
+    scene
+        .tree()
+        .tree_config()
+        .fail_tight_after_first_slice
+        .store(true, core::sync::atomic::Ordering::SeqCst);
+    assert!(scene.compact_all().is_err(), "the pass stops");
+    let version = scene.tree().current_version();
+    assert!(
+        version.level(3).unwrap().is_empty() && !version.level(6).unwrap().is_empty(),
+        "self-check: the slice consumed the marked input alone"
+    );
+    assert!(
+        version
+            .iter_tables()
+            .any(|table| table.restrict_lower_bound().is_some()),
+        "self-check: the slice ended before the keys did"
+    );
+    drop(version);
+
+    scene.check(SeqNo::MAX, &lost)?;
+    scene.reopen()?;
+    scene.check(SeqNo::MAX, &lost)?;
+    scene.compact_all()?;
+    scene.check(SeqNo::MAX, &lost)?;
+    assert_eq!(scene.tree().damaged_ranges()?.len(), 1);
+    Ok(())
+}
+
+/// A slice reads rows past its end that the next one writes: a lost value among
+/// them is counted once.
+#[test]
+fn damage_recorded_of_a_pass_in_slices_counts_each_value_once() -> crate::Result<()> {
+    const DELETED: u32 = 60;
+    let mut scene = Scene::new(|fs| {
+        let config = config(fs, Target::BlobFile);
+        let options = config.kv_separation_opts.clone().unwrap();
+        // One value a frame.
+        config.with_kv_separation(Some(options.block_size(0)))
+    })?;
+    // Two files with garbage to reclaim, one holding the older and the other
+    // the newer version of every key left. The older one is read below the
+    // watermark, so both stay.
+    let mut watermark = 0;
+    for _ in 0..2 {
+        for i in 0..DELETED {
+            scene.put(i, VALUE_LEN);
+        }
+        scene.delete_range(0, DELETED);
+        watermark = scene.seqno;
+        for i in DELETED..KEYS {
+            scene.put(i, VALUE_LEN);
+        }
+        scene.flush()?;
+    }
+    scene.tree().major_compact(u64::MAX, watermark)?;
+    scene.reopen()?;
+    make_space_tight(scene.tree())?;
+
+    // The older version of each key: a slice ends within a key whose newer one
+    // no longer fits, with the lost one behind it.
+    let lost: BTreeSet<u32> = (DELETED..KEYS).collect();
+    let version = scene.tree().current_version();
+    for &i in &lost {
+        let entry = scene.tree().get_internal_entry(&key(i), watermark)?;
+        let handle = BlobIndirection::decode_slice(&entry.unwrap().value)?.vhandle;
+        let blob = version.blob_files.get(handle.blob_file_id).unwrap();
+        let (start, end) = blob.frame_span(handle.frame).unwrap();
+        damage_at(&*scene.fs, blob.path(), start + (end - start) / 2);
+    }
+    drop(version);
+
+    let result = scene.tree().major_compact(u64::MAX, watermark)?;
+    assert!(result.tables_out > 1, "self-check: several slices");
+    assert_eq!(result.damage_recorded, lost.len());
+    scene.check(SeqNo::MAX, &no_loss())?;
+    scene.check(watermark, &lost)
+}
+
+/// A copy taken of a file after a slice punched its damage out holds the
+/// recorded content and lacks the values too: a restore from it, on the open
+/// tree or the closed one, is refused and leaves the folder as it was.
+#[test]
+fn restore_from_a_copy_of_a_file_already_cut_is_refused_as_excised() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, _, file) = on_faulty_memory(target)?;
+        scene
+            .tree()
+            .tree_config()
+            .fail_tight_after_first_slice
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(scene.compact_all().is_err(), "the pass stops");
+        // The view a slice installed is pinned to its descriptor, and a file
+        // read through one is not replaced.
+        scene.reopen()?;
+
+        let version = scene.tree().current_version();
+        let (path, start) = match file {
+            TreeFile::Table(id) => {
+                let table = version.get_table(id).unwrap();
+                let bound = table.restrict_lower_bound().expect("a cut table");
+                ((*table.path).clone(), table.punch_offset_for(bound)?)
+            }
+            TreeFile::BlobFile(id) => {
+                let blob = version.blob_files.get(id).unwrap();
+                (blob.path().to_path_buf(), blob.live_data_start())
+            }
+        };
+        drop(version);
+        assert!(start > 0, "self-check: the slice cut the file");
+
+        let mut bytes = read_file(&*scene.fs, &path);
+        let copy = std::path::absolute("/copy-of-the-cut").unwrap();
+        write_file(&*scene.fs, &copy, &bytes);
+        bytes[usize::try_from(start).unwrap() + 8] ^= 1;
+        write_file(&*scene.fs, &path, &bytes);
+
+        let names = |fs: &dyn Fs| -> crate::Result<BTreeSet<String>> {
+            let entries = fs.read_dir(path.parent().unwrap())?;
+            Ok(entries.into_iter().map(|e| e.file_name).collect())
+        };
+        let before = names(&*scene.fs)?;
+        let open = scene.tree().restore_file(file, &copy);
+        assert!(
+            matches!(open, Err(Error::Excised { .. })),
+            "{target:?}: {open:?}"
+        );
+        assert_eq!(read_file(&*scene.fs, &path), bytes, "{target:?}");
+        assert_eq!(names(&*scene.fs)?, before, "{target:?}");
+
+        scene.tree = None;
+        let before = names(&*scene.fs)?;
+        let closed = (scene.config)(&scene.fs).restore_file(file, &copy);
+        assert!(
+            matches!(closed, Err(Error::Excised { .. })),
+            "{target:?}, closed: {closed:?}"
+        );
+        assert_eq!(read_file(&*scene.fs, &path), bytes, "{target:?}, closed");
+        assert_eq!(names(&*scene.fs)?, before, "{target:?}, closed");
+    }
+    Ok(())
+}
+
 /// The manifest lost between the slices, a salvaging repair rebuilds a tree
 /// that opens with every key outside the damage, the first ones after the
 /// punched prefix and after the lost block among them.

@@ -293,7 +293,7 @@ pub(crate) fn recover_blob_files(
                 tree_id,
                 fs: fs.clone(),
                 sync_failed: crate::table::SyncFailed::new(false),
-                lost_frames: blob_file::LostFramesFound::new(None),
+                lost_frames: crate::known_loss::KnownLoss::default(),
                 deletion_pause: once_cell::race::OnceBox::new(),
 
                 #[cfg(feature = "std")]
@@ -495,7 +495,7 @@ pub(crate) fn recover_blob_file_cached(
         tree_id,
         fs: fs.clone(),
         sync_failed: crate::table::SyncFailed::new(false),
-        lost_frames: blob_file::LostFramesFound::new(None),
+        lost_frames: crate::known_loss::KnownLoss::default(),
         deletion_pause: once_cell::race::OnceBox::new(),
 
         #[cfg(feature = "std")]

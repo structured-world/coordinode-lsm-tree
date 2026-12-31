@@ -1027,11 +1027,9 @@ impl Iter {
             self.ahead.forget();
         }
         self.poisoned = false;
-        // Rewind the front (and back) index cursor to the first block. An empty
-        // needle is `<=` every key, so `seek_lower` positions at the start and
-        // resets both caches; an unbounded-lower re-seek then starts fresh, and
-        // a bounded-lower one re-seeks over this in init.
-        self.index_iter.seek_lower(&[], u64::MAX);
+        // Not a seek to the empty key, which a custom comparator may order
+        // after other keys. A bounded-lower re-seek seeks over this in init.
+        self.index_iter.rewind();
     }
 
     /// The upper bound of the range, when the partial tier may take a block

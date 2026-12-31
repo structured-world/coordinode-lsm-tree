@@ -701,6 +701,50 @@ fn cut_over_a_recoverable_block_records_the_digest_of_the_intact_file() -> crate
     Ok(())
 }
 
+/// So is the one of a cut that punches a lost block out, on either side of that
+/// block and past the data: a heal of the recoverable bytes would leave the
+/// file with another digest than recorded.
+#[cfg(feature = "page_ecc")]
+#[test]
+fn cut_past_a_lost_block_records_the_recoverable_bytes_as_written() -> crate::Result<()> {
+    let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
+    let tree = tree_short_of_space(|| config_on(&fs, false).page_ecc(true), false)?;
+    let version = tree.current_version();
+    let table = version.iter_tables().next().expect("a table");
+    let bound = UserKey::from(key(KEYS / 2));
+    let cut = table.punch_offset_for(&bound)?;
+    let lost = table.punch_offset_for(&key(KEYS * 3 / 4))?;
+    let after = table.punch_offset_for(&key(KEYS - 1))?;
+    assert!(cut < lost && lost < after, "self-check: three blocks");
+    let mirror = table.regions.metadata_mid.expect("a mirror");
+    let whole = read(&*fs, &table.path)?;
+
+    // In the payload, and in the header, which says where the next one starts.
+    for at in [lost + 100, lost + 5] {
+        write(&*fs, &table.path, &whole)?;
+        damage(&*fs, &table.path, at)?;
+        let damaged = read(&*fs, &table.path)?;
+        let (view, excised) = table.cut_to(bound.clone(), true)?;
+        assert_eq!(excised.first().map(|&(at, _)| at), Some(lost));
+        assert_eq!(excised.len(), 1);
+        for (part, at) in [
+            ("block before", cut + 100),
+            ("parity before", lost - 1),
+            ("block after", after + 100),
+            ("mirror", mirror.offset().0 + u64::from(mirror.size()) / 2),
+        ] {
+            flip_bit(&*fs, &table.path, at)?;
+            assert_eq!(
+                view.checksum(),
+                table.cut_to(bound.clone(), true)?.0.checksum(),
+                "{part}",
+            );
+            write(&*fs, &table.path, &damaged)?;
+        }
+    }
+    Ok(())
+}
+
 /// Bytes other than the recorded ones are those of a heal only when its
 /// attestation says so.
 #[cfg(feature = "page_ecc")]

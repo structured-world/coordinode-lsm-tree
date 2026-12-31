@@ -7527,10 +7527,15 @@ impl Table {
         // performs, so a malformed batch still fails here rather than
         // truncating silently.
         let entries: Vec<InternalValue> = match &row {
-            Some(block) => block
-                .try_iter(self.comparator.clone())?
-                .map(|p| p.materialize(block.as_slice()))
-                .collect(),
+            Some(block) => {
+                let mut items = block.try_iter(self.comparator.clone())?;
+                let entries = items
+                    .by_ref()
+                    .map(|p| p.materialize(block.as_slice()))
+                    .collect();
+                items.check_front_reached_end()?;
+                entries
+            }
             #[cfg(feature = "columnar")]
             None => match &batch {
                 Some(batch) => crate::table::columnar::column_batch_to_entries(batch)?,
@@ -11416,7 +11421,7 @@ impl Table {
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
                 damaged_ranges,
-                lost_blocks: inner::LostBlocksFound::new(None),
+                lost_blocks: crate::known_loss::KnownLoss::default(),
                 block_layout,
                 seqno_bounds,
                 zone_map,
@@ -11613,11 +11618,12 @@ impl Table {
             };
             if damaged.is_some()
                 && past_damage
-                && let Some(lost) = self.lost_data_blocks_alone()?
+                && let Some((lost, recovered)) = self.lost_data_blocks_alone(cut)?
             {
                 let excised = lost.extents_from(cut).to_vec();
-                digest =
-                    crate::file::checksum_from_with_zeroed(&*self.fs, &self.path, cut, &excised)?;
+                digest = crate::file::checksum_from_with_zeroed(
+                    &*self.fs, &self.path, cut, &recovered, &excised,
+                )?;
                 let view =
                     self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)?;
                 view.keep_lost_blocks_of(self);
@@ -11643,19 +11649,38 @@ impl Table {
     /// The live data blocks that cannot be read back, looked for now, when
     /// they are all that is damaged in the live rest of the file: the rest of
     /// its sections check. `None` when something else is, or nothing at all.
+    ///
+    /// With them come the frames from byte `cut` on that are damaged and
+    /// recovered by their parity, by offset, as they were written.
     #[cfg(feature = "std")]
-    fn lost_data_blocks_alone(&self) -> crate::Result<Option<Arc<lost_blocks::LostBlocks>>> {
+    #[expect(clippy::type_complexity, reason = "the overrides of a digest")]
+    fn lost_data_blocks_alone(
+        &self,
+        cut: u64,
+    ) -> crate::Result<Option<(Arc<lost_blocks::LostBlocks>, Vec<(u64, Vec<u8>)>)>> {
         self.find_lost_blocks()?;
         let Some(lost) = self.lost_blocks() else {
             return Ok(None);
         };
         // Starting the data walk past every block leaves the other sections.
-        Ok(
-            match crate::verify::check_rest(self, self.data_section_len())? {
-                crate::verify::RestBlocks::Readable(_) => Some(lost),
-                crate::verify::RestBlocks::Damaged(_) => None,
-            },
-        )
+        let mut recovered = match crate::verify::check_rest(self, self.data_section_len())? {
+            crate::verify::RestBlocks::Readable(recovered) => recovered,
+            crate::verify::RestBlocks::Damaged(_) => return Ok(None),
+        };
+        // The data blocks are placed by the index: that walk ends at a damaged
+        // header.
+        if self.metadata.ecc_params.is_some() {
+            for keyed in self.untraced_index_walk() {
+                let offset = keyed?.offset().0;
+                if offset < cut || lost.contains(offset) {
+                    continue;
+                }
+                if let Some(frame) = crate::verify::recovered_frame(self, offset)? {
+                    recovered.push((offset, frame));
+                }
+            }
+        }
+        Ok(Some((lost, recovered)))
     }
 
     /// The view [`Self::reopen_restricted_with`] opens, whose rest from `lower`

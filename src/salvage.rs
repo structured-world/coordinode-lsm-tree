@@ -2048,7 +2048,9 @@ fn salvage_blocks(
                     continue;
                 }
                 // A trusted index names the last key of the lost bytes when
-                // the block it lists before this one ends here.
+                // the block it lists before this one ends here. Trusted is one
+                // whose blocks check: that tells damage, not a forgery, which
+                // only an encrypted file tells.
                 if !reached
                     && let Some((end, last_key)) = before
                     && end == off
@@ -2184,7 +2186,8 @@ fn salvage_blocks(
         let offset = *block_handle.offset();
         // A resynced-past region lying before this block shadows it just as a
         // lost block would. The gap probe never framed it, so only a trusted
-        // index names its last key; without one its key range is unknown.
+        // index, one with no damage of its own, names its last key; without one
+        // its key range is unknown.
         let mut passed_lost_region = false;
         while lost_regions.next_if(|start| *start < offset).is_some() {
             passed_lost_region = true;

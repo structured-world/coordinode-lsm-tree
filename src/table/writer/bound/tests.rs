@@ -232,6 +232,54 @@ fn the_rewrite_bound_holds_for_rows_written_as_cells() -> crate::Result<()> {
     Ok(())
 }
 
+/// A lost cell stays in the references column of its group and opens no field
+/// column: counted as a value, it would leave a group of lost cells alone
+/// without its references column in the bound.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_lost_cell_opens_the_references_column_alone() -> crate::Result<()> {
+    use crate::blob_tree::field_row::{RowCell, RowField, encode_row};
+
+    let rows = [
+        [
+            RowField::bytes(3, RowCell::Value(b"note")),
+            RowField::bytes(4, RowCell::Lost { size: 100 }),
+        ],
+        [
+            RowField::bytes(3, RowCell::Value(b"other")),
+            RowField::bytes(5, RowCell::Lost { size: 100 }),
+        ],
+    ]
+    .iter()
+    .zip(["a", "b"])
+    .map(|(fields, key)| {
+        let row = encode_row(fields)?;
+        Ok(InternalValue::from_components(
+            key,
+            row,
+            1,
+            ValueType::CellRow,
+        ))
+    })
+    .collect::<crate::Result<Vec<_>>>()?;
+    let mut shapes = CellShapes::default();
+    for row in &rows {
+        shapes.take_row(&row.value);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let load = RewriteLoad {
+        cell_columns: shapes.columns_with(&CellShapes::default()),
+        ..load_of(&rows)
+    };
+    let configure = |w: Writer| w.use_columnar(true).use_cell_rows(true);
+    let (path, checksum) =
+        assert_bound_holds_for("lost cells", &rows, &load, configure, dir.path())?;
+    let table = recover_recording(path, checksum, &load)?;
+    assert_eq!(table.metadata.cell_columns, Some(shapes));
+    Ok(())
+}
+
 /// A row taken past the columns a slice already holds takes only what widens
 /// them: a column the slice holds at least as wide is not taken again, and a
 /// new column, a wider type or the first references column is, and reported.

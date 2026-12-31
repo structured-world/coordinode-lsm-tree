@@ -13,7 +13,6 @@ use crate::{
         links::{collect_indirections, fold_blob_links},
     },
     damaged_range::DamagedRange,
-    table::{BlockHandle, DecodedBlock},
     vlog::BlobFileId,
 };
 use alloc::sync::Arc;
@@ -45,12 +44,6 @@ pub(crate) struct LostReferences {
 }
 
 impl LostBlocks {
-    /// How many ranges of keys the blocks held, those a slice cut this view
-    /// past included.
-    pub(crate) fn range_count(&self) -> usize {
-        self.ranges.len()
-    }
-
     /// The blob objects only the blocks' rows owned.
     pub(crate) fn references(&self) -> &LostReferences {
         &self.references
@@ -61,6 +54,11 @@ impl LostBlocks {
         self.extents
             .binary_search_by_key(&offset, |&(at, _)| at)
             .is_ok()
+    }
+
+    /// Whether every block of `other` is one of these.
+    pub(crate) fn include(&self, other: &Self) -> bool {
+        other.extents.iter().all(|&(at, _)| self.contains(at))
     }
 
     /// Where those from byte `from` on lie, an offset and a length each,
@@ -76,7 +74,7 @@ impl Table {
     /// The blocks [`Self::find_lost_blocks`] found, `None` when it was never
     /// asked or found none.
     pub(crate) fn lost_blocks(&self) -> Option<Arc<LostBlocks>> {
-        self.0.lost_blocks.lock().clone()
+        self.0.lost_blocks.get()
     }
 
     /// Reads every live data block from the file, past the cache, and keeps
@@ -91,6 +89,18 @@ impl Table {
     /// Fails, keeping nothing, when a read fails for a reason that is not the
     /// block's own bytes, or when the block index cannot be read.
     pub(crate) fn find_lost_blocks(&self) -> crate::Result<bool> {
+        loop {
+            let mark = self.0.lost_blocks.begin_search();
+            let (lost, found_new) = self.search_lost_blocks()?;
+            if self.0.lost_blocks.keep(lost, mark) {
+                return Ok(found_new);
+            }
+        }
+    }
+
+    /// The blocks that cannot be read back now, and whether one of them was
+    /// not known before.
+    fn search_lost_blocks(&self) -> crate::Result<(Option<LostBlocks>, bool)> {
         let known = self.lost_blocks();
         let mut lost = LostBlocks::default();
         let mut found_new = false;
@@ -111,12 +121,19 @@ impl Table {
             if offset < punch {
                 continue;
             }
-            let error = match self.read_or_damage(&handle)? {
-                Ok(block) => {
-                    if links_blobs {
-                        let references = collect_indirections(&block.entries)?;
-                        fold_blob_links(&mut held, &mut held_cells, &references);
-                    }
+            // A compaction follows the rows' references too: a block with one
+            // that does not decode is as lost to it as one that fails whole.
+            let read = Self::twice_or_damage(|| {
+                let block = self.decode_from_disk(&handle)?;
+                if links_blobs {
+                    collect_indirections(&block.entries)
+                } else {
+                    Ok(Vec::new())
+                }
+            })?;
+            let error = match read {
+                Ok(references) => {
+                    fold_blob_links(&mut held, &mut held_cells, &references);
                     extends = false;
                     before = Some((keyed.end_key().clone(), keyed.seqno()));
                     continue;
@@ -160,9 +177,7 @@ impl Table {
             };
         }
 
-        let lost = (!lost.extents.is_empty()).then(|| Arc::new(lost));
-        *self.0.lost_blocks.lock() = lost;
-        Ok(found_new)
+        Ok(((!lost.extents.is_empty()).then_some(lost), found_new))
     }
 
     /// The lowest key this view of the table can hold.
@@ -184,18 +199,17 @@ impl Table {
             .unwrap_or(self.metadata.seqnos)
     }
 
-    /// The block `handle` names, or why it cannot be read back. A block that
-    /// fails once and is then read is not damaged.
-    fn read_or_damage(
-        &self,
-        handle: &BlockHandle,
-    ) -> crate::Result<Result<DecodedBlock, crate::Error>> {
-        match self.decode_from_disk(handle) {
+    /// What `read` makes of a block, or why the block cannot be read back. A
+    /// block that fails once and is then read is not damaged.
+    fn twice_or_damage<T>(
+        read: impl Fn() -> crate::Result<T>,
+    ) -> crate::Result<Result<T, crate::Error>> {
+        match read() {
             Ok(block) => return Ok(Ok(block)),
             Err(e) if e.is_block_damage() => {}
             Err(e) => return Err(e),
         }
-        match self.decode_from_disk(handle) {
+        match read() {
             Ok(block) => Ok(Ok(block)),
             Err(e) if e.is_block_damage() => Ok(Err(e)),
             Err(e) => Err(e),
@@ -260,21 +274,19 @@ impl Table {
         Ok(references)
     }
 
-    /// Whether the table lists a range of keys lost to damage, or a block of
-    /// it was found lost since.
-    pub(crate) fn has_damage(&self) -> bool {
-        !self.0.damaged_ranges.is_empty() || self.lost_blocks().is_some()
+    /// Whether the table lists a range of keys lost to damage.
+    pub(crate) fn lists_damage(&self) -> bool {
+        !self.0.damaged_ranges.is_empty()
     }
 
     /// The ranges of keys whose rows this table does not have: those it
-    /// lists, and those of its blocks found lost since, as this view shows
-    /// them and at the seqnos the tree reads them.
-    pub(crate) fn damaged_ranges(&self) -> Vec<DamagedRange> {
-        let lost = self.lost_blocks();
+    /// lists, and those of its blocks `lost` names, as this view shows them
+    /// and at the seqnos the tree reads them.
+    pub(crate) fn damaged_ranges_with(&self, lost: Option<&LostBlocks>) -> Vec<DamagedRange> {
         self.0
             .damaged_ranges
             .iter()
-            .chain(lost.iter().flat_map(|lost| &lost.ranges))
+            .chain(lost.into_iter().flat_map(|lost| &lost.ranges))
             .filter_map(|range| match &self.1 {
                 Some(bound) => range.part_from_key(bound, self.comparator.as_ref()),
                 None => Some(range.clone()),
@@ -283,7 +295,18 @@ impl Table {
             .collect()
     }
 
-    /// The ranges the table lists, as [`Self::damaged_ranges`] hands them
+    /// The ranges of keys the blocks `lost` names held, those a slice cut this
+    /// view past included, at the seqnos the tree reads them.
+    pub(crate) fn ranges_of<'a>(
+        &'a self,
+        lost: &'a LostBlocks,
+    ) -> impl Iterator<Item = DamagedRange> + 'a {
+        lost.ranges
+            .iter()
+            .map(|range| range.clone().raised_by(self.global_seqno()))
+    }
+
+    /// The ranges the table lists, as [`Self::damaged_ranges_with`] hands them
     /// out, without those of blocks found lost since: a read of such a block
     /// still fails on its own.
     pub(crate) fn listed_damaged_ranges(&self) -> impl Iterator<Item = DamagedRange> + '_ {
@@ -342,7 +365,7 @@ impl Table {
     /// view of it.
     #[cfg(feature = "std")]
     pub(crate) fn keep_lost_blocks_of(&self, other: &Self) {
-        *self.0.lost_blocks.lock() = other.lost_blocks();
+        self.0.lost_blocks.take_over(&other.0.lost_blocks);
     }
 
     /// Where the first data block at byte `live_start` or later that was
@@ -367,3 +390,6 @@ impl Table {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests;

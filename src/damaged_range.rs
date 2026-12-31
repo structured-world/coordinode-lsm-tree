@@ -129,6 +129,20 @@ impl DamagedRange {
         bounds: (Bound<&[u8]>, Bound<&[u8]>),
         comparator: &dyn UserComparator,
     ) -> bool {
+        if let (
+            Bound::Included(lo) | Bound::Excluded(lo),
+            Bound::Included(hi) | Bound::Excluded(hi),
+        ) = bounds
+        {
+            let holds_no_key = match comparator.compare(lo, hi) {
+                Ordering::Less => false,
+                Ordering::Equal => !matches!(bounds, (Bound::Included(_), Bound::Included(_))),
+                Ordering::Greater => true,
+            };
+            if holds_no_key {
+                return false;
+            }
+        }
         let starts_past_the_end = match bounds.1 {
             Bound::Included(hi) => comparator.compare(&self.start, hi) == Ordering::Greater,
             Bound::Excluded(hi) => comparator.compare(&self.start, hi) != Ordering::Less,
@@ -218,6 +232,13 @@ impl DamagedRange {
             part.end_included = false;
         }
         Some(part)
+    }
+
+    /// Whether `part` is the range or was cut out of it.
+    pub(crate) fn has_part(&self, part: &Self, comparator: &dyn UserComparator) -> bool {
+        (self.lowest, self.highest) == (part.lowest, part.highest)
+            && comparator.compare(&self.start, &part.start) != Ordering::Greater
+            && part.cmp_end(self, comparator) != Ordering::Greater
     }
 
     /// The range with its seqnos raised by `offset`, that of the ingested

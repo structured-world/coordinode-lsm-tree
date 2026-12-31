@@ -5,7 +5,7 @@
 use crate::{
     InternalValue,
     comparator::SharedComparator,
-    damaged_range::scan::{LostInScan, ScanPastLost, Side},
+    damaged_range::scan::{LostInScan, ScanPastLost, Side, scan_operator},
     key::InternalKey,
     memtable::Memtable,
     merge_operator::MergeOperator,
@@ -999,7 +999,7 @@ impl TreeIter {
                 Some(source) => finish_scan(
                     MvccStream::new_with_comparator(
                         source.into_boxed(&user_range, seqno),
-                        lock.merge_operator.clone(),
+                        scan_operator(lock, seqno),
                         lock.comparator.clone(),
                     )
                     .jumping()
@@ -1018,7 +1018,7 @@ impl TreeIter {
                                 .collect(),
                             lock.comparator.clone(),
                         ),
-                        lock.merge_operator.clone(),
+                        scan_operator(lock, seqno),
                         lock.comparator.clone(),
                     )
                     .jumping()
@@ -1596,7 +1596,7 @@ fn build_seek_pipeline<'a>(
     let merged = SeekingMerger::new(sources, state.comparator.clone());
     let mvcc = MvccStream::new_with_comparator(
         merged,
-        state.merge_operator.clone(),
+        scan_operator(state, seqno),
         state.comparator.clone(),
     )
     .jumping()

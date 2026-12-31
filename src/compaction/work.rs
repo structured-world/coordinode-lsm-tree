@@ -103,6 +103,10 @@ impl WorkEstimate {
 }
 
 /// A compaction's work, as estimated before it ran and as measured.
+///
+/// A compaction run again past damage it met
+/// ([`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction))
+/// did the work of every attempt: both figures hold what the failed ones did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkReport {
     /// The estimate the compaction was planned against.
@@ -138,6 +142,9 @@ pub(crate) struct Installed {
 /// version. Shared by every thread of the run.
 #[derive(Default)]
 pub(crate) struct WorkLedger {
+    /// What the attempts before this one did: part of the run, and of what it
+    /// is estimated to cost once this attempt is planned.
+    before: Work<u64>,
     estimate: Mutex<WorkEstimate>,
     moved: AtomicU64,
     carried: AtomicU64,
@@ -146,9 +153,29 @@ pub(crate) struct WorkLedger {
 }
 
 impl WorkLedger {
-    /// Records the estimate the run is planned against.
+    /// The ledger of the attempt after this one, which goes on from the work
+    /// done so far.
+    pub(crate) fn next_attempt(&self) -> Self {
+        let before = self.report().measured;
+        Self {
+            before,
+            estimate: Mutex::new(WorkEstimate::exact(before)),
+            moved: AtomicU64::new(before.moved),
+            carried: AtomicU64::new(before.carried),
+            written: AtomicU64::new(before.written),
+            read: AtomicU64::new(before.read),
+        }
+    }
+
+    /// Records the estimate the attempt is planned against.
     pub(crate) fn plan(&self, estimate: WorkEstimate) {
-        *self.estimate.lock() = estimate;
+        // Both count bytes on disk, so their sum cannot overflow.
+        *self.estimate.lock() = WorkEstimate {
+            expected: self.before.zip(estimate.expected, |done, more| done + more),
+            ceiling: self
+                .before
+                .zip(estimate.ceiling, |done, more| more.map(|more| done + more)),
+        };
     }
 
     /// Records tables given another level where they lie.
@@ -262,6 +289,8 @@ pub(crate) struct MergePlan<'a> {
     pub(crate) user_code: bool,
     /// The range tombstones the merge deletes the keys they cover by.
     pub(crate) range_tombstones: &'a [RangeTombstone],
+    /// What the merge takes as lost in the files it reads.
+    pub(crate) known_losses: &'a super::damage::KnownLosses,
     /// The tree's key order.
     pub(crate) comparator: &'a dyn UserComparator,
 }
@@ -332,7 +361,7 @@ fn unchanged_by_merge(plan: &MergePlan<'_>, at: usize, table: &Table) -> bool {
     let (min, max) = (meta.key_range.min(), meta.key_range.max());
     let below = |a: &[u8], b: &[u8]| plan.comparator.compare(a, b) == core::cmp::Ordering::Less;
     !plan.user_code
-        && !table.has_damage()
+        && !plan.known_losses.has_damage(table)
         && meta.tombstone_count == 0
         && meta.weak_tombstone_count == 0
         && meta.range_tombstone_count == 0

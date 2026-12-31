@@ -22,6 +22,9 @@ pub(crate) trait BlockIndex {
 pub(crate) trait BlockIndexIter:
     DoubleEndedIterator<Item = crate::Result<KeyedBlockHandle>>
 {
+    /// Starts the walk over at the table's first block, without bounds,
+    /// wherever it stood.
+    fn rewind(&mut self);
     /// Starts the walk over at the first block that may hold `key`, without an
     /// upper bound, wherever the walk stood.
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool;
@@ -133,6 +136,15 @@ impl BlockIndexIterImpl {
 }
 
 impl BlockIndexIter for BlockIndexIterImpl {
+    fn rewind(&mut self) {
+        match self {
+            Self::Full(i) => i.rewind(),
+            Self::Volatile(i) => i.rewind(),
+            Self::TwoLevel(i) => i.rewind(),
+            Self::PastLost(i) => i.walk.rewind(),
+        }
+    }
+
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool {
         match self {
             Self::Full(i) => i.seek_lower(key, seqno),

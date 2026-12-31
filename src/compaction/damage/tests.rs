@@ -15,8 +15,12 @@ use alloc::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet};
 use test_log::test;
 
+mod changed_meanwhile;
 mod other_paths;
+mod recorded;
 mod tight_space;
+#[cfg(feature = "lz4")]
+mod undecodable;
 
 const KEYS: u32 = 300;
 /// Above every seqno a scene writes.
@@ -267,6 +271,7 @@ impl Scene {
             intact.push(i);
         }
         let batch = tree.multi_get(intact.iter().map(|&i| key(i)), snapshot)?;
+        assert_eq!(batch.len(), intact.len());
         for (&i, read) in intact.iter().zip(&batch) {
             assert_eq!(
                 read.as_deref(),
@@ -521,7 +526,7 @@ fn remove_range_then_writes_clear_a_marked_range() -> crate::Result<()> {
                 .tree()
                 .current_version()
                 .iter_tables()
-                .all(|table| !table.has_damage() && version_byte(&scene, table) == 3)
+                .all(|table| !table.lists_damage() && version_byte(&scene, table) == 3)
         );
     }
     Ok(())
@@ -811,6 +816,22 @@ fn change_queries_over_a_mark_fail_when_their_window_meets_it() -> crate::Result
     assert!(matches!(met, Err(Error::Damaged(_))), "{met:?}");
     assert!(!changed(last + 1, KEYS, window)?);
     assert!(!changed(first, last, (scene.seqno, scene.seqno + 5))?);
+    assert!(!changed(first, first, window)?, "bounds without a key");
+
+    // Of the last key read back before the block only the versions below that
+    // one are lost, so a window that starts at it misses none of them.
+    let listed = tree.damaged_ranges()?;
+    let read_back = index_of(listed[0].start());
+    assert!(!lost.contains(&read_back));
+    let (newest, _) = scene.written[&read_back].last().unwrap();
+    let alone = |from: SeqNo| {
+        tree.has_changed_in_range(key(read_back)..=key(read_back), from, scene.seqno, |_| {
+            Ok(crate::ChangeVerdict::Skip)
+        })
+    };
+    assert!(!alone(*newest)?);
+    let met = alone(*newest - 1);
+    assert!(matches!(met, Err(Error::Damaged(_))), "{met:?}");
     Ok(())
 }
 

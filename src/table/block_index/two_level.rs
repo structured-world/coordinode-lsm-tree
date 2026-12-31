@@ -175,15 +175,20 @@ impl Iter {
 }
 
 impl BlockIndexIter for Iter {
-    fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool {
-        // The walk before this seek is over: its partitions hold neither the
-        // new bounds nor, behind its cursors, the entries it passed.
+    fn rewind(&mut self) {
+        // The walk before this is over: its partitions hold neither the new
+        // bounds nor, behind its cursors, the entries it passed.
         self.tli = None;
         self.lo_consumer = None;
         self.hi_consumer = None;
         self.poisoned = false;
-        self.lo = Some((key.into(), seqno));
+        self.lo = None;
         self.hi = None;
+    }
+
+    fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool {
+        self.rewind();
+        self.lo = Some((key.into(), seqno));
         true
     }
 

@@ -43,15 +43,12 @@ pub(crate) type RecoveredRef = (
 pub(crate) fn collect_indirections(
     entries: &[crate::InternalValue],
 ) -> crate::Result<Vec<RecoveredRef>> {
-    use crate::coding::Decode;
-
     let mut out = Vec::new();
     for entry in entries {
         if entry.key.value_type == crate::ValueType::Indirection {
-            let mut cursor = &entry.value[..];
             out.push((
                 entry.key.user_key.clone(),
-                crate::blob_tree::handle::BlobIndirection::decode_from(&mut cursor)?,
+                crate::blob_tree::handle::BlobIndirection::decode_slice(&entry.value)?,
                 Holding::Indirection,
             ));
         } else if entry.key.value_type == crate::ValueType::CellRow {

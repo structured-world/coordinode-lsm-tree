@@ -421,22 +421,27 @@ pub(crate) fn checksum_from_with_overrides(
     overrides: &[(u64, alloc::vec::Vec<u8>)],
 ) -> crate::Result<u128> {
     checksum_spliced(fs, path, start, |chunk_start, chunk| {
-        // Splice every override overlapping this chunk. Overrides are few (one
-        // per corrupt block), so scanning them per chunk is negligible.
-        for (off, bytes) in overrides {
-            let len = bytes.len() as u64;
-            let Some((dst, src)) = overlap(chunk_start, chunk.len(), (*off, len)) else {
-                continue;
-            };
-            if let (Some(dst), Some(src)) = (chunk.get_mut(dst), bytes.get(src)) {
-                dst.copy_from_slice(src);
-            }
-        }
+        splice_overrides(chunk_start, chunk, overrides);
     })
 }
 
-/// The digest `path` has from byte `start` to its end once every extent of
-/// `zeroed`, an offset and a length each, reads as zeros.
+/// Puts what `overrides` hold for the chunk at `chunk_start` in it. They are
+/// few (one per corrupt block), so scanning them per chunk is negligible.
+fn splice_overrides(chunk_start: u64, chunk: &mut [u8], overrides: &[(u64, alloc::vec::Vec<u8>)]) {
+    for (off, bytes) in overrides {
+        let len = bytes.len() as u64;
+        let Some((dst, src)) = overlap(chunk_start, chunk.len(), (*off, len)) else {
+            continue;
+        };
+        if let (Some(dst), Some(src)) = (chunk.get_mut(dst), bytes.get(src)) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+/// The digest [`checksum_from_with_overrides`] takes once every extent of
+/// `zeroed`, an offset and a length each, reads as zeros as well. No override
+/// lies in one.
 ///
 /// # Errors
 ///
@@ -446,9 +451,11 @@ pub(crate) fn checksum_from_with_zeroed(
     fs: &dyn Fs,
     path: &Path,
     start: u64,
+    overrides: &[(u64, alloc::vec::Vec<u8>)],
     zeroed: &[(u64, u64)],
 ) -> crate::Result<u128> {
     checksum_spliced(fs, path, start, |chunk_start, chunk| {
+        splice_overrides(chunk_start, chunk, overrides);
         for &extent in zeroed {
             if let Some((dst, _)) = overlap(chunk_start, chunk.len(), extent)
                 && let Some(dst) = chunk.get_mut(dst)

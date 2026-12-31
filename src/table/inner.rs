@@ -37,15 +37,6 @@ pub(crate) type SyncFailed = parking_lot::Mutex<bool>;
 #[cfg(not(feature = "std"))]
 pub(crate) type SyncFailed = spin::Mutex<bool>;
 
-/// The unreadable data blocks a compaction found, replaced whole by the next
-/// search.
-#[cfg(feature = "std")]
-pub(crate) type LostBlocksFound = parking_lot::Mutex<Option<Arc<super::lost_blocks::LostBlocks>>>;
-/// The unreadable data blocks a compaction found, replaced whole by the next
-/// search.
-#[cfg(not(feature = "std"))]
-pub(crate) type LostBlocksFound = spin::Mutex<Option<Arc<super::lost_blocks::LostBlocks>>>;
-
 pub struct Inner {
     pub path: Arc<PathBuf>,
 
@@ -192,7 +183,7 @@ pub struct Inner {
 
     /// The data blocks a failed compaction found unreadable, for its next run.
     /// Read by compactions alone.
-    pub(crate) lost_blocks: LostBlocksFound,
+    pub(crate) lost_blocks: crate::known_loss::KnownLoss<super::lost_blocks::LostBlocks>,
 
     /// Inner zstd-block layout index, loaded on open from the optional
     /// `block_layout` section. Empty (no entries) when the table has no
