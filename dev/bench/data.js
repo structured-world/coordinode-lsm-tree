@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798687791699,
+  "lastUpdate": 1798687797202,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -168942,6 +168942,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.403161349,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "764184282f22edb677a5e69a2cb631e56fa7ca04",
+          "message": "feat(repair): put one damaged file back from an intact copy (#1205)\n\n## Summary\n\n- Puts one damaged or missing table or blob file of a tree back from an\nintact copy, such as a checkpoint's, at the cost of that one file.\n- Works on an open tree with reads running, and on a closed tree whose\nmissing or unreadable file stops the open.\n- Changes nothing else: the copy has to hold the content the manifest\nrecords, so newer writes, sequence numbers, snapshots and cached blocks\nstay as they are.\n\n## Changes\n\n- `AbstractTree::restore_file(TreeFile, copy)` restores a file of an\nopen tree and closes its cached descriptors. With a pinned descriptor\nthat reads the damaged file it answers `DescriptorPinned`, also when the\npath itself is intact. A tight-space compaction pass that opens another\nview of the file meanwhile, with a descriptor of its own, is ordered\nwith the rename, so no success is reported for a file the tree goes on\nreading damaged.\n- `Config::unreadable_files()` lists the files the manifest names that\nan open cannot read (file, path, expected digest, cause).\n`Config::restore_file(TreeFile, copy)` puts one back. Both find a file\nwherever and however spelled an open finds it. Files are read whole only\nwhere several bear one id, or an interrupted repair left a replacement\nbeside a table, which an open tells apart by digest too; a table whose\nreplacement the open swaps in is not listed. A dictionary the tree no\nlonger holds is an error of the call, as of the open.\n- The copy is checked over the part of the file the recorded digest\ncovers: a file with a reclaimed prefix is judged by its live rest, and a\ntable a heal left ahead of the manifest by its heal attestation. The\nreclaimed prefix is carried over from the live file with its holes;\nwhere the live file does not read, it comes from the copy and takes its\nspace.\n- The copy is written to a temporary name, synced, renamed over the live\nfile, and the folder is synced. An open sweeps a temporary file a crash\nleft, now for blob files as well.\n- A tight-space compaction does not cut a table or blob file over a\ndamaged block or frame in the rest it keeps. It would record a digest of\nthe damage as the file's content, and an intact copy would be turned\naway. It fails with `CutOverDamage`, which names the file and the\noffset, and installs nothing. A block whose payload Page-ECC recovers,\nor whose parity alone is damaged, does not stop it: the digest recorded\nis that of the intact bytes, once they are shown to be the content the\nmanifest records or a heal attests. Damage outside the blocks, the\nfile's trailer included, fails the pass with Page-ECC as without it.\n- The block walk of a table keeps the kind of a failed trailer read, so\na repair does not take a read the system refused for damage.\n- New errors: `FileNotInTree`, `CopyMismatch`, `DescriptorPinned`,\n`RestoreOutcomeUnknown`, `CutOverDamage`.\n- The descriptor table no longer keeps a descriptor that was opened\nbefore its file was replaced and offered after the eviction. Reads could\ngo on through the old inode for as long as the entry lived.\n- An open that finishes an interrupted repair takes the replacement it\nputs in the place of a missing table. It failed the first time, or took\nanother file of the same id without checking its digest.\n\nA table of a flush made after the last manifest write is found by an\nopen and not named by the manifest, so the closed form answers\n`FileNotInTree` for it.\n\n## Performance\n\nThe descriptor table's hit path is unchanged. A miss, which opens the\nfile, adds two atomic loads, one of them under the shard lock its insert\ntakes anyway.\n\nPoint reads on Linux against `main`, median of six alternating rounds,\nwith the range of the rounds:\n\n| Read | `main` | This change |\n|---|---|---|\n| table, miss | 14.02 µs (13.94 to 14.15) | 14.22 µs (13.82 to 14.31) |\n| table, hit | 4.13 µs (4.08 to 4.19) | 4.13 µs (4.06 to 4.17) |\n| blob file, miss | 27.07 µs (26.81 to 28.40) | 27.18 µs (26.91 to\n27.51) |\n| blob file, hit | 6.82 µs (6.72 to 6.88) | 6.78 µs (6.72 to 6.90) |\n\nThe ranges overlap in every row.\n\nA slice of a tight-space compaction already read the rest of each file\nit cuts for the digest. It now reads the part the slice consumed in the\nsame pass, which over the whole compaction adds up to one read of the\nfile. Blocks are checked one by one only when that digest differs from\nthe recorded one.\n\n## Testing\n\nUnit and integration tests cover both forms for tables and blob files,\nincluding failures and a stop or a power loss at every change a restore\nmakes. Lints, formatting, documentation and the no-std check pass on\nmacOS; the full suite on macOS, Linux and Windows is left to CI.\n\nReplaces #1203.\n\nCloses #1201\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Restore a damaged or missing table or blob file from a copy in an open\nor closed tree. The copy is checked against the recorded digest before\nreplacement.\n  * Identify files that prevent a closed tree from opening.\n* **Bug Fixes**\n* Improved safeguards when replacing files and installing compacted\ndata, helping preserve valid data and avoid retaining outdated file\nviews.\n* **Documentation**\n* Added guidance on file restoration, data integrity, and compaction\nbehavior.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-31T03:36:23+02:00",
+          "tree_id": "41afe5a39c06095c2a217cac4605b716c854a5f3",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/764184282f22edb677a5e69a2cb631e56fa7ca04"
+        },
+        "date": 1798687795441,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 666.168,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 168.746887ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 222.994,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 213.891517ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1267.8310000000001,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 250.253706ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 5035.442999999999,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 22507.91,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 27.631,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 54.525951,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.414534159,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 25.391,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 57.114623,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.411138484,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
