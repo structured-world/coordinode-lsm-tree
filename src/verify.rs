@@ -1007,6 +1007,27 @@ pub(crate) fn check_rest(
     Ok(RestBlocks::Readable(recovered))
 }
 
+/// [`recover_frame`] for a block that may be intact: `None` as well when the
+/// file holds the frame as it was written.
+///
+/// # Errors
+///
+/// An environmental failure, or a header that does not decode.
+#[cfg(feature = "std")]
+pub(crate) fn recovered_frame(
+    table: &crate::table::Table,
+    offset: u64,
+) -> crate::Result<Option<Vec<u8>>> {
+    let Some(frame) = recover_frame(table, offset)? else {
+        return Ok(None);
+    };
+    let file = table
+        .fs
+        .open(&table.path, &crate::fs::FsOpenOptions::new().read(true))?;
+    let on_disk = crate::file::read_exact(&*file, offset, frame.len())?;
+    Ok((*on_disk != *frame).then_some(frame))
+}
+
 /// The frame of `table`'s block at `offset`, whose header is intact, as it was
 /// written: the payload recovered by its Page-ECC parity where it is damaged,
 /// and the parity of that payload. `None` when it is not recovered.
@@ -1215,10 +1236,9 @@ pub fn verify_kv_checksums(tree: &impl crate::AbstractTree) -> crate::Result<()>
 ///
 /// Uses [`StdFs`](crate::fs::StdFs) (the only `Fs` backend that
 /// makes sense for an out-of-band tool — `MemFs` / `IoUring` trees
-/// never produce files at real filesystem paths) and stamps
-/// `table_id = 0` in error reports. The caller's downstream
-/// filtering / logging should refer to the file by path, not by
-/// table id.
+/// never produce files at real filesystem paths). The table is the one
+/// the file's own metadata names; `table_id` in the report is 0 where
+/// that does not read.
 ///
 /// AEAD overhead is conservatively assumed to be zero: out-of-band
 /// tools don't carry the per-table encryption provider that would let
@@ -1263,8 +1283,8 @@ pub(crate) fn verify_sst_file_with_fs(
 /// (repair — the SST file name), enforcing the meta payload cross-check even
 /// on UNENCRYPTED reads so a checksum-clean forged tail meta falls back to the
 /// intact MID mirror instead of dictating a forged ECC descriptor to the walk;
-/// `None` for standalone tools with no id knowledge (reports then stamp
-/// `table_id = 0`).
+/// `None` for standalone tools with no id knowledge (the walk then takes the id
+/// the meta block names).
 #[cfg(feature = "std")]
 pub(crate) fn verify_sst_file_with_context(
     fs: &alloc::sync::Arc<dyn crate::fs::Fs>,
@@ -1329,6 +1349,9 @@ pub(crate) fn verify_sst_file_with_context(
             return report;
         }
     };
+    // The block checksums are bound to the id of the table: a file verified on
+    // its own is checked as the table its meta names.
+    let table_id = known_table_id.or(probe.table_id).unwrap_or(table_id);
     // Both mirrors decode but their FULL metadata disagrees: one is
     // forged/rotted to another internally-consistent payload (e.g. a changed
     // compression tag with the ECC descriptor untouched). Every byte-level
@@ -2132,6 +2155,7 @@ fn read_ecc_params_out_of_band(
     Ok(EccProbe {
         ecc,
         mirrors_diverge,
+        table_id: decoded.first().map(|meta| meta.id),
         descriptors_unreadable,
     })
 }
@@ -2419,6 +2443,8 @@ fn extent_is_zeroed(file: &dyn crate::fs::FsFile, start: u64, end: u64) -> bool 
 struct EccProbe {
     ecc: Option<ScrubEcc>,
     mirrors_diverge: bool,
+    /// The table the file says it is, by the first meta mirror that decodes.
+    table_id: Option<crate::TableId>,
     /// Neither persisted descriptor could be read, and the parity-less layout
     /// in `ecc` was INFERRED from the file's own framing. The walk is complete
     /// and the payloads verify, but the descriptors on disk are still malformed
@@ -3038,6 +3064,7 @@ fn expected_section_roles(name: &[u8]) -> Option<&'static [crate::table::block::
         b"delete_bitmap" => &[BlockType::DeleteBitmap],
         b"owned_blob_objects" => &[BlockType::OwnedBlobObjects],
         b"locator" => &[BlockType::Locator],
+        b"damaged_ranges" => &[BlockType::DamagedRanges],
         _ => return None,
     })
 }

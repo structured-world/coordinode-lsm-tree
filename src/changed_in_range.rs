@@ -33,7 +33,9 @@ pub enum ChangeRecord<'a> {
         /// The record's user key.
         key: &'a [u8],
         /// What was written: a value, a merge operand, a point tombstone,
-        /// a weak tombstone, or an indirection (on a `BlobTree`).
+        /// a weak tombstone, an indirection (on a `BlobTree`), or a value
+        /// lost to damage ([`ValueType::DamagedValue`]), whose `value` is
+        /// `None` and fails to be read.
         kind: ValueType,
         /// The seqno at which the record was committed.
         seqno: SeqNo,
@@ -222,7 +224,8 @@ where
             seqno,
             value,
         } = entry;
-        let separated = kind.is_indirection() || kind.is_cell_row();
+        // A damaged value has none to show: asking for it reports the damage.
+        let separated = kind.is_indirection() || kind.is_cell_row() || kind.is_damaged();
         let verdict = (self.judge)(&ChangeRecord::Point {
             key,
             kind,
@@ -262,6 +265,9 @@ where
         // The resolver owns what it resolves; what is copied is a handle or a
         // row, only for a value about to be resolved.
         let item = InternalValue::from_components(key, value.into_owned()?, seqno, kind);
+        if kind.is_damaged() {
+            return Err(item.key.damaged());
+        }
         let value = (self.read_value)(version, item)?;
         decided((self.judge)(&ChangeRecord::Point {
             key,
@@ -388,6 +394,13 @@ pub(crate) fn holds_change(
         {
             return Ok(true);
         }
+    }
+
+    // Nothing left says that there was a change, and a lost record may be one.
+    if version.holds_damaged_ranges()
+        && let Some(lost) = version.damaged_range_within(keys, (from, last), comparator)
+    {
+        return Err(crate::Error::Damaged(alloc::boxed::Box::new(lost)));
     }
     Ok(false)
 }

@@ -205,12 +205,19 @@ impl WriteBatch {
         fields: &[field_row::Field<'_>],
     ) -> crate::Result<()> {
         let mut row = Vec::with_capacity(fields.len());
+        #[cfg(feature = "metrics")]
+        let mut payload = 0;
         for field in fields {
             let field_row::Cell::Value(bytes) = field.cell else {
                 return Err(crate::Error::BlobRef(
                     "a reference is written by insert_cells, not in a batch",
                 ));
             };
+            // The caller holds all of the bytes: the sum fits.
+            #[cfg(feature = "metrics")]
+            {
+                payload += bytes.len();
+            }
             row.push(field_row::RowField {
                 column: field.column,
                 tag: field.tag,
@@ -219,15 +226,6 @@ impl WriteBatch {
         }
         field_row::order_fields(&mut row)?;
         let encoded = field_row::encode_row(&row)?;
-        // At most the encoded row's length, which is allocated: the sum fits.
-        #[cfg(feature = "metrics")]
-        let payload = row
-            .iter()
-            .map(|field| match field.cell {
-                field_row::RowCell::Value(bytes) => bytes.len(),
-                field_row::RowCell::Ref { .. } => 0,
-            })
-            .sum();
         self.entries.push(WriteBatchEntry::CellRow {
             key: key.into(),
             row: encoded.into(),

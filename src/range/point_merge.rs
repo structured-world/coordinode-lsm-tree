@@ -255,6 +255,31 @@ impl<'v> MergeWalk<'v> {
         Ok(())
     }
 
+    /// Whether the merge ends at a base newer than `seqno`, so that nothing at
+    /// or below it is read.
+    ///
+    /// # Errors
+    ///
+    /// A version fails to read.
+    pub(crate) fn ends_above(mut self, seqno: SeqNo) -> crate::Result<bool> {
+        loop {
+            if self.floor.is_some_and(|floor| floor > seqno) {
+                return Ok(true);
+            }
+            let Some(next) = self.next_table() else {
+                break;
+            };
+            // Every table left holds a highest seqno at most this one's.
+            if next.table.get_highest_seqno() <= seqno {
+                break;
+            }
+            let versions =
+                TableFilter::of(next.table, &self.key).versions(next.table, &self.key, self.seqno);
+            self.take_table(versions)?;
+        }
+        Ok(false)
+    }
+
     /// Raises the floor to the newest base among the versions read since
     /// `entries_before` and the range tombstones read so far.
     fn raise_floor(&mut self, entries_before: usize) {
@@ -434,6 +459,7 @@ pub(crate) fn resolve_point_merge(
     merge_operator: &Arc<dyn MergeOperator>,
     blob_source: Option<&BlobSource>,
 ) -> crate::Result<Option<InternalValue>> {
+    check_operands_not_lost(super_version, key, seqno)?;
     let mut walk = MergeWalk::new(super_version, key, seqno);
     while let Some(next) = walk.next_table() {
         let filter = TableFilter::of(next.table, key);
@@ -452,6 +478,7 @@ pub(crate) fn resolve_point_merge_cells(
     merge_operator: &Arc<dyn MergeOperator>,
     blob_source: &BlobSource,
 ) -> crate::Result<Option<InternalValue>> {
+    check_operands_not_lost(super_version, key, seqno)?;
     let mut walk = MergeWalk::new(super_version, key, seqno);
     while let Some(next) = walk.next_table() {
         let filter = TableFilter::of(next.table, key);
@@ -464,6 +491,22 @@ pub(crate) fn resolve_point_merge_cells(
             source: blob_source,
             version: &super_version.version,
         }),
+    )
+}
+
+/// Fails when a merge of `key` at `seqno` reaches a version lost to damage: an
+/// operand or the base it folds may be missing.
+fn check_operands_not_lost(
+    super_version: &SuperVersion,
+    key: &[u8],
+    seqno: SeqNo,
+) -> crate::Result<()> {
+    crate::Tree::check_not_lost(
+        super_version,
+        key,
+        seqno,
+        super_version.active_memtable.comparator.as_ref(),
+        crate::tree::lost_versions::ReadDepth::ThroughOperands,
     )
 }
 

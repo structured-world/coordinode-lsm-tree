@@ -945,6 +945,10 @@ pub(crate) enum OutputCuts {
 // Clone: every shared handle is `Arc`-backed, so a clone is a cheap second
 // reference to the same backends — which is what lets `open_or_repair` retry
 // an `open(self)` after a repair.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent on/off setting of the tree, not a state"
+)]
 #[derive(Clone)]
 pub struct Config {
     /// Folder path
@@ -1307,6 +1311,10 @@ pub struct Config {
     #[cfg(feature = "std")]
     pub(crate) parallel_compression_inline_below: Option<u32>,
 
+    /// Whether a compaction keeps what it can read of damaged inputs and
+    /// records the rest as lost. Set via [`Config::salvage_on_compaction`].
+    pub(crate) salvage_on_compaction: bool,
+
     /// Minimum total input size (bytes) for a compaction to be split into
     /// parallel sub-compactions. Below it the compaction stays single-threaded
     /// (per-thread setup + extra output tables outweigh the parallelism on small
@@ -1533,6 +1541,7 @@ impl Default for Config {
             compaction_pool: None,
             #[cfg(feature = "std")]
             parallel_compression_inline_below: None,
+            salvage_on_compaction: false,
             #[cfg(feature = "std")]
             subcompaction_min_bytes: crate::compaction::worker::SUBCOMPACTION_MIN_INPUT_BYTES,
             #[cfg(all(test, feature = "std"))]
@@ -3670,6 +3679,55 @@ impl Config {
                 threads: self.compaction_threads,
                 inline_below: self.parallel_compression_inline_below,
             })
+    }
+
+    /// Lets a compaction that meets a damaged data block or blob value go on:
+    /// it keeps every row it can read and records what it could not read as
+    /// lost. Off by default, where such a compaction fails and leaves its
+    /// inputs in place.
+    ///
+    /// A read that would have to answer with a lost version, or with something
+    /// older, fails with [`Error::Damaged`](crate::Error::Damaged); it never
+    /// falls back to an older version or to "not found". A newer write or
+    /// delete of the key reads as usual. [`AbstractTree::damaged_ranges`]
+    /// lists what was lost, and a range can be filled again on the open tree:
+    /// [`AbstractTree::remove_range`] over it, then the rows written back.
+    ///
+    /// The compaction removes the damaged file, so
+    /// [`AbstractTree::restore_file`] can no longer put it
+    /// back from an intact copy: leave this off where such a copy may exist. A
+    /// tree that holds a record of lost keys is refused by releases that do
+    /// not know them.
+    ///
+    /// Only damage counts: a block that a second read from the file still
+    /// finds corrupt, and that page ECC does not recover. An I/O error fails
+    /// the compaction either way, and so does damage to a table's block index,
+    /// range tombstones or delete bitmap.
+    ///
+    /// [`AbstractTree::damaged_ranges`]: crate::AbstractTree::damaged_ranges
+    /// [`AbstractTree::remove_range`]: crate::AbstractTree::remove_range
+    /// [`AbstractTree::restore_file`]: crate::AbstractTree::restore_file
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Config, SequenceNumberCounter};
+    /// # let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(
+    ///     folder.path(),
+    ///     SequenceNumberCounter::default(),
+    ///     SequenceNumberCounter::default(),
+    /// )
+    /// .salvage_on_compaction(true)
+    /// .open()?;
+    ///
+    /// assert!(tree.damaged_ranges()?.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn salvage_on_compaction(mut self, enabled: bool) -> Self {
+        self.salvage_on_compaction = enabled;
+        self
     }
 
     /// Sets the minimum total input size (bytes) for a compaction to be split

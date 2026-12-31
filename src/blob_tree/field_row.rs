@@ -79,7 +79,9 @@
 //! significant bit first), one descriptor per field (its little-endian `u16`
 //! column identifier, then its type's wire tag and width byte, as the columnar
 //! format writes them), then each cell as a little-endian `u32` length and its
-//! bytes. A reference cell holds an encoded blob indirection.
+//! bytes. A reference cell holds an encoded blob indirection. A cell with its
+//! owning bit set and its reference bit clear is lost: its object was damaged,
+//! and it holds the size the object had, a little-endian `u32`.
 //!
 //! The logical value a plain read returns is the fields in order, with every
 //! reference replaced by the bytes of its object, framed as the columnar
@@ -89,7 +91,6 @@
 use alloc::vec::Vec;
 
 use super::handle::BlobIndirection;
-use crate::coding::Decode;
 pub use crate::table::column_type::TypeTag;
 use crate::{Error, UserKey, vlog::BlobFileId};
 
@@ -229,24 +230,29 @@ impl RowCells {
     ///
     /// # Errors
     ///
-    /// Returns an error if the stored row is malformed.
+    /// Returns an error if the stored row is malformed, and
+    /// [`Error::Damaged`] if a compaction recorded the object of one of its
+    /// fields as lost: [`Self::resolve`] still reads the other fields.
     pub fn fields(&self) -> crate::Result<Vec<Field<'_>>> {
-        Ok(decode_row(&self.row)?
+        decode_row(&self.row)?
             .into_iter()
-            .map(|field| Field {
-                column: field.column,
-                tag: field.tag,
-                cell: match field.cell {
-                    RowCell::Value(bytes) => Cell::Value(bytes),
-                    RowCell::Ref { indirection, .. } => Cell::Ref(BlobRef {
-                        indirection,
-                        key: &self.key,
-                        tree: self.read.tree,
-                        source: self.read.token.version(),
-                    }),
-                },
+            .map(|field| {
+                Ok(Field {
+                    column: field.column,
+                    tag: field.tag,
+                    cell: match field.cell {
+                        RowCell::Value(bytes) => Cell::Value(bytes),
+                        RowCell::Ref { indirection, .. } => Cell::Ref(BlobRef {
+                            indirection,
+                            key: &self.key,
+                            tree: self.read.tree,
+                            source: self.read.token.version(),
+                        }),
+                        RowCell::Lost { .. } => return Err(lost_value(&self.key)),
+                    },
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// The bytes of the field in `column`: its own for a value cell, its
@@ -256,13 +262,14 @@ impl RowCells {
     /// # Errors
     ///
     /// Returns an error if the stored row is malformed or the object cannot
-    /// be read.
+    /// be read, [`Error::Damaged`] if a compaction recorded it as lost.
     pub fn resolve(&self, column: u16) -> crate::Result<Option<crate::Slice>> {
         let fields = decode_row(&self.row)?;
         let Some(field) = fields.iter().find(|field| field.column == column) else {
             return Ok(None);
         };
         match &field.cell {
+            RowCell::Lost { .. } => Err(lost_value(&self.key)),
             RowCell::Value(bytes) => Ok(Some(crate::Slice::from(*bytes))),
             RowCell::Ref { indirection, .. } => {
                 let object =
@@ -440,6 +447,7 @@ impl BaseCells<'_> {
                 // A stored cell is at most `u32::MAX` bytes.
                 RowCell::Value(bytes) => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
                 RowCell::Ref { indirection, .. } => indirection.size,
+                RowCell::Lost { size } => size,
             },
         })
     }
@@ -450,7 +458,7 @@ impl BaseCells<'_> {
     /// # Errors
     ///
     /// Returns an error if the object cannot be read or differs from the
-    /// size its reference records.
+    /// size its reference records, [`Error::Damaged`] if it was lost.
     pub fn cell(&self, column: u16) -> crate::Result<Option<crate::UserValue>> {
         let Ok(at) = self
             .fields
@@ -462,6 +470,7 @@ impl BaseCells<'_> {
             return Ok(None);
         };
         match &field.cell {
+            RowCell::Lost { .. } => Err(lost_value(self.key)),
             RowCell::Value(bytes) => Ok(Some(crate::UserValue::from(*bytes))),
             RowCell::Ref { indirection, .. } => {
                 let object = self.objects.object(self.key, indirection)?;
@@ -558,6 +567,7 @@ pub(crate) fn merge_cells_placed(
                             indirection,
                             owner: false,
                         },
+                        RowCell::Lost { size } => RowCell::Lost { size },
                     },
                 }
             }
@@ -577,8 +587,8 @@ pub(crate) fn merge_cells_placed(
     encode_row(&fields)
 }
 
-/// A cell of an encoded row: its bytes, or the indirection of its object and
-/// whether this row owns it.
+/// A cell of an encoded row: its bytes, the indirection of its object and
+/// whether this row owns it, or the size its object had before damage took it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RowCell<'a> {
     Value(&'a [u8]),
@@ -586,6 +596,81 @@ pub(crate) enum RowCell<'a> {
         indirection: BlobIndirection,
         owner: bool,
     },
+    Lost {
+        size: u32,
+    },
+}
+
+/// Why a value of `key`, or a cell of it, cannot be read: it was lost to
+/// damage. For a reader that does not know the row's seqno, so the range spans
+/// every version of the key; [`InternalKey::damaged`](crate::key::InternalKey::damaged)
+/// is for one that does.
+#[cold]
+pub(crate) fn lost_value(key: &[u8]) -> Error {
+    let key = UserKey::from(key);
+    Error::Damaged(alloc::boxed::Box::new(crate::DamagedRange::new(
+        key.clone(),
+        key,
+        0,
+        crate::seqno::MAX_SEQNO,
+    )))
+}
+
+/// A row some of whose objects were lost (see [`mark_lost_cells`]).
+pub(crate) struct MarkedRow {
+    /// The row with those cells marked as lost.
+    pub row: Vec<u8>,
+    /// A row of the references it no longer holds, for the blob accounting.
+    pub released: Vec<u8>,
+}
+
+/// `row` with every reference `is_lost` answers for marked as lost, `None`
+/// when it holds no such reference.
+///
+/// # Errors
+///
+/// Returns an error if the row is malformed (see [`decode_row`]).
+pub(crate) fn mark_lost_cells(
+    row: &[u8],
+    mut is_lost: impl FnMut(&BlobIndirection) -> bool,
+) -> crate::Result<Option<MarkedRow>> {
+    let mut fields = decode_row(row)?;
+    let mut released = Vec::new();
+    for field in &mut fields {
+        if let RowCell::Ref { indirection, .. } = field.cell
+            && is_lost(&indirection)
+        {
+            released.push(*field);
+            field.cell = RowCell::Lost {
+                size: indirection.size,
+            };
+        }
+    }
+    if released.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(MarkedRow {
+        row: encode_row(&fields)?,
+        released: encode_row(&released)?,
+    }))
+}
+
+/// Whether a cell of `row` is lost to damage.
+///
+/// # Errors
+///
+/// Returns an error if the row is malformed (see [`decode_row`]).
+pub(crate) fn holds_lost_cell(row: &[u8]) -> crate::Result<bool> {
+    // A lost cell is an owner bit without its reference bit: the bitmaps
+    // alone answer, so a table's writer asks this of every row it writes.
+    let count = row
+        .first_chunk::<2>()
+        .map(|b| usize::from(u16::from_le_bytes(*b)))
+        .ok_or(CORRUPT)?;
+    let bitmap_len = count.div_ceil(8);
+    let refs = row.get(2..2 + bitmap_len).ok_or(CORRUPT)?;
+    let owners = row.get(2 + bitmap_len..2 + 2 * bitmap_len).ok_or(CORRUPT)?;
+    Ok(refs.iter().zip(owners).any(|(r, o)| o & !r != 0))
 }
 
 /// A field of an encoded row: its column identifier, its type and its cell.
@@ -612,6 +697,9 @@ const CORRUPT: Error = Error::InvalidHeader("field row: malformed cell row");
 
 /// Bytes a field's descriptor takes: its column id, type tag and width.
 const DESCRIPTOR_LEN: usize = 4;
+
+/// Bytes of a lost cell: the size its object had.
+const LOST_CELL_LEN: usize = 4;
 
 /// The first column id a field may take: the ids below it name the key, the
 /// seqno and the value type in a columnar table.
@@ -665,6 +753,7 @@ pub(crate) fn order_fields(fields: &mut [RowField<'_>]) -> crate::Result<()> {
             let len = match field.cell {
                 RowCell::Value(bytes) => bytes.len(),
                 RowCell::Ref { indirection, .. } => indirection.size as usize,
+                RowCell::Lost { size } => size as usize,
             };
             if len != usize::from(width) {
                 return Err(Error::CellRow("a field is not its type's width"));
@@ -699,6 +788,9 @@ pub(crate) fn encode_row(fields: &[RowField<'_>]) -> crate::Result<Vec<u8>> {
                 total = total.checked_add(4 + bytes.len()).ok_or_else(too_long)?;
             }
             RowCell::Ref { .. } => refs += 1,
+            RowCell::Lost { .. } => {
+                total = total.checked_add(4 + LOST_CELL_LEN).ok_or_else(too_long)?;
+            }
         }
     }
     // A reference is sized at the longest indirection, so each is encoded
@@ -733,8 +825,14 @@ pub(crate) fn encode_row(fields: &[RowField<'_>]) -> crate::Result<Vec<u8>> {
         out.push(width);
     }
     for (i, field) in fields.iter().enumerate() {
+        let lost_size;
         let bytes: &[u8] = match &field.cell {
             RowCell::Value(bytes) => bytes,
+            RowCell::Lost { size } => {
+                set_bit(&mut out, owners_at, i);
+                lost_size = size.to_le_bytes();
+                &lost_size
+            }
             RowCell::Ref { indirection, owner } => {
                 set_bit(&mut out, refs_at, i);
                 if *owner {
@@ -766,9 +864,9 @@ fn bit(bitmap: &[u8], i: usize) -> bool {
 /// # Errors
 ///
 /// Returns an error if the row is truncated, carries trailing bytes, names a
-/// type that does not exist, marks a value cell as owning, holds a reference
-/// cell that is not one indirection, or holds a fixed-width field of another
-/// width.
+/// type that does not exist, holds a reference cell that is not one
+/// indirection or a lost cell that is not one size, or holds a fixed-width
+/// field of another width.
 pub(crate) fn decode_row(row: &[u8]) -> crate::Result<Vec<RowField<'_>>> {
     let count = row
         .first_chunk::<2>()
@@ -806,13 +904,16 @@ pub(crate) fn decode_row(row: &[u8]) -> crate::Result<Vec<RowField<'_>>> {
         let owner = bit(owners, i);
         let cell = if bit(refs, i) {
             let mut reader = bytes;
-            let indirection = BlobIndirection::decode_from(&mut reader)?;
+            let indirection = BlobIndirection::take_from(&mut reader).ok_or(CORRUPT)?;
             if !reader.is_empty() {
                 return Err(CORRUPT);
             }
             RowCell::Ref { indirection, owner }
         } else if owner {
-            return Err(CORRUPT);
+            let size = <[u8; LOST_CELL_LEN]>::try_from(bytes).map_err(|_| CORRUPT)?;
+            RowCell::Lost {
+                size: u32::from_le_bytes(size),
+            }
         } else {
             RowCell::Value(bytes)
         };
@@ -823,6 +924,7 @@ pub(crate) fn decode_row(row: &[u8]) -> crate::Result<Vec<RowField<'_>>> {
             let len = match &cell {
                 RowCell::Value(bytes) => bytes.len(),
                 RowCell::Ref { indirection, .. } => indirection.size as usize,
+                RowCell::Lost { size } => *size as usize,
             };
             if len != usize::from(width) {
                 return Err(CORRUPT);
@@ -848,7 +950,7 @@ pub(crate) fn row_refs(row: &[u8]) -> crate::Result<Vec<(BlobIndirection, bool)>
         .into_iter()
         .filter_map(|field| match field.cell {
             RowCell::Ref { indirection, owner } => Some((indirection, owner)),
-            RowCell::Value(_) => None,
+            RowCell::Value(_) | RowCell::Lost { .. } => None,
         })
         .collect())
 }
@@ -873,6 +975,7 @@ pub(crate) fn logical_len(row: &[u8]) -> crate::Result<u32> {
         let cell_len = match field.cell {
             RowCell::Value(bytes) => u32::try_from(bytes.len()).map_err(|_| CORRUPT)?,
             RowCell::Ref { indirection, .. } => indirection.size,
+            RowCell::Lost { size } => size,
         };
         len = len
             .checked_add(frame_overhead(field.tag))
@@ -929,8 +1032,10 @@ pub(crate) fn separate_row(
 ///
 /// Returns an error if the row is malformed, `fetch` fails, or an object's
 /// length differs from the size its reference records (a dangling or
-/// mis-typed reference is an error, never an empty value).
+/// mis-typed reference is an error, never an empty value), and
+/// [`Error::Damaged`] of `key`, the row's, if a cell is lost.
 pub(crate) fn resolve_row(
+    key: &crate::key::InternalKey,
     row: &[u8],
     mut fetch: impl FnMut(&BlobIndirection) -> crate::Result<crate::Slice>,
 ) -> crate::Result<Vec<u8>> {
@@ -939,6 +1044,7 @@ pub(crate) fn resolve_row(
     for field in fields {
         let prefixed = frame_overhead(field.tag) > 0;
         match field.cell {
+            RowCell::Lost { .. } => return Err(key.damaged()),
             RowCell::Value(bytes) => {
                 if prefixed {
                     let len = u32::try_from(bytes.len()).map_err(|_| CORRUPT)?;

@@ -5217,6 +5217,66 @@ fn a_block_that_failed_its_footer_out_of_a_window_is_read_again_from_the_file() 
     Ok(())
 }
 
+/// An iterator set to another range without a lower bound starts at the
+/// table's first key under a comparator that orders the empty key last, over
+/// each kind of block index.
+#[test]
+fn a_reseek_without_a_lower_bound_reads_from_the_start_in_any_key_order() -> crate::Result<()> {
+    struct Descending;
+    impl crate::comparator::UserComparator for Descending {
+        fn name(&self) -> &'static str {
+            "descending"
+        }
+        fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+            b.cmp(a)
+        }
+    }
+
+    let dir = tempdir()?;
+    for (at, (partitioned, pinned)) in [(false, true), (false, false), (true, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let file = dir.path().join(at.to_string());
+        let mut writer = Writer::new(file.clone(), 0, 0, Arc::new(StdFs))?.use_data_block_size(64);
+        if partitioned {
+            writer = writer.use_partitioned_index().use_index_partition_size(64);
+        }
+        let keys: Vec<UserKey> = (0..100u8).rev().map(|key| UserKey::from([key])).collect();
+        for key in &keys {
+            writer.write(InternalValue::from_components(
+                key.clone(),
+                vec![7u8; 40],
+                1,
+                crate::ValueType::Value,
+            ))?;
+        }
+        let (_, checksum) = writer
+            .finish()?
+            .expect("finish() returns Some after writing data items");
+        let mut params = test_recover_params(file, checksum);
+        params.comparator = Arc::new(Descending);
+        params.pin_index = pinned;
+        let table = Table::recover(params)?;
+        let case = format!("partitioned: {partitioned}, pinned: {pinned}");
+        let read = |scan: &mut dyn Iterator<Item = crate::Result<InternalValue>>| {
+            scan.map(|row| row.map(|row| row.key.user_key))
+                .collect::<crate::Result<Vec<_>>>()
+        };
+
+        let mut scan = table.range_iter(keys[70].clone()..);
+        assert_eq!(read(&mut scan)?, keys[70..], "{case}");
+        table.reseek_range(&mut scan, ..);
+        assert_eq!(read(&mut scan)?, keys, "all of it, {case}");
+        table.reseek_range(&mut scan, ..keys[30].clone());
+        assert_eq!(read(&mut scan)?, keys[..30], "the front, {case}");
+        table.reseek_range(&mut scan, ..);
+        let back = read(&mut scan.by_ref().rev())?;
+        assert!(back.iter().eq(keys.iter().rev()), "backwards, {case}");
+    }
+    Ok(())
+}
+
 /// A paced block read tells its pacer each portion it reads from the file,
 /// offset and length, before reading it: a block the cache serves is not read,
 /// so not paced, and a handle running past the end is paced for the portion

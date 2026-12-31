@@ -201,6 +201,10 @@ impl FullBlockIndex {
 pub struct Iter(OwnedIndexBlockIter);
 
 impl BlockIndexIter for Iter {
+    fn rewind(&mut self) {
+        self.0.rewind();
+    }
+
     fn seek_lower(&mut self, key: &[u8], seqno: SeqNo) -> bool {
         self.0.seek_lower(key, seqno)
     }

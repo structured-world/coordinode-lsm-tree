@@ -2,8 +2,11 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
+use super::damage::LostObjects;
 use crate::active_tombstone_set::ActiveTombstoneSet;
+use crate::blob_tree::field_row::holds_lost_cell;
 use crate::comparator::SharedComparator;
+use crate::damaged_range::DamageSweep;
 use crate::range_tombstone::RangeTombstone;
 use crate::{InternalValue, SeqNo, UserKey, UserValue, ValueType, merge_operator::MergeOperator};
 use alloc::collections::VecDeque;
@@ -305,6 +308,16 @@ pub(crate) struct CompactionStream<'a, I: Iterator<Item = Item>, F: StreamFilter
     /// fold leaves such a chain to one that can, rather than fold it through
     /// the whole-value merge into what a read would not return.
     cell_merge: bool,
+
+    /// The ranges of keys the tree lost versions of, `None` when it lost none.
+    damage: Option<DamageSweep>,
+
+    /// The values in blob files that cannot be read back, `None` when none is
+    /// known.
+    lost_objects: Option<LostObjects>,
+
+    /// Whether the row last taken from the input was rewritten as lost.
+    taken_lost: bool,
 }
 
 impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
@@ -330,6 +343,9 @@ impl<I: Iterator<Item = Item>> CompactionStream<'_, I, NoFilter> {
             transform_marker: None,
             key_ended: false,
             cell_merge: false,
+            damage: None,
+            lost_objects: None,
+            taken_lost: false,
         }
     }
 }
@@ -356,7 +372,83 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             transform_marker: self.transform_marker,
             key_ended: self.key_ended,
             cell_merge: self.cell_merge,
+            damage: self.damage,
+            lost_objects: self.lost_objects,
+            taken_lost: self.taken_lost,
         }
+    }
+
+    /// Declares the values in blob files that cannot be read back: a row
+    /// pointing at one is rewritten to say so.
+    #[must_use]
+    pub(crate) fn with_lost_objects(mut self, lost: Option<LostObjects>) -> Self {
+        self.lost_objects = lost;
+        self
+    }
+
+    /// The next entry of the input, rewritten where it points at a value that
+    /// is lost.
+    fn take_next(&mut self) -> Option<Item> {
+        let mut next = self.inner.next()?;
+        if let Some(lost) = &self.lost_objects
+            && let Ok(row) = &mut next
+        {
+            self.taken_lost = false;
+            match lost.mark(row) {
+                Ok(None) => {}
+                Ok(Some(released)) => {
+                    self.taken_lost = true;
+                    if let Some(watcher) = &mut self.dropped_callback {
+                        watcher.on_dropped(&released);
+                    }
+                    self.note_transform();
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(next)
+    }
+
+    /// Whether `emitted`, the row last emitted, was rewritten as lost by this
+    /// stream, rather than read so from the input.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the row of cells is malformed.
+    pub(crate) fn emitted_newly_lost(&self, emitted: &InternalValue) -> crate::Result<bool> {
+        // Nothing is taken past a rewritten row until it is emitted, dropped or
+        // folded away: a declined chain ends with it in `pending`, ahead of the
+        // input. What replaces a dropped one holds nothing lost.
+        Ok(self.taken_lost
+            && self.pending.is_empty()
+            && (emitted.key.value_type.is_damaged()
+                || (emitted.key.value_type == ValueType::CellRow
+                    && holds_lost_cell(&emitted.value)?)))
+    }
+
+    /// Declares the ranges of keys the tree lost versions of, whether the lost
+    /// blocks were this stream's inputs or not: what it does not see of such a
+    /// key may be anything, so it neither takes the key for absent under a
+    /// tombstone nor folds operands across what was lost.
+    #[must_use]
+    pub(crate) fn with_damaged_ranges(
+        mut self,
+        ranges: Vec<crate::DamagedRange>,
+        comparator: &SharedComparator,
+    ) -> Self {
+        self.damage = (!ranges.is_empty()).then(|| DamageSweep::new(ranges, comparator.clone()));
+        self
+    }
+
+    /// Whether the versions under `head`, an entry of a key that lost versions
+    /// up to seqno `highest_lost`, go: every servable snapshot is answered
+    /// by a head newer than all that was lost.
+    ///
+    /// A weak tombstone answers for the one put it deletes, so it keeps it.
+    fn settles_lost_key(&self, head: &InternalValue, highest_lost: SeqNo) -> bool {
+        head.key.seqno > highest_lost
+            && head.key.seqno < self.gc_watermark
+            && (head.key.value_type.is_put() || head.key.value_type == ValueType::Tombstone)
     }
 
     /// Declares that the tree has a cell merge operator (see the
@@ -662,7 +754,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             }
 
             #[expect(clippy::expect_used, reason = "we just checked peek is Some")]
-            let next = self.inner.next().expect("peeked value should exist")?;
+            let next = self.take_next().expect("peeked value should exist")?;
 
             match next.key.value_type {
                 ValueType::MergeOperand => {
@@ -681,7 +773,10 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                 // type, so nothing tells the two apart, and that release
                 // already read it as a put when it was the newest version and
                 // collected the versions under it in its own compaction.
-                ValueType::Value | ValueType::Indirection | ValueType::CellRow => {
+                ValueType::Value
+                | ValueType::Indirection
+                | ValueType::CellRow
+                | ValueType::DamagedValue => {
                     found_boundary = true;
                     // A covered base is not a base: the tombstone hides it from
                     // every reader. Where this compaction may delete it, it
@@ -715,6 +810,21 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                             watcher.on_dropped(&next);
                         }
                         self.note_transform();
+                    } else if next.key.value_type.is_damaged()
+                        || (next.key.value_type == ValueType::CellRow
+                            && holds_lost_cell(&next.value)?)
+                    {
+                        // Nothing to fold onto, or not all of it: the operands
+                        // stay over the lost base, and a read that needs what
+                        // was lost fails.
+                        collected.push(next);
+                        let mut iter = collected.into_iter();
+                        #[expect(clippy::expect_used, reason = "collected always has head")]
+                        let first = iter
+                            .next()
+                            .expect("collected should contain at least one element");
+                        self.pending.extend(iter);
+                        return Ok(first);
                     } else if cells && next.key.value_type == ValueType::CellRow {
                         // The fold replaces the base row. The objects it owned
                         // pass to the merged row where it keeps them, and are
@@ -1169,7 +1279,7 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             // a base queued behind it.
             let pending = self.pending.pop_front();
             let declined = pending.is_some();
-            let next = pending.map_or_else(|| self.inner.next(), |e| Some(Ok(e)));
+            let next = pending.map_or_else(|| self.take_next(), |e| Some(Ok(e)));
             let mut head = fail_iter!(next?);
             self.key_ended = false;
 
@@ -1179,7 +1289,9 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
             // blob no table references. Nothing below changes the head's key
             // or seqno, so the answer holds for the emit at the end too.
             let covered = self.covered_and_deletable(head.key.user_key.as_ref(), head.key.seqno);
-            if !head.is_tombstone() && !covered {
+            // Nor is it asked about a value lost to damage: there is none to
+            // show it.
+            if !head.is_tombstone() && !head.key.value_type.is_damaged() && !covered {
                 match fail_iter!(self.filter.filter_item(&head)) {
                     StreamFilterVerdict::Keep => { /* Do nothing */ }
                     StreamFilterVerdict::Replace((new_type, new_value)) => {
@@ -1207,6 +1319,19 @@ impl<'a, I: Iterator<Item = Item>, F: StreamFilter + 'a> CompactionStream<'a, I,
                     }
                 }
             }
+            // A key that lost versions keeps its rows as they are: a read
+            // tells by them, and by their seqnos, whether it needs what was
+            // lost.
+            if let Some(damage) = &mut self.damage
+                && !covered
+                && let Some(highest_lost) = damage.highest_lost_of(head.key.user_key.as_ref())
+            {
+                if self.settles_lost_key(&head, highest_lost) {
+                    fail_iter!(self.drain_key(&head.key.user_key));
+                }
+                return Some(Ok(head));
+            }
+
             // The merge arms below see an operand only where it may fold: still
             // an operand once the filter has spoken (a removed one is a
             // tombstone, which folds nothing), and not one a declined chain

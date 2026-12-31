@@ -8,6 +8,7 @@ struct FakeTable {
     id: u64,
     key_range: KeyRange,
     tombstones: bool,
+    damaged: bool,
 }
 
 impl Ranged for FakeTable {
@@ -16,9 +17,13 @@ impl Ranged for FakeTable {
     }
 }
 
-impl HoldsRangeTombstones for FakeTable {
+impl HoldsRanges for FakeTable {
     fn holds_range_tombstones(&self) -> bool {
         self.tombstones
+    }
+
+    fn holds_damaged_ranges(&self) -> bool {
+        self.damaged
     }
 }
 
@@ -27,6 +32,7 @@ fn s(id: u64, min: &str, max: &str) -> FakeTable {
         id,
         key_range: KeyRange::new((min.as_bytes().into(), max.as_bytes().into())),
         tombstones: false,
+        damaged: false,
     }
 }
 
@@ -43,7 +49,26 @@ fn run(items: Vec<FakeTable>) -> Run<FakeTable> {
     Run {
         items,
         range_tombstones: OnceBool::new(),
+        damaged_ranges: OnceBool::new(),
     }
+}
+
+/// The run answers whether an item holds a damaged range, and every change of
+/// its items asks again rather than serving the cached answer.
+#[test]
+fn run_holds_damaged_ranges_follows_its_items() {
+    let mut run = run(vec![s(0, "a", "d")]);
+    assert!(!run.holds_damaged_ranges());
+
+    run.push_lexicographic(FakeTable {
+        damaged: true,
+        ..s(1, "e", "j")
+    });
+    assert!(run.holds_damaged_ranges(), "after a push");
+    assert!(run.clone().holds_damaged_ranges(), "in a copy");
+
+    run.retain(|t| t.id != 1);
+    assert!(!run.holds_damaged_ranges(), "after a retain");
 }
 
 /// The run answers whether an item holds a range tombstone, and every change

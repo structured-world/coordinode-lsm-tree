@@ -30,6 +30,11 @@ pub enum ValueType {
     /// file (see [`crate::blob_tree::field_row`]). Reads as a put, like a
     /// value, with each referenced cell resolved to its object.
     CellRow = 5,
+
+    /// A value lost to damage in the blob file that held it. The row is known
+    /// to have been a put at its seqno; a read of it fails with
+    /// [`crate::Error::Damaged`].
+    DamagedValue = 6,
 }
 
 impl ValueType {
@@ -40,9 +45,18 @@ impl ValueType {
     }
 
     /// Whether the entry is a put in any of its physical forms: a value, a
-    /// value kept in a blob file, or a row written as cells.
+    /// value kept in a blob file, a row written as cells, or a value lost to
+    /// damage.
     pub(crate) fn is_put(self) -> bool {
-        matches!(self, Self::Value | Self::Indirection | Self::CellRow)
+        matches!(
+            self,
+            Self::Value | Self::Indirection | Self::CellRow | Self::DamagedValue
+        )
+    }
+
+    /// Whether the entry is a put whose value was lost to damage.
+    pub(crate) fn is_damaged(self) -> bool {
+        self == Self::DamagedValue
     }
 
     pub(crate) fn is_indirection(self) -> bool {
@@ -72,6 +86,7 @@ impl TryFrom<u8> for ValueType {
             3 => Ok(Self::MergeOperand),
             4 => Ok(Self::Indirection),
             5 => Ok(Self::CellRow),
+            6 => Ok(Self::DamagedValue),
             _ => Err(()),
         }
     }
@@ -86,6 +101,7 @@ impl From<ValueType> for u8 {
             ValueType::MergeOperand => 3,
             ValueType::Indirection => 4,
             ValueType::CellRow => 5,
+            ValueType::DamagedValue => 6,
         }
     }
 }

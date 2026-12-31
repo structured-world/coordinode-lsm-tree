@@ -59,6 +59,7 @@
 //! authoritative bottom.
 
 use crate::active_tombstone_set::ActiveTombstoneSet;
+use crate::damaged_range::{DamageSweep, DamagedRange};
 use crate::range_tombstone::RangeTombstone;
 use crate::{InternalValue, SeqNo, comparator::SharedComparator};
 #[cfg(not(feature = "std"))]
@@ -89,6 +90,9 @@ pub(super) struct BottommostSeqnoZeroer<I> {
     /// Whether a zeroing has already been reported, so the shared counter is
     /// touched once per run rather than once per entry.
     zeroed_any: bool,
+    /// The keys with versions lost to damage, `None` when no table lists one.
+    /// A zeroed version of such a key would sort below the lost ones.
+    damage: Option<DamageSweep>,
 }
 
 impl<I> BottommostSeqnoZeroer<I> {
@@ -111,7 +115,16 @@ impl<I> BottommostSeqnoZeroer<I> {
             tombstones_sorted: false,
             gc_balance,
             zeroed_any: false,
+            damage: None,
         }
+    }
+
+    /// Leaves the seqnos of the keys within `ranges` as they are.
+    #[must_use]
+    pub(super) fn with_damaged_ranges(mut self, ranges: Vec<DamagedRange>) -> Self {
+        self.damage =
+            (!ranges.is_empty()).then(|| DamageSweep::new(ranges, self.comparator.clone()));
+        self
     }
 
     /// Returns `true` if any range tombstone covers `key` (any seqno). Keys
@@ -153,6 +166,11 @@ where
     pub(super) fn next_starts_key(&self) -> bool {
         self.inner.next_starts_key()
     }
+
+    /// See [`super::stream::CompactionStream::emitted_newly_lost`].
+    pub(super) fn emitted_newly_lost(&self, emitted: &InternalValue) -> crate::Result<bool> {
+        self.inner.emitted_newly_lost(emitted)
+    }
 }
 
 impl<I: Iterator<Item = crate::Result<InternalValue>>> Iterator for BottommostSeqnoZeroer<I> {
@@ -167,6 +185,10 @@ impl<I: Iterator<Item = crate::Result<InternalValue>>> Iterator for BottommostSe
                 if kv.key.seqno > 0
                     && kv.key.seqno < self.gc_watermark
                     && !self.covered(kv.key.user_key.as_ref())
+                    && self
+                        .damage
+                        .as_mut()
+                        .is_none_or(|damage| damage.highest_lost_of(&kv.key.user_key).is_none())
                 {
                     kv.key.seqno = 0;
                     // The version comes out at a seqno it never had, so a

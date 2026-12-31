@@ -34,6 +34,12 @@ impl<'a> Iter<'a> {
         }
     }
 
+    /// Starts the walk over at both ends of `block`, the block it walks. Asks
+    /// the comparator nothing: no key is below every other under each of them.
+    pub(crate) fn rewind(&mut self, block: &'a crate::table::IndexBlock) {
+        self.decoder = Decoder::new(&block.inner).double_ended_peekable();
+    }
+
     /// Whether an end stopped at an entry that does not decode, which `next`,
     /// `next_back` and a seek report as the end of the block.
     pub(crate) fn damaged(&mut self) -> bool {

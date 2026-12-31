@@ -20,6 +20,9 @@ pub(crate) struct Metadata {
     /// Weak tombstone + value pairs that become reclaimable when GC watermark advances
     pub weak_tombstone_reclaimable_count: usize,
 
+    /// Rows whose value, or a cell of it, was lost to damage
+    pub damaged_value_count: u64,
+
     /// Written key count (unique keys)
     pub key_count: usize,
 
@@ -80,6 +83,7 @@ impl Default for Metadata {
             tombstone_count: 0,
             weak_tombstone_count: 0,
             weak_tombstone_reclaimable_count: 0,
+            damaged_value_count: 0,
             key_count: 0,
             filter_hashes: 0,
             filter_partition_hashes: 0,

@@ -8,7 +8,6 @@ pub mod field_row;
 mod gc;
 pub mod handle;
 pub mod ingest;
-#[cfg(feature = "std")]
 pub(crate) mod links;
 pub(crate) mod overwritten;
 pub(crate) mod released;
@@ -21,7 +20,6 @@ use crate::tree::inner::{FlushGuard, VersionsWriteGuard};
 use crate::{
     Config, Memtable, ScanSinceEvent, SeqNo, TableId, TreeId, UserKey, UserValue,
     abstract_tree::{AbstractTree, RangeItem},
-    coding::Decode,
     iter_guard::{IterGuard, IterGuardImpl},
     table::Table,
     tree::inner::MemtableId,
@@ -112,6 +110,8 @@ impl IterGuard for Guard {
             Ok(BlobIndirection::decode_slice(&kv.value)?.size)
         } else if kv.key.value_type.is_cell_row() {
             field_row::logical_len(&kv.value)
+        } else if kv.key.value_type.is_damaged() {
+            Err(kv.key.damaged())
         } else {
             #[expect(clippy::cast_possible_truncation, reason = "values are u32 max length")]
             Ok(kv.value.len() as u32)
@@ -159,6 +159,7 @@ fn resolve(
             tree.metrics(),
             kv,
         ),
+        (_, None) if kv.key.value_type.is_damaged() => Err(kv.key.damaged()),
         (_, None) => Ok((kv.key.user_key, kv.value)),
     }
 }
@@ -302,6 +303,7 @@ fn change_event(
         let mut cells = Vec::new();
         for field in field_row::decode_row(&entry.value)? {
             let value = match field.cell {
+                field_row::RowCell::Lost { .. } => return Err(entry.key.damaged()),
                 field_row::RowCell::Value(bytes) => UserValue::from(bytes),
                 field_row::RowCell::Ref { indirection, .. } => {
                     let object = accessor
@@ -393,7 +395,7 @@ pub(crate) fn resolve_value_handle(
             Some(metrics),
         )
         .reading(read);
-        let value = field_row::resolve_row(&item.value, |vptr| {
+        let value = field_row::resolve_row(&item.key, &item.value, |vptr| {
             if let Some(value) = prefetched_value(prefetched, &vptr.vhandle) {
                 return Ok(value);
             }
@@ -440,6 +442,8 @@ pub(crate) fn resolve_value_handle(
             )?
             .ok_or_else(missing_indirection_blob)?;
         Ok((item.key.user_key, value))
+    } else if item.key.value_type.is_damaged() {
+        Err(item.key.damaged())
     } else {
         let k = item.key.user_key;
         let v = item.value;
@@ -941,8 +945,12 @@ impl BlobSource {
             Ok(bytes.slice(from..to))
         };
         let mut decoded = 0;
-        let parsed =
-            reader::Reader::decode(read.blob_file, &frame_bytes(start, end)?, &mut decoded);
+        let parsed = reader::Reader::decode_at(
+            read.blob_file,
+            read.vhandle.frame,
+            &frame_bytes(start, end)?,
+            &mut decoded,
+        );
         accessor.count_decoded(decoded);
         let frame = parsed?;
         let head_len = usize::try_from(end - start).map_err(|_| malformed())?;
@@ -1368,7 +1376,8 @@ impl BlobTree {
     /// # Errors
     ///
     /// Returns `Err` if reading the index, a data block, or a referenced blob
-    /// fails.
+    /// fails, and [`Error::Damaged`](crate::Error::Damaged) when a compaction
+    /// recorded as lost what may have been written since `target_seqno`.
     pub fn scan_since_seqno(
         &self,
         target_seqno: SeqNo,
@@ -1753,7 +1762,11 @@ impl BlobTree {
             item
         };
         if !item.key.value_type.is_cell_row() {
-            return Err(crate::Error::BlobRef("the key's version is not a cell row"));
+            return Err(if item.key.value_type.is_damaged() {
+                item.key.damaged()
+            } else {
+                crate::Error::BlobRef("the key's version is not a cell row")
+            });
         }
         Ok(Some(field_row::RowCells {
             key: item.key.user_key,
@@ -1828,6 +1841,8 @@ impl BlobTree {
                 row: item.value,
                 read: Arc::clone(&read),
             })),
+            // Whether it was written as cells is lost with the value.
+            Ok(item) if item.key.value_type.is_damaged() => Some(Err(item.key.damaged())),
             Ok(_) => None,
             Err(e) => Some(Err(e)),
         })))
@@ -2753,11 +2768,11 @@ impl AbstractTree for BlobTree {
         };
 
         Ok(Some(if item.key.value_type.is_indirection() {
-            let mut cursor = crate::io::Cursor::new(item.value);
-            let vptr = BlobIndirection::decode_from(&mut cursor)?;
-            vptr.size
+            BlobIndirection::decode_slice(&item.value)?.size
         } else if item.key.value_type.is_cell_row() {
             field_row::logical_len(&item.value)?
+        } else if item.key.value_type.is_damaged() {
+            return Err(item.key.damaged());
         } else {
             #[expect(clippy::cast_possible_truncation, reason = "values are u32 length max")]
             {
@@ -3386,6 +3401,11 @@ impl AbstractTree for BlobTree {
 
     fn get_highest_persisted_seqno(&self) -> Option<SeqNo> {
         self.index.get_highest_persisted_seqno()
+    }
+
+    fn damaged_ranges(&self) -> crate::Result<Vec<crate::DamagedRange>> {
+        // Where a value lost with its blob frame is listed too: at its entry.
+        self.index.damaged_ranges()
     }
 
     fn oldest_retained_seqno(&self) -> SeqNo {

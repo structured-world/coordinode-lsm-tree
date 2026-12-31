@@ -743,6 +743,10 @@ pub enum Error {
     /// stays as it is: put it back with
     /// [`AbstractTree::restore_file`](crate::AbstractTree::restore_file) or
     /// [`Config::restore_file`](crate::Config::restore_file) and compact again.
+    ///
+    /// Under
+    /// [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction)
+    /// only damage outside the file's data blocks and frames ends here.
     #[cfg(feature = "std")]
     CutOverDamage {
         /// The damaged file.
@@ -759,6 +763,18 @@ pub enum Error {
     /// Repeating the call settles it. The payload is the sync's failure.
     #[cfg(feature = "std")]
     RestoreOutcomeUnknown(alloc::boxed::Box<Self>),
+
+    /// The answer was lost: a compaction could not read back the block or blob
+    /// value that held it and, asked by
+    /// [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction),
+    /// recorded that instead of failing.
+    ///
+    /// What the read would otherwise answer with, an older version or nothing,
+    /// may be wrong. The error stays until the keys are written again: a point
+    /// read of a key answers once a newer version of it is written, and a scan
+    /// passes over the range once a
+    /// [`remove_range`](crate::AbstractTree::remove_range) covers it.
+    Damaged(alloc::boxed::Box<crate::DamagedRange>),
 }
 
 impl core::fmt::Display for Error {
@@ -797,6 +813,12 @@ impl core::fmt::Display for Error {
                 f,
                 ", but this release reads only format {expected}. The data is \
                  intact: open the store with the release that wrote it.",
+            );
+        }
+        if let Self::Damaged(range) = self {
+            return write!(
+                f,
+                "LsmTreeError: lost to damage, as a compaction recorded: keys {range}"
             );
         }
         write!(f, "LsmTreeError: {self:?}")
@@ -893,6 +915,27 @@ impl Error {
             Self::InstallOutcomeUnknown(cause) => cause.is_environmental(),
             _ => false,
         }
+    }
+
+    /// Whether reading one block or blob frame failed on its own bytes: they
+    /// do not match their checksum, do not decode, or were punched out.
+    ///
+    /// Any I/O error is outside it, whatever its kind, and so is one a
+    /// different key or dictionary would settle: the bytes may be intact.
+    #[must_use]
+    pub(crate) fn is_block_damage(&self) -> bool {
+        matches!(
+            self,
+            Self::Decompress(_)
+                | Self::Excised { .. }
+                | Self::ChecksumMismatch { .. }
+                | Self::HeaderCrcMismatch { .. }
+                | Self::InvalidTag(_)
+                | Self::InvalidTrailer
+                | Self::InvalidHeader(_)
+                | Self::DecompressedSizeTooLarge { .. }
+                | Self::PageEccUnrecoverable { .. }
+        )
     }
 
     /// Whether the error positively identifies damage on disk that a repair

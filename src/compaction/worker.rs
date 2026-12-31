@@ -146,6 +146,10 @@ pub(crate) struct Options {
     /// [`do_compaction`] gives each run its own, as it does `outputs`.
     pub(crate) work: Arc<super::work::WorkLedger>,
 
+    /// The damage this run met in its inputs. [`do_compaction`] gives each
+    /// run its own, as it does `outputs`.
+    pub(crate) damage: Arc<super::damage::DamageLedger>,
+
     /// The bytes the tree's persisted version holds on disk beyond the
     /// current one (see `SuperVersions::held_bytes`), read without the
     /// version lock a compaction may already hold.
@@ -184,6 +188,7 @@ impl Options {
             capacity: Arc::clone(&tree.compaction_capacity),
             outputs: super::output_ledger::OutputLedger::default(),
             work: Arc::default(),
+            damage: Arc::default(),
             held_bytes: Arc::clone(&tree.held_bytes),
 
             #[cfg(feature = "metrics")]
@@ -212,6 +217,16 @@ impl Options {
     pub(crate) fn defers_installs(&self) -> bool {
         self.config.compaction_durability == crate::config::CompactionDurability::Deferred
     }
+
+    /// What this attempt takes as lost in the files of `version`: one answer
+    /// for the whole of it. Asks no file of a tree that does not salvage.
+    pub(crate) fn known_losses(&self, version: &Version) -> Arc<super::damage::KnownLosses> {
+        if self.config.salvage_on_compaction {
+            self.damage.known_losses(version)
+        } else {
+            self.damage.no_known_losses()
+        }
+    }
 }
 
 /// How a compaction's file writer leaves its file at finish: unsynced when
@@ -227,7 +242,40 @@ pub(super) const fn blob_durability(deferred: bool) -> crate::config::FlushDurab
 /// Runs compaction task.
 ///
 /// This will block until the compactor is fully finished.
+///
+/// Under [`Config::salvage_on_compaction`] a run that failed on damage no run
+/// knew of is run again, which passes over it and records what it held. Each
+/// attempt after the first follows a new find, so they end.
 pub(crate) fn do_compaction(opts: &Options) -> crate::Result<CompactionResult> {
+    let mut damage = Arc::<super::damage::DamageLedger>::default();
+    let mut work = Arc::<super::work::WorkLedger>::default();
+    let result = loop {
+        match attempt_compaction(opts, &damage, &work) {
+            Err(e) if damage.found() => {
+                log::warn!("Compaction failed on damage ({e}), running again past it");
+                damage = Arc::new(damage.next_attempt());
+                work = Arc::new(work.next_attempt());
+            }
+            result => break result,
+        }
+    };
+    // Charged whether or not the run succeeded: a tight-space pass that fails
+    // after installing slices leaves them installed, and what they read and
+    // wrote was done.
+    let work = work.report();
+    #[cfg(feature = "metrics")]
+    opts.metrics.charge_compaction_work(&work);
+    let mut result = result?;
+    result.work = work;
+    result.damage_recorded = damage.recorded();
+    Ok(result)
+}
+
+fn attempt_compaction(
+    opts: &Options,
+    damage: &Arc<super::damage::DamageLedger>,
+    work: &Arc<super::work::WorkLedger>,
+) -> crate::Result<CompactionResult> {
     // Held until the run's syncs are done: a pool refill one of its claims
     // reserved runs then, never beside them, nor beside another write's.
     let refills = opts
@@ -241,7 +289,8 @@ pub(crate) fn do_compaction(opts: &Options) -> crate::Result<CompactionResult> {
     // are theirs.
     let opts = &Options {
         outputs: super::output_ledger::OutputLedger::default(),
-        work: Arc::default(),
+        work: Arc::clone(work),
+        damage: Arc::clone(damage),
         refills_held_for: refills
             .as_ref()
             .map(crate::table::file_pool::RefillHold::id),
@@ -272,15 +321,70 @@ pub(crate) fn do_compaction(opts: &Options) -> crate::Result<CompactionResult> {
         opts.outputs
             .remove_uninstalled(opts.tree_id, opts.config.descriptor_table.as_deref());
     }
-    // Charged whether or not the run succeeded: a tight-space pass that fails
-    // after installing slices leaves them installed, and what they read and
-    // wrote was done.
-    let work = opts.work.report();
-    #[cfg(feature = "metrics")]
-    opts.metrics.charge_compaction_work(&work);
-    let mut result = result?;
-    result.work = work;
-    Ok(result)
+    result
+}
+
+/// Runs the merge of `payload`, and when it fails on damage in what it read,
+/// finds every block and frame of its inputs that cannot be read back, for the
+/// next attempt to pass over.
+fn merge_noting_damage(
+    compaction_state: CompactionGuard<'_>,
+    version_history_lock: VersionsReadGuard<'_>,
+    opts: &Options,
+    payload: &CompactionPayload,
+) -> crate::Result<CompactionResult> {
+    let result = gated_merge(compaction_state, version_history_lock, opts, payload);
+    if opts.config.salvage_on_compaction
+        && let Err(e) = &result
+        && e.is_block_damage()
+        && let Err(search) = find_damage(opts, payload)
+    {
+        log::error!("Could not look for the damage a compaction failed on: {search}");
+    }
+    result
+}
+
+/// Reads the inputs of `payload` back from their files and keeps what cannot
+/// be read as lost, noting whether the attempt that failed did not pass over
+/// some of it. Another compaction may have found that meanwhile, so it is the
+/// attempt's own losses that tell.
+///
+/// # Errors
+///
+/// Fails when a read fails for a reason other than damage: what is lost is not
+/// known then, and nothing may be recorded as such.
+fn find_damage(opts: &Options, payload: &CompactionPayload) -> crate::Result<()> {
+    // The version as it is now: a tight-space pass may have cut its inputs
+    // since the merge was chosen.
+    let version = opts
+        .version_history
+        .read()
+        .latest_version_ref()
+        .version
+        .clone();
+    // Before the search adds to them.
+    let passed_over = opts.known_losses(&version);
+    for &id in &payload.table_ids {
+        if let Some(table) = version.get_table(id)
+            && let Some(lost) = table.find_lost_blocks()?
+            && !passed_over
+                .blocks_of(table)
+                .is_some_and(|known| known.include(&lost))
+        {
+            opts.damage.note_found();
+        }
+    }
+    for id in opts.damage.take_suspects() {
+        if let Some(blob_file) = version.blob_files.get(id)
+            && let Some(lost) = blob_file.find_lost_frames()?
+            && !passed_over
+                .frames_of(id)
+                .is_some_and(|known| known.include(&lost))
+        {
+            opts.damage.note_found();
+        }
+    }
+    Ok(())
 }
 
 fn run_compaction(opts: &Options) -> crate::Result<CompactionResult> {
@@ -362,7 +466,7 @@ fn run_strategy(
 
     match choice {
         Choice::Merge(payload) => {
-            gated_merge(compaction_state, version_history_lock, opts, &payload)
+            merge_noting_damage(compaction_state, version_history_lock, opts, &payload)
         }
         Choice::Move(payload) => {
             // Checked before the cross-folder conversion below, not after: that
@@ -402,7 +506,12 @@ fn run_strategy(
                     .any(|t| t.path.parent() != Some(dst_folder.as_path()));
                 if cross_folder {
                     log::debug!("Converting trivial move to merge: cross-folder level routing");
-                    return gated_merge(compaction_state, version_history_lock, opts, &payload);
+                    return merge_noting_damage(
+                        compaction_state,
+                        version_history_lock,
+                        opts,
+                        &payload,
+                    );
                 }
             }
 
@@ -416,7 +525,7 @@ fn run_strategy(
                 &payload,
             )? {
                 log::debug!("Converting trivial move to merge: blob locality relocation");
-                return gated_merge(compaction_state, version_history_lock, opts, &payload);
+                return merge_noting_damage(compaction_state, version_history_lock, opts, &payload);
             }
 
             drop(version_history_lock);
@@ -792,6 +901,7 @@ fn recorded_table_demand(
         .iter()
         .filter_map(|&id| version.get_table(id))
         .collect();
+    let known = opts.known_losses(version);
     for table in &tables {
         let meta = &table.metadata;
         // Outputs that split cell rows split those of any input, a row-major
@@ -804,7 +914,7 @@ fn recorded_table_demand(
         // Both are read.
         let mut table_load = if table.is_restricted() || (cell_table && meta.cell_columns.is_none())
         {
-            read_table_load(table, opts, probe, &mut cells)?
+            read_table_load(table, opts, known.blocks_of(table), probe, &mut cells)?
         } else {
             let (Some(keys), Some(values)) = (meta.sum_user_key_bytes, meta.sum_value_bytes) else {
                 return Err(crate::Error::InvalidHeader("TableMeta"));
@@ -835,6 +945,9 @@ fn recorded_table_demand(
         (table_load.linked_blob_files, table_load.owned_blob_objects) =
             table.blob_reference_bound();
         load.absorb(&table_load);
+        for range in known.damaged_ranges(table) {
+            load.take_damaged_range(&range, probe.filter_hashes_bound(range.start()));
+        }
         tombstones.extend(table.range_tombstones());
         if let Some(policy) = opts.config.key_domains.as_deref() {
             more_domains += key_range_domains(policy, cmp, table, &mut domains);
@@ -970,10 +1083,11 @@ fn key_range_domains(
 /// What the rows of `table` a merge rewrites put through the output writer
 /// `probe`, read from them: those of its blocks past a restriction, which the
 /// merge reads, and the field columns its cell rows hold, taken into `cells`
-/// when the outputs split them.
+/// when the outputs split them. The merge passes over its `lost` blocks.
 fn read_table_load(
     table: &Table,
     opts: &Options,
+    lost: Option<&Arc<crate::table::lost_blocks::LostBlocks>>,
     probe: &crate::table::multi_writer::BoundProbe,
     cells: &mut crate::table::writer::CellShapes,
 ) -> crate::Result<crate::table::writer::RewriteLoad> {
@@ -983,6 +1097,9 @@ fn read_table_load(
     let mut load = crate::table::writer::RewriteLoad::default();
     for handle in table.maintenance_index_walk().with_pace(Arc::clone(&pace)) {
         let handle = handle?;
+        if lost.is_some_and(|lost| lost.contains(handle.offset().0)) {
+            continue;
+        }
         if table
             .restrict_lower_bound()
             .is_some_and(|bound| cmp.compare(handle.end_key(), bound) == core::cmp::Ordering::Less)
@@ -1224,21 +1341,103 @@ fn merge_estimate(
             user_code: opts.config.compaction_filter_factory.is_some()
                 || opts.config.merge_operator.is_some(),
             range_tombstones: deleting,
+            known_losses: &opts.known_losses(version),
             comparator: opts.config.comparator.as_ref(),
         },
         |table| carry.as_ref().is_some_and(|carry| carry.takes(table)),
     )
 }
 
+/// The reader of the rows of `table` within `bounds` that passes over its
+/// blocks `known` to be lost, `None` when none is: the scanners that read a
+/// table's blocks in one stream then read it.
+fn reader_past_lost_blocks<'a>(
+    known: &super::damage::KnownLosses,
+    table: &Table,
+    bounds: (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
+    pace: Option<&crate::table::util::Pacer>,
+) -> Option<CompactionReader<'a>> {
+    let lost = Arc::clone(known.blocks_of(table)?);
+    let reader = table
+        .range_iter(bounds)
+        .for_maintenance()
+        .passing_over(lost);
+    Some(Box::new(match pace {
+        Some(pace) => reader.with_pace(Arc::clone(pace)),
+        None => reader,
+    }))
+}
+
+/// The ranges of keys `tables` of `version` lost, without what a range
+/// tombstone every servable snapshot sees has deleted since.
+fn damaged_ranges_left<'t>(
+    opts: &Options,
+    tables: impl Iterator<Item = &'t Table>,
+    version: &Version,
+) -> Vec<crate::DamagedRange> {
+    let known = opts.known_losses(version);
+    if !known.any_damage(version) {
+        return Vec::new();
+    }
+    let ranges: Vec<_> = tables
+        .flat_map(|table| known.damaged_ranges(table))
+        .collect();
+    if ranges.is_empty() {
+        return ranges;
+    }
+    let mut tombstones = collect_version_tombstones(version);
+    tombstones.retain(|rt| rt.visible_at(opts.gc_watermark));
+    let comparator = opts.config.comparator.as_ref();
+    ranges
+        .into_iter()
+        .flat_map(|range| range.not_deleted_by(tombstones.iter(), comparator))
+        .collect()
+}
+
+/// What every table of `version` lost, for the decisions that read the rows of
+/// a key as all it has.
+fn every_damaged_range(opts: &Options, version: &Version) -> Vec<crate::DamagedRange> {
+    damaged_ranges_left(opts, version.iter_tables(), version)
+}
+
+/// What the inputs that are `taken` over by the outputs lost within
+/// `[lower, upper)`, `None` for an end of the key space.
+fn input_damaged_ranges(
+    opts: &Options,
+    taken: impl Fn(&Table) -> bool,
+    version: &Version,
+    lower: Option<&UserKey>,
+    upper: Option<&UserKey>,
+) -> Vec<crate::DamagedRange> {
+    let comparator = opts.config.comparator.as_ref();
+    damaged_ranges_left(
+        opts,
+        version.iter_tables().filter(|table| taken(table)),
+        version,
+    )
+    .into_iter()
+    .filter_map(|range| match lower {
+        Some(lower) => range.part_from_key(lower, comparator),
+        None => Some(range),
+    })
+    .filter_map(|range| match upper {
+        Some(upper) => range.part_before_key(upper, comparator),
+        None => Some(range),
+    })
+    .collect()
+}
+
 fn create_compaction_stream<'a>(
+    opts: &Options,
     version: &Version,
     to_compact: &[TableId],
-    gc_watermark: SeqNo,
-    merge_operator: Option<Arc<dyn crate::merge_operator::MergeOperator>>,
-    comparator: crate::comparator::SharedComparator,
     pace: Option<&crate::table::util::Pacer>,
     carry: Option<&crate::table::group_carry::CarryTarget>,
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
+    use core::ops::Bound::Unbounded;
+
+    let known = opts.known_losses(version);
+    let comparator = &opts.config.comparator;
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
     let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
@@ -1249,13 +1448,22 @@ fn create_compaction_stream<'a>(
                 continue;
             };
 
+            let picked = run.get(lo..=hi).unwrap_or_default();
+            for table in picked.iter().filter(|table| !rowless.contains(&table.id())) {
+                readers.extend(reader_past_lost_blocks(
+                    &known,
+                    table,
+                    (Unbounded, Unbounded),
+                    pace,
+                ));
+            }
+
             // One scanner for each stretch of tables a row is taken from: the
-            // whole range, unless a table without any lies in it.
+            // whole range, unless a table without any, or one read above, lies
+            // in it.
             let mut first = lo;
-            for stretch in run
-                .get(lo..=hi)
-                .unwrap_or_default()
-                .split(|table| rowless.contains(&table.id()))
+            for stretch in picked
+                .split(|table| rowless.contains(&table.id()) || known.blocks_of(table).is_some())
             {
                 let end = first + stretch.len();
                 if end > first {
@@ -1280,6 +1488,12 @@ fn create_compaction_stream<'a>(
                 if rowless.contains(&table.id()) {
                     continue;
                 }
+                if let Some(reader) =
+                    reader_past_lost_blocks(&known, table, (Unbounded, Unbounded), pace)
+                {
+                    readers.push(reader);
+                    continue;
+                }
                 let scanner = table.scan_paced(pace)?;
                 let scanner = match carry {
                     Some(target) if target.takes(table) => {
@@ -1296,10 +1510,11 @@ fn create_compaction_stream<'a>(
         let prefix = inputs_common_prefix(version, |id| to_compact.contains(id));
         Some(
             CompactionStream::new(
-                Merger::new(readers, comparator).with_common_prefix(prefix),
-                gc_watermark,
+                Merger::new(readers, comparator.clone()).with_common_prefix(prefix),
+                opts.gc_watermark,
             )
-            .with_merge_operator(merge_operator),
+            .with_merge_operator(opts.config.merge_operator.clone())
+            .with_damaged_ranges(every_damaged_range(opts, version), comparator),
         )
     } else {
         None
@@ -1314,20 +1529,16 @@ fn create_compaction_stream<'a>(
 /// slice. The bounds must partition the key space across sub-compactions
 /// (`Excluded(lo)..=Included(hi)`) so every entry lands in exactly one.
 #[cfg(feature = "std")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the serial stream's inputs plus the range and the carry plan"
-)]
 fn create_bounded_compaction_stream<'a>(
+    opts: &Options,
     version: &'a Version,
     to_compact: &HashSet<TableId>,
     bounds: (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
-    gc_watermark: SeqNo,
-    merge_operator: Option<Arc<dyn crate::merge_operator::MergeOperator>>,
-    comparator: crate::comparator::SharedComparator,
     pace: Option<&crate::table::util::Pacer>,
     carry: Option<&crate::table::group_carry::CarryTarget>,
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
+    let known = opts.known_losses(version);
+    let comparator = &opts.config.comparator;
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
     let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
@@ -1336,6 +1547,10 @@ fn create_bounded_compaction_stream<'a>(
         for table in run.iter().filter(|x| to_compact.contains(&x.metadata.id)) {
             found += 1;
             if rowless.contains(&table.id()) {
+                continue;
+            }
+            if let Some(reader) = reader_past_lost_blocks(&known, table, bounds.clone(), pace) {
+                readers.push(reader);
                 continue;
             }
             // A table whose groups or blocks can be carried is scanned one by
@@ -1372,18 +1587,19 @@ fn create_bounded_compaction_stream<'a>(
     Ok((found == to_compact.len()).then(|| {
         let prefix = inputs_common_prefix(version, |id| to_compact.contains(id));
         CompactionStream::new(
-            Merger::new(readers, comparator).with_common_prefix(prefix),
-            gc_watermark,
+            Merger::new(readers, comparator.clone()).with_common_prefix(prefix),
+            opts.gc_watermark,
         )
-        .with_merge_operator(merge_operator)
+        .with_merge_operator(opts.config.merge_operator.clone())
+        .with_damaged_ranges(every_damaged_range(opts, version), comparator)
     }))
 }
 
-/// The inputs a merge takes no row of: tables of range tombstones alone, whose
-/// one entry the writer made up. Written beside other rows it could not be told
-/// from a weak deletion somebody asked for.
+/// The inputs a merge takes no row of: tables of range tombstones or of damaged
+/// ranges alone, whose one entry the writer made up. Written beside other rows
+/// it could not be told from a weak deletion somebody asked for.
 ///
-/// One tied with an entry of its key stays: a range tombstone hides only what
+/// One of range tombstones tied with an entry of its key stays: a range tombstone hides only what
 /// is strictly older, so at that key it is this entry a read finds first, and
 /// without it the merge would bring the other one back. The other may lie in a
 /// table the merge does not take, so every table that can hold it is asked.
@@ -1401,6 +1617,9 @@ fn inputs_without_written_rows(
         .iter_tables()
         .filter(|table| is_input(&table.id()))
         .filter(|table| {
+            if table.holds_marks_alone() {
+                return true;
+            }
             // One that cannot be read is left for the merge to fail on.
             let made_up = table.holds_no_written_entry(pace).unwrap_or(None);
             made_up.is_some_and(|(key, seqno)| {
@@ -1872,6 +2091,7 @@ impl OutsideSpans {
     pub(crate) fn new(
         version: &Version,
         input_ids: &HashSet<TableId>,
+        known: &super::damage::KnownLosses,
         cmp: &dyn crate::comparator::UserComparator,
     ) -> Self {
         Self::from_ranges(
@@ -1880,9 +2100,14 @@ impl OutsideSpans {
                 .flat_map(|level| level.iter())
                 .flat_map(|run| run.iter())
                 .filter(|t| !input_ids.contains(&t.id()))
-                .map(|t| {
+                .flat_map(|t| {
                     let kr = &t.metadata.key_range;
-                    (kr.min().clone(), kr.max().clone())
+                    // What a table lost can reach past the keys it has.
+                    known
+                        .damaged_ranges(t)
+                        .into_iter()
+                        .map(|range| (range.start().clone(), range.end_key().clone()))
+                        .chain(core::iter::once((kr.min().clone(), kr.max().clone())))
                 })
                 .collect(),
             cmp,
@@ -2754,6 +2979,13 @@ fn run_tight_space_compaction(
         tombstones.range_tombstone_bytes += start + end;
         tombstones.longest_key = tombstones.longest_key.max(start).max(end);
     }
+    let known_losses = opts.known_losses(&latest.version);
+    for range in inputs
+        .iter()
+        .flat_map(|table| known_losses.damaged_ranges(table))
+    {
+        tombstones.take_damaged_range(&range, probe.filter_hashes_bound(range.start()));
+    }
 
     drop(latest);
     drop(version_history_lock);
@@ -3021,7 +3253,9 @@ fn run_tight_space_compaction(
             // Merge from `lower` over the surviving (restricted) input views,
             // as far as the room lets.
             let slice_payload = slice_payload_for(&current_views, payload);
+            opts.damage.renew_known_losses();
             let version = opts.version_history.read().latest_version();
+            let known_losses = opts.known_losses(&version.version);
 
             // Re-fetch the stale blob files' CURRENT handles (slice 0: originals;
             // later: the prior slice's re-opened views). Never retained across the
@@ -3157,7 +3391,16 @@ fn run_tight_space_compaction(
             // blob file the current version names; no writer created them, so the
             // run never counts them among the files it may remove.
             let mut new_blobs: Vec<BlobFile> = produced.created_blob_files().to_vec();
-            let frag = produced.blob_frag_map().clone();
+            let mut frag = produced.blob_frag_map().clone();
+            let lost = super::flavour::charge_lost_blocks(
+                &known_losses,
+                current_views
+                    .iter()
+                    .filter(|view| ends_before(view, boundary)),
+                &opts.version_history.read().latest_version_ref().version,
+                &outputs,
+                &mut frag,
+            );
             let gc_diff = if frag.is_empty() { None } else { Some(frag) };
             let released_objects = produced.released_objects().to_vec();
 
@@ -3208,10 +3451,7 @@ fn run_tight_space_compaction(
             #[cfg(feature = "page_ecc")]
             let heal_locks: Vec<Arc<parking_lot::Mutex<()>>> = current_views
                 .iter()
-                .filter(|v| {
-                    comparator.compare(v.metadata.key_range.max(), boundary)
-                        != core::cmp::Ordering::Less
-                })
+                .filter(|view| !ends_before(view, boundary))
                 .map(Table::heal_lock_arc)
                 .collect();
             #[cfg(feature = "page_ecc")]
@@ -3221,6 +3461,15 @@ fn run_tight_space_compaction(
             // The views opened below keep a descriptor of their own: no file
             // may be replaced by name until they are installed.
             let file_views = opts.deletion_pause.hold_file_views();
+            // A restore puts a file back under the same hold, so none does
+            // between here and the install.
+            if !known_losses.still_lost(
+                &opts.version_history.read().latest_version_ref().version,
+                &slice_payload.table_ids,
+            ) {
+                log::info!("A file was put back while a slice recorded its damage, declining it");
+                return Ok(tables_out);
+            }
 
             // Classify each input at this boundary: restrict (extends past it) or
             // remove (fully consumed by this slice). Re-open restricted views as
@@ -3246,7 +3495,10 @@ fn run_tight_space_compaction(
             // `[data_start, frontier)` prefix when it drains. Mirrors the SST
             // `reopen_restricted` swap. Files with no consumption yet are skipped
             // (nothing to punch, original stays installed).
-            let mut prior_to_punch: Vec<(BlobFile, u64)> = Vec::new();
+            // The damaged frames of the suffix are punched out with it when
+            // damage is salvaged: a slice cannot rewrite the part it keeps.
+            let salvage = opts.config.salvage_on_compaction;
+            let mut prior_to_punch: Vec<(BlobFile, u64, Extents)> = Vec::new();
             if relocating {
                 // Test-only failpoint: a restricted-blob reopen failure at this
                 // exact point (outputs finalized, install not yet run).
@@ -3267,8 +3519,9 @@ fn run_tight_space_compaction(
                         // frontier — a whole-file digest would never match the
                         // punched file, and integrity checks hash from the
                         // frontier for exactly this reason.
-                        new_blobs.push(sf.reopen_restricted(off)?);
-                        prior_to_punch.push((sf.clone(), off));
+                        let (view, excised) = sf.reopen_restricted(off, salvage)?;
+                        new_blobs.push(view);
+                        prior_to_punch.push((sf.clone(), off, excised));
                     }
                 }
             }
@@ -3276,10 +3529,9 @@ fn run_tight_space_compaction(
             let mut restricted_pairs: Vec<(TableId, Table)> = Vec::new();
             let mut removed_ids: Vec<TableId> = Vec::new();
             let mut next_views: Vec<Table> = Vec::new();
+            let mut excised_blocks: Vec<(TableId, Extents)> = Vec::new();
             for view in &current_views {
-                if comparator.compare(view.metadata.key_range.max(), boundary)
-                    == core::cmp::Ordering::Less
-                {
+                if ends_before(view, boundary) {
                     removed_ids.push(view.id());
                 } else {
                     // Open the restricted view over the same physical SST. This is an
@@ -3311,7 +3563,10 @@ fn run_tight_space_compaction(
                         }
                         _ => boundary.clone(),
                     };
-                    let restricted = view.cut_to(bound)?;
+                    let (restricted, excised) = view.cut_to(bound, salvage)?;
+                    if !excised.is_empty() {
+                        excised_blocks.push((view.id(), excised));
+                    }
                     restricted_pairs.push((view.id(), restricted.clone()));
                     next_views.push(restricted);
                 }
@@ -3372,7 +3627,7 @@ fn run_tight_space_compaction(
                     unpunched.extend(
                         prior_to_punch
                             .iter()
-                            .map(|(bf, _)| bf.id())
+                            .map(|(bf, ..)| bf.id())
                             .filter(|id| sv.memtables_reference_blob_file(*id)),
                     );
                     let new_blobs: Vec<BlobFile> = new_blobs
@@ -3403,10 +3658,13 @@ fn run_tight_space_compaction(
             )?;
             // Still under the write lock that published the slice: a reference
             // read from an older version names an object the slice let go of.
-            if !released_objects.is_empty() {
+            if !released_objects.is_empty() || !lost.objects.is_empty() {
                 let published = history.latest_version().version.id();
-                history.released().record(published, released_objects, []);
+                history
+                    .released()
+                    .record(published, released_objects, lost.objects);
             }
+            opts.damage.installed(lost.ranges);
             drop(history);
             drop(file_views);
             // The version names this slice's outputs now: a later slice's failure
@@ -3479,7 +3737,22 @@ fn run_tight_space_compaction(
                 // `?` here would abort an already-committed slice. The input is
                 // left unpunched and a later compaction reclaims it.
                 match result.and_then(|()| view.punch_offset_for(bound)) {
-                    Ok(off) => view.mark_punch_on_drop(off),
+                    Ok(off) => {
+                        view.mark_punch_on_drop(off);
+                        // The digest the version records is the one the file
+                        // has without its damaged blocks. Until they are out,
+                        // reads of them fail on the damage as before, and the
+                        // next cut punches them again.
+                        if let Some((_, excised)) =
+                            excised_blocks.iter().find(|(id, _)| *id == view.id())
+                        {
+                            opts.deletion_pause.punch_or_retain(
+                                &view.fs,
+                                &view.path,
+                                excised.clone(),
+                            );
+                        }
+                    }
                     // On a LATER slice of the same input, a sidecar failure leaves
                     // the PREVIOUS slice's sidecar in place — valid but
                     // stale (a lower bound). Deliberately left there: a
@@ -3505,9 +3778,13 @@ fn run_tight_space_compaction(
             }
             // Arm each re-opened stale blob file's prior view to punch its
             // relocated `[data_start, frontier)` prefix once it drains.
-            for (bf, off) in &prior_to_punch {
+            for (bf, off, excised) in &prior_to_punch {
                 if !unpunched.contains(&bf.id()) {
                     bf.mark_punch_on_drop(*off);
+                    if !excised.is_empty() {
+                        opts.deletion_pause
+                            .punch_or_retain(&bf.0.fs, &bf.0.path, excised.clone());
+                    }
                 }
             }
 
@@ -3517,8 +3794,8 @@ fn run_tight_space_compaction(
             let let_go_tables: Vec<_> = current_views.iter().map(Table::downgrade).collect();
             let let_go_blobs: Vec<_> = prior_to_punch
                 .iter()
-                .filter(|(bf, _)| !unpunched.contains(&bf.id()))
-                .map(|(bf, _)| bf.downgrade())
+                .filter(|(bf, ..)| !unpunched.contains(&bf.id()))
+                .map(|(bf, ..)| bf.downgrade())
                 .collect();
             current_views = next_views;
             lower = Bound::Included(boundary.clone());
@@ -3573,9 +3850,23 @@ fn run_tight_space_compaction(
         dest_level: Some(payload.dest_level),
         tables_in,
         tables_out,
-        work: super::WorkReport::default(),
+        ..CompactionResult::nothing()
     })
 }
+
+/// Whether every row of `table` lies below `key`: a slice that ends before the
+/// key has consumed the table, and one that does not keeps a view of the rest.
+#[cfg(feature = "std")]
+fn ends_before(table: &Table, key: &UserKey) -> bool {
+    table
+        .comparator
+        .compare(table.metadata.key_range.max(), key)
+        == core::cmp::Ordering::Less
+}
+
+/// The `(offset, len)` of each part of a file punched out of it.
+#[cfg(feature = "std")]
+type Extents = Vec<(u64, u64)>;
 
 /// Per-slice relocation inputs for the tight-space blob-defrag path: the stale
 /// blob files to rewrite and, per file, the absolute data-section offset to
@@ -3688,18 +3979,18 @@ fn run_subcompaction(
     let answered = answered_span(&bounds);
     // This range's writer does not wait for a boundary past its upper bound,
     // which another range's writer reaches.
-    let range_upper = match &bounds.1 {
-        core::ops::Bound::Included(upper) | core::ops::Bound::Excluded(upper) => {
-            Some(upper.clone())
-        }
+    let [range_lower, range_upper] = [&bounds.0, &bounds.1].map(|bound| match bound {
+        core::ops::Bound::Included(key) | core::ops::Bound::Excluded(key) => Some(key.clone()),
         core::ops::Bound::Unbounded => None,
-    };
+    });
 
     // Row groups and data blocks of this range the merge leaves as they were
     // are copied into the output instead of being encoded again (see
     // `carry`). Each range records and matches its own. A relocating slice
-    // writes every row itself, so its scans record nothing.
-    let carry = if relocation.is_some() {
+    // writes every row itself, so its scans record nothing, and so does a
+    // merge that rewrites the rows pointing at lost values.
+    let lost_objects = super::damage::LostObjects::of(opts.known_losses(version));
+    let carry = if relocation.is_some() || lost_objects.is_some() {
         None
     } else {
         super::carry::plan(
@@ -3716,12 +4007,10 @@ fn run_subcompaction(
     let pace = input_pacer(opts);
 
     let Some(mut merge_iter) = create_bounded_compaction_stream(
+        opts,
         version,
         &payload.table_ids,
         bounds,
-        opts.gc_watermark,
-        opts.config.merge_operator.clone(),
-        opts.config.comparator.clone(),
         Some(&pace),
         carry.as_ref(),
     )?
@@ -3755,7 +4044,8 @@ fn run_subcompaction(
 
     merge_iter = merge_iter
         .evict_tombstones(holds_everything)
-        .zero_seqnos(false);
+        .zero_seqnos(false)
+        .with_lost_objects(lost_objects);
     if let Some((tombstones, rt_use)) = &rt_plan {
         merge_iter =
             merge_iter.with_range_tombstones(tombstones, opts.config.comparator.clone(), *rt_use);
@@ -3840,7 +4130,8 @@ fn run_subcompaction(
         opts.gc_watermark,
         opts.config.comparator.clone(),
         Arc::clone(&gc_balance),
-    );
+    )
+    .with_damaged_ranges(every_damaged_range(opts, version));
 
     // block_parallel = false: this sub-compaction already runs on a pool thread,
     // so its block compression must stay serial (nested-pool deadlock otherwise).
@@ -3860,7 +4151,7 @@ fn run_subcompaction(
         rc,
         deferred,
     )?;
-    if let Some(upper) = range_upper {
+    if let Some(upper) = range_upper.clone() {
         table_writer.limit_cut_alignment(upper);
     }
     let mut compactor: Box<dyn CompactionFlavour> = match relocation {
@@ -3881,7 +4172,7 @@ fn run_subcompaction(
                     .iter()
                     .map(|bf| {
                         let from = reloc.resume_offsets.get(&bf.id()).copied().unwrap_or(0);
-                        open_blob_scanner_at_frontier(bf, from, opts)
+                        open_blob_scanner_at_frontier(bf, from, opts, version)
                     })
                     .collect::<crate::Result<Vec<_>>>()?,
                 opts.config.comparator.clone(),
@@ -3932,6 +4223,7 @@ fn run_subcompaction(
                     opts.tree_id,
                 )
                 .with_drain_below(drain_below)
+                .with_damage_ledger(Arc::clone(&opts.damage), opts.config.salvage_on_compaction)
                 // Every slice, the last one included, reserves room for the
                 // live values it moves; a block copied whole also writes its
                 // dead ones, which that room does not count, so a slice writes
@@ -3957,7 +4249,12 @@ fn run_subcompaction(
         let outside_spans = if let Some(spans) = outside_spans {
             spans
         } else {
-            built = OutsideSpans::new(version, &payload.table_ids, opts.config.comparator.as_ref());
+            built = OutsideSpans::new(
+                version,
+                &payload.table_ids,
+                &opts.known_losses(version),
+                opts.config.comparator.as_ref(),
+            );
             &built
         };
         let output_rts = range_tombstones_after_gc(
@@ -3977,6 +4274,13 @@ fn run_subcompaction(
             compactor.write_range_tombstones(&output_rts, outside);
         }
     }
+    compactor.write_damaged_ranges(input_damaged_ranges(
+        opts,
+        |table| payload.table_ids.contains(&table.id()),
+        version,
+        range_lower.as_ref(),
+        range_upper.as_ref(),
+    ));
 
     let mut matcher = compactor.carrying().and(carry.as_ref()).map(|carry| {
         super::carry::CarryMatcher::new(Arc::clone(&carry.queue), opts.config.comparator.clone())
@@ -4010,6 +4314,9 @@ fn run_subcompaction(
         &mut plain_emit
     };
 
+    // The rows rewritten as lost that the governor holds, in the merge's order:
+    // those past the slice's end are the next one's to count.
+    let mut held_lost = alloc::collections::VecDeque::new();
     let mut idx = 0_usize;
     let mut starts_key = false;
     while let Some(item) = merge_iter.next() {
@@ -4028,6 +4335,7 @@ fn run_subcompaction(
             return Err(cancelled_compaction());
         }
 
+        let newly_lost = merge_iter.emitted_newly_lost(&item)?;
         if let Some(governor) = governor.as_deref_mut() {
             // Whether the row ends its key: the next one is known to start
             // another.
@@ -4035,12 +4343,18 @@ fn run_subcompaction(
             match governor.decide(&item, ends_key, &dropped)? {
                 governor::Decided::Pass => {
                     ledger.borrow_mut().admit(item, starts_key, &mut *emit)?;
+                    if newly_lost {
+                        opts.damage.wrote_lost_row();
+                    }
                 }
                 // Nothing was held before a row decided where it came.
                 governor::Decided::End => break,
                 governor::Decided::Hold => {
+                    if newly_lost {
+                        held_lost.push_back((item.key.user_key.clone(), item.key.seqno));
+                    }
                     let go_on = governor.hold(item, starts_key, &dropped)?;
-                    hand_on(governor, &ledger, &mut *emit)?;
+                    hand_on(governor, &ledger, &mut held_lost, &opts.damage, &mut *emit)?;
                     if !go_on {
                         break;
                     }
@@ -4050,6 +4364,9 @@ fn run_subcompaction(
             ledger.borrow_mut().admit(item, starts_key, &mut *emit)?;
             if let Some(e) = ledger_error.borrow_mut().take() {
                 return Err(e);
+            }
+            if newly_lost {
+                opts.damage.wrote_lost_row();
             }
         }
 
@@ -4062,7 +4379,7 @@ fn run_subcompaction(
     drop(merge_iter);
     if let Some(governor) = governor.as_deref_mut() {
         governor.finish(&dropped)?;
-        hand_on(governor, &ledger, &mut *emit)?;
+        hand_on(governor, &ledger, &mut held_lost, &opts.damage, &mut *emit)?;
     }
 
     if let Some(filter) = compaction_filter {
@@ -4086,6 +4403,22 @@ fn run_subcompaction(
         _ => super::carry::Carried::default(),
     };
     if let Some(end) = governor.as_deref().and_then(governor::SliceGovernor::end) {
+        // An input whose rows all lie below the end is removed with this slice,
+        // so all it lost is taken over now, past the end too; one that is kept
+        // goes on listing the rest itself.
+        let mut damaged = Vec::new();
+        for (consumed, upper) in [(true, None), (false, Some(end))] {
+            damaged.extend(input_damaged_ranges(
+                opts,
+                |table| {
+                    payload.table_ids.contains(&table.id()) && ends_before(table, end) == consumed
+                },
+                version,
+                range_lower.as_ref(),
+                upper,
+            ));
+        }
+        compactor.write_damaged_ranges(damaged);
         compactor.end_before(end.clone());
     }
     let mut produced = compactor.produce(opts, dst_lvl, blob_frag_map, extra_blob_files)?;
@@ -4102,17 +4435,29 @@ fn run_subcompaction(
 
 /// Hands what a slice's `governor` lets through to the ownership `ledger`,
 /// in the merge's order: its kept rows on toward `emit`, its dropped
-/// versions into the ledger's accounting.
+/// versions into the ledger's accounting. The first of `held_lost`, the held
+/// rows rewritten as lost, is counted in `damage` as it goes on.
 #[cfg(feature = "std")]
 fn hand_on(
     governor: &mut governor::SliceGovernor<'_>,
     ledger: &core::cell::RefCell<super::ownership::OwnershipLedger>,
+    held_lost: &mut alloc::collections::VecDeque<(UserKey, crate::SeqNo)>,
+    damage: &super::damage::DamageLedger,
     emit: &mut dyn FnMut(InternalValue, bool) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let mut ledger = ledger.borrow_mut();
     while let Some(event) = governor.pop_ready() {
         match event {
-            governor::Event::Kept(item, starts_key) => ledger.admit(item, starts_key, emit)?,
+            governor::Event::Kept(item, starts_key) => {
+                if held_lost.front().is_some_and(|(key, seqno)| {
+                    *seqno == item.key.seqno
+                        && crate::comparator::same_user_key(key, &item.key.user_key)
+                }) {
+                    held_lost.pop_front();
+                    damage.wrote_lost_row();
+                }
+                ledger.admit(item, starts_key, emit)?;
+            }
             governor::Event::Dropped(run) => ledger.dropped_run(run)?,
         }
     }
@@ -4199,7 +4544,7 @@ fn move_tables(
         dest_level: Some(payload.dest_level),
         tables_in: table_count,
         tables_out: table_count,
-        work: super::WorkReport::default(),
+        ..CompactionResult::nothing()
     })
 }
 
@@ -4360,8 +4705,8 @@ fn with_fresh_encoding(
     }
 }
 
-/// Opens a relocation scan of `bf` at `from`, or at the frontier the file
-/// itself declares when that lies further.
+/// Opens a relocation scan of `bf`, a blob file of `version`, at `from`, or at
+/// the frontier the file itself declares when that lies further.
 ///
 /// A relocation that committed a slice and then aborted leaves the file
 /// restricted with its consumed prefix punched. Reading from the data section
@@ -4371,11 +4716,18 @@ fn open_blob_scanner_at_frontier(
     bf: &BlobFile,
     from: u64,
     opts: &Options,
+    version: &Version,
 ) -> crate::Result<BlobFileScanner> {
     // The relocation reads the blob files of its inputs, their trailer and
     // table of contents included: they report their latency as the table
     // reads do, and count to the run's work.
-    BlobFileScanner::of_paced(bf, Some(from), Some(input_pacer(opts)))
+    let scanner = BlobFileScanner::of_paced(bf, Some(from), Some(input_pacer(opts)))?;
+    Ok(if opts.config.salvage_on_compaction {
+        let lost = opts.known_losses(version).frames_of(bf.id()).cloned();
+        scanner.passing_over(lost, Arc::clone(&opts.damage))
+    } else {
+        scanner
+    })
 }
 
 /// Whether merging a move's tables instead would relocate blob files for
@@ -4597,6 +4949,7 @@ fn hidden_guard<T>(
 #[cfg(feature = "std")]
 fn plan_merge_on_read(
     opts: &Options,
+    version: &Version,
     payload: &CompactionPayload,
     tables: &[Table],
     input_range_tombstones: &[crate::range_tombstone::RangeTombstone],
@@ -4625,6 +4978,8 @@ fn plan_merge_on_read(
         // starts at its bound — and the relocation would additionally copy the
         // punched prefix and publish it unrestricted.
         || source.restrict_lower_bound().is_some()
+        // The relocation would copy the damaged blocks too, and list none.
+        || opts.known_losses(version).has_damage(source)
     {
         return Ok(None);
     }
@@ -4812,7 +5167,7 @@ fn run_merge_on_read_relocation(
         dest_level: Some(payload.dest_level),
         tables_in: 1,
         tables_out,
-        work: super::WorkReport::default(),
+        ..CompactionResult::nothing()
     })
 }
 
@@ -4901,8 +5256,14 @@ fn merge_tables(
     // its blob links, and with them the interleaving.
     #[cfg(feature = "std")]
     if !blob_rewrite.for_locality
-        && let Some((source, bitmap)) =
-            plan_merge_on_read(opts, payload, &tables, &input_range_tombstones, &pace)?
+        && let Some((source, bitmap)) = plan_merge_on_read(
+            opts,
+            &current_super_version.version,
+            payload,
+            &tables,
+            &input_range_tombstones,
+            &pace,
+        )?
     {
         drop(current_super_version);
         drop(version_history_lock);
@@ -4989,6 +5350,7 @@ fn merge_tables(
                 Arc::new(OutsideSpans::new(
                     &current_super_version.version,
                     &payload.table_ids,
+                    &opts.known_losses(&current_super_version.version),
                     opts.config.comparator.as_ref(),
                 ))
             });
@@ -5144,7 +5506,7 @@ fn merge_tables(
                 dest_level: Some(payload.dest_level),
                 tables_in,
                 tables_out,
-                work: super::WorkReport::default(),
+                ..CompactionResult::nothing()
             });
         }
     }
@@ -5173,19 +5535,19 @@ fn merge_tables(
     // Row groups and data blocks the merge leaves as they were are copied into
     // the output instead of being encoded again (see `carry`). A compaction
     // relocating blob files writes every row itself, so its scans record
-    // nothing.
-    let carry = if blob_files_to_rewrite.is_empty() {
+    // nothing, and so does one that rewrites the rows pointing at lost values.
+    let known_losses = opts.known_losses(&current_super_version.version);
+    let lost_objects = super::damage::LostObjects::of(Arc::clone(&known_losses));
+    let carry = if blob_files_to_rewrite.is_empty() && lost_objects.is_none() {
         super::carry::plan(&opts.config, &rc, payload.canonical_level.into(), &tables)
     } else {
         None
     };
 
     let Some(mut merge_iter) = create_compaction_stream(
+        opts,
         &current_super_version.version,
         &payload.table_ids.iter().copied().collect::<Vec<_>>(),
-        opts.gc_watermark,
-        opts.config.merge_operator.clone(),
-        opts.config.comparator.clone(),
         Some(&pace),
         carry.as_ref(),
     )?
@@ -5209,7 +5571,8 @@ fn merge_tables(
 
     merge_iter = merge_iter
         .evict_tombstones(holds_everything)
-        .zero_seqnos(false);
+        .zero_seqnos(false)
+        .with_lost_objects(lost_objects);
 
     // Whole-version tombstones for compaction-time RT application (drop covered
     // KVs in the merge) and the bottommost seqno-zeroing gate, gathered above
@@ -5323,7 +5686,14 @@ fn merge_tables(
                 let scanner = BlobFileMergeScanner::new(
                     blob_files_to_rewrite
                         .iter()
-                        .map(|bf| open_blob_scanner_at_frontier(bf, 0, opts))
+                        .map(|bf| {
+                            open_blob_scanner_at_frontier(
+                                bf,
+                                0,
+                                opts,
+                                &current_super_version.version,
+                            )
+                        })
                         .collect::<crate::Result<Vec<_>>>()?,
                     opts.config.comparator.clone(),
                 );
@@ -5369,6 +5739,7 @@ fn merge_tables(
                         opts.config.comparator.clone(),
                         opts.tree_id,
                     )
+                    .with_damage_ledger(Arc::clone(&opts.damage), opts.config.salvage_on_compaction)
                     // A pass that relocates for locality rewrites every value
                     // in key order: a block copied whole would keep its
                     // source's place among the files it interleaves with.
@@ -5421,6 +5792,7 @@ fn merge_tables(
             &OutsideSpans::new(
                 &current_super_version.version,
                 &payload.table_ids,
+                &known_losses,
                 opts.config.comparator.as_ref(),
             ),
             (None, None),
@@ -5428,6 +5800,13 @@ fn merge_tables(
         );
         compactor.write_range_tombstones(&input_range_tombstones, outside);
     }
+    compactor.write_damaged_ranges(input_damaged_ranges(
+        opts,
+        |table| payload.table_ids.contains(&table.id()),
+        &current_super_version.version,
+        None,
+        None,
+    ));
 
     // Every row the merge emits goes to the output through here: written, or,
     // when a run of them is an input's row group or data block as it was
@@ -5476,7 +5855,8 @@ fn merge_tables(
             opts.gc_watermark,
             opts.config.comparator.clone(),
             Arc::clone(&gc_balance),
-        );
+        )
+        .with_damaged_ranges(every_damaged_range(opts, &current_super_version.version));
 
         let mut idx = 0_usize;
         let mut starts_key = false;
@@ -5510,9 +5890,13 @@ fn merge_tables(
                 return Err(cancelled_compaction());
             }
 
+            let newly_lost = merge_iter.emitted_newly_lost(&item)?;
             ledger.borrow_mut().admit(item, starts_key, &mut *emit)?;
             if let Some(e) = ledger_error.borrow_mut().take() {
                 return Err(e);
+            }
+            if newly_lost {
+                opts.damage.wrote_lost_row();
             }
             starts_key = merge_iter.next_starts_key();
 
@@ -5652,7 +6036,7 @@ fn merge_tables(
         dest_level: Some(payload.dest_level),
         tables_in,
         tables_out,
-        work: super::WorkReport::default(),
+        ..CompactionResult::nothing()
     })
 }
 
@@ -5820,9 +6204,8 @@ fn drop_tables(
         action: CompactionAction::Dropped,
         dest_level: None,
         tables_in: tables_dropped,
-        tables_out: 0,
         // A drop reads and writes nothing, and moves nothing.
-        work: super::WorkReport::default(),
+        ..CompactionResult::nothing()
     })
 }
 

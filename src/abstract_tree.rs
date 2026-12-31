@@ -636,6 +636,10 @@ pub trait AbstractTree: sealed::Sealed {
     ///   content; the tree's file is untouched.
     /// - [`DescriptorPinned`](crate::Error::DescriptorPinned): the tree runs
     ///   without a descriptor table, so its reads would never reach a new file.
+    /// - [`Excised`](crate::Error::Excised): a tight-space compaction under
+    ///   [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction)
+    ///   punched damaged blocks out of the file, and no copy brings them back;
+    ///   the tree's file is untouched.
     /// - [`RestoreOutcomeUnknown`](crate::Error::RestoreOutcomeUnknown): the
     ///   file is in place, but a power loss may still undo it; repeat the call.
     /// - [`Io`](crate::Error::Io): reading the copy or writing the file
@@ -1084,6 +1088,10 @@ pub trait AbstractTree: sealed::Sealed {
     /// [`oldest_retained_seqno`](Self::oldest_retained_seqno)) yields
     /// [`Error::SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention)
     /// as the iterator's first and only item.
+    ///
+    /// Keys a compaction recorded as lost yield
+    /// [`Error::Damaged`](crate::Error::Damaged) where their range begins, see
+    /// [`damaged_ranges`](Self::damaged_ranges).
     fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(
         &self,
         range: R,
@@ -1705,6 +1713,44 @@ pub trait AbstractTree: sealed::Sealed {
     /// ```
     fn oldest_retained_seqno(&self) -> SeqNo;
 
+    /// Returns what the tree records as lost to damage: the key ranges of the
+    /// blocks a compaction could not read back under
+    /// [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction),
+    /// and, as ranges of one key, the entries whose value, or a cell of it,
+    /// was lost.
+    ///
+    /// A read that would have to answer with one of the versions lost fails
+    /// with [`Error::Damaged`](crate::Error::Damaged). To fill a range again,
+    /// delete it with [`remove_range`](AbstractTree::remove_range) and write
+    /// its rows back. Reads at newer snapshots then succeed at once; the
+    /// range leaves this list when a compaction whose watermark lies above the
+    /// deletion rewrites its table.
+    ///
+    /// Damage no compaction has met yet is not listed: see
+    /// [`verify_integrity`](crate::verify::verify_integrity) for that. A tree
+    /// that lost nothing answers without reading a block; tables holding
+    /// damaged values are read whole.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a table holding damaged values cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// use lsm_tree::{AbstractTree, Config};
+    ///
+    /// let tree = Config::new(folder, Default::default(), Default::default())
+    ///     .salvage_on_compaction(true)
+    ///     .open()?;
+    /// tree.insert("a", "1", 0);
+    /// tree.major_compact(u64::MAX, 0)?;
+    /// assert!(tree.damaged_ranges()?.is_empty());
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    fn damaged_ranges(&self) -> crate::Result<Vec<crate::DamagedRange>>;
+
     /// Returns the persisted retention floor: the highest snapshot seqno the
     /// tree refuses, now and after a reopen. It always equals
     /// [`oldest_retained_seqno`](Self::oldest_retained_seqno).
@@ -1984,6 +2030,10 @@ pub trait AbstractTree: sealed::Sealed {
     /// [`last_key_value`](Self::last_key_value),
     /// [`approximate_range_stats`](Self::approximate_range_stats) and
     /// [`approximate_range_cardinality`](Self::approximate_range_cardinality).
+    ///
+    /// Returns [`Error::Damaged`](crate::Error::Damaged) when a compaction
+    /// recorded the answer as lost, see
+    /// [`damaged_ranges`](Self::damaged_ranges).
     fn get<K: AsRef<[u8]>>(&self, key: K, seqno: SeqNo) -> crate::Result<Option<UserValue>>;
 
     /// Retrieves an item from the tree as a [`PinnableSlice`](crate::PinnableSlice).

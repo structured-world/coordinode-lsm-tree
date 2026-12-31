@@ -16,7 +16,7 @@ use crate::{
             frame::{DecodedFrame, FRAME_HEADER_LEN, FrameKind},
             packed,
             reader::{
-                Reader, assemble, assemble_stored, check_key, chunk_frames, covering_chunks,
+                self, Reader, assemble, assemble_stored, check_key, chunk_frames, covering_chunks,
                 part_of_chunk, value_in, view_of_read,
             },
         },
@@ -552,7 +552,7 @@ impl<'a> Accessor<'a> {
         cache: Option<&Cache>,
     ) -> crate::Result<HeldFrame> {
         self.load(tree_id, blob_file, frame, cache, |bytes, decoded| {
-            Reader::decode(blob_file, bytes, decoded)
+            Reader::decode_at(blob_file, frame, bytes, decoded)
         })
     }
 
@@ -1154,7 +1154,8 @@ impl<'a> Accessor<'a> {
         cache: &Cache,
     ) -> crate::Result<(DecodedFrame, Range<u32>, Option<crate::Slice>)> {
         let timer = Cache::time_load();
-        let (bytes, head) = self.head_and_chunks(tree_id, blob_file, offset, head_len, stored)?;
+        let (bytes, head) =
+            self.head_and_chunks(tree_id, blob_file, at.frame, offset, head_len, stored)?;
         self.whole_of_read(tree_id, blob_file, at, head_len, &bytes, head, cache, timer)
     }
 
@@ -1178,7 +1179,7 @@ impl<'a> Accessor<'a> {
         // when it is read under the identity of a whole value at all.
         let head_bytes = bytes.slice(..head_len);
         let mut decoded = 0;
-        let head = Reader::decode(blob_file, &head_bytes, &mut decoded);
+        let head = Reader::decode_at(blob_file, at.frame, &head_bytes, &mut decoded);
         self.count_decoded(decoded);
         self.whole_of_read(tree_id, blob_file, at, head_len, bytes, head?, cache, timer)
     }
@@ -1267,8 +1268,8 @@ impl<'a> Accessor<'a> {
         Ok(at_once.then_some((offset, head_len)))
     }
 
-    /// The `stored` bytes at `offset` in one read, and the frame of
-    /// `head_len` bytes they start with, decoded as a view of them.
+    /// The `stored` bytes at `offset` in one read, and `frame`, of `head_len`
+    /// bytes, which they start with, decoded as a view of them.
     ///
     /// # Errors
     ///
@@ -1277,6 +1278,7 @@ impl<'a> Accessor<'a> {
         &self,
         tree_id: TreeId,
         blob_file: &BlobFile,
+        frame: u32,
         offset: u64,
         head_len: usize,
         stored: u32,
@@ -1286,7 +1288,7 @@ impl<'a> Accessor<'a> {
         self.count_request(len);
         let bytes = self.read_value(blob_file, file.as_ref(), offset, len, None)?;
         let mut decoded = 0;
-        let head = Reader::decode(blob_file, &bytes.slice(..head_len), &mut decoded);
+        let head = Reader::decode_at(blob_file, frame, &bytes.slice(..head_len), &mut decoded);
         self.count_decoded(decoded);
         Ok((bytes, head?))
     }
@@ -1342,7 +1344,8 @@ impl<'a> Accessor<'a> {
         let Some((offset, head_len)) = Self::span_at_once(blob_file, vhandle, stored)? else {
             return Ok(None);
         };
-        let (bytes, head) = self.head_and_chunks(tree_id, blob_file, offset, head_len, stored)?;
+        let (bytes, head) =
+            self.head_and_chunks(tree_id, blob_file, vhandle.frame, offset, head_len, stored)?;
         if head.header.kind != FrameKind::Head {
             return Ok(None);
         }
@@ -1374,7 +1377,8 @@ impl<'a> Accessor<'a> {
         cache: &Cache,
         lead: Option<crate::cache::BlobLead<'_>>,
     ) -> crate::Result<UserValue> {
-        let record = checked_record(key, bytes)?;
+        let record = checked_record(key, bytes)
+            .map_err(|e| reader::excised_or(e, blob_file, vhandle.frame, bytes))?;
         let waiters = lead.filter(crate::cache::BlobLead::has_waiters);
         let keep = self.keeps_record(tree_id, vhandle, &record, cache);
         if waiters.is_none() && !keep {

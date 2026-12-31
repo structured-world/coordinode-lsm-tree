@@ -37,6 +37,8 @@ fn toc_entry_to_handle(entry: &TocEntry) -> crate::Result<BlockHandle> {
 /// |------------------|
 /// | range_tombstones | <- may not exist
 /// |------------------|
+/// |  damaged_ranges  | <- may not exist
+/// |------------------|
 /// |     meta_mid     | <- mirror of meta
 /// |------------------|
 /// | linked_blob_files| <- may not exist
@@ -79,6 +81,10 @@ pub struct ParsedRegions {
     pub filter_tli: Option<BlockHandle>,
     pub filter: Option<BlockHandle>,
     pub range_tombstones: Option<BlockHandle>,
+    /// Optional damaged-ranges section (the `damaged_ranges` section, after
+    /// `range_tombstones`). Present only when a compaction could not read back
+    /// rows the table took over; every read of the keys it lists fails.
+    pub damaged_ranges: Option<BlockHandle>,
     /// Optional inner zstd-block layout index (the `block_layout` section).
     /// Present only when the table has at least one data block that compressed
     /// into >= 2 inner zstd blocks; powers range-query partial decode.
@@ -149,6 +155,10 @@ impl ParsedRegions {
                 .transpose()?,
             range_tombstones: toc
                 .section(b"range_tombstones")
+                .map(toc_entry_to_handle)
+                .transpose()?,
+            damaged_ranges: toc
+                .section(b"damaged_ranges")
                 .map(toc_entry_to_handle)
                 .transpose()?,
             block_layout: toc
