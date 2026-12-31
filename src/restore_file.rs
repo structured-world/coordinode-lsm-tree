@@ -419,7 +419,8 @@ fn restore_current_view(
 
 /// Restores a file an open tree reads through `accessor`, `evict` closing the
 /// descriptors cached for it. `None`, with nothing replaced, when the tree has
-/// `another_view` of the file by the time the copy is written.
+/// `another_view` of the file by the time the live one is found intact or the
+/// copy is written.
 fn restore_live(
     target: &Target<'_>,
     copy: &Path,
@@ -436,7 +437,15 @@ fn restore_live(
         {
             return Err(Error::DescriptorPinned(target.file));
         }
-        evict();
+        {
+            // A view about to be installed may read the file from before that
+            // repair through a descriptor `accessor` does not know.
+            let _views = pause.map(|pause| pause.hold_file_views());
+            if another_view() {
+                return Ok(None);
+            }
+            evict();
+        }
         target.sync_folder()?;
         return Ok(Some(false));
     }

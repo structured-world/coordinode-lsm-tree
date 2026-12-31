@@ -176,11 +176,12 @@ fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
 }
 
 /// A tight-space pass opens a file anew, with a descriptor of its own, before
-/// it installs that view. A restore that replaces the file in between must not
-/// report success: the view goes on reading the damaged file.
+/// it installs that view. A restore that replaces the file in between, or finds
+/// it replaced from outside, must not report success: the view goes on reading
+/// the damaged file.
 #[test]
 fn restore_file_while_a_pass_installs_a_view_of_it_reports_no_false_success() -> crate::Result<()> {
-    for blobs in [false, true] {
+    for (blobs, replaced_outside) in [(false, false), (false, true), (true, false), (true, true)] {
         let fs: Arc<dyn Fs> = Arc::new(MemFs::new());
         let tree = config_on(&fs, blobs).open()?;
         let mut seqno = 0;
@@ -222,6 +223,11 @@ fn restore_file_while_a_pass_installs_a_view_of_it_reports_no_false_success() ->
                 write(&*hook_fs, &copy, &bytes).expect("a copy");
                 let last = bytes.len() as u64 * 3 / 4;
                 damage(&*hook_fs, &path, last).expect("a live file");
+                if replaced_outside {
+                    let intact = PathBuf::from(format!("/outside{at}"));
+                    write(&*hook_fs, &intact, &bytes).expect("a second copy");
+                    hook_fs.rename(&intact, &path).expect("a live file");
+                }
                 let tree = hook_tree.clone();
                 started.push(std::thread::spawn(move || {
                     (file, tree.restore_file(file, &copy))
@@ -277,7 +283,10 @@ fn restore_file_while_a_pass_installs_a_view_of_it_reports_no_false_success() ->
                 Err(e) => return Err(e),
             }
         }
-        assert!(waited, "no restore waits for the views (blobs: {blobs})");
+        assert!(
+            waited,
+            "no restore waits for the views (blobs: {blobs}, outside: {replaced_outside})",
+        );
     }
     Ok(())
 }
