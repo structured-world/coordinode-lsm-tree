@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798597178797,
+  "lastUpdate": 1798687785736,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -108094,6 +108094,102 @@ window.BENCHMARK_DATA = {
             "value": 380300.7909623251,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.8us | P99.9: 47.2us\nthreads: 1 | elapsed: 0.53s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "764184282f22edb677a5e69a2cb631e56fa7ca04",
+          "message": "feat(repair): put one damaged file back from an intact copy (#1205)\n\n## Summary\n\n- Puts one damaged or missing table or blob file of a tree back from an\nintact copy, such as a checkpoint's, at the cost of that one file.\n- Works on an open tree with reads running, and on a closed tree whose\nmissing or unreadable file stops the open.\n- Changes nothing else: the copy has to hold the content the manifest\nrecords, so newer writes, sequence numbers, snapshots and cached blocks\nstay as they are.\n\n## Changes\n\n- `AbstractTree::restore_file(TreeFile, copy)` restores a file of an\nopen tree and closes its cached descriptors. With a pinned descriptor\nthat reads the damaged file it answers `DescriptorPinned`, also when the\npath itself is intact. A tight-space compaction pass that opens another\nview of the file meanwhile, with a descriptor of its own, is ordered\nwith the rename, so no success is reported for a file the tree goes on\nreading damaged.\n- `Config::unreadable_files()` lists the files the manifest names that\nan open cannot read (file, path, expected digest, cause).\n`Config::restore_file(TreeFile, copy)` puts one back. Both find a file\nwherever and however spelled an open finds it. Files are read whole only\nwhere several bear one id, or an interrupted repair left a replacement\nbeside a table, which an open tells apart by digest too; a table whose\nreplacement the open swaps in is not listed. A dictionary the tree no\nlonger holds is an error of the call, as of the open.\n- The copy is checked over the part of the file the recorded digest\ncovers: a file with a reclaimed prefix is judged by its live rest, and a\ntable a heal left ahead of the manifest by its heal attestation. The\nreclaimed prefix is carried over from the live file with its holes;\nwhere the live file does not read, it comes from the copy and takes its\nspace.\n- The copy is written to a temporary name, synced, renamed over the live\nfile, and the folder is synced. An open sweeps a temporary file a crash\nleft, now for blob files as well.\n- A tight-space compaction does not cut a table or blob file over a\ndamaged block or frame in the rest it keeps. It would record a digest of\nthe damage as the file's content, and an intact copy would be turned\naway. It fails with `CutOverDamage`, which names the file and the\noffset, and installs nothing. A block whose payload Page-ECC recovers,\nor whose parity alone is damaged, does not stop it: the digest recorded\nis that of the intact bytes, once they are shown to be the content the\nmanifest records or a heal attests. Damage outside the blocks, the\nfile's trailer included, fails the pass with Page-ECC as without it.\n- The block walk of a table keeps the kind of a failed trailer read, so\na repair does not take a read the system refused for damage.\n- New errors: `FileNotInTree`, `CopyMismatch`, `DescriptorPinned`,\n`RestoreOutcomeUnknown`, `CutOverDamage`.\n- The descriptor table no longer keeps a descriptor that was opened\nbefore its file was replaced and offered after the eviction. Reads could\ngo on through the old inode for as long as the entry lived.\n- An open that finishes an interrupted repair takes the replacement it\nputs in the place of a missing table. It failed the first time, or took\nanother file of the same id without checking its digest.\n\nA table of a flush made after the last manifest write is found by an\nopen and not named by the manifest, so the closed form answers\n`FileNotInTree` for it.\n\n## Performance\n\nThe descriptor table's hit path is unchanged. A miss, which opens the\nfile, adds two atomic loads, one of them under the shard lock its insert\ntakes anyway.\n\nPoint reads on Linux against `main`, median of six alternating rounds,\nwith the range of the rounds:\n\n| Read | `main` | This change |\n|---|---|---|\n| table, miss | 14.02 µs (13.94 to 14.15) | 14.22 µs (13.82 to 14.31) |\n| table, hit | 4.13 µs (4.08 to 4.19) | 4.13 µs (4.06 to 4.17) |\n| blob file, miss | 27.07 µs (26.81 to 28.40) | 27.18 µs (26.91 to\n27.51) |\n| blob file, hit | 6.82 µs (6.72 to 6.88) | 6.78 µs (6.72 to 6.90) |\n\nThe ranges overlap in every row.\n\nA slice of a tight-space compaction already read the rest of each file\nit cuts for the digest. It now reads the part the slice consumed in the\nsame pass, which over the whole compaction adds up to one read of the\nfile. Blocks are checked one by one only when that digest differs from\nthe recorded one.\n\n## Testing\n\nUnit and integration tests cover both forms for tables and blob files,\nincluding failures and a stop or a power loss at every change a restore\nmakes. Lints, formatting, documentation and the no-std check pass on\nmacOS; the full suite on macOS, Linux and Windows is left to CI.\n\nReplaces #1203.\n\nCloses #1201\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Restore a damaged or missing table or blob file from a copy in an open\nor closed tree. The copy is checked against the recorded digest before\nreplacement.\n  * Identify files that prevent a closed tree from opening.\n* **Bug Fixes**\n* Improved safeguards when replacing files and installing compacted\ndata, helping preserve valid data and avoid retaining outdated file\nviews.\n* **Documentation**\n* Added guidance on file restoration, data integrity, and compaction\nbehavior.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-31T03:36:23+02:00",
+          "tree_id": "41afe5a39c06095c2a217cac4605b716c854a5f3",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/764184282f22edb677a5e69a2cb631e56fa7ca04"
+        },
+        "date": 1798687783792,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 155189.86146966173,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.2us | P99.9: 29.6us\nthreads: 1 | elapsed: 3.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3171657.5605735057,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 1006553.9495679731,
+            "unit": "ops/sec",
+            "extra": "P50: 0.8us | P99: 1.8us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 482602.9526140896,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 7.1us | P99.9: 33.0us\nthreads: 1 | elapsed: 0.41s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3765621.4688473055,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.2us\nthreads: 1 | elapsed: 0.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 342565.2410577219,
+            "unit": "ops/sec",
+            "extra": "P50: 2.5us | P99: 7.2us | P99.9: 15.0us\nthreads: 1 | elapsed: 0.58s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 208159.12561160623,
+            "unit": "ops/sec",
+            "extra": "P50: 4.1us | P99: 9.3us | P99.9: 20.0us\nthreads: 1 | elapsed: 0.96s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 645297.1836646489,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.8us | P99.9: 12.2us\nthreads: 1 | elapsed: 0.31s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 508981.3331834078,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 2.2us | P99.9: 12.9us\nthreads: 1 | elapsed: 0.39s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 954296.9944306416,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 12.7us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1072377.8422094558,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.6us | P99.9: 1.5us\nthreads: 1 | elapsed: 0.19s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 392396.8703673442,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 11.1us | P99.9: 37.5us\nthreads: 1 | elapsed: 0.51s | num: 200000 | iterations: 3"
           }
         ]
       }
