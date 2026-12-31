@@ -598,7 +598,7 @@ pub use recovery_progress::{RecoveryPhase, RecoveryProgress, RecoveryProgressSna
 #[cfg(feature = "std")]
 pub use repair::{RepairPolicy, RepairReport, WalReplayScope};
 #[cfg(feature = "std")]
-pub use restore_file::{TreeFile, UnreadableFile};
+pub use restore_file::UnreadableFile;
 pub use write_batch::WriteBatch;
 
 pub use {
@@ -607,6 +607,7 @@ pub use {
     compression::CompressionType,
     config::{BlobLocalityRelocation, Config, DictionaryClasses, KvSeparationOptions, TreeType},
     error::{Error, FormatPart, Result},
+    file::TreeFile,
     format_version::FormatVersion,
     iter_guard::IterGuard as Guard,
     key_domain::KeyDomains,

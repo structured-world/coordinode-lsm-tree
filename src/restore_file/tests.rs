@@ -740,7 +740,7 @@ fn view_is_intact(
     recorded: Checksum,
 ) -> crate::Result<bool> {
     accessor.pinned().map_or(Ok(true), |pinned| {
-        let digest = digest_from(pinned, start, &mut alloc::vec![0; COPY_CHUNK], |_| Ok(()))?;
+        let digest = digest_from(pinned, start, &mut alloc::vec![0; DIGEST_CHUNK], |_| Ok(()))?;
         Ok(digest == recorded)
     })
 }

@@ -3,7 +3,9 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 use crate::{
-    SeqNo, UserKey, UserValue, file::BLOBS_FOLDER, tree::ingest::Ingestion as TableIngestion,
+    SeqNo, UserKey, UserValue,
+    file::BLOBS_FOLDER,
+    tree::ingest::{Ingestion as TableIngestion, PreparedFiles, read_back},
     vlog::BlobFileWriter,
 };
 #[cfg(not(feature = "std"))]
@@ -331,7 +333,7 @@ impl<'a> BlobIngestion<'a> {
         use crate::AbstractTree;
 
         if let Some(run) = self.table.replacing {
-            return self.finish_replacing(run);
+            return self.finish_replacing(run, PreparedFiles::TrustedAsWritten);
         }
         let index = self.index().clone();
 
@@ -458,15 +460,34 @@ impl<'a> BlobIngestion<'a> {
         Ok(())
     }
 
+    /// Finishes a replacing ingestion as [`finish`](Self::finish) does, once
+    /// every index table and blob file it wrote reads back with the digest
+    /// taken while it was written (see
+    /// [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified)).
+    ///
+    /// # Errors
+    ///
+    /// As [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified).
+    pub fn finish_verified(self) -> crate::Result<()> {
+        match self.table.replacing {
+            Some(run) => self.finish_replacing(run, PreparedFiles::ReadBack),
+            None => Err(crate::Error::VerifiedFinishOfAddingIngestion),
+        }
+    }
+
     /// Finishes a replacing ingestion: replaces the tree's whole content,
     /// index tables and blob files alike, with what it wrote, in one version
     /// install.
     ///
     /// # Errors
     ///
-    /// Will return `Err` if an IO error occurs; the tree then keeps its
-    /// earlier content.
-    fn finish_replacing(mut self, run: crate::TableId) -> crate::Result<()> {
+    /// Will return `Err` if an IO error occurs or `prepared` asks for a check
+    /// that a file fails; the tree then keeps its earlier content.
+    fn finish_replacing(
+        mut self,
+        run: crate::TableId,
+        prepared: PreparedFiles,
+    ) -> crate::Result<()> {
         use crate::AbstractTree;
 
         let index = self.index().clone();
@@ -486,6 +507,16 @@ impl<'a> BlobIngestion<'a> {
 
         #[cfg(all(test, feature = "std"))]
         index.config.fire_before_output_install();
+
+        // Before the install's locks, as for a table ingestion.
+        if let (PreparedFiles::ReadBack, Some((tables, _, blob_files))) = (prepared, &written) {
+            read_back(
+                &self.table.folder,
+                &*self.table.level_fs,
+                tables,
+                blob_files,
+            )?;
+        }
 
         let prior = {
             // The locks of an ingestion's install, as for a table ingestion's

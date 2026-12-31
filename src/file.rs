@@ -332,6 +332,43 @@ impl TableDirEntry {
     }
 }
 
+/// Names one file of a tree: tables and blob files number theirs separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TreeFile {
+    /// The table with this id, `tables/{id}`.
+    Table(crate::TableId),
+    /// The blob file with this id, `blobs/{id}`.
+    BlobFile(crate::vlog::BlobFileId),
+}
+
+/// Bytes read at once when a whole file is digested.
+pub(crate) const DIGEST_CHUNK: usize = 1 << 20;
+
+/// The digest of `file` from byte `start` on, each chunk read into `buf`
+/// handed to `sink` as well.
+///
+/// # Errors
+///
+/// Propagates a failed read and the failures of `sink`.
+pub(crate) fn digest_from(
+    file: &dyn FsFile,
+    start: u64,
+    buf: &mut [u8],
+    mut sink: impl FnMut(&[u8]) -> crate::Result<()>,
+) -> crate::Result<crate::Checksum> {
+    let mut hasher = crate::xxh3::Hasher::new();
+    let mut offset = start;
+    loop {
+        let read = file.read_at(buf, offset)?;
+        let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            return Ok(crate::Checksum::from_raw(hasher.digest128()));
+        };
+        hasher.update(chunk);
+        sink(chunk)?;
+        offset += read as u64;
+    }
+}
+
 /// The bytes `path` occupies for accounting: its length MINUS the holes
 /// punched out of it.
 ///
