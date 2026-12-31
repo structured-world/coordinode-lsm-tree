@@ -677,6 +677,35 @@ pub enum Error {
     /// report out; when it does not, its own repair answers with a fresh one.
     InstallOutcomeUnknown(alloc::boxed::Box<Self>),
 
+    /// [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified)
+    /// was called on an ingestion that adds to the tree. Only one started by
+    /// [`AnyTree::replacing_ingestion`](crate::AnyTree::replacing_ingestion)
+    /// has its files checked. Nothing was installed.
+    VerifiedFinishOfAddingIngestion,
+
+    /// A file of a replacing ingestion does not read back as it was written,
+    /// so the ingestion was not installed: the tree keeps its earlier content
+    /// and the ingestion may be repeated.
+    PreparedFileMismatch {
+        /// The file, numbered as the tree would have named it. The ingestion
+        /// has removed it by now, as every other file it wrote.
+        file: crate::TreeFile,
+        /// Digest of what was read back.
+        got: Checksum,
+        /// Digest taken while the file was written.
+        expected: Checksum,
+    },
+
+    /// A file of a replacing ingestion could not be read back, so the
+    /// ingestion was not installed: the tree keeps its earlier content and
+    /// the ingestion may be repeated.
+    PreparedFileUnreadable {
+        /// The file, as in [`PreparedFileMismatch`](Self::PreparedFileMismatch).
+        file: crate::TreeFile,
+        /// The failure to open or read it.
+        cause: alloc::boxed::Box<Self>,
+    },
+
     /// A file to be restored is not one the tree's current version names: its
     /// id is wrong, or a compaction has replaced the file since.
     ///
@@ -785,7 +814,9 @@ impl core::error::Error for Error {
             Self::RepairedButUnopened { cause, .. } | Self::RestoreOutcomeUnknown(cause) => {
                 Some(&**cause)
             }
-            Self::SalvageOutput(cause) | Self::InstallOutcomeUnknown(cause) => Some(&**cause),
+            Self::SalvageOutput(cause)
+            | Self::InstallOutcomeUnknown(cause)
+            | Self::PreparedFileUnreadable { cause, .. } => Some(&**cause),
             _ => None,
         }
     }

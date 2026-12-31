@@ -206,6 +206,70 @@ impl AnyIngestion<'_> {
             Self::Blob(b) => b.finish(),
         }
     }
+
+    /// Finalizes an ingestion started by [`AnyTree::replacing_ingestion`] as
+    /// [`finish`](Self::finish) does, once every file it wrote reads back as
+    /// it was written.
+    ///
+    /// Each table and blob file of this ingestion, and no other, is read whole
+    /// through the file system it was written through and compared with the
+    /// digest taken while it was written. The tree takes writes, flushes and
+    /// compacts meanwhile: the files are read before the install, which then
+    /// is that of `finish`, as atomic and with no sync more. The cost is one
+    /// read of the ingested data.
+    ///
+    /// The check covers the bytes the file system returns. They may come from
+    /// its page cache, which the check does not drop, so it does not tell
+    /// that the storage medium holds them. For that, verify the tree after the
+    /// cache is gone (see [`verify`](crate::verify)).
+    ///
+    /// # Errors
+    ///
+    /// With one of these nothing was installed: the tree has its earlier
+    /// content, no reader has seen any of the new, and the files the ingestion
+    /// wrote are removed as after an error of `finish`.
+    ///
+    /// - [`PreparedFileMismatch`](crate::Error::PreparedFileMismatch): a file
+    ///   reads with another digest. The ingestion may be repeated.
+    /// - [`PreparedFileUnreadable`](crate::Error::PreparedFileUnreadable): a
+    ///   file does not open or read. The ingestion may be repeated.
+    /// - [`VerifiedFinishOfAddingIngestion`](crate::Error::VerifiedFinishOfAddingIngestion):
+    ///   the ingestion was started by [`AnyTree::ingestion`].
+    ///
+    /// Any other error is one of [`finish`](Self::finish) and means the same,
+    /// [`InstallOutcomeUnknown`](crate::Error::InstallOutcomeUnknown)
+    /// included.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Config, Error, SeqNo};
+    ///
+    /// let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(folder, Default::default(), Default::default()).open()?;
+    /// tree.insert("old", "gone", 0);
+    ///
+    /// let mut ingestion = tree.replacing_ingestion()?;
+    /// ingestion.write("a", "1")?;
+    /// match ingestion.finish_verified() {
+    ///     Ok(()) => {}
+    ///     Err(Error::PreparedFileMismatch { file, .. }) => {
+    ///         // `old` still reads; the snapshot can be ingested again.
+    ///         eprintln!("{file:?} was damaged before the install");
+    ///     }
+    ///     Err(e) => return Err(e),
+    /// }
+    ///
+    /// assert!(tree.get("old", SeqNo::MAX)?.is_none());
+    /// assert_eq!(tree.get("a", SeqNo::MAX)?.as_deref(), Some(b"1".as_slice()));
+    /// # Ok::<(), lsm_tree::Error>(())
+    /// ```
+    pub fn finish_verified(self) -> crate::Result<()> {
+        match self {
+            Self::Standard(i) => i.finish_verified(),
+            Self::Blob(b) => b.finish_verified(),
+        }
+    }
 }
 
 impl AnyTree {
@@ -244,6 +308,10 @@ impl AnyTree {
     /// leaves out an earlier table a crash left on disk before its deletion,
     /// and leaves out the tables of a replacing ingestion that never
     /// installed. An ingestion that wrote nothing leaves its mark too.
+    ///
+    /// [`finish_verified`](AnyIngestion::finish_verified) reads the ingested
+    /// files back before the install and refuses to replace the earlier
+    /// content with damaged ones.
     ///
     /// # Errors
     ///

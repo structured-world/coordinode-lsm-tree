@@ -8,24 +8,17 @@
 //! the copy is read once, hashed while it is written beside the live file, and
 //! renamed over it only when its digest is the recorded one.
 
-use crate::file::{BLOBS_FOLDER, BlobDirEntry, RESTORE_MARKER_FILE, TableDirEntry};
+use crate::file::{
+    BLOBS_FOLDER, BlobDirEntry, DIGEST_CHUNK, RESTORE_MARKER_FILE, TableDirEntry, TreeFile,
+    digest_from,
+};
 use crate::fs::{Fs, FsFile, FsOpenOptions, SyncMode};
 use crate::table::{RecoverParams, Table};
 use crate::version::recovery::{RecoveredTable, Recovery};
-use crate::vlog::BlobFileId;
 use crate::{AbstractTree, Checksum, Config, Error, TableId, UserKey};
 use alloc::sync::Arc;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-
-/// Names one file of a tree: tables and blob files number theirs separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TreeFile {
-    /// The table with this id, `tables/{id}`.
-    Table(TableId),
-    /// The blob file with this id, `blobs/{id}`.
-    BlobFile(BlobFileId),
-}
 
 /// A file the manifest names that an open cannot read, as
 /// [`Config::unreadable_files`] lists it.
@@ -45,9 +38,6 @@ pub struct UnreadableFile {
     /// file.
     pub cause: Error,
 }
-
-/// Bytes moved per read and write of a copy.
-const COPY_CHUNK: usize = 1 << 20;
 
 /// The unit holes are looked for in. File systems allocate in blocks of this
 /// size or larger ones, so a smaller hole takes up space anyway.
@@ -98,7 +88,7 @@ impl Target<'_> {
     fn is_intact(&self) -> crate::Result<bool> {
         self.holds_recorded(|start| {
             let live = self.fs.open(self.path, &FsOpenOptions::new().read(true))?;
-            digest_from(&*live, start, &mut alloc::vec![0; COPY_CHUNK], |_| Ok(()))
+            digest_from(&*live, start, &mut alloc::vec![0; DIGEST_CHUNK], |_| Ok(()))
         })
     }
 
@@ -106,7 +96,7 @@ impl Target<'_> {
     /// recorded content: the path may have been given another file since.
     fn is_read_intact_through(&self, descriptor: &dyn FsFile) -> crate::Result<bool> {
         self.holds_recorded(|start| {
-            digest_from(descriptor, start, &mut alloc::vec![0; COPY_CHUNK], |_| {
+            digest_from(descriptor, start, &mut alloc::vec![0; DIGEST_CHUNK], |_| {
                 Ok(())
             })
         })
@@ -147,7 +137,7 @@ impl Target<'_> {
         start: u64,
         out: &mut dyn FsFile,
     ) -> crate::Result<()> {
-        let mut buf = alloc::vec![0u8; COPY_CHUNK];
+        let mut buf = alloc::vec![0u8; DIGEST_CHUNK];
         if start > 0 {
             // The full size first: what is not written below stays a hole.
             out.set_len(source.metadata()?.len)?;
@@ -234,27 +224,6 @@ impl Target<'_> {
         self.fs
             .sync_directory_with(crate::file::entry_directory(self.path), mode)
             .map_err(|e| Error::RestoreOutcomeUnknown(Box::new(Error::from(e))))
-    }
-}
-
-/// The digest of `file` from byte `start` on, each chunk read into `buf`
-/// handed to `sink` as well.
-fn digest_from(
-    file: &dyn FsFile,
-    start: u64,
-    buf: &mut [u8],
-    mut sink: impl FnMut(&[u8]) -> crate::Result<()>,
-) -> crate::Result<Checksum> {
-    let mut hasher = crate::xxh3::Hasher::new();
-    let mut offset = start;
-    loop {
-        let read = file.read_at(buf, offset)?;
-        let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
-            return Ok(Checksum::from_raw(hasher.digest128()));
-        };
-        hasher.update(chunk);
-        sink(chunk)?;
-        offset += read as u64;
     }
 }
 
@@ -605,7 +574,7 @@ fn first_unreadable(
         let outcome = read(&path, &fs).and_then(|start| {
             if several {
                 let file = fs.open(&path, &FsOpenOptions::new().read(true))?;
-                let buf = &mut alloc::vec![0; COPY_CHUNK];
+                let buf = &mut alloc::vec![0; DIGEST_CHUNK];
                 let got = digest_from(&*file, start, buf, |_| Ok(()))?;
                 if got != expected {
                     return Err(Error::ChecksumMismatch { got, expected });

@@ -63,6 +63,69 @@ impl Drop for UninstalledFiles<'_> {
     }
 }
 
+/// What the install of a replacing ingestion takes the files it wrote on.
+#[derive(Clone, Copy)]
+pub(crate) enum PreparedFiles {
+    /// The writes having succeeded.
+    TrustedAsWritten,
+    /// Each file reading back with the digest taken while it was written.
+    ReadBack,
+}
+
+/// Reads every file an ingestion wrote whole, each through the file system it
+/// was written through, and compares it with the digest taken while it was
+/// written: `tables` in `folder` on `level_fs`, and `blob_files`.
+///
+/// # Errors
+///
+/// [`PreparedFileMismatch`](crate::Error::PreparedFileMismatch) or
+/// [`PreparedFileUnreadable`](crate::Error::PreparedFileUnreadable) for the
+/// first file that fails.
+pub(crate) fn read_back(
+    folder: &crate::path::Path,
+    level_fs: &dyn Fs,
+    tables: &[(crate::TableId, crate::Checksum)],
+    blob_files: &[crate::BlobFile],
+) -> crate::Result<()> {
+    let mut buf = alloc::vec![0; crate::file::DIGEST_CHUNK];
+    let mut check = |file: crate::TreeFile, fs: &dyn Fs, path: &crate::path::Path, expected| {
+        let got = fs
+            .open(path, &crate::fs::FsOpenOptions::new().read(true))
+            .map_err(crate::Error::from)
+            .and_then(|opened| crate::file::digest_from(&*opened, 0, &mut buf, |_| Ok(())))
+            .map_err(|cause| crate::Error::PreparedFileUnreadable {
+                file,
+                cause: alloc::boxed::Box::new(cause),
+            })?;
+        if got == expected {
+            Ok(())
+        } else {
+            Err(crate::Error::PreparedFileMismatch {
+                file,
+                got,
+                expected,
+            })
+        }
+    };
+    for (id, digest) in tables {
+        check(
+            crate::TreeFile::Table(*id),
+            level_fs,
+            &folder.join(id.to_string()),
+            *digest,
+        )?;
+    }
+    for blob_file in blob_files {
+        check(
+            crate::TreeFile::BlobFile(blob_file.id()),
+            &*blob_file.0.fs,
+            blob_file.path(),
+            blob_file.checksum(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Bulk ingestion
 ///
 /// Items NEED to be added in ascending key order.
@@ -658,7 +721,7 @@ impl<'a> Ingestion<'a> {
         use crate::AbstractTree;
 
         if let Some(run) = self.replacing {
-            return self.finish_replacing(run);
+            return self.finish_replacing(run, PreparedFiles::TrustedAsWritten);
         }
         if self.last_key.is_none() {
             log::trace!("No data written to Ingestion, returning early");
@@ -785,15 +848,34 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
+    /// Finishes a replacing ingestion as [`finish`](Self::finish) does, once
+    /// every table it wrote reads back with the digest taken while it was
+    /// written (see
+    /// [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified)).
+    ///
+    /// # Errors
+    ///
+    /// As [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified).
+    pub fn finish_verified(self) -> crate::Result<()> {
+        match self.replacing {
+            Some(run) => self.finish_replacing(run, PreparedFiles::ReadBack),
+            None => Err(crate::Error::VerifiedFinishOfAddingIngestion),
+        }
+    }
+
     /// Finishes a replacing ingestion: replaces the tree's whole content with
     /// what it wrote, in one version install (see
     /// [`AnyTree::replacing_ingestion`](crate::AnyTree::replacing_ingestion)).
     ///
     /// # Errors
     ///
-    /// Will return `Err` if an IO error occurs; the tree then keeps its
-    /// earlier content.
-    fn finish_replacing(mut self, run: crate::TableId) -> crate::Result<()> {
+    /// Will return `Err` if an IO error occurs or `prepared` asks for a check
+    /// that a file fails; the tree then keeps its earlier content.
+    fn finish_replacing(
+        mut self,
+        run: crate::TableId,
+        prepared: PreparedFiles,
+    ) -> crate::Result<()> {
         use crate::AbstractTree;
 
         // The hold on the ingestion's dictionaries stays here until its
@@ -812,6 +894,12 @@ impl<'a> Ingestion<'a> {
 
         #[cfg(all(test, feature = "std"))]
         self.tree.config.fire_before_output_install();
+
+        // Before the install's locks: reading takes as long as the files are
+        // large, and writes and flushes go on meanwhile.
+        if let (PreparedFiles::ReadBack, Some((tables, _))) = (prepared, &written) {
+            read_back(&self.folder, &*self.level_fs, tables, &[])?;
+        }
 
         let prior = {
             // The locks of an ingestion's install. The flush lock keeps the

@@ -484,6 +484,18 @@ install, so it reads the same whether the install followed or the power went
 first; and the tables the install dropped are removed after it, so one still
 on the disk reads as any table does.
 
+The install drops the earlier content, so a table or blob file of the
+ingestion damaged between its writing and the install would be all that is left
+of its rows. `finish` trusts that the writes succeeded. `finish_verified` reads
+every file of the ingestion back whole first, through the file system it was
+written through, and compares it with the digest taken while it was written. A
+file that reads otherwise (`PreparedFileMismatch`) or not at all
+(`PreparedFileUnreadable`) fails the call before the install: the tree keeps
+its earlier content, the ingestion's files are removed, and the ingestion can
+be repeated. The check vouches for the bytes the file system returns. It does
+not drop the page cache, so it does not show that the storage medium holds
+them. The install after it is that of `finish`.
+
 The install records both in the tables folder. A replacing ingestion takes an
 id of its own when it starts and writes it into each of its tables
 (`descriptor#replacing`). Once the manifest naming the install is durable, the

@@ -15,6 +15,10 @@ fn a_wrapped_failure_hands_on_its_cause() {
     for wrapped in [
         Error::SalvageOutput(Box::new(io(crate::io::ErrorKind::Other))),
         Error::InstallOutcomeUnknown(Box::new(io(crate::io::ErrorKind::Other))),
+        Error::PreparedFileUnreadable {
+            file: crate::TreeFile::Table(7),
+            cause: Box::new(io(crate::io::ErrorKind::Other)),
+        },
     ] {
         let source = wrapped.source().map(ToString::to_string);
         assert_eq!(

@@ -10,6 +10,8 @@ use crate::{AbstractTree, AnyTree, Config, SeqNo, SequenceNumberCounter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod verified;
+
 fn config(path: &std::path::Path, blob: bool) -> Config {
     let config = Config::new(
         path,
