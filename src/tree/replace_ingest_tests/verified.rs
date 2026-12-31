@@ -93,7 +93,7 @@ fn flip_byte(fs: &dyn Fs, path: &std::path::Path) -> crate::Result<()> {
 }
 
 /// What [`damage_when_written`] damaged.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Damage {
     file: TreeFile,
     written: crate::Checksum,
@@ -187,18 +187,16 @@ fn verified_finish_over_a_damaged_file_keeps_the_earlier_content() -> crate::Res
         let damage = damage_when_written(&tree, &shared, in_blob_file)?;
         let result = prepared(&tree)?.finish_verified();
         let damage = damage.lock().expect("no panic").expect("a damaged file");
-        match result {
-            Err(Error::PreparedFileMismatch {
-                file,
-                got,
-                expected,
-            }) => {
-                assert_eq!(file, damage.file, "{context}");
-                assert_eq!(got, damage.damaged, "{context}");
-                assert_eq!(expected, damage.written, "{context}");
-            }
-            other => panic!("{context}: {other:?}"),
-        }
+        assert!(
+            matches!(
+                result,
+                Err(Error::PreparedFileMismatch { file, got, expected })
+                    if file == damage.file
+                        && got == damage.damaged
+                        && expected == damage.written
+            ),
+            "{context}: {result:?}, damaged: {damage:?}"
+        );
 
         assert_old(&tree, &context)?;
         assert_eq!(tree.current_version().id(), version, "{context}");
@@ -257,23 +255,19 @@ fn verified_finish_over_an_unreadable_file_keeps_the_earlier_content() -> crate:
             });
             let result = prepared(&tree)?.finish_verified();
             fs.injector().clear();
-            match result {
-                Err(Error::PreparedFileUnreadable { file, cause }) => {
-                    assert_eq!(
-                        matches!(file, TreeFile::BlobFile(_)),
-                        in_blob_file,
-                        "{context}: {file:?}"
-                    );
-                    assert!(
-                        matches!(
-                            &*cause,
-                            Error::Io(e) if e.kind() == crate::io::ErrorKind::PermissionDenied
-                        ),
-                        "{context}: {cause:?}"
-                    );
-                }
-                other => panic!("{context}: {other:?}"),
-            }
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::PreparedFileUnreadable { file, cause })
+                        if matches!(file, TreeFile::BlobFile(_)) == in_blob_file
+                            && matches!(
+                                &**cause,
+                                Error::Io(e)
+                                    if e.kind() == crate::io::ErrorKind::PermissionDenied
+                            )
+                ),
+                "{context}: {result:?}"
+            );
 
             assert_old(&tree, &context)?;
             assert_eq!(all_files(&*fs, &tree)?, files, "{context}");
