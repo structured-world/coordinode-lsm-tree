@@ -531,10 +531,6 @@ pub struct Iter {
 
     /// The data blocks this iteration reads from the file, read ahead.
     ahead: crate::table::util::ScanAhead,
-
-    /// The data blocks known to be unreadable, which the iteration passes
-    /// over: a compaction's alone, which records what they held as lost.
-    lost: Option<Arc<crate::table::lost_blocks::LostBlocks>>,
 }
 
 impl Iter {
@@ -612,25 +608,14 @@ impl Iter {
                 ahead.up_to(crate::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD);
                 ahead
             },
-            lost: None,
         }
     }
 
     /// Passes over the blocks of `lost` without reading them.
     #[must_use]
-    pub(crate) fn passing_over(
-        mut self,
-        lost: Option<Arc<crate::table::lost_blocks::LostBlocks>>,
-    ) -> Self {
-        self.lost = lost;
+    pub(crate) fn passing_over(mut self, lost: Arc<crate::table::lost_blocks::LostBlocks>) -> Self {
+        self.index_iter = self.index_iter.past_lost(lost);
         self
-    }
-
-    /// Whether the block `handle` names is one the iteration passes over.
-    fn passes_over(&self, handle: &crate::table::KeyedBlockHandle) -> bool {
-        self.lost
-            .as_ref()
-            .is_some_and(|lost| lost.contains(handle.offset().0))
     }
 
     /// Tells `pace` about every block this iteration, and the index walk
@@ -842,12 +827,7 @@ impl Iter {
                                 let _ = next;
                                 false
                             };
-                            // A lost block is passed over unread.
-                            let lost = self
-                                .lost
-                                .as_ref()
-                                .is_some_and(|lost| lost.contains(next.offset().0));
-                            read_elsewhere || lost
+                            read_elsewhere
                         },
                     )
                 } else {
@@ -1452,15 +1432,11 @@ impl Iter {
     }
 
     /// The reader of the data block `handle` names, clamped to the range;
-    /// `None` when a delete mask leaves nothing of it, or it is passed over as
-    /// lost.
+    /// `None` when a delete mask leaves nothing of it.
     fn open_front_block(
         &mut self,
         handle: &crate::table::KeyedBlockHandle,
     ) -> crate::Result<Option<BlockReader>> {
-        if self.passes_over(handle) {
-            return Ok(None);
-        }
         // Partial-decode fast path: for a large multi-inner-block zstd block
         // whose recorded layout lets us skip the inner blocks past the query
         // upper bound, decode only the covering prefix. Falls back to a full
@@ -1499,15 +1475,11 @@ impl Iter {
     }
 
     /// The reader of the data block `handle` names for the back, clamped to
-    /// the range; `None` when a delete mask leaves nothing of it, or it is
-    /// passed over as lost.
+    /// the range; `None` when a delete mask leaves nothing of it.
     fn open_back_block(
         &mut self,
         handle: &crate::table::KeyedBlockHandle,
     ) -> crate::Result<Option<BlockReader>> {
-        if self.passes_over(handle) {
-            return Ok(None);
-        }
         // Partial-decode fast path: for a large multi-inner-block zstd block
         // whose recorded layout lets us skip the inner blocks past the query
         // upper bound, decode only the covering prefix. Falls back to a full

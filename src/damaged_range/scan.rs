@@ -53,13 +53,14 @@ pub(crate) struct LostInScan<'a> {
 impl<'a> LostInScan<'a> {
     /// What a scan of `bounds` at `seqno` over `state` meets, `None` when it
     /// meets nothing lost. `tombstones` are the scan's, each with its cutoff.
+    /// Boxed, so that a scan that meets nothing carries a word for it.
     #[inline]
     pub(crate) fn of(
         state: &'a IterState,
         tombstones: &[(RangeTombstone, SeqNo)],
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
         seqno: SeqNo,
-    ) -> Option<Self> {
+    ) -> Option<Box<Self>> {
         if state.version.version.holds_damaged_ranges() {
             Self::collect(state, tombstones, bounds, seqno)
         } else {
@@ -73,7 +74,7 @@ impl<'a> LostInScan<'a> {
         tombstones: &[(RangeTombstone, SeqNo)],
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
         seqno: SeqNo,
-    ) -> Option<Self> {
+    ) -> Option<Box<Self>> {
         let comparator = state.comparator.as_ref();
         let within = (
             bounds.0.as_ref().map(core::convert::AsRef::as_ref),
@@ -127,7 +128,7 @@ impl<'a> LostInScan<'a> {
         let mut by_end: Vec<usize> = (0..lost.len()).collect();
         by_end.sort_by(|&a, &b| ends(b, a));
 
-        Some(Self {
+        Some(Box::new(Self {
             state,
             seqno,
             lost,
@@ -135,7 +136,7 @@ impl<'a> LostInScan<'a> {
             by_end,
             passed: [0; 2],
             held: [None, None],
-        })
+        }))
     }
 
     /// The scan's next item from `side`, `pull` giving its pipeline's.
@@ -288,7 +289,7 @@ fn check_versions(state: &IterState, key: &[u8], seqno: SeqNo) -> crate::Result<
 /// A scan's pipeline with the damaged ranges it meets.
 pub(crate) struct ScanPastLost<'a, I> {
     pub(crate) rows: I,
-    pub(crate) lost: LostInScan<'a>,
+    pub(crate) lost: Box<LostInScan<'a>>,
 }
 
 impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>> Iterator for ScanPastLost<'_, I> {

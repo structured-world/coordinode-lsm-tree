@@ -1338,7 +1338,7 @@ fn reader_past_lost_blocks<'a>(
     let reader = table
         .range_iter(bounds)
         .for_maintenance()
-        .passing_over(Some(lost));
+        .passing_over(lost);
     Some(Box::new(match pace {
         Some(pace) => reader.with_pace(Arc::clone(pace)),
         None => reader,

@@ -1645,12 +1645,15 @@ self_cell!(
 /// A seekable pipeline with the damaged ranges within its bounds.
 struct SeekScan<'a> {
     rows: SeekPipeline<'a>,
-    lost: Option<LostInScan<'a>>,
+    lost: Option<Box<LostInScan<'a>>>,
 }
 
 impl SeekableOwner {
     /// The damaged ranges a scan of `bounds` meets.
-    fn lost_within(&self, bounds: (&Bound<UserKey>, &Bound<UserKey>)) -> Option<LostInScan<'_>> {
+    fn lost_within(
+        &self,
+        bounds: (&Bound<UserKey>, &Bound<UserKey>),
+    ) -> Option<Box<LostInScan<'_>>> {
         LostInScan::of(
             &self.state,
             self.collected.range_tombstones.list(),
