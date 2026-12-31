@@ -368,6 +368,7 @@ pub use io_policy::IoPolicy;
 mod iter_guard;
 mod key;
 mod key_range;
+mod known_loss;
 mod loser_tree;
 mod manifest;
 #[doc(hidden)]

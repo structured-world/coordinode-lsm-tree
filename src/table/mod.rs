@@ -24,6 +24,7 @@ pub(crate) mod group_carry;
 mod id;
 mod index_block;
 mod inner;
+pub(crate) mod lost_blocks;
 #[cfg(feature = "std")]
 pub(crate) use inner::PUNCH_ALIGN;
 #[cfg(test)]
@@ -11436,6 +11437,7 @@ impl Table {
                 probe_stats: once_cell::race::OnceBox::new(),
                 range_tombstones,
                 damaged_ranges,
+                lost_blocks: crate::known_loss::KnownLoss::default(),
                 block_layout,
                 seqno_bounds,
                 zone_map,
@@ -11573,12 +11575,21 @@ impl Table {
     /// over damage would name the damage as the table's content and turn an
     /// intact copy away.
     ///
+    /// With `past_damage` a rest of which only data blocks are damaged is cut
+    /// all the same: the digest is the one the file has once those blocks are
+    /// punched out, whose places are returned with the view for the caller to
+    /// punch when the cut is installed.
+    ///
     /// # Errors
     ///
-    /// [`crate::Error::CutOverDamage`] when the rest is damaged, and those of
-    /// [`Self::reopen_restricted`].
+    /// [`crate::Error::CutOverDamage`] when the rest is damaged otherwise, and
+    /// those of [`Self::reopen_restricted`].
     #[cfg(feature = "std")]
-    pub(crate) fn cut_to(&self, lower: UserKey) -> crate::Result<Self> {
+    pub(crate) fn cut_to(
+        &self,
+        lower: UserKey,
+        past_damage: bool,
+    ) -> crate::Result<(Self, Vec<(u64, u64)>)> {
         let start = self
             .restrict_lower_bound()
             .map_or(Ok(0), |bound| self.punch_offset_for(bound))?;
@@ -11621,6 +11632,19 @@ impl Table {
                     }
                 }
             };
+            if damaged.is_some()
+                && past_damage
+                && let Some((lost, recovered)) = self.lost_data_blocks_alone(cut)?
+            {
+                let excised = lost.extents_from(cut).to_vec();
+                digest = crate::file::checksum_from_with_zeroed(
+                    &*self.fs, &self.path, cut, &recovered, &excised,
+                )?;
+                let view =
+                    self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)?;
+                view.keep_lost_blocks_of(self);
+                return Ok((view, excised));
+            }
             if let Some(offset) = damaged {
                 log::error!(
                     "table {} is not cut at {cut}: its rest is damaged at {offset}",
@@ -11632,7 +11656,50 @@ impl Table {
                 });
             }
         }
-        self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)
+        let view = self.reopen_with_digest(lower, crate::Checksum::from_raw(digest), None)?;
+        // Blocks an earlier cut punched out lie under the recorded digest.
+        view.keep_lost_blocks_of(self);
+        Ok((view, Vec::new()))
+    }
+
+    /// The live data blocks that cannot be read back, looked for now, when
+    /// they are all that is damaged in the live rest of the file: the rest of
+    /// its sections check. `None` when something else is, or nothing at all.
+    ///
+    /// With them come the frames from byte `cut` on that are damaged and
+    /// recovered by their parity, by offset, as they were written.
+    #[cfg(feature = "std")]
+    #[expect(clippy::type_complexity, reason = "the overrides of a digest")]
+    fn lost_data_blocks_alone(
+        &self,
+        cut: u64,
+    ) -> crate::Result<Option<(Arc<lost_blocks::LostBlocks>, Vec<(u64, Vec<u8>)>)>> {
+        let Some(lost) = self.find_lost_blocks()? else {
+            return Ok(None);
+        };
+        // Starting the data walk past every block leaves the other sections.
+        let mut recovered = match crate::verify::check_rest(self, self.data_section_len())? {
+            crate::verify::RestBlocks::Readable(recovered) => recovered,
+            crate::verify::RestBlocks::Damaged(_) => return Ok(None),
+        };
+        // The data blocks are placed by the index: that walk ends at a damaged
+        // header.
+        if self.metadata.ecc_params.is_some() {
+            for keyed in self.untraced_index_walk() {
+                let keyed = keyed?;
+                let unit = keyed.offset().0;
+                if unit < cut || lost.contains(unit) {
+                    continue;
+                }
+                for (block, _) in self.data_unit_blocks(keyed.as_ref())? {
+                    let offset = block.offset().0;
+                    if let Some(frame) = crate::verify::recovered_frame(self, offset)? {
+                        recovered.push((offset, frame));
+                    }
+                }
+            }
+        }
+        Ok(Some((lost, recovered)))
     }
 
     /// The view [`Self::reopen_restricted_with`] opens, whose rest from `lower`

@@ -413,6 +413,47 @@ fn an_object_of_another_size_is_an_error() {
     assert!(matches!(result, Err(Error::InvalidHeader(_))), "{result:?}");
 }
 
+/// Marking a row's lost objects leaves its other fields as they are, and hands
+/// out the references it gave up, once.
+#[test]
+fn mark_lost_cells_marks_the_lost_references_alone() {
+    let (lost, kept) = (indirection(1, 0, 5), indirection(1, 80, 6));
+    let owned = RowCell::Ref {
+        indirection: lost,
+        owner: true,
+    };
+    let row = encode_row(&[
+        RowField::bytes(C, RowCell::Value(b"ab")),
+        RowField::bytes(C + 1, owned),
+        RowField::bytes(C + 2, reference(kept)),
+    ])
+    .unwrap();
+    assert!(!holds_lost_cell(&row).unwrap());
+
+    let marked = mark_lost_cells(&row, |found| found.vhandle == lost.vhandle)
+        .unwrap()
+        .unwrap();
+    assert!(holds_lost_cell(&marked.row).unwrap());
+    let fields = decode_row(&marked.row).unwrap();
+    assert!(matches!(fields[0].cell, RowCell::Value(b"ab")));
+    assert!(matches!(fields[1].cell, RowCell::Lost { size: 5 }));
+    assert!(matches!(
+        fields[2].cell,
+        RowCell::Ref { indirection, owner: false } if indirection.vhandle == kept.vhandle
+    ));
+    // The row is as long as it was: its size is known without the object.
+    assert_eq!(
+        logical_len(&marked.row).unwrap(),
+        logical_len(&row).unwrap()
+    );
+    assert_eq!(row_refs(&marked.row).unwrap().len(), 1);
+    let released = row_refs(&marked.released).unwrap();
+    assert_eq!(released.len(), 1);
+    assert!(released[0].0.vhandle == lost.vhandle && released[0].1);
+
+    assert!(mark_lost_cells(&marked.row, |_| false).unwrap().is_none());
+}
+
 /// A row with a lost cell reads whole as damaged at its own key and seqno.
 #[test]
 fn resolve_row_over_a_lost_cell_fails_as_damaged() {

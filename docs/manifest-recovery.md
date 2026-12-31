@@ -297,13 +297,15 @@ never falls inside one.
 Anchoring is structural, never length-based. The walk follows the file's frame
 index, whose checksum vouches for every frame's place: a frame either reads as
 zeros through its whole extent (punched) or verifies as a frame, and the
-frontier is the start of the first frame past the last zeroed one that does.
-A zero-filled value payload inside the live suffix sits inside a frame that
-verifies, so it can never move the frontier. A partially completed punch —
-intact-but-consumed frames between holes — is walked frame by frame, and the
-frontier is the end of the last zeroed run. A frame that is neither zeroed nor
-verifies ends the walk at the last anchored frontier: content corruption is
-not punch geometry and surfaces exactly as it would on an unpunched file. A
+frontier is the end of the zeroed run at the data start, when the frame there
+verifies. When it does not, the file is taken whole: content corruption is not
+punch geometry and surfaces exactly as it would on an unpunched file. A hole
+past that run does not move the frontier: a tight-space pass under
+`Config::salvage_on_compaction` punches damaged frames out of the part that is
+still live, and the values between the prefix and such a hole are live too.
+Validation finds the hole as it finds any lost frame, and the file is salvaged
+(below). Where the holes are those of a prefix punched only in part, the
+consumed frames between them are kept, superseded by their relocated copies. A
 file whose first frame is intact recovers with frontier `0` (whole file); this
 also covers the committed-but-unpunched crash window, whose redundant prefix
 is superseded by the relocated copies and reclaimed later — the same safe
@@ -605,6 +607,21 @@ copy, which costs a duplicate L0 run of identical rows (compaction collapses
 it, and the change-feed enumeration deduplicates copies across sources) but
 never loses data.
 
+## Losses a compaction recorded
+
+Under `Config::salvage_on_compaction` a compaction records what it could not read
+of its inputs: key ranges in the table's `damaged_ranges` section, and entries
+whose value was lost (see
+[data-integrity.md](data-integrity.md#compacting-over-damage)). The record is part
+of the table, not of the manifest, so a rebuild keeps it, and reads of those keys
+go on failing with `Error::Damaged`. A salvaged copy of such a table carries its
+ranges over; without them it would let older versions of the keys show.
+
+A salvage itself records no range. The rows of a block it drops read as absent, or
+as an older version, and the repair's report names them. That holds too for the
+blocks and frames a tight-space pass punched out and no compaction had reached when
+the manifest was lost.
+
 ## Delete-mask resolution
 
 A columnar SST records positional deletions in a delete bitmap, and the meta
@@ -648,12 +665,13 @@ not a dead-end.
 Stated explicitly rather than left to be rediscovered. Each is a place where
 the model above is not yet fully realised, with the consequence spelled out.
 
-**Excision is prefix-only.** A restricted SST carries a single lower bound and
+**A repair excises prefixes only.** A restricted SST carries a single lower bound and
 a punched blob file a single live-data frontier, so both express "everything
-before this point is gone" and nothing else. A hole punched in the *middle* of
-an artifact has no representation. In the tight-space regime — where a copy is
-impossible and excision is the only tool — a mid-file break therefore forces a
-choice between restricting past the hole (discarding intact live data below
+before this point is gone" and nothing else. The `damaged_ranges` section can
+say that keys in the *middle* of a table are lost, but only a table being written
+takes one. In the tight-space regime, where a copy is
+impossible and excision is the only tool, a mid-file break therefore forces a repair
+to choose between restricting past the hole (discarding intact live data below
 it, against the invariant) and rewriting (needing space that is not there).
 The derivation engine is not the obstacle: `dropped_data_extent_is_zeroed`
 already walks a *set* of punched extents, bounds each by the next one, and
@@ -663,8 +681,8 @@ The obstacle is the read model, below.
 **An interior hole cannot mean "absent" — and does not.** A key range that a
 table no longer covers falls through to older versions in lower levels, which
 is why a lost prefix is expressed as a key-range *restriction* rather than as
-missing rows. An interior hole has no such expression: the table's key range
-stays contiguous around it, so treating an excised block's rows as absent
+missing rows. The table's key range stays contiguous around an interior hole, so
+treating an excised block's rows as absent
 would resurrect superseded versions of exactly those keys — silently, and
 regardless of `allow_resurrection`. Reads therefore take the filesystem
 reading: one that resolves into an excised extent fails with
@@ -674,11 +692,10 @@ extent, so the loss is reported rather than papered over as rotted bytes
 
 That check costs nothing and stores nothing: an all-zero extent identifies
 itself, so the classification happens on the failure path at read time, which
-is precisely what lets an in-place excision survive a crash unrecorded. What
-remains open is the *policy* half — modelling a table's coverage as a set of
-key ranges, so an interior hole could be expressed as lost coverage rather
-than as an erroring read. That is far more invasive: every overlap check,
-seek, and compaction-input choice assumes one contiguous range per table.
+is precisely what lets an in-place excision survive a crash unrecorded. Under
+`Config::salvage_on_compaction` the next compaction over the table turns the
+hole into a recorded range, from which reads fail with `Error::Damaged` even
+where a filter would have passed the table by.
 
 **A block destroyed at the punch boundary is indistinguishable from a larger
 punch.** The standalone verifier derives a restricted file's live frontier

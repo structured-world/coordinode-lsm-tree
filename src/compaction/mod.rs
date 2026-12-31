@@ -7,6 +7,7 @@
 pub(crate) mod capacity;
 pub(crate) mod carry;
 pub(crate) mod covered;
+pub(crate) mod damage;
 pub(crate) mod fifo;
 pub(crate) mod leveled;
 // pub(crate) mod maintenance;
@@ -94,6 +95,11 @@ pub struct CompactionResult {
     /// The work the compaction was estimated to cost before it ran, and the
     /// work it did, by kind of work.
     pub work: WorkReport,
+
+    /// How many losses the compaction recorded: the ranges of keys it marked
+    /// as damaged, and the entries whose value it could not read back. Always
+    /// zero unless [`Config::salvage_on_compaction`] is on.
+    pub damage_recorded: usize,
 }
 
 impl CompactionResult {
@@ -106,6 +112,7 @@ impl CompactionResult {
             tables_in: 0,
             tables_out: 0,
             work: WorkReport::default(),
+            damage_recorded: 0,
         }
     }
 }

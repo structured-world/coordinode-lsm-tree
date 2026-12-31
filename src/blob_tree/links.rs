@@ -5,6 +5,9 @@
 //! entries themselves, for a writer that receives entries it did not separate:
 //! a salvage copy, an imported table.
 
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
+
 /// How an entry holds a blob reference.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holding {

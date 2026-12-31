@@ -48,7 +48,9 @@ slice `[lower, boundary)`:
    `Error::CutOverDamage`, and the slice is not installed. Slices already
    installed stay. Put the file back from an intact copy
    (`AbstractTree::restore_file`) and compact again; see
-   [Putting one file back](data-integrity.md#putting-one-file-back).
+   [Putting one file back](data-integrity.md#putting-one-file-back). With
+   `Config::salvage_on_compaction` the slice goes on instead; see
+   [Damage in the part that stays](#damage-in-the-part-that-stays).
 3. **Mark** each restricted input's exact bound in a small sibling
    `.restrict-bound` sidecar, written *strictly after* the install commits. The
    sidecar is the only record of the exact bound that survives a lost manifest,
@@ -127,6 +129,30 @@ merge operands twice or bring back rows a filter removed. With the manifest
 intact the tree opens as usual. A slice damaged on the disk can make a repair
 refuse too. The recovery rules are specified in
 `docs/manifest-recovery.md`.
+
+## Damage in the part that stays
+
+Under `Config::salvage_on_compaction` a compaction keeps what it can read of a damaged
+input and records the rest as lost (see
+[Compacting over damage](data-integrity.md#compacting-over-damage)). A slice can record
+that only in what it writes, and it does not rewrite the part of an input it keeps. So it
+gives the damaged data blocks and blob frames of that part up in place:
+
+- the version edit records the digest the part has without them;
+- after the edit is durable, and for a table after its sidecar is too, they are punched
+  out of the file.
+
+From then on a read of one fails with `Error::Excised`, never with an older version. The
+slice, or the later compaction, that reaches them records them as lost, and reads then fail
+with `Error::Damaged`. Damage in the kept part outside its data blocks and frames still
+fails the compaction with `Error::CutOverDamage`.
+
+A crash between the edit and the punch leaves the damaged bytes in the file. Reads of them
+fail on the damage, a check of the whole file reports it, and the next compaction over the
+file handles them as any damage it meets.
+
+Punching a block out ends the chance to put the file back: `restore_file` over such a file
+returns `Error::Excised`, as no copy has the content the manifest records.
 
 ## KV-separated trees
 
