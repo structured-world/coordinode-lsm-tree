@@ -23,6 +23,13 @@ impl Table {
         self.metadata.seqnos.0 == SeqNo::MAX
     }
 
+    /// Whether `entry` of this table is the made-up row of a table of marks
+    /// alone, which no lookup finds by design.
+    #[cfg(feature = "std")]
+    pub(super) fn is_made_up(&self, entry: &crate::InternalValue) -> bool {
+        entry.key.seqno == SeqNo::MAX && self.holds_marks_alone()
+    }
+
     /// The ranges of keys the table lists as lost, as this view shows them and
     /// at the seqnos the tree reads them.
     pub(crate) fn listed_damaged_ranges(&self) -> impl Iterator<Item = DamagedRange> + '_ {

@@ -64,24 +64,37 @@ pub(crate) const MIN_RESERVED_HEADROOM: u64 = 1024 * 1024;
 const ADMISSION_DISK_FREE_TTL: core::time::Duration = core::time::Duration::from_secs(1);
 
 /// Iterator value guard
-pub struct Guard(crate::Result<(UserKey, UserValue)>);
+pub struct Guard(crate::Result<InternalValue>);
+
+/// The key and value of `entry`, one whose value a scan returns.
+///
+/// # Errors
+///
+/// [`Error::Damaged`](crate::Error::Damaged) when the value was lost to damage.
+#[inline]
+fn key_and_value(entry: InternalValue) -> crate::Result<KvPair> {
+    if entry.key.value_type.is_damaged() {
+        return Err(entry.key.damaged());
+    }
+    Ok((entry.key.user_key, entry.value))
+}
 
 impl IterGuard for Guard {
     fn into_inner_if(
         self,
         pred: impl Fn(&UserKey) -> bool,
     ) -> crate::Result<(UserKey, Option<UserValue>)> {
-        let (k, v) = self.0?;
+        let entry = self.0?;
 
-        if pred(&k) {
-            Ok((k, Some(v)))
+        if pred(&entry.key.user_key) {
+            key_and_value(entry).map(|(k, v)| (k, Some(v)))
         } else {
-            Ok((k, None))
+            Ok((entry.key.user_key, None))
         }
     }
 
     fn key(self) -> crate::Result<UserKey> {
-        self.0.map(|(k, _)| k)
+        self.0.map(|entry| entry.key.user_key)
     }
 
     fn size(self) -> crate::Result<u32> {
@@ -90,7 +103,7 @@ impl IterGuard for Guard {
     }
 
     fn into_inner(self) -> crate::Result<(UserKey, UserValue)> {
-        self.0
+        self.0.and_then(key_and_value)
     }
 }
 
@@ -513,7 +526,7 @@ impl Tree {
 
 /// Maps a raw merge-pipeline item into a standard-tree iterator guard.
 fn standard_guard(item: crate::Result<InternalValue>) -> IterGuardImpl {
-    IterGuardImpl::Standard(Guard(item.map(|iv| (iv.key.user_key, iv.value))))
+    IterGuardImpl::Standard(Guard(item))
 }
 
 /// A guard carrying only an error: the single item an iterator surface yields
@@ -1017,8 +1030,15 @@ impl AbstractTree for Tree {
         seqno: SeqNo,
         index: Option<(Arc<Memtable>, SeqNo)>,
     ) -> Box<dyn DoubleEndedIterator<Item = IterGuardImpl> + Send + 'static> {
-        match self.create_prefix(&prefix, seqno, index) {
-            Ok(iter) => Box::new(iter.map(|kv| IterGuardImpl::Standard(Guard(kv)))),
+        let rows = self.create_internal_prefix(
+            prefix.as_ref(),
+            seqno,
+            index,
+            self.config.merge_operator.clone(),
+            self.blob_source(),
+        );
+        match rows {
+            Ok(iter) => Box::new(iter.map(standard_guard)),
             Err(e) => Box::new(core::iter::once(error_guard(e))),
         }
     }
@@ -1029,8 +1049,8 @@ impl AbstractTree for Tree {
         seqno: SeqNo,
         index: Option<(Arc<Memtable>, SeqNo)>,
     ) -> Box<dyn DoubleEndedIterator<Item = IterGuardImpl> + Send + 'static> {
-        match self.create_range(&range, seqno, index) {
-            Ok(iter) => Box::new(iter.map(|kv| IterGuardImpl::Standard(Guard(kv)))),
+        match self.create_resolved_range(&range, seqno, index) {
+            Ok(iter) => Box::new(iter.map(standard_guard)),
             Err(e) => Box::new(core::iter::once(error_guard(e))),
         }
     }
@@ -5998,6 +6018,19 @@ impl Tree {
         seqno: SeqNo,
         ephemeral: Option<(Arc<Memtable>, SeqNo)>,
     ) -> crate::Result<impl DoubleEndedIterator<Item = crate::Result<KvPair>> + 'static> {
+        Ok(self
+            .create_resolved_range(range, seqno, ephemeral)?
+            .map(|item| item.and_then(key_and_value)))
+    }
+
+    /// [`Self::create_range`], each key with the version it resolves to.
+    fn create_resolved_range<'a, K: AsRef<[u8]> + 'a, R: RangeBounds<K> + 'a>(
+        &self,
+        range: &'a R,
+        seqno: SeqNo,
+        ephemeral: Option<(Arc<Memtable>, SeqNo)>,
+    ) -> crate::Result<impl DoubleEndedIterator<Item = crate::Result<InternalValue>> + 'static>
+    {
         let super_version = self.get_version_for_snapshot(seqno)?;
 
         Ok(Self::create_internal_range_with_prefix_hash(
@@ -6009,11 +6042,7 @@ impl Tree {
             self.config.comparator.clone(),
             None,
             self.blob_source(),
-        )
-        .map(|item| match item {
-            Ok(kv) => Ok((kv.key.user_key, kv.value)),
-            Err(e) => Err(e),
-        }))
+        ))
     }
 
     /// Build a [`SeekableTreeIter`](crate::range::SeekableTreeIter) over
@@ -6094,10 +6123,7 @@ impl Tree {
                 self.config.merge_operator.clone(),
                 self.blob_source(),
             )?
-            .map(|item| match item {
-                Ok(kv) => Ok((kv.key.user_key, kv.value)),
-                Err(e) => Err(e),
-            }))
+            .map(|item| item.and_then(key_and_value)))
     }
 
     /// Versions visible at `seqno` under `prefix`, a merge chain resolved by

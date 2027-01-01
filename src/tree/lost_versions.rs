@@ -267,7 +267,9 @@ impl Tree {
             #[cfg(feature = "metrics")]
             metrics: None,
         };
-        crate::damaged_range::scan::LostInScan::of(&state, &tombstones, bounds, seqno)
+        // No rows are asked for, so none is merged.
+        let chain = crate::damaged_range::scan::LostChain::default();
+        crate::damaged_range::scan::LostInScan::of(&state, &tombstones, bounds, seqno, &chain)
             .and_then(|mut lost| lost.next(crate::damaged_range::scan::Side::Front, || None))
             .map_or(Ok(()), |found| found.map(|_| ()))
     }

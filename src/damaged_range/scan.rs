@@ -8,12 +8,18 @@ use super::sorted::SortedRanges;
 use crate::{
     Error, InternalValue, MergeOperator, SeqNo, UserKey, UserValue,
     blob_tree::field_row::{BaseCells, MergedCell},
+    comparator::UserComparator,
     range::IterState,
     range_tombstone::RangeTombstone,
     tree::{Tree, lost_versions::ReadDepth},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{cmp::Ordering, ops::Bound, panic::AssertUnwindSafe};
+// no-std: spin mirrors parking_lot's Mutex API without an allocator.
+#[cfg(feature = "std")]
+use parking_lot::Mutex;
+#[cfg(not(feature = "std"))]
+use spin::Mutex;
 
 /// The end of a scan a row is asked for from.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,10 +35,34 @@ struct Held {
     readable: bool,
 }
 
+/// The key of the last merge chain of a scan that reached a lost version, as
+/// the scan's operator ([`scan_operator`]) found when it was asked to merge it.
+/// Empty for a scan whose operator does not look.
+#[derive(Clone, Default)]
+pub(crate) struct LostChain(Option<Arc<Mutex<Option<UserKey>>>>);
+
+impl LostChain {
+    /// Whether the chain of `key` was it. Asked of the row the pipeline has
+    /// just resolved: a chain of another key it merged before, and dropped,
+    /// does not count against the row.
+    fn is_of(&self, key: &UserKey) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|last| last.lock().as_ref() == Some(key))
+    }
+
+    fn note(&self, key: &[u8]) {
+        if let Some(last) = &self.0 {
+            *last.lock() = Some(UserKey::from(key));
+        }
+    }
+}
+
 /// The damaged ranges a scan meets, applied to the rows of its pipeline.
 pub(crate) struct LostInScan<'a> {
-    state: &'a IterState,
-    seqno: SeqNo,
+    comparator: &'a dyn UserComparator,
+    /// What the operator merging the pipeline's rows found.
+    chain: LostChain,
     /// The ranges the scan passes over, of which it can say nothing but that,
     /// beside each what it fails with where it reaches the range, until it has.
     lost: SortedRanges<Option<Error>>,
@@ -47,16 +77,18 @@ pub(crate) struct LostInScan<'a> {
 impl<'a> LostInScan<'a> {
     /// What a scan of `bounds` at `seqno` over `state` meets, `None` when it
     /// meets nothing lost. `tombstones` are the scan's, each with its cutoff.
-    /// Boxed, so that a scan that meets nothing carries a word for it.
+    /// `chain` came with the operator of the scan's pipeline. Boxed, so that a
+    /// scan that meets nothing carries a word for it.
     #[inline]
     pub(crate) fn of(
         state: &'a IterState,
         tombstones: &[(RangeTombstone, SeqNo)],
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
         seqno: SeqNo,
+        chain: &LostChain,
     ) -> Option<Box<Self>> {
         if state.version.version.holds_damaged_ranges() {
-            Self::collect(state, tombstones, bounds, seqno)
+            Self::collect(state, tombstones, bounds, seqno, chain)
         } else {
             None
         }
@@ -68,6 +100,7 @@ impl<'a> LostInScan<'a> {
         tombstones: &[(RangeTombstone, SeqNo)],
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
         seqno: SeqNo,
+        chain: &LostChain,
     ) -> Option<Box<Self>> {
         let comparator = state.comparator.as_ref();
         let within = (
@@ -84,23 +117,33 @@ impl<'a> LostInScan<'a> {
         let parts = listed
             .near(within, comparator)
             .filter(|range| range.lowest_seqno() < seqno && range.overlaps(within, comparator))
-            .flat_map(|range| range.clone().not_deleted_by(visible(), comparator))
+            .flat_map(|range| {
+                // What was lost at the snapshot or above it the scan would not
+                // have seen: a row or a deletion of an overlay with a cutoff
+                // of its own, newer than the rest, ends the loss.
+                // `seqno` is above the lowest, so above zero.
+                let highest = range.highest_seqno();
+                let seen = range.clone().with_highest(highest.min(seqno - 1));
+                seen.not_deleted_by(visible(), comparator)
+                    .into_iter()
+                    .map(move |part| (part, highest))
+            })
             // A tombstone may have left only a part outside the bounds.
-            .filter(|range| range.overlaps(within, comparator))
-            .filter_map(|range| {
+            .filter(|(range, _)| range.overlaps(within, comparator))
+            .filter_map(|(range, highest)| {
                 // A range of one key is known whole: whether anything of it is
                 // lost to the scan is answered as a read of the key answers.
                 let failure = match range.only_key_within(within, comparator) {
                     Some(key) => check_versions(state, key, seqno).err()?,
-                    None => Error::Damaged(Box::new(range.clone())),
+                    None => Error::Damaged(Box::new(range.clone().with_highest(highest))),
                 };
                 Some((range, Some(failure)))
             });
         let lost = SortedRanges::new(parts, comparator);
         (!lost.is_empty()).then(|| {
             Box::new(Self {
-                state,
-                seqno,
+                comparator,
+                chain: chain.clone(),
                 lost,
                 by_end: None,
                 passed: [0; 2],
@@ -123,9 +166,9 @@ impl<'a> LostInScan<'a> {
             let held = match self.take_held(own) {
                 Some(held) => held,
                 None => match pull() {
-                    Some(Ok(row)) => match self.is_readable(&row) {
-                        Ok(readable) => Held { row, readable },
-                        Err(e) => return Some(Err(e)),
+                    Some(Ok(row)) => Held {
+                        readable: self.is_readable(&row),
+                        row,
                     },
                     Some(Err(e)) => return Some(Err(e)),
                     // The pipeline is out of rows but for the one read ahead
@@ -155,7 +198,7 @@ impl<'a> LostInScan<'a> {
     /// The failure of the next range from `side` that the scan has not failed
     /// over, when it comes before `row`, or whichever it is without one.
     fn fail_before(&mut self, side: Side, row: Option<&Held>) -> Option<Error> {
-        let comparator = self.state.comparator.as_ref();
+        let comparator = self.comparator;
         let [front, back] = &mut self.passed;
         loop {
             let (passed, at) = match side {
@@ -200,27 +243,15 @@ impl<'a> LostInScan<'a> {
         }
     }
 
-    /// Whether `row`, what the pipeline resolved its key to, is newer than
-    /// every version lost of the key.
-    fn is_readable(&self, row: &InternalValue) -> crate::Result<bool> {
-        let key = row.key.user_key.as_ref();
-        let comparator = self.state.comparator.as_ref();
-        let Some(highest) = self.lost.highest_lost_of(key, comparator) else {
-            return Ok(true);
-        };
-        if row.key.seqno <= highest {
-            return Ok(false);
-        }
-        // A merged row has the seqno of its newest operand: one below may be
-        // lost.
-        if self.state.merge_operator.is_none() {
-            return Ok(true);
-        }
-        match check_versions(self.state, key, self.seqno) {
-            Ok(()) => Ok(true),
-            Err(Error::Damaged(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+    /// Whether `row`, which the pipeline has just resolved its key to, is newer
+    /// than every version lost of the key. A merged row has the seqno of its
+    /// newest operand, and one below may be lost: that the operator has looked
+    /// for.
+    fn is_readable(&self, row: &InternalValue) -> bool {
+        let key = &row.key.user_key;
+        self.lost
+            .highest_lost_of(key, self.comparator)
+            .is_none_or(|highest| row.key.seqno > highest && !self.chain.is_of(key))
     }
 }
 
@@ -243,20 +274,25 @@ fn check_versions(state: &IterState, key: &[u8], seqno: SeqNo) -> crate::Result<
 
 /// The merge operator of a scan over damaged ranges. A chain that reaches a
 /// lost version would be merged onto the wrong base, which an operator may
-/// refuse with an error of its own, so it is not asked: the scan drops the
-/// empty row returned instead, as [`LostInScan`] asks the same of its key.
+/// refuse with an error of its own, so it is not asked: [`LostInScan`] drops
+/// the empty row returned instead, told of it by the [`LostChain`].
 struct UnlessLost {
     operator: Arc<dyn MergeOperator>,
     /// Only read, so an unwind leaves nothing of it half-changed.
     state: AssertUnwindSafe<IterState>,
     seqno: SeqNo,
+    /// Replaced whole, so an unwind leaves the old key or the new one.
+    chain: AssertUnwindSafe<LostChain>,
 }
 
 impl UnlessLost {
     fn is_lost(&self, key: &[u8]) -> crate::Result<bool> {
         match check_versions(&self.state, key, self.seqno) {
             Ok(()) => Ok(false),
-            Err(Error::Damaged(_)) => Ok(true),
+            Err(Error::Damaged(_)) => {
+                self.chain.note(key);
+                Ok(true)
+            }
             Err(e) => Err(e),
         }
     }
@@ -293,17 +329,25 @@ impl MergeOperator for UnlessLost {
 }
 
 /// The operator a scan of `state` at `seqno`, whose rows pass through
-/// [`LostInScan`], merges with.
-pub(crate) fn scan_operator(state: &IterState, seqno: SeqNo) -> Option<Arc<dyn MergeOperator>> {
-    let operator = Arc::clone(state.merge_operator.as_ref()?);
-    if !state.version.version.holds_damaged_ranges() {
-        return Some(operator);
+/// [`LostInScan`], merges with, and where it leaves what it finds for that.
+pub(crate) fn scan_operator(
+    state: &IterState,
+    seqno: SeqNo,
+) -> (Option<Arc<dyn MergeOperator>>, LostChain) {
+    let operator = state.merge_operator.clone();
+    match operator {
+        Some(operator) if state.version.version.holds_damaged_ranges() => {
+            let chain = LostChain(Some(Arc::default()));
+            let operator = UnlessLost {
+                operator,
+                state: AssertUnwindSafe(state.clone()),
+                seqno,
+                chain: AssertUnwindSafe(chain.clone()),
+            };
+            (Some(Arc::new(operator)), chain)
+        }
+        operator => (operator, LostChain::default()),
     }
-    Some(Arc::new(UnlessLost {
-        operator,
-        state: AssertUnwindSafe(state.clone()),
-        seqno,
-    }))
 }
 
 /// A scan's pipeline with the damaged ranges it meets.

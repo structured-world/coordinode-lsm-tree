@@ -58,6 +58,14 @@ impl DamagedRange {
         self
     }
 
+    /// The range with `highest`, no lower than the lowest, as the highest seqno
+    /// a lost version can have.
+    #[must_use]
+    pub(crate) fn with_highest(mut self, highest: SeqNo) -> Self {
+        self.highest = highest;
+        self
+    }
+
     /// The first key of the range.
     #[must_use]
     pub fn start(&self) -> &UserKey {
@@ -238,7 +246,7 @@ impl DamagedRange {
     /// table holding it.
     #[must_use]
     pub(crate) fn raised_by(mut self, offset: SeqNo) -> Self {
-        // An ingested table's rows are read at the same sum.
+        // None of the sums overflows: `decode_all` refused the table else.
         self.lowest += offset;
         self.highest += offset;
         if self.start_below != SeqNo::MAX {
@@ -272,9 +280,7 @@ impl DamagedRange {
             parts = parts
                 .into_iter()
                 .flat_map(|part| {
-                    if part.ends_before(&rt.start, comparator)
-                        || comparator.compare(&part.start, &rt.end) != Ordering::Less
-                    {
+                    if !part.is_cut_by(rt, comparator) {
                         return [Some(part), None];
                     }
                     [
@@ -286,6 +292,32 @@ impl DamagedRange {
                 .collect();
         }
         parts
+    }
+
+    /// Whether `rt` deletes keys of the range whole: it meets the range and is
+    /// newer than every lost version.
+    fn is_cut_by(&self, rt: &RangeTombstone, comparator: &dyn UserComparator) -> bool {
+        rt.seqno > self.highest
+            && !self.ends_before(&rt.start, comparator)
+            && comparator.compare(&self.start, &rt.end) == Ordering::Less
+    }
+
+    /// Ranges that take no less room than the parts [`Self::not_deleted_by`]
+    /// leaves, whichever of `tombstones` it is given: the range itself, and for
+    /// each tombstone that cuts it one more, with the two keys the cut adds.
+    pub(crate) fn room_of_parts<'t>(
+        &self,
+        tombstones: impl Iterator<Item = &'t RangeTombstone>,
+        comparator: &dyn UserComparator,
+    ) -> Vec<Self> {
+        let cuts = tombstones
+            .filter(|rt| self.is_cut_by(rt, comparator))
+            .map(|rt| {
+                // The part after the cut starts at the tombstone's end, and the
+                // one before it ends at the tombstone's start.
+                Self::new(rt.end.clone(), rt.start.clone(), self.lowest, self.highest)
+            });
+        core::iter::once(self.clone()).chain(cuts).collect()
     }
 
     /// Takes the versions of the first key out of what was lost. Returns
@@ -317,14 +349,16 @@ impl DamagedRange {
     }
 
     /// Decodes the ranges of a table's section, which is written only when it
-    /// has one.
+    /// has one. The seqnos stay as written; the table is read at them raised by
+    /// `offset`.
     ///
     /// # Errors
     ///
-    /// Fails when the bytes are not ranges written by
-    /// [`Self::encode_into`].
+    /// Fails when the bytes are not ranges written by [`Self::encode_into`], or
+    /// a seqno raised by `offset` is past the seqno space.
     pub(crate) fn decode_all(
         mut bytes: &[u8],
+        offset: SeqNo,
         comparator: &dyn UserComparator,
     ) -> crate::Result<Vec<Self>> {
         if bytes.is_empty() {
@@ -343,6 +377,15 @@ impl DamagedRange {
             if !ordered || range.lowest > range.highest {
                 return Err(crate::Error::InvalidHeader(
                     "damaged_ranges: an entry's bounds are out of order",
+                ));
+            }
+            // `lowest` is no higher than `highest`.
+            let raised = range.highest.checked_add(offset).is_some()
+                && (range.start_below == SeqNo::MAX
+                    || range.start_below.checked_add(offset).is_some());
+            if !raised {
+                return Err(crate::Error::InvalidHeader(
+                    "damaged_ranges: an entry's seqno overflows at the table's base",
                 ));
             }
             ranges.push(range);

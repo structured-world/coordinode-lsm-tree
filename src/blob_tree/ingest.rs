@@ -231,16 +231,10 @@ impl<'a> BlobIngestion<'a> {
         }
 
         let mut row = Vec::with_capacity(fields.len());
-        #[cfg(feature = "metrics")]
-        let mut payload = key.len();
         for field in fields {
             let Cell::Value(bytes) = field.cell else {
                 return Err(crate::Error::BlobRef("a reference in an ingested row"));
             };
-            #[cfg(feature = "metrics")]
-            {
-                payload += bytes.len();
-            }
             row.push(RowField {
                 column: field.column,
                 tag: field.tag,
@@ -248,9 +242,18 @@ impl<'a> BlobIngestion<'a> {
             });
         }
         order_fields(&mut row)?;
-        let row = encode_row(&row)?;
+        let encoded = encode_row(&row)?;
+        // The fields may share their bytes, so memory does not bound the sum:
+        // the row just encoded, which holds each of them, does.
         #[cfg(feature = "metrics")]
-        self.table.accept(1, payload as u64);
+        {
+            let cells = row.iter().map(|field| match field.cell {
+                RowCell::Value(bytes) => bytes.len() as u64,
+                _ => 0,
+            });
+            self.table.accept(1, key.len() as u64 + cells.sum::<u64>());
+        }
+        let row = encoded;
         let (thresholds, default) = (&self.cell_thresholds, self.separation_threshold);
         let (blob, seqno) = (&mut self.blob, self.seqno);
         let class = self.lifetime.class_of(&key, false);

@@ -297,9 +297,9 @@ pub(super) struct MergeStream {
     raw: RawValue,
     /// The column the scan's predicate runs on, if it has one.
     predicate_column: Option<u16>,
-    /// Whether a segment of the group records deletions, so the value type is
-    /// decoded.
-    deletes: bool,
+    /// Whether the value type is decoded: a segment of the group records
+    /// deletions, or holds rows that read by their type.
+    typed: bool,
     /// The group's visible range tombstones.
     rts: TombstoneSweep,
     /// The user key last decided: its remaining rows are shadowed.
@@ -331,15 +331,18 @@ impl MergeStream {
         // An operand can resolve to a deletion, so a tree that merges decodes
         // the value type of every source.
         // A blob tree's rows are read by their value type too: a cell row and
-        // an indirection read differently from a value.
-        let deletes = scan.resolver.is_some()
+        // an indirection read differently from a value. And only its type
+        // tells a lost value from an empty one.
+        let typed = scan.resolver.is_some()
             || scan.cells.is_some()
-            || segments.iter().any(Segment::records_deletions);
+            || segments
+                .iter()
+                .any(|seg| seg.records_deletions() || scan.looks_for_lost_values(seg));
         let mut needed = alloc::vec![COL_USER_KEY, COL_SEQNO];
         if let Some(pred) = &scan.predicate {
             needed.push(pred.column_id);
         }
-        if deletes {
+        if typed {
             needed.push(COL_VALUE_TYPE);
         }
         let (augmented, dropped) = scan.augment(&needed);
@@ -450,7 +453,7 @@ impl MergeStream {
                 RawValue::Moved
             },
             predicate_column: scan.predicate.as_ref().map(|p| p.column_id),
-            deletes,
+            typed,
             rts: TombstoneSweep::new(rts, scan.comparator.as_ref()),
             last_key: None,
             pending: Vec::new(),
@@ -498,7 +501,7 @@ impl MergeStream {
             let keep = if shadowed {
                 false
             } else {
-                let keep = decide(scan, source, self.deletes, &mut self.rts, key, eff)?;
+                let keep = decide(scan, source, self.typed, &mut self.rts, key, eff)?;
                 let last = self.last_key.get_or_insert_with(Vec::new);
                 last.clear();
                 last.extend_from_slice(key);
@@ -1873,11 +1876,16 @@ const MISSING_COLUMN: Error = Error::InvalidHeader(
 
 /// Whether the newest visible version of `key` (the current row of `source`,
 /// at effective seqno `eff`) is emitted: not outside the range, not a
-/// deletion, not covered by one of the visible range tombstones `rts`.
+/// deletion, not covered by one of the visible range tombstones `rts`. `typed`
+/// says whether the value type was decoded.
+///
+/// # Errors
+///
+/// [`Error::Damaged`] when it is, its value was lost and the scan reads it.
 fn decide(
     scan: &ColumnarScan,
     source: &MergeSource,
-    deletes: bool,
+    typed: bool,
     rts: &mut TombstoneSweep,
     key: &[u8],
     eff: SeqNo,
@@ -1886,7 +1894,7 @@ fn decide(
     if !scan.range_is_full() && !key_in_bounds(key, &scan.lo, &scan.hi, cmp) {
         return Ok(false);
     }
-    if deletes {
+    let lost = if typed {
         let batch = source.batch.as_ref().ok_or(Error::InvalidHeader(
             "columnar_scan: a positioned merge source has no batch",
         ))?;
@@ -1901,11 +1909,22 @@ fn decide(
         if value_type.is_tombstone() {
             return Ok(false);
         }
-    }
+        value_type.is_damaged()
+    } else {
+        false
+    };
     // A visible range tombstone covering the newest visible version deletes
     // the key (older versions are older still); an uncovered newest version
     // shadows the covered older ones.
-    Ok(rts.is_empty() || !rts.covers(key, eff, cmp))
+    if !rts.is_empty() && rts.covers(key, eff, cmp) {
+        return Ok(false);
+    }
+    // Whatever the predicate, which may judge the value: what it was is not
+    // known.
+    if lost && scan.fails_on_lost_values() {
+        return Err(super::lost_value(key, eff));
+    }
+    Ok(true)
 }
 
 /// The data of `batch`'s column `column_id`.

@@ -835,14 +835,12 @@ fn recorded_table_demand(
         (table_load.linked_blob_files, table_load.owned_blob_objects) =
             table.blob_reference_bound();
         load.absorb(&table_load);
-        for range in table.listed_damaged_ranges() {
-            load.take_damaged_range(&range, probe.filter_hashes_bound(range.start()));
-        }
         tombstones.extend(table.range_tombstones());
         if let Some(policy) = opts.config.key_domains.as_deref() {
             more_domains += key_range_domains(policy, cmp, table, &mut domains);
         }
     }
+    take_damaged_ranges(&mut load, opts, tables.iter().copied(), version, probe);
     tombstones.sort();
     tombstones.dedup();
     for rt in tombstones {
@@ -1233,57 +1231,94 @@ fn merge_estimate(
     )
 }
 
-/// The ranges of keys `tables` of `version` list as lost, without what a range
-/// tombstone every servable snapshot sees has deleted since.
+/// The ranges of keys `tables` of `version` list as lost within `[lower, upper)`,
+/// `None` for an end of the key space, without what a range tombstone every
+/// servable snapshot sees has deleted since; and whether that is anything.
 fn damaged_ranges_left<'t>(
     opts: &Options,
     tables: impl Iterator<Item = &'t Table>,
     version: &Version,
-) -> Vec<crate::DamagedRange> {
-    let ranges: Vec<_> = tables.flat_map(Table::listed_damaged_ranges).collect();
+    (lower, upper): (Option<&UserKey>, Option<&UserKey>),
+) -> (Vec<crate::DamagedRange>, bool) {
+    if !version.holds_damaged_ranges() {
+        return (Vec::new(), false);
+    }
+    let comparator = opts.config.comparator.as_ref();
+    let ranges: Vec<_> = tables
+        .flat_map(Table::listed_damaged_ranges)
+        .filter_map(|range| match lower {
+            Some(lower) => range.part_from_key(lower, comparator),
+            None => Some(range),
+        })
+        .filter_map(|range| match upper {
+            Some(upper) => range.part_before_key(upper, comparator),
+            None => Some(range),
+        })
+        .collect();
     if ranges.is_empty() {
-        return ranges;
+        return (ranges, false);
     }
     let mut tombstones = collect_version_tombstones(version);
     tombstones.retain(|rt| rt.visible_at(opts.gc_watermark));
+    let mut deleted = false;
+    let mut left = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let parts = range.clone().not_deleted_by(tombstones.iter(), comparator);
+        deleted |= parts != [range];
+        left.extend(parts);
+    }
+    (left, deleted)
+}
+
+/// Takes into `load` what a merge of `tables` of `version` may list as lost.
+/// The tombstones of the whole version cut the ranges, and which of them a
+/// merge's watermark lets do it is not asked: the bound holds for any.
+fn take_damaged_ranges<'t>(
+    load: &mut crate::table::writer::RewriteLoad,
+    opts: &Options,
+    tables: impl Iterator<Item = &'t Table>,
+    version: &Version,
+    probe: &crate::table::multi_writer::BoundProbe,
+) {
+    if !version.holds_damaged_ranges() {
+        return;
+    }
+    let ranges: Vec<_> = tables.flat_map(Table::listed_damaged_ranges).collect();
+    if ranges.is_empty() {
+        return;
+    }
+    let tombstones = collect_version_tombstones(version);
     let comparator = opts.config.comparator.as_ref();
-    ranges
-        .into_iter()
-        .flat_map(|range| range.not_deleted_by(tombstones.iter(), comparator))
-        .collect()
+    for part in ranges
+        .iter()
+        .flat_map(|range| range.room_of_parts(tombstones.iter(), comparator))
+    {
+        load.take_damaged_range(&part, probe.filter_hashes_bound(part.start()));
+    }
 }
 
 /// What every table of `version` lost, for the decisions that read the rows of
 /// a key as all it has.
 fn every_damaged_range(opts: &Options, version: &Version) -> Vec<crate::DamagedRange> {
-    damaged_ranges_left(opts, version.iter_tables(), version)
+    damaged_ranges_left(opts, version.iter_tables(), version, (None, None)).0
 }
 
-/// What the inputs that are `taken` over by the outputs lost within
-/// `[lower, upper)`, `None` for an end of the key space.
+/// What the inputs that are `taken` over by the outputs lost within `bounds`,
+/// for the outputs to list; and whether a deletion took any of it out. The
+/// snapshots below that deletion then have nothing left to fail with, so a
+/// merge that took some out refuses them, as one that collected a version does.
 fn input_damaged_ranges(
     opts: &Options,
     taken: impl Fn(&Table) -> bool,
     version: &Version,
-    lower: Option<&UserKey>,
-    upper: Option<&UserKey>,
-) -> Vec<crate::DamagedRange> {
-    let comparator = opts.config.comparator.as_ref();
+    bounds: (Option<&UserKey>, Option<&UserKey>),
+) -> (Vec<crate::DamagedRange>, bool) {
     damaged_ranges_left(
         opts,
         version.iter_tables().filter(|table| taken(table)),
         version,
+        bounds,
     )
-    .into_iter()
-    .filter_map(|range| match lower {
-        Some(lower) => range.part_from_key(lower, comparator),
-        None => Some(range),
-    })
-    .filter_map(|range| match upper {
-        Some(upper) => range.part_before_key(upper, comparator),
-        None => Some(range),
-    })
-    .collect()
 }
 
 fn create_compaction_stream<'a>(
@@ -2813,9 +2848,13 @@ fn run_tight_space_compaction(
         tombstones.range_tombstone_bytes += start + end;
         tombstones.longest_key = tombstones.longest_key.max(start).max(end);
     }
-    for range in inputs.iter().flat_map(Table::listed_damaged_ranges) {
-        tombstones.take_damaged_range(&range, probe.filter_hashes_bound(range.start()));
-    }
+    take_damaged_ranges(
+        &mut tombstones,
+        opts,
+        inputs.iter(),
+        &latest.version,
+        &probe,
+    );
 
     drop(latest);
     drop(version_history_lock);
@@ -4041,13 +4080,13 @@ fn run_subcompaction(
             compactor.write_range_tombstones(&output_rts, outside);
         }
     }
-    compactor.write_damaged_ranges(input_damaged_ranges(
+    let (damaged, mut loss_deleted) = input_damaged_ranges(
         opts,
         |table| payload.table_ids.contains(&table.id()),
         version,
-        range_lower.as_ref(),
-        range_upper.as_ref(),
-    ));
+        (range_lower.as_ref(), range_upper.as_ref()),
+    );
+    compactor.write_damaged_ranges(damaged);
 
     let mut matcher = compactor.carrying().and(carry.as_ref()).map(|carry| {
         super::carry::CarryMatcher::new(Arc::clone(&carry.queue), opts.config.comparator.clone())
@@ -4161,16 +4200,18 @@ fn run_subcompaction(
         // so all it lost is taken over now, past the end too; one that is kept
         // goes on listing the rest itself.
         let mut damaged = Vec::new();
+        loss_deleted = false;
         for (consumed, upper) in [(true, None), (false, Some(end))] {
-            damaged.extend(input_damaged_ranges(
+            let (left, deleted) = input_damaged_ranges(
                 opts,
                 |table| {
                     payload.table_ids.contains(&table.id()) && ends_before(table, end) == consumed
                 },
                 version,
-                range_lower.as_ref(),
-                upper,
-            ));
+                (range_lower.as_ref(), upper),
+            );
+            damaged.extend(left);
+            loss_deleted |= deleted;
         }
         compactor.write_damaged_ranges(damaged);
         compactor.end_before(end.clone());
@@ -4181,7 +4222,7 @@ fn run_subcompaction(
     if filter_marker.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produced.mark_filter_transformed();
     }
-    if gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
+    if loss_deleted || gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produced.mark_collected_below_watermark();
     }
     Ok(produced)
@@ -5515,13 +5556,13 @@ fn merge_tables(
         );
         compactor.write_range_tombstones(&input_range_tombstones, outside);
     }
-    compactor.write_damaged_ranges(input_damaged_ranges(
+    let (damaged, loss_deleted) = input_damaged_ranges(
         opts,
         |table| payload.table_ids.contains(&table.id()),
         &current_super_version.version,
-        None,
-        None,
-    ));
+        (None, None),
+    );
+    compactor.write_damaged_ranges(damaged);
 
     // Every row the merge emits goes to the output through here: written, or,
     // when a run of them is an input's row group or data block as it was
@@ -5706,7 +5747,7 @@ fn merge_tables(
     if filter_marker.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produce_output.mark_filter_transformed();
     }
-    if gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
+    if loss_deleted || gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produce_output.mark_collected_below_watermark();
     }
 

@@ -365,9 +365,11 @@ the entry is kept.
 
 `AbstractTree::damaged_ranges()` lists what the tree holds as lost. A range is filled
 on the open tree: `remove_range` over it, then its rows written back at newer seqnos.
-A range that ends at a key includes that key, and `remove_range` excludes its end, so
-delete that key as well. The record goes once the deletion lies below a compaction's GC
-watermark.
+A range that ends at a key includes that key, and `remove_range` excludes its end, so give
+it an end past that key, such as the key with a zero byte appended. A point delete or a
+write of the end key makes the key readable, but only a range deletion takes it out of the
+record. The record goes once the deletion lies below a compaction's GC watermark;
+snapshots below that watermark are refused from then on, as after any collection.
 
 A table that records a loss is written with a table version that older releases refuse.
 A tree without recorded losses pays one check of a flag per read. In one with them a

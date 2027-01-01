@@ -241,9 +241,67 @@ fn decode_all_gives_back_what_was_encoded() {
         range.encode_into(&mut bytes).unwrap();
     }
     assert_eq!(
-        DamagedRange::decode_all(&bytes, comparator.as_ref()).unwrap(),
+        DamagedRange::decode_all(&bytes, 0, comparator.as_ref()).unwrap(),
         written
     );
+}
+
+/// A table is read at its seqnos raised by its base: one that leaves the seqno
+/// space there is refused, and the mark for no bound of the first key is none.
+#[test]
+fn decode_all_refuses_a_seqno_past_the_seqno_space() {
+    let comparator = default_comparator();
+    let decoded = |range: &DamagedRange, offset: SeqNo| {
+        let mut bytes = Vec::new();
+        range.encode_into(&mut bytes).unwrap();
+        DamagedRange::decode_all(&bytes, offset, comparator.as_ref())
+    };
+    let unbounded = range("b", "d", 3, 9);
+    assert!(decoded(&unbounded, SeqNo::MAX - 9).is_ok());
+    assert!(matches!(
+        decoded(&unbounded, SeqNo::MAX - 8),
+        Err(crate::Error::InvalidHeader(_))
+    ));
+    let bounded = range("b", "d", 3, 9).with_start_below(20);
+    assert!(decoded(&bounded, SeqNo::MAX - 20).is_ok());
+    assert!(matches!(
+        decoded(&bounded, SeqNo::MAX - 19),
+        Err(crate::Error::InvalidHeader(_))
+    ));
+}
+
+/// The room set aside for the parts of a range is enough for those any of the
+/// tombstones leave.
+#[test]
+fn room_of_parts_covers_what_any_of_the_tombstones_leave() {
+    let comparator = default_comparator();
+    let marked = range("b", "yyyy", 3, 9);
+    let tombstones = [
+        tombstone("a", "bb", 10),
+        tombstone("cccccc", "d", 11),
+        tombstone("e", "ffffff", 12),
+        tombstone("eee", "g", 9),
+        tombstone("z", "zz", 13),
+    ];
+    let size = |ranges: &[DamagedRange]| -> usize {
+        ranges
+            .iter()
+            .map(|range| range.start().len() + range.end_key().len())
+            .sum()
+    };
+    let room = marked.room_of_parts(tombstones.iter(), comparator.as_ref());
+    // Itself, and one for each that is newer and meets it.
+    assert_eq!(room.len(), 4);
+    for chosen in 0..1u32 << tombstones.len() {
+        let chosen = tombstones
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| chosen & (1 << at) != 0)
+            .map(|(_, rt)| rt);
+        let parts = marked.clone().not_deleted_by(chosen, comparator.as_ref());
+        assert!(parts.len() <= room.len(), "{parts:?}");
+        assert!(size(&parts) <= size(&room), "{parts:?}");
+    }
 }
 
 /// A section that is empty, cut anywhere, carries an unknown flag or bounds
@@ -253,7 +311,7 @@ fn decode_all_refuses_a_malformed_section() {
     let comparator = default_comparator();
     let refused = |bytes: &[u8]| {
         matches!(
-            DamagedRange::decode_all(bytes, comparator.as_ref()),
+            DamagedRange::decode_all(bytes, 0, comparator.as_ref()),
             Err(crate::Error::InvalidHeader(_))
         )
     };

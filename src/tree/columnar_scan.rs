@@ -169,6 +169,22 @@ impl Segment {
             Source::Memtable(_) => true,
         }
     }
+
+    /// Whether the source can hold a value lost to damage.
+    fn may_hold_lost_values(&self) -> bool {
+        match &self.source {
+            Source::Columnar(table) | Source::RowTable(table) => {
+                table.metadata.damaged_value_count > 0
+            }
+            Source::Memtable(_) => true,
+        }
+    }
+}
+
+/// The error of a scan that reads the value of `key` lost at seqno `eff`.
+#[cold]
+fn lost_value(key: &[u8], eff: SeqNo) -> Error {
+    crate::key::InternalKey::new(key, eff, crate::ValueType::DamagedValue).damaged()
 }
 
 /// The span a range tombstone deletes, start included and end not, and its
@@ -827,8 +843,12 @@ struct DedupState {
     /// Whether the snapshot straddles the segment, so rows are masked by
     /// seqno.
     partial: bool,
-    /// Whether the segment records deletions, so the value type is decoded.
-    deletes: bool,
+    /// Whether the value type is decoded: the segment records deletions, or
+    /// `lost_values`.
+    typed: bool,
+    /// Whether the segment holds lost values that fail the scan, so the seqno
+    /// each is reported with is decoded.
+    lost_values: bool,
     /// The snapshot in the segment's local seqno space.
     threshold: SeqNo,
     /// Columns decoded only for the dedup and the predicate, dropped from
@@ -1735,6 +1755,18 @@ impl ColumnarScan {
                     .is_some_and(|p| p.column_id == COL_VALUE))
     }
 
+    /// Whether a row returned with its value lost to damage fails the scan: one
+    /// of a standard tree that reads the values, whole or by declared field. A
+    /// blob tree reads each returned row's value by its type, and fails there.
+    fn fails_on_lost_values(&self) -> bool {
+        self.cells.is_none() && (self.declared || self.raw_value_read())
+    }
+
+    /// Whether the scan has to look for lost values among the rows of `seg`.
+    fn looks_for_lost_values(&self, seg: &Segment) -> bool {
+        seg.may_hold_lost_values() && self.fails_on_lost_values()
+    }
+
     /// When the scan's predicate judges the decided rows: before their values
     /// are read where its column is one reading the values does not change.
     /// The key and the seqno never change; a column no field declares is the
@@ -1972,7 +2004,8 @@ impl ColumnarScan {
         // calls absent. Deciding a run is where tombstones are consumed, and
         // that lives there. A visible RANGE tombstone routes there for the
         // same reason: covered rows must be suppressed, and that needs each
-        // row's seqno, which the verbatim path never decodes.
+        // row's seqno, which the verbatim path never decodes. And so does one
+        // with lost values the scan would read, each told by its value type.
         // So does a predicate over a declared field: a segment may lack its
         // column, which reads as its declaration only once the batch is read,
         // and a table's own predicate would find nothing to run on. A segment
@@ -1982,7 +2015,12 @@ impl ColumnarScan {
                 .iter()
                 .any(|f| f.column_id() == p.column_id && projection::is_declared(f))
         });
-        if seg.may_dup || seg.records_deletions() || predicate_on_declared || !rts.is_empty() {
+        if seg.may_dup
+            || seg.records_deletions()
+            || predicate_on_declared
+            || !rts.is_empty()
+            || self.looks_for_lost_values(seg)
+        {
             return self.open_singleton_dedup(seg, rts, predicate);
         }
         let range_filter = !self.range_is_full();
@@ -2128,11 +2166,12 @@ impl ColumnarScan {
         // Decode the columns the dedup needs even when the caller did not
         // project them (dropped again at the end): the key column always, the
         // seqno column when the snapshot straddles the segment OR a range
-        // tombstone needs each row's age, the predicate column for the
-        // after-dedup filter.
+        // tombstone needs each row's age OR a lost value is reported with it,
+        // the predicate column for the after-dedup filter.
         let partial = seg.visibility == SeqnoVisibility::Partial;
+        let lost_values = self.looks_for_lost_values(seg);
         let mut needed = vec![COL_USER_KEY];
-        if partial || !rts.is_empty() {
+        if partial || lost_values || !rts.is_empty() {
             needed.push(COL_SEQNO);
         }
         if let Some(pred) = &predicate {
@@ -2142,10 +2181,11 @@ impl ColumnarScan {
         // the value type — otherwise a tombstone decides the run and is emitted
         // as a row while a point read calls the key absent, and a caller that did
         // not project the type column cannot tell that row from a live one with
-        // an empty value. Decoded only for a segment that RECORDS deletions; one
-        // without them keeps its columns untouched.
-        let deletes = seg.records_deletions();
-        if deletes {
+        // an empty value. Decoded only for a segment that RECORDS deletions, or
+        // values lost that the scan reads; one without them keeps its columns
+        // untouched.
+        let typed = seg.records_deletions() || lost_values;
+        if typed {
             needed.push(COL_VALUE_TYPE);
         }
         let (augmented, dropped) = self.augment(&needed);
@@ -2159,7 +2199,8 @@ impl ColumnarScan {
                 predicate,
                 rts: TombstoneSweep::new(rts, self.comparator.as_ref()),
                 partial,
-                deletes,
+                typed,
+                lost_values,
                 // Visible iff `local < threshold` (the snapshot in this
                 // segment's local seqno space); `Partial` guarantees the
                 // subtraction is in range.
@@ -2181,8 +2222,8 @@ impl ColumnarScan {
         state: &mut DedupState,
         support: &mut PredicateSupport,
     ) -> crate::Result<Option<ColumnBatch>> {
-        let (partial, deletes, threshold) = (state.partial, state.deletes, state.threshold);
-        let seqno_needed = partial || !state.rts.is_empty();
+        let (partial, typed, threshold) = (state.partial, state.typed, state.threshold);
+        let seqno_needed = partial || state.lost_values || !state.rts.is_empty();
         let range_filter = !self.range_is_full();
         let cmp = self.comparator.as_ref();
         {
@@ -2193,7 +2234,7 @@ impl ColumnarScan {
                 .ok_or(Error::InvalidHeader(
                     "columnar_scan: dedup batch missing the key column",
                 ))?;
-            let vt_col = if deletes {
+            let vt_col = if typed {
                 Some(
                     batch
                         .columns
@@ -2263,18 +2304,17 @@ impl ColumnarScan {
                 // NEWEST visible version (older versions are older still); an
                 // uncovered newest version shadows the covered older ones, so
                 // deciding on it alone is exact.
-                if !state.rts.is_empty() {
-                    let eff =
-                        local
-                            .unwrap_or(0)
-                            .checked_add(global)
-                            .ok_or(Error::InvalidHeader(
-                                "columnar_scan: effective seqno overflows",
-                            ))?;
-                    if state.rts.covers(key, eff, cmp) {
-                        mask.push(false);
-                        continue;
-                    }
+                let effective = || {
+                    local
+                        .unwrap_or(0)
+                        .checked_add(global)
+                        .ok_or(Error::InvalidHeader(
+                            "columnar_scan: effective seqno overflows",
+                        ))
+                };
+                if !state.rts.is_empty() && state.rts.covers(key, effective()?, cmp) {
+                    mask.push(false);
+                    continue;
                 }
                 if let Some(vt_col) = vt_col {
                     let byte = *vt_col.data.get(row as usize).ok_or(Error::InvalidHeader(
@@ -2288,6 +2328,14 @@ impl ColumnarScan {
                         // point read reports absent.
                         mask.push(false);
                         continue;
+                    }
+                    // Whatever the predicate, which may judge the value: what
+                    // it was is not known.
+                    if state.lost_values
+                        && value_type.is_damaged()
+                        && (!range_filter || key_in_bounds(key, &self.lo, &self.hi, cmp))
+                    {
+                        return Err(lost_value(key, effective()?));
                     }
                 }
                 mask.push(
