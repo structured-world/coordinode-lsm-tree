@@ -5,7 +5,7 @@
 use crate::{
     InternalValue,
     comparator::SharedComparator,
-    damaged_range::scan::{LostInScan, ScanPastLost, Side, scan_operator},
+    damaged_range::scan::{LostChain, LostInScan, ScanPastLost, Side, scan_operator},
     key::InternalKey,
     memtable::Memtable,
     merge_operator::MergeOperator,
@@ -981,11 +981,18 @@ impl TreeIter {
             let tombstones = (!all_range_tombstones.is_empty())
                 .then(|| Arc::new(ScanTombstones::new(all_range_tombstones)));
             let comparator = lock.comparator.clone();
+            let (operator, chain) = if groups_versions {
+                scan_operator(lock, seqno)
+            } else {
+                // Lone versions: nothing is merged.
+                (None, LostChain::default())
+            };
             let lost = LostInScan::of(
                 lock,
                 tombstones.as_ref().map_or(&[], |t| t.list()),
                 (&user_range.0, &user_range.1),
                 seqno,
+                &chain,
             );
             let rows = match lone {
                 Some(Source::Table(table, answer)) if !groups_versions => {
@@ -999,7 +1006,7 @@ impl TreeIter {
                 Some(source) => finish_scan(
                     MvccStream::new_with_comparator(
                         source.into_boxed(&user_range, seqno),
-                        scan_operator(lock, seqno),
+                        operator,
                         lock.comparator.clone(),
                     )
                     .jumping()
@@ -1018,7 +1025,7 @@ impl TreeIter {
                                 .collect(),
                             lock.comparator.clone(),
                         ),
-                        scan_operator(lock, seqno),
+                        operator,
                         lock.comparator.clone(),
                     )
                     .jumping()
@@ -1542,7 +1549,7 @@ fn build_seek_pipeline<'a>(
     lower: Bound<UserKey>,
     upper: Bound<UserKey>,
     seqno: SeqNo,
-) -> SeekPipeline<'a> {
+) -> (SeekPipeline<'a>, LostChain) {
     let user_range: UserBounds = (lower, upper);
     let internal = user_to_internal_bounds(&user_range);
 
@@ -1594,24 +1601,22 @@ fn build_seek_pipeline<'a>(
     }
 
     let merged = SeekingMerger::new(sources, state.comparator.clone());
-    let mvcc = MvccStream::new_with_comparator(
-        merged,
-        scan_operator(state, seqno),
-        state.comparator.clone(),
-    )
-    .jumping()
-    .with_value_log(state.value_log())
-    .with_scan_tombstones(Some(Arc::clone(&collected.range_tombstones)));
+    let (operator, chain) = scan_operator(state, seqno);
+    let mvcc = MvccStream::new_with_comparator(merged, operator, state.comparator.clone())
+        .jumping()
+        .with_value_log(state.value_log())
+        .with_scan_tombstones(Some(Arc::clone(&collected.range_tombstones)));
     let skip = TombstoneSkip { inner: mvcc };
     // Always wrap in the range-tombstone filter: with an empty or all-invisible
     // tombstone set it suppresses nothing (a per-item visibility check), so the
     // result matches the non-seekable path's fast-path-or-filter branch while
     // staying a single concrete reseekable type.
-    RangeTombstoneFilter::new_with_comparator(
+    let rows = RangeTombstoneFilter::new_with_comparator(
         skip,
         Arc::clone(&collected.range_tombstones),
         state.comparator.clone(),
-    )
+    );
+    (rows, chain)
 }
 
 /// Owner half of [`SeekableTreeIter`]'s self-cell.
@@ -1646,6 +1651,8 @@ self_cell!(
 struct SeekScan<'a> {
     rows: SeekPipeline<'a>,
     lost: Option<Box<LostInScan<'a>>>,
+    /// Of the operator of `rows`, for the `lost` of the bounds sought next.
+    chain: LostChain,
 }
 
 impl SeekableOwner {
@@ -1653,27 +1660,33 @@ impl SeekableOwner {
     fn lost_within(
         &self,
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
+        chain: &LostChain,
     ) -> Option<Box<LostInScan<'_>>> {
         LostInScan::of(
             &self.state,
             self.collected.range_tombstones.list(),
             bounds,
             self.seqno,
+            chain,
         )
     }
 }
 
 impl SeekableCell {
     fn build(owner: SeekableOwner) -> Self {
-        Self::new(owner, |o| SeekScan {
-            rows: build_seek_pipeline(
+        Self::new(owner, |o| {
+            let (rows, chain) = build_seek_pipeline(
                 &o.state,
                 &o.collected,
                 o.lower.clone(),
                 o.upper.clone(),
                 o.seqno,
-            ),
-            lost: o.lost_within((&o.lower, &o.upper)),
+            );
+            SeekScan {
+                rows,
+                lost: o.lost_within((&o.lower, &o.upper), &chain),
+                chain,
+            }
         })
     }
 
@@ -1683,7 +1696,7 @@ impl SeekableCell {
     fn reseek(&mut self, ctx: &ReseekCtx) {
         self.with_dependent_mut(|owner, scan| {
             scan.rows.reseek(ctx);
-            scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1));
+            scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1), &scan.chain);
         });
     }
 }
@@ -1692,7 +1705,7 @@ impl Iterator for SeekableCell {
     type Item = crate::Result<InternalValue>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|_, SeekScan { rows, lost }| match lost {
+        self.with_dependent_mut(|_, SeekScan { rows, lost, .. }| match lost {
             Some(lost) => lost.next(Side::Front, || rows.next()),
             None => rows.next(),
         })
@@ -1701,7 +1714,7 @@ impl Iterator for SeekableCell {
 
 impl DoubleEndedIterator for SeekableCell {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|_, SeekScan { rows, lost }| match lost {
+        self.with_dependent_mut(|_, SeekScan { rows, lost, .. }| match lost {
             Some(lost) => lost.next(Side::Back, || rows.next_back()),
             None => rows.next_back(),
         })

@@ -389,7 +389,8 @@ since its key is there. A damaged block that no compaction has met yet fails the
 that touch it with the error of its damage, as without the option.
 
 Later compactions carry the record along. It goes once a newer range deletion covers it
-and the deletion lies below the compaction's GC watermark. A compaction filter is not
+and the deletion lies below the compaction's GC watermark; snapshots below that watermark
+are refused from then on, as after any collection. A compaction filter is not
 asked about an entry whose value, or a cell of it, was lost: the entry is kept.
 
 **Finding and filling the gaps.** `CompactionResult::damage_recorded` counts the ranges
@@ -398,8 +399,10 @@ under a range deletion, is not counted. Each loss is logged with its file and of
 `AbstractTree::damaged_ranges()` lists what the tree holds as lost. A range is filled on
 the open tree, from a replica or from the source of the data: `remove_range` over it, then
 its rows written back at newer seqnos. A range that ends at a key includes that key, and
-`remove_range` excludes its end, so delete that key as well. Versions of the first key that
-were read back lie under the deletion too, so write that key back with the rest.
+`remove_range` excludes its end, so give it an end past that key, such as the key with a
+zero byte appended. A point delete or a write of the end key makes the key readable, but
+only a range deletion takes it out of the record. Versions of the first key that were read
+back lie under the deletion too, so write that key back with the rest.
 
 **What it costs.** The compaction removes the damaged file, as it does every input, so
 `restore_file` can no longer bring the lost rows back from an intact copy. Leave the option

@@ -6514,7 +6514,9 @@ impl Table {
                 // the key, which is `entry` here since `located` == this
                 // block). A `None` hint (per-block precision) has no slot to
                 // validate.
-                if let (Some((slot, is_entry)), Some(block)) = (hint, row_block) {
+                if let (Some((slot, is_entry)), Some(block)) = (hint, row_block)
+                    && !self.is_made_up(entry)
+                {
                     let found = block.point_read_at_slot(
                         slot,
                         is_entry,
@@ -6632,6 +6634,9 @@ impl Table {
                 // `Some`, so an `is_none` check would pass — yet point reads
                 // after reopen would return the stale value. Match the
                 // decoded newest entry's seqno, value type, and bytes.
+                if self.is_made_up(&entry) {
+                    continue;
+                }
                 let found = data_block.point_read(
                     entry.key.user_key.as_ref(),
                     crate::seqno::MAX_SEQNO,
@@ -10971,7 +10976,7 @@ impl Table {
                     block.header.block_type.into(),
                 )));
             }
-            crate::DamagedRange::decode_all(&block.data, comparator.as_ref())?
+            crate::DamagedRange::decode_all(&block.data, global_seqno, comparator.as_ref())?
         } else {
             Vec::new()
         };

@@ -166,35 +166,44 @@ fn made_up_row_of_marks_alone_is_not_counted_as_written() -> crate::Result<()> {
 
 /// The key a mark starts at was read back and went to the part before. The
 /// table of the mark does not hide it, whichever of the two lies in the higher
-/// level and whether or not its seqno was zeroed.
+/// level.
 #[test]
 fn table_of_marks_alone_does_not_hide_the_key_its_mark_starts_at() -> crate::Result<()> {
-    for &layout in LAYOUTS {
-        for watermark in [0, ABOVE_ALL] {
-            let (mut scene, end, lost) = split(layout, watermark)?;
-            let listed = scene.tree().damaged_ranges()?;
-            assert!(
-                listed.iter().any(|r| index_of(r.start()) == end),
-                "self-check: a mark starts at the key before it"
-            );
-            scene.check(SeqNo::MAX, &lost)?;
+    check_key_a_mark_starts_at(0)
+}
 
-            // The rows go below the marks, then all of it into one level.
-            for (takes, to) in [
-                ((|t| !t.lists_damage()) as fn(&Table) -> bool, 5),
-                (every, 6),
-                (every, 6),
-            ] {
-                let strategy = Take {
-                    takes,
-                    to,
-                    target_size: u64::MAX,
-                };
-                scene.tree().compact(Arc::new(strategy), watermark)?;
-                scene.check(SeqNo::MAX, &lost)?;
-                scene.reopen()?;
-                scene.check(SeqNo::MAX, &lost)?;
-            }
+/// As [`table_of_marks_alone_does_not_hide_the_key_its_mark_starts_at`], with
+/// the seqnos zeroed.
+#[test]
+fn table_of_marks_alone_does_not_hide_a_zeroed_key_its_mark_starts_at() -> crate::Result<()> {
+    check_key_a_mark_starts_at(ABOVE_ALL)
+}
+
+fn check_key_a_mark_starts_at(watermark: SeqNo) -> crate::Result<()> {
+    for &layout in LAYOUTS {
+        let (mut scene, end, lost) = split(layout, watermark)?;
+        let listed = scene.tree().damaged_ranges()?;
+        assert!(
+            listed.iter().any(|r| index_of(r.start()) == end),
+            "self-check: a mark starts at the key before it"
+        );
+        scene.check(SeqNo::MAX, &lost)?;
+
+        // The rows go below the marks, then all of it into one level.
+        for (takes, to) in [
+            ((|t| !t.lists_damage()) as fn(&Table) -> bool, 5),
+            (every, 6),
+            (every, 6),
+        ] {
+            let strategy = Take {
+                takes,
+                to,
+                target_size: u64::MAX,
+            };
+            scene.tree().compact(Arc::new(strategy), watermark)?;
+            scene.check(SeqNo::MAX, &lost)?;
+            scene.reopen()?;
+            scene.check(SeqNo::MAX, &lost)?;
         }
     }
     Ok(())

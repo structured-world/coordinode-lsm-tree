@@ -169,7 +169,12 @@ impl Scene {
             .join(crate::file::TABLES_FOLDER)
             .join(id.to_string());
         let mut writer = crate::table::Writer::new(path.clone(), id, 0, config.fs.clone())?
-            .use_data_block_size(512);
+            .use_data_block_size(512)
+            .use_locator(crate::config::LocatorPolicyEntry::Enabled {
+                precision: crate::config::LocatorPrecision::Entry,
+                block_id_bits: None,
+                slot_bits: None,
+            });
         for range in lost {
             writer.write_damaged_range(range.clone());
         }
@@ -621,6 +626,171 @@ fn overlay_over_a_lost_range_ends_it_once_seen() -> crate::Result<()> {
     Ok(())
 }
 
+/// An overlay with a cutoff past the scan's snapshot ends what the scan sees of
+/// a loss that reaches above it: its row and its deletion answer for their keys
+/// within a longer range as they do for the keys alone.
+#[test]
+fn overlay_newer_than_the_snapshot_ends_a_loss_that_reaches_above_it() -> crate::Result<()> {
+    let scene = Scene::new(|config| Layout::Row.apply(config))?;
+    let range = DamagedRange::new(key(40).into(), key(42).into(), 5, 100);
+    scene.register(Vec::new(), &[range])?;
+    let overlay = Arc::new(crate::Memtable::new(
+        999,
+        crate::comparator::default_comparator(),
+    ));
+    let _ = overlay.insert_range_tombstone(key(40).into(), key(41).into(), 20);
+    overlay.insert(InternalValue::from_components(
+        key(41),
+        b"new",
+        20,
+        ValueType::Value,
+    ));
+    let scan = |from: u32, to: u32| -> Vec<_> {
+        scene
+            .tree()
+            .range(key(from)..key(to), 10, Some((Arc::clone(&overlay), 21)))
+            .map(|item| item.into_inner().map(|(key, _)| index_of(&key)))
+            .collect()
+    };
+    // The row lies in the range, and key 42 is lost.
+    let met = scan(39, 43);
+    assert!(
+        matches!(
+            &met[..],
+            [Ok(41), Err(Error::Damaged(_))] | [Err(Error::Damaged(_)), Ok(41)]
+        ),
+        "{met:?}"
+    );
+    // Deleted whole, the range is no loss.
+    let _ = overlay.insert_range_tombstone(key(39).into(), key(50).into(), 19);
+    let met = scan(39, 45);
+    assert!(matches!(&met[..], [Ok(41)]), "{met:?}");
+    Ok(())
+}
+
+/// A compaction that takes what a tombstone deleted out of a lost range leaves
+/// nothing to fail the snapshots below the tombstone with, so they are refused.
+#[test]
+fn compaction_past_a_deleted_loss_refuses_the_snapshots_below_the_deletion() -> crate::Result<()> {
+    for alone in [false, true] {
+        let mut scene = Scene::new(|config| Layout::Row.apply(config))?;
+        // Snapshots are refused up to the newest install at most.
+        scene.tree().tree_config().seqno.fetch_max(1_000);
+        // An older version lies below the loss, outside the compaction, in a
+        // table the deletion does not cover whole.
+        scene.put(43);
+        scene.put(60);
+        scene.flush()?;
+        scene.tree().compact(Arc::new(PullDown(0, 6)), 0)?;
+        let below = scene.tree().get(key(43), 15)?;
+        assert_eq!(below.as_deref(), scene.truth(43, 15), "self-check");
+        let range = DamagedRange::new(key(40).into(), key(49).into(), 3, 5);
+        scene.register(Vec::new(), &[range])?;
+        if alone {
+            scene.tree().compact(Arc::new(MoveDown(0, 3)), 0)?;
+        }
+        scene.seqno = 20;
+        scene.delete_range(42, 45);
+        scene.flush()?;
+        assert_damaged_at(43, &scene.tree().get(key(43), 15));
+
+        // The table of the loss by itself, or with the one of the deletion.
+        let from = if alone { 3 } else { 0 };
+        scene.tree().compact(Arc::new(PullDown(from, 4)), 30)?;
+        assert_eq!(scene.tree().damaged_ranges()?.len(), 2, "alone: {alone}");
+        let read = scene.tree().get(key(43), 15);
+        assert!(
+            matches!(read, Err(Error::SnapshotBelowRetention { .. })),
+            "alone: {alone}: {read:?}"
+        );
+        assert_eq!(scene.tree().get(key(43), SeqNo::MAX)?, None);
+        assert_damaged_at(45, &scene.tree().get(key(45), SeqNo::MAX));
+    }
+    Ok(())
+}
+
+/// Tombstones of tables a compaction does not read cut a range its input lost
+/// into many parts: the bound it is admitted by covers the table listing them.
+#[test]
+fn compaction_bound_covers_the_parts_a_lost_range_is_cut_into() -> crate::Result<()> {
+    const CUT: u32 = 4_000;
+    let scene = Scene::new(|config| Layout::Row.apply(config))?;
+    let range = DamagedRange::new(key(0).into(), key(CUT).into(), 1, 5);
+    // A value no codec shortens makes its level the largest one.
+    let mut state = 1u64;
+    let value: Vec<u8> = core::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(50_000)
+    .flatten()
+    .collect();
+    let row = InternalValue::from_components(key(CUT + 1), value, 6, ValueType::Value);
+    scene.register(vec![row], &[range])?;
+    scene.tree().compact(Arc::new(MoveDown(0, 3)), 0)?;
+    for i in (0..CUT).step_by(2) {
+        scene.tree().remove_range(key(i), key(i + 1), 20);
+    }
+    scene.flush()?;
+    let AnyTree::Standard(tree) = scene.tree() else {
+        unreachable!("no blob files");
+    };
+    let (bound, _) =
+        crate::compaction::worker::full_compaction_demand(tree, &tree.current_version())?;
+    scene.tree().compact(Arc::new(PullDown(3, 6)), ABOVE_ALL)?;
+    assert_eq!(scene.tree().damaged_ranges()?.len(), CUT as usize / 2);
+    let mut written = 0;
+    for table in tree.current_version().iter_tables() {
+        if table.lists_damage() {
+            written += table.live_file_size()?;
+        }
+    }
+    assert!(written <= bound, "{written} bytes written, {bound} bounded");
+    Ok(())
+}
+
+/// A table whose lost seqnos leave the seqno space at the seqno it was ingested
+/// at is refused.
+#[test]
+fn table_whose_lost_seqnos_overflow_at_its_base_does_not_open() -> crate::Result<()> {
+    let scene = Scene::new(|config| Layout::Row.apply(config))?;
+    let range = DamagedRange::new(key(40).into(), key(49).into(), 2, 5);
+    scene.register(Vec::new(), &[range])?;
+    let version = scene.tree().current_version();
+    let table = version.iter_tables().next().unwrap();
+    let config = scene.tree().tree_config();
+    let recover = |base: SeqNo| {
+        let mut params = crate::table::RecoverParams::new(
+            (*table.path).clone(),
+            table.checksum(),
+            table.id(),
+            config.fs.clone(),
+            config.comparator.clone(),
+            config.cache.clone(),
+        );
+        params.global_seqno = base;
+        Table::recover(params)
+    };
+    let raised = recover(1_000)?;
+    assert_eq!(
+        raised.listed_damaged_ranges().collect::<Vec<_>>(),
+        [DamagedRange::new(
+            key(40).into(),
+            key(49).into(),
+            1_002,
+            1_005
+        )]
+    );
+    let refused = recover(SeqNo::MAX - 4).map(|_| ());
+    assert!(
+        matches!(refused, Err(Error::InvalidHeader(_))),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
 /// A query for changes whose window holds a lost one says so, and any other
 /// answers.
 #[test]
@@ -772,6 +942,10 @@ fn made_up_row_of_a_table_of_marks_alone_shows_nowhere() -> crate::Result<()> {
             table.cloned().expect("a table of marks alone")
         };
         assert_eq!(alone(&scene).tombstone_count(), 0);
+        // Its locator and index lead to no row, and that is no defect of it.
+        if let Err((gate, e)) = alone(&scene).verify_reconcile_gates(None, false) {
+            panic!("{layout:?}: {gate:?}: {e}");
+        }
         scene.check(SeqNo::MAX, &lost)?;
         damage_block_of(&alone(&scene), first)?;
         scene.check(SeqNo::MAX, &lost)?;
@@ -868,6 +1042,146 @@ fn lost_value_keeps_its_key_and_fails_its_reads() -> crate::Result<()> {
             .map(|item| item.into_inner().map(|_| ()))
             .collect();
         assert!(matches!(rows[..], [Err(Error::Damaged(_))]), "{rows:?}");
+    }
+    Ok(())
+}
+
+/// Writes the rows `(key, seqno, value)` to the memtable of `tree`, a lost value
+/// for `None`.
+fn append(tree: &crate::Tree, rows: &[(u32, SeqNo, Option<&[u8]>)]) {
+    for &(i, seqno, value) in rows {
+        let value_type = value.map_or(ValueType::DamagedValue, |_| ValueType::Value);
+        let _ = tree.append_entry(InternalValue::from_components(
+            key(i),
+            value.unwrap_or_default(),
+            seqno,
+            value_type,
+        ));
+    }
+}
+
+/// In a tree without blob files a lost value fails every read that returns
+/// values, from the memtable and from a table, and its key is still listed.
+#[test]
+fn lost_value_in_a_tree_without_blob_files_fails_its_reads() -> crate::Result<()> {
+    for &layout in LAYOUTS {
+        let scene = Scene::new(move |config| layout.apply(config))?;
+        let AnyTree::Standard(tree) = scene.tree() else {
+            unreachable!("no blob files");
+        };
+        append(
+            tree,
+            &[(1, 1, Some(b"one")), (2, 2, None), (3, 3, Some(b"three"))],
+        );
+        let all = SeqNo::MAX;
+        for step in 0..3 {
+            assert_damaged_at(2, &tree.get(key(2), all));
+            assert_damaged_at(2, &tree.get_pinned(key(2), all));
+            assert_damaged_at(2, &tree.size_of(key(2), all));
+            assert_damaged_at(2, &tree.multi_get([key(1), key(2), key(3)], all));
+            assert!(tree.contains_key(key(2), all)?);
+
+            let value = |item: crate::IterGuardImpl| item.into_inner().map(|(_, v)| v.to_vec());
+            let pair = |item: crate::Result<crate::KvPair>| item.map(|(_, v)| v.to_vec());
+            let scans: [Vec<_>; 6] = [
+                tree.iter(all, None).map(value).collect(),
+                tree.prefix("key", all, None).map(value).collect(),
+                tree.range_seekable(key(0).., all, None)
+                    .map(value)
+                    .collect(),
+                tree.batch_range_scan([key(0)..key(9)], all, None)
+                    .map(value)
+                    .collect(),
+                tree.create_iter(all, None)?.map(pair).collect(),
+                tree.create_prefix("key", all, None)?.map(pair).collect(),
+            ];
+            for (kind, scan) in scans.iter().enumerate() {
+                assert!(
+                    matches!(&scan[..], [Ok(one), Err(Error::Damaged(_)), Ok(three)]
+                        if one == b"one" && three == b"three"),
+                    "{layout:?}, step {step}, scan {kind}: {scan:?}"
+                );
+            }
+            let sizes: Vec<_> = tree.iter(all, None).map(Guard::size).collect();
+            assert!(matches!(sizes[..], [Ok(3), Err(Error::Damaged(_)), Ok(5)]));
+            let keys: crate::Result<Vec<_>> = tree.iter(all, None).map(Guard::key).collect();
+            assert!(keys?.iter().map(|key| index_of(key)).eq(1..=3));
+            let skipped = tree
+                .iter(all, None)
+                .nth(1)
+                .unwrap()
+                .into_inner_if(|_| false);
+            assert!(matches!(skipped, Ok((_, None))), "{skipped:?}");
+
+            if step == 0 {
+                scene.flush()?;
+            } else {
+                scene.compact_all()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A projected scan that reads values fails at a lost one, wherever it lies and
+/// whichever way the scan reads it, and one of the keys alone does not.
+#[cfg(feature = "columnar")]
+#[test]
+fn projected_scan_of_values_fails_at_a_lost_one() -> crate::Result<()> {
+    use crate::table::columnar::{COL_USER_KEY, COL_VALUE};
+
+    for layout in [Layout::Row, Layout::Columnar] {
+        for overwritten in [false, true] {
+            let scene = Scene::new(move |config| layout.apply(config))?;
+            let AnyTree::Standard(tree) = scene.tree() else {
+                unreachable!("no blob files");
+            };
+            append(
+                tree,
+                &[(1, 1, Some(b"one")), (2, 2, None), (3, 3, Some(b"three"))],
+            );
+            if overwritten {
+                // Two versions of a key: the scan has to tell them apart.
+                append(tree, &[(3, 4, Some(b"new"))]);
+            }
+            let rows = |projection: &[u16], bounds: RangeInclusive<u32>, snapshot: SeqNo| {
+                let bounds = crate::UserKey::from(key(*bounds.start()))
+                    ..=crate::UserKey::from(key(*bounds.end()));
+                let mut rows = 0;
+                for batch in tree.columnar_scan(projection, None, snapshot, bounds)? {
+                    rows += batch?.row_count as usize;
+                }
+                crate::Result::Ok(rows)
+            };
+            let all = SeqNo::MAX;
+            let both = &[COL_USER_KEY, COL_VALUE][..];
+            for step in 0..3 {
+                for read in [
+                    rows(both, 0..=9, all),
+                    rows(&[COL_VALUE], 0..=9, all),
+                    rows(both, 2..=3, all),
+                    rows(both, 0..=9, 3),
+                ] {
+                    assert!(
+                        matches!(read, Err(Error::Damaged(_))),
+                        "{layout:?}, overwritten: {overwritten}, step {step}: {read:?}"
+                    );
+                }
+                assert_eq!(rows(&[COL_USER_KEY], 0..=9, all)?, 3);
+                assert_eq!(rows(both, 3..=3, all)?, 1);
+                assert_eq!(rows(both, 0..=9, 2)?, 1);
+                if step == 0 {
+                    scene.flush()?;
+                } else {
+                    scene.tree().major_compact(u64::MAX, 0)?;
+                }
+            }
+            // Overwritten or deleted, the value is nobody's loss.
+            append(tree, &[(2, 10, Some(b"two"))]);
+            assert_eq!(rows(both, 0..=9, all)?, 3);
+            tree.remove_range(key(2), key(3), 11);
+            assert_eq!(rows(both, 0..=9, all)?, 2);
+        }
     }
     Ok(())
 }
