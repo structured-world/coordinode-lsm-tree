@@ -6,9 +6,11 @@
 //! Background compaction can saturate disk bandwidth and starve user
 //! point reads / range scans, spiking their P99 latency. This limiter
 //! caps the rate at which the compaction worker is allowed to issue I/O
-//! so user traffic keeps its share of the device. It is invoked only from
-//! the compaction path, so flush and user reads are never throttled —
-//! they simply never call it.
+//! so user traffic keeps its share of the device. The read back of a
+//! verified ingestion finish
+//! ([`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified))
+//! is charged to it too. Flush and user reads never call it, so they are
+//! never throttled.
 //!
 //! # Model
 //!
@@ -52,10 +54,11 @@
 //! these reads too, so foreign congestion shows in them with no device
 //! mapping; congestion the limiter's own I/O causes falls as it backs off.
 //!
-//! Every reader the limiter paces reports: a paced verification scan, and a
-//! compaction on the limiter, for the reads of its input tables and of the
-//! blob files it relocates. A limiter shared by both thus keeps getting samples
-//! once a scan ends, and climbs back as soon as the device answers fast again.
+//! Every reader the limiter paces reports: a paced verification scan, the
+//! read back of a verified ingestion finish, and a compaction on the limiter,
+//! for the reads of its input tables and of the blob files it relocates. A
+//! limiter they share thus keeps getting samples once a scan ends, and climbs
+//! back as soon as the device answers fast again.
 //! A compaction times its reads only while a backoff is set, a portion at a
 //! time, so without one its reads go as they would unpaced.
 //!
@@ -704,6 +707,12 @@ impl RateLimiter {
     #[cfg(feature = "std")]
     pub fn set_latency_backoff(&self, backoff: Option<LatencyBackoff>) {
         self.set_latency_backoff_at(backoff, Self::std_now());
+    }
+
+    /// Every byte charged to this limiter so far while its rate was on.
+    #[cfg(test)]
+    pub(crate) fn charged(&self) -> u128 {
+        self.bucket.lock().debited
     }
 
     /// Whether reads charged to this limiter should report how long they take:

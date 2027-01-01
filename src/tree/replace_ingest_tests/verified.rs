@@ -463,6 +463,142 @@ fn verified_finish_adds_only_the_reads_of_the_prepared_files() -> crate::Result<
     Ok(())
 }
 
+/// The lengths of the files the next ingestion prepares, taken once its
+/// writers are finished.
+fn lengths_when_written(tree: &AnyTree, fs: &Arc<Faulty>) -> crate::Result<Arc<Mutex<Vec<u64>>>> {
+    let earlier = all_files(&**fs, tree)?;
+    let folders = [folder_of(tree, false), folder_of(tree, true)];
+    let lengths = Arc::new(Mutex::new(Vec::new()));
+    let (fs, out) = (fs.clone(), lengths.clone());
+    tree.tree_config().arm_before_output_install(move || {
+        let mut lengths = out.lock().expect("no panic");
+        for folder in &folders {
+            for path in filled_files(&*fs, folder).expect("list the prepared files") {
+                if !earlier.contains(&path) {
+                    lengths.push(Fs::metadata(&*fs, &path).expect("metadata").len);
+                }
+            }
+        }
+    });
+    Ok(lengths)
+}
+
+/// With a rate set, the check charges the tree's limiter the bytes of the
+/// prepared tables and blob files, no more and no less. `finish` makes no
+/// check and charges nothing, and neither do reads of the installed content,
+/// nor a check made while no rate is set.
+#[test]
+fn verified_finish_under_a_rate_charges_the_bytes_of_the_prepared_files() -> crate::Result<()> {
+    // Far above what the check reads, so that nothing here waits.
+    const RATE: u64 = 1 << 30;
+    for blob in [false, true] {
+        for (verified, rate) in [(true, RATE), (false, RATE), (true, 0)] {
+            let context = format!("blob: {blob}, verified: {verified}, rate: {rate}");
+            let fs = Arc::new(FaultFs::new(MemFs::new()));
+            let tree = open_with_old(&fs, blob)?;
+            let limiter = tree.compaction_rate_limiter();
+            limiter.set_rate(rate);
+            let lengths = lengths_when_written(&tree, &fs)?;
+
+            let ingestion = prepared(&tree)?;
+            if verified {
+                ingestion.finish_verified()?;
+            } else {
+                ingestion.finish()?;
+            }
+            let lengths = lengths.lock().expect("no panic").clone();
+            assert_eq!(lengths.len(), 1 + usize::from(blob), "{context}");
+            let expected = if verified && rate > 0 {
+                lengths.iter().copied().map(u128::from).sum()
+            } else {
+                0
+            };
+            assert_eq!(limiter.charged(), expected, "{context}");
+
+            assert_new(&tree, &context)?;
+            assert_eq!(limiter.charged(), expected, "after reads, {context}");
+        }
+    }
+    Ok(())
+}
+
+/// Under a rate the check reads, and so charges, at most a paced portion at a
+/// time: one charge for a whole chunk would hold up the other users of a
+/// shared limiter for as long as the chunk takes to repay.
+#[test]
+fn verified_finish_under_a_rate_reads_in_paced_portions() -> crate::Result<()> {
+    for blob in [false, true] {
+        let reads = |verified: bool| -> crate::Result<(usize, Vec<u64>)> {
+            let fs = Arc::new(FaultFs::new(MemFs::new()));
+            let tree = config_on(fs.clone(), blob)
+                .table_file_pool(0)
+                .compaction_rate_limit(1 << 30)
+                .open()?;
+            let lengths = lengths_when_written(&tree, &fs)?;
+            fs.injector().clear();
+            let ingestion = prepared(&tree)?;
+            if verified {
+                ingestion.finish_verified()?;
+            } else {
+                ingestion.finish()?;
+            }
+            close(tree);
+            let lengths = lengths.lock().expect("no panic").clone();
+            Ok((fs.injector().read_count(), lengths))
+        };
+        let (plain, _) = reads(false)?;
+        let (verified, lengths) = reads(true)?;
+        let portion = crate::table::util::PACE_PORTION as u64;
+        assert!(
+            lengths.iter().any(|len| *len > portion),
+            "self-check: a file of several portions, {lengths:?}"
+        );
+        // One read more per file finds its end.
+        let expected: u64 = lengths.iter().map(|len| len.div_ceil(portion) + 1).sum();
+        assert_eq!((verified - plain) as u64, expected, "blob: {blob}");
+    }
+    Ok(())
+}
+
+/// The check reports how long its reads take, as every reader the limiter
+/// paces does: fast ones lift the rate a latency backoff had lowered, rather
+/// than the whole check running at the lowered one.
+#[test]
+fn verified_finish_reads_lift_a_lowered_backoff() -> crate::Result<()> {
+    use crate::rate_limiter::LatencyBackoff;
+
+    for blob in [false, true] {
+        for verified in [false, true] {
+            let fs = Arc::new(FaultFs::new(MemFs::new()));
+            let tree = open_with_old(&fs, blob)?;
+            let limiter = tree.compaction_rate_limiter();
+            limiter.set_rate(1 << 30);
+            limiter.set_latency_backoff(Some(
+                LatencyBackoff::new(Duration::from_secs(10))
+                    .with_hysteresis(0.0)
+                    .with_period(Duration::ZERO),
+            ));
+            // Just above the ceiling: one fast read brings it below.
+            limiter.record_read_latency(Duration::from_secs(11));
+            let lowered = limiter.effective_rate();
+            assert!(lowered < limiter.rate(), "self-check: the rate is lowered");
+
+            let ingestion = prepared(&tree)?;
+            if verified {
+                ingestion.finish_verified()?;
+            } else {
+                ingestion.finish()?;
+            }
+            assert_eq!(
+                limiter.effective_rate() > lowered,
+                verified,
+                "blob: {blob}, verified: {verified}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Neither the flush lock nor the version history's write lock is held while
 /// the files are read: a write and a flush made during the check of a table,
 /// and of a blob file, complete, and a reader has the earlier content.

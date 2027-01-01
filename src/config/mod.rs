@@ -3465,7 +3465,9 @@ impl Config {
     ///
     /// Caps how fast the compaction worker may issue I/O so background
     /// compaction does not saturate the device and spike user read P99.
-    /// `0` (the default) disables throttling. Only compaction is limited;
+    /// `0` (the default) disables throttling. Compaction is limited, and so is
+    /// the read back of
+    /// [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified);
     /// flush and user reads always pass through.
     ///
     /// The tree builds its own limiter from this figure at open; change it

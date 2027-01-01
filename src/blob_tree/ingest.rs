@@ -518,6 +518,7 @@ impl<'a> BlobIngestion<'a> {
                 &*self.table.level_fs,
                 tables,
                 blob_files,
+                &index.compaction_rate_limiter,
             )?;
         }
 

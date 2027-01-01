@@ -1811,8 +1811,10 @@ pub trait AbstractTree: sealed::Sealed {
     /// ```
     fn lower_retention_floor(&self, floor: SeqNo) -> crate::Result<()>;
 
-    /// Returns the limiter that throttles this tree's compactions: the one
-    /// supplied through
+    /// Returns the limiter that throttles this tree's compactions and the
+    /// read back of
+    /// [`AnyIngestion::finish_verified`](crate::AnyIngestion::finish_verified):
+    /// the one supplied through
     /// [`Config::compaction_rate_limiter`](crate::Config::compaction_rate_limiter),
     /// which other trees may share, or the tree's own built from
     /// [`Config::compaction_rate_limit`](crate::Config::compaction_rate_limit).

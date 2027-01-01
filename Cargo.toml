@@ -710,6 +710,12 @@ path = "benches/large_block_admission.rs"
 required-features = ["std", "metrics"]
 
 [[bench]]
+name = "verified_ingest"
+harness = false
+path = "benches/verified_ingest.rs"
+required-features = ["std"]
+
+[[bench]]
 name = "cache_census"
 harness = false
 path = "benches/cache_census.rs"

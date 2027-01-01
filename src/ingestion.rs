@@ -216,7 +216,10 @@ impl AnyIngestion<'_> {
     /// digest taken while it was written. The tree takes writes, flushes and
     /// compacts meanwhile: the files are read before the install, which then
     /// is that of `finish`, as atomic and with no sync more. The cost is one
-    /// read of the ingested data.
+    /// read of the ingested data, charged to the tree's
+    /// [`compaction_rate_limiter`](crate::AbstractTree::compaction_rate_limiter):
+    /// with a rate set the call waits to keep to it, sharing it with the
+    /// compactions that hold the same limiter. Waiting holds no lock.
     ///
     /// The check covers the bytes the file system returns. They may come from
     /// its page cache, which the check does not drop, so it does not tell

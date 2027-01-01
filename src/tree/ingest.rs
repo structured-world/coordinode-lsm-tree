@@ -5,7 +5,8 @@
 use super::Tree;
 use crate::{
     BlobIndirection, SeqNo, UserKey, UserValue, compaction::output_ledger::OutputLedger,
-    config::FilterPolicyEntry, fs::Fs, table::multi_writer::MultiWriter, version::SuperVersions,
+    config::FilterPolicyEntry, fs::Fs, rate_limiter::RateLimiter, table::multi_writer::MultiWriter,
+    version::SuperVersions,
 };
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
@@ -76,6 +77,9 @@ pub(crate) enum PreparedFiles {
 /// was written through, and compares it with the digest taken while it was
 /// written: `tables` in `folder` on `level_fs`, and `blob_files`.
 ///
+/// Every byte read is charged to `limiter`, whose rate the reads keep to, so
+/// the caller holds no lock a reader or a writer needs.
+///
 /// # Errors
 ///
 /// [`PreparedFileMismatch`](crate::Error::PreparedFileMismatch) or
@@ -86,13 +90,22 @@ pub(crate) fn read_back(
     level_fs: &dyn Fs,
     tables: &[(crate::TableId, crate::Checksum)],
     blob_files: &[crate::BlobFile],
+    limiter: &RateLimiter,
 ) -> crate::Result<()> {
     let mut buf = alloc::vec![0; crate::file::DIGEST_CHUNK];
     let mut check = |file: crate::TreeFile, fs: &dyn Fs, path: &crate::path::Path, expected| {
+        // Under a rate, a portion at a time, as every paced read: the other
+        // users of a shared limiter are served between the portions.
+        let chunk_len = if limiter.rate() > 0 {
+            buf.len().min(crate::table::util::PACE_PORTION)
+        } else {
+            buf.len()
+        };
+        let (chunk, _) = buf.split_at_mut(chunk_len);
         let got = fs
             .open(path, &crate::fs::FsOpenOptions::new().read(true))
             .map_err(crate::Error::from)
-            .and_then(|opened| crate::file::digest_from(&*opened, 0, &mut buf, |_| Ok(())))
+            .and_then(|opened| digest_paced(&*opened, chunk, limiter))
             .map_err(|cause| crate::Error::PreparedFileUnreadable {
                 file,
                 cause: alloc::boxed::Box::new(cause),
@@ -124,6 +137,42 @@ pub(crate) fn read_back(
         )?;
     }
     Ok(())
+}
+
+/// The digest of `file`, read into `chunk` at a time, each read charged to
+/// `limiter` and waited for before the next.
+///
+/// # Errors
+///
+/// Propagates a failed read.
+fn digest_paced(
+    file: &dyn crate::fs::FsFile,
+    chunk: &mut [u8],
+    limiter: &RateLimiter,
+) -> crate::Result<crate::Checksum> {
+    // The time a read takes is what a latency backoff on the limiter steers
+    // by; the wait for the limiter is not part of it. Hashing the portion is,
+    // microseconds beside a ceiling of milliseconds. Without a backoff to steer
+    // the clock is not read.
+    // no-std: a caller-provided monotonic clock passed to record_read_latency_at
+    #[cfg(feature = "std")]
+    let start = || limiter.steers_by_latency().then(std::time::Instant::now);
+    #[cfg(feature = "std")]
+    let mut started = start();
+    crate::file::digest_from(file, 0, chunk, |read| {
+        #[cfg(feature = "std")]
+        if let Some(started) = started {
+            limiter.record_read_latency(started.elapsed());
+        }
+        // The ingestion borrows the tree, which is therefore not stopped.
+        let stopped = limiter.request_interruptible(read.len() as u64, || false);
+        debug_assert!(!stopped, "a read back is never stopped midway");
+        #[cfg(feature = "std")]
+        {
+            started = start();
+        }
+        Ok(())
+    })
 }
 
 /// Bulk ingestion
@@ -896,9 +945,16 @@ impl<'a> Ingestion<'a> {
         self.tree.config.fire_before_output_install();
 
         // Before the install's locks: reading takes as long as the files are
-        // large, and writes and flushes go on meanwhile.
+        // large and the limiter's rate allows, and writes and flushes go on
+        // meanwhile.
         if let (PreparedFiles::ReadBack, Some((tables, _))) = (prepared, &written) {
-            read_back(&self.folder, &*self.level_fs, tables, &[])?;
+            read_back(
+                &self.folder,
+                &*self.level_fs,
+                tables,
+                &[],
+                &self.tree.compaction_rate_limiter,
+            )?;
         }
 
         let prior = {
