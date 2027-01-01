@@ -745,7 +745,7 @@ impl AbstractTree for Tree {
 
         let key = Slice::from(key);
 
-        for kv in super_version.active_memtable.range_internal((
+        for entry in super_version.active_memtable.range_entries((
             Bound::Included(InternalKey::bound(
                 key.clone(),
                 SeqNo::MAX,
@@ -753,11 +753,11 @@ impl AbstractTree for Tree {
             )),
             Bound::Unbounded,
         )) {
-            log::info!("[Active] {kv:?}");
+            log::info!("[Active] {:?}", entry.internal_value());
         }
 
         for mt in super_version.sealed_memtables.iter().rev() {
-            for kv in mt.range_internal((
+            for entry in mt.range_entries((
                 Bound::Included(InternalKey::bound(
                     key.clone(),
                     SeqNo::MAX,
@@ -765,7 +765,7 @@ impl AbstractTree for Tree {
                 )),
                 Bound::Unbounded,
             )) {
-                log::info!("[Sealed #{}] {kv:?}", mt.id());
+                log::info!("[Sealed #{}] {:?}", mt.id(), entry.internal_value());
             }
         }
 
@@ -2055,7 +2055,7 @@ impl AbstractTree for Tree {
 
         // Memtable contribution: the in-range fraction of each memtable's
         // approximate size. Built from the SAME snapshot and the SAME
-        // `range_internal` + internal-key bounds the read path uses (range.rs),
+        // internal-key bounds the read path walks a memtable by (range.rs),
         // so the counted slice matches what a read at `seqno` would traverse.
         let mt_range =
             crate::range::internal_bounds(&lo.map(UserKey::from), &hi.map(UserKey::from));
@@ -2067,8 +2067,8 @@ impl AbstractTree for Tree {
             // Count only entries visible at the snapshot (the same seqno cutoff
             // reads apply), so the estimate excludes writes newer than `seqno`.
             let count = mt
-                .range_internal(mt_range.clone())
-                .filter(|kv| kv.key.seqno < seqno)
+                .range_entries(mt_range.clone())
+                .filter(|entry| entry.seqno() < seqno)
                 .count() as u64;
             if count == 0 {
                 return (0, 0);
@@ -2269,11 +2269,14 @@ impl AbstractTree for Tree {
             // same rule the SST loop applies: an entry at or above `seqno` is
             // filtered out of the numerator below, so counting it here would
             // report a full-keyspace query as selecting half of what it sees.
-            let visible = mt.iter().filter(|kv| kv.key.seqno < seqno).count() as u64;
+            let visible = mt
+                .range_entries(..)
+                .filter(|entry| entry.seqno() < seqno)
+                .count() as u64;
             total_rows = total_rows.saturating_add(visible);
             let in_range = mt
-                .range_internal(mt_range.clone())
-                .filter(|kv| kv.key.seqno < seqno)
+                .range_entries(mt_range.clone())
+                .filter(|entry| entry.seqno() < seqno)
                 .count() as u64;
             rows = rows.saturating_add(in_range);
         };
@@ -3187,8 +3190,9 @@ impl Tree {
             let entries: Vec<InternalValue> = end_seqno.map_or_else(Vec::new, |cap| {
                 super_version
                     .active_memtable
-                    .range_internal(memtable_keys.clone())
-                    .filter(|e| e.key.seqno >= target_seqno && e.key.seqno <= cap)
+                    .range_entries(memtable_keys.clone())
+                    .filter(|entry| (target_seqno..=cap).contains(&entry.seqno()))
+                    .map(|entry| entry.internal_value())
                     .collect()
             });
             let rts = super_version.active_memtable.range_tombstones_sorted();
@@ -3268,9 +3272,13 @@ impl Tree {
             let mut source = Vec::new();
             // The walk is bounded by internal keys; the user bounds decide at
             // their own key, whatever version sits there.
-            for entry in memtable.range_internal(memtable_keys.clone()) {
-                if in_window(entry.key.seqno) && in_key_range(&entry.key.user_key) {
-                    source.push(Self::map_event(entry, version, &resolve_indirection)?);
+            for entry in memtable.range_entries(memtable_keys.clone()) {
+                if in_window(entry.seqno()) && in_key_range(entry.user_key()) {
+                    source.push(Self::map_event(
+                        entry.internal_value(),
+                        version,
+                        &resolve_indirection,
+                    )?);
                 }
             }
             for rt in memtable.range_tombstones_sorted() {

@@ -142,9 +142,9 @@ impl<'v> MergeWalk<'v> {
         );
         let Ok(()) = take_versions::<core::convert::Infallible>(
             memtable
-                .range_internal(range)
-                .filter(|item| seqno_filter(item.key.seqno, seqno))
-                .map(Ok),
+                .range_entries(range)
+                .filter(|entry| seqno_filter(entry.seqno(), seqno))
+                .map(|entry| Ok(entry.internal_value())),
             rank,
             &mut self.entries,
         );

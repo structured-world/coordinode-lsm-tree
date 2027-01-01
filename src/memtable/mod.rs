@@ -244,22 +244,13 @@ impl Memtable {
         self.items.iter().map(|entry| entry.internal_value())
     }
 
-    /// Creates an iterator over a range of items.
-    ///
-    /// Accepts `InternalKey`-based bounds.
-    pub(crate) fn range_internal<'a, R: RangeBounds<InternalKey> + 'a>(
-        &'a self,
-        range: R,
-    ) -> impl DoubleEndedIterator<Item = InternalValue> + 'a {
-        self.items.range(range).map(|entry| entry.internal_value())
-    }
-
-    /// The entries [`Self::range_internal`] yields, each left where it lies:
-    /// for a walk that passes most of them over.
+    /// The entries in a range of internal keys, each left where it lies: a
+    /// walk decides on an entry's header and bytes, and only what it keeps is
+    /// built with [`internal_value`](skiplist::Entry::internal_value).
     pub(crate) fn range_entries<R: RangeBounds<InternalKey>>(
         &self,
         range: R,
-    ) -> impl Iterator<Item = skiplist::Entry<'_>> + use<'_, R> {
+    ) -> impl DoubleEndedIterator<Item = skiplist::Entry<'_>> + use<'_, R> {
         self.items.range(range)
     }
 

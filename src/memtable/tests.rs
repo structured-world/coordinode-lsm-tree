@@ -46,6 +46,62 @@ fn the_memtable_reports_its_skiplists_link_retries() {
     assert_eq!(mt.insert_cas_retries(), mt.items.cas_retries());
 }
 
+/// A walk over entries meets the bounds from both ends, and what it reads off
+/// an entry in place is what the built entry holds, for a value short enough
+/// for the arena and for one kept in a buffer of its own. A walk that decides
+/// on the one and keeps the other would otherwise return the wrong rows.
+#[test]
+fn range_entries_from_both_ends_match_the_built_entries() {
+    let mt = new_memtable(0);
+    for (key, seqno, value, value_type) in [
+        (b"a", 1, vec![1; 8], ValueType::Value),
+        (b"b", 3, vec![2; 128 * 1_024], ValueType::Value),
+        (b"b", 2, vec![], ValueType::Tombstone),
+        (b"c", 4, vec![3; 100], ValueType::MergeOperand),
+        (b"d", 5, vec![4; 8], ValueType::Value),
+    ] {
+        mt.insert(InternalValue::from_components(
+            key, value, seqno, value_type,
+        ));
+    }
+
+    let bounds = (
+        core::ops::Bound::Included(InternalKey::new(
+            b"b".to_vec(),
+            SeqNo::MAX,
+            ValueType::Value,
+        )),
+        core::ops::Bound::Excluded(InternalKey::new(
+            b"d".to_vec(),
+            SeqNo::MAX,
+            ValueType::Value,
+        )),
+    );
+    let forward: Vec<_> = mt
+        .range_entries(bounds.clone())
+        .map(|entry| {
+            let built = entry.internal_value();
+            assert_eq!(entry.user_key(), &*built.key.user_key);
+            assert_eq!(entry.seqno(), built.key.seqno);
+            assert_eq!(entry.value_type(), built.key.value_type);
+            assert_eq!(entry.value_bytes(), &*built.value);
+            (built.key.user_key.to_vec(), built.key.seqno)
+        })
+        .collect();
+    assert_eq!(
+        forward,
+        [(b"b".to_vec(), 3), (b"b".to_vec(), 2), (b"c".to_vec(), 4)]
+    );
+
+    let mut backward: Vec<_> = mt
+        .range_entries(bounds)
+        .rev()
+        .map(|entry| (entry.user_key().to_vec(), entry.seqno()))
+        .collect();
+    backward.reverse();
+    assert_eq!(backward, forward);
+}
+
 /// Low-32 logical digest of an entry under `algo`.
 fn at_insert_digest(item: &InternalValue, algo: crate::runtime_config::ChecksumAlgorithm) -> u32 {
     #[expect(
