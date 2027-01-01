@@ -1789,6 +1789,9 @@ impl Config {
         #[cfg(feature = "std")] lock: DirectoryLock,
         names: crate::tree::NewFolderNames,
     ) -> crate::Result<(AnyTree, Option<crate::tree::Creation>)> {
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        crate::byteview::detect_huge_pages();
+
         // The dictionary registry is loaded and the compression policy validated
         // inside `Tree::open`, under the directory lock — NOT here. Both read the
         // tree's `dicts/` folder, and the load SWEEPS unpublished temps; doing
@@ -2763,9 +2766,9 @@ impl Config {
     /// use lsm_tree::{AnyTree, Config, SequenceNumberCounter};
     ///
     /// # let folder = tempfile::tempdir()?;
-    /// // The machine has few processors to spare: a large cold read takes two.
+    /// // Few callers read large batches, and the machine has processors to spare.
     /// let tree = Config::new(&folder, SequenceNumberCounter::default(), SequenceNumberCounter::default())
-    ///     .read_threads(2)
+    ///     .read_threads(8)
     ///     .open()?;
     /// let AnyTree::Standard(tree) = tree else {
     ///     unreachable!("a tree with no key-value separation");

@@ -282,11 +282,12 @@ pub(super) fn take_from(shard: usize, class: usize) -> (Option<*mut u8>, bool) {
     (pool.take(class), start)
 }
 
-/// Tells `shard` that memory of `class` asked of it, which is not kept, is no
+/// Tells `shard` that memory of `classes` asked of it, which is not kept, is no
 /// longer used (see [`Pool::let_go`]).
 #[expect(clippy::indexing_slicing, reason = "a shard is below SHARDS")]
-pub(super) fn let_go_of(shard: usize, class: usize) {
-    POOLS[shard].lock().let_go(class);
+pub(super) fn let_go_of(shard: usize, classes: impl Iterator<Item = usize>) {
+    let mut pool = POOLS[shard].lock();
+    classes.for_each(|class| pool.let_go(class));
 }
 
 /// Keeps `memory`, of `class`, in `shard`, and hands back what no longer has

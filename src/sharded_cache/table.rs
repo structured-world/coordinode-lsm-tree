@@ -387,6 +387,29 @@ impl<K, V, P> Table<K, V, P> {
     }
 }
 
+/// The first two memory accesses of [`Table::pin`], asked for ahead of it: a
+/// reader of many keys asks for all of their heads, then for all of their
+/// slots, so the misses of the lookups that follow overlap. Hints only.
+impl<K, V, P> Table<K, V, P> {
+    /// Asks for the head of the chain of `hash`.
+    #[inline]
+    pub(super) fn ask_head(&self, hash: u64) {
+        crate::prefetch::prefetch_read(core::ptr::from_ref(self.buckets().head(hash)).cast());
+    }
+
+    /// Asks for the first slot of the chain of `hash`, whose head is at hand.
+    #[inline]
+    pub(super) fn ask_slot(&self, hash: u64) {
+        let link = self.buckets().head(hash).load(Ordering::Acquire);
+        if link != NIL {
+            crate::prefetch::prefetch_span(
+                core::ptr::from_ref(self.slot(link)).cast(),
+                size_of::<Slot<K, V>>(),
+            );
+        }
+    }
+}
+
 impl<K: Eq, V, P> Table<K, V, P> {
     /// Finds `key` and holds its slot, counting a hit on it when `hit`.
     pub(super) fn pin(&self, hash: u64, key: &K, hit: bool) -> Option<Pinned<'_, K, V, P>> {

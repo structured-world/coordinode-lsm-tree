@@ -188,7 +188,9 @@ impl lsm_tree::fs::Fs for BatchCountFs {
         path: &std::path::Path,
         opts: &lsm_tree::fs::FsOpenOptions,
     ) -> lsm_tree::io::Result<Box<dyn lsm_tree::fs::FsFile>> {
-        lsm_tree::fs::StdFs.open(path, opts)
+        // Lends no descriptor, or bytes the page cache holds would be read
+        // through it, past the count.
+        lsm_tree::fs::FaultFs::new(lsm_tree::fs::StdFs).open(path, opts)
     }
 
     fn create_dir_all(&self, path: &std::path::Path) -> lsm_tree::io::Result<()> {

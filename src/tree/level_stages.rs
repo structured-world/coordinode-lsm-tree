@@ -7,11 +7,12 @@
 //! and never submits, reads or waits itself. Whoever drives it carries the
 //! reads out and hands each result back.
 
+use super::level_at_hand::TableSpan;
 use super::read_job::{BlockRequest, Job, ReadSink, TableAt};
 use super::{BlockTask, LevelRead, LevelTable, LevelTasks, TaskKeys, Tree};
 use crate::table::planned::PlannedBlocks;
 use crate::table::probe_stats::PlanCounts;
-use crate::table::staged::{StagedRead, StagedStart};
+use crate::table::staged::{StagedPlan, StagedRead, StagedStart};
 use crate::{SeqNo, Table, table::BlockHandle};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -25,9 +26,42 @@ pub(super) struct StagePlan {
     pub(super) keys: Range<usize>,
 }
 
+/// Which tables' locators name the data blocks of the keys, sparing the reads
+/// of index blocks.
+#[derive(Clone, Copy)]
+enum Locators {
+    /// Every table's: a key its block does not hold is looked for again, and
+    /// no other table of the level holds it.
+    All,
+    /// Those of the tables whose newest versions the snapshot sees. Among
+    /// several runs a version found only in a later look comes after the
+    /// answers of older runs, and there it all but never happens: a table that
+    /// holds the key holds its newest version in the block named.
+    OfNewestSeen,
+    /// None: the keys looked for again.
+    Nones,
+}
+
+/// Tells that a staged read `failed`, for `why`, and its table goes to the
+/// serial planner.
+#[cold]
+#[inline(never)]
+fn left_to_planner(failed: &str, why: &dyn core::fmt::Display) {
+    log::debug!("a staged level read {failed}, it is planned serially: {why}");
+}
+
+/// A key that the block named for it, by its table's locator or by a cached
+/// index, does not hold.
+pub(super) struct Elsewhere<'a> {
+    pub(super) table: &'a Table,
+    pub(super) at: TableAt,
+    pub(super) key: (usize, u64),
+}
+
 /// The staged read of a level's `tables` for their spans of `batch`.
 pub(super) struct LevelStages<'a> {
     tables: Vec<LevelTable<'a>>,
+    locators: Locators,
     batch: Vec<(&'a [u8], u64)>,
     seqno: SeqNo,
     metadata_budget: u64,
@@ -40,6 +74,9 @@ pub(super) struct LevelStages<'a> {
     /// file go and its place with it, so the tables waiting for a place
     /// always get one.
     open_cap: usize,
+    /// Whether a table keeps its file once its stages are over, for its data
+    /// blocks: when all the files the level can read fit under the cap.
+    keep_files: bool,
     /// How many tables hold a place under the cap.
     in_stage: usize,
     /// The filter and index bytes every table holds together.
@@ -50,21 +87,21 @@ pub(super) struct LevelStages<'a> {
 }
 
 impl<'a> LevelStages<'a> {
-    /// The staged read of `level`, the version's level `level_idx`, for the
-    /// keys of `remaining` (indices into `keys` with their filter hashes,
-    /// sorted under `comparator`), at the snapshot `seqno`. Each table of
-    /// each run covers a span of the batch; its read begins once it has a
-    /// place to read in.
+    /// The staged read of `spans`, the tables of `level` in level order, for
+    /// their keys of `remaining` (indices into `keys` with their filter
+    /// hashes, in key order), at the snapshot `seqno`. Each table's read begins
+    /// once it has a place to read in. Beside them the level reads up to
+    /// `others` tables whose blocks are located already.
     #[expect(
         clippy::indexing_slicing,
-        reason = "i < batch.len() is loop-checked; remaining's indices are valid key indices; a position from the run's lookup lies in the run"
+        reason = "remaining's indices are valid key indices"
     )]
     pub(super) fn new<K: AsRef<[u8]>>(
-        level: &'a crate::version::Level,
-        level_idx: usize,
+        level: &crate::version::Level,
+        spans: Vec<TableSpan<'a>>,
+        others: usize,
         remaining: &[(usize, u64)],
         keys: &'a [K],
-        comparator: &dyn crate::comparator::UserComparator,
         seqno: SeqNo,
         metadata_budget: u64,
     ) -> Self {
@@ -74,37 +111,63 @@ impl<'a> LevelStages<'a> {
             .iter()
             .map(|&(idx, hash)| (keys[idx].as_ref(), hash))
             .collect();
+        let locators = if level.run_count() == 1 {
+            Locators::All
+        } else {
+            Locators::OfNewestSeen
+        };
+        let mut stages = Self::of_spans(spans, locators, batch, seqno, metadata_budget);
+        stages.keep_files = stages.tables.len() + others <= stages.open_cap;
+        stages
+    }
 
-        // The level's tables, each with the span of keys it covers and its
-        // place in the version.
-        let mut tables: Vec<LevelTable<'a>> = Vec::new();
-        for (run_idx, run) in level.iter().enumerate() {
-            let mut i = 0;
-            while i < batch.len() {
-                let Some(pos) = run.index_for_key_cmp(batch[i].0, comparator) else {
-                    i += 1;
-                    continue;
-                };
-                let start = i;
-                while i < batch.len() && run.index_for_key_cmp(batch[i].0, comparator) == Some(pos)
-                {
-                    i += 1;
-                }
-                tables.push(LevelTable::new(
-                    &run[pos],
-                    TableAt {
-                        level: level_idx,
-                        run: run_idx,
-                        pos,
-                    },
-                    start..i,
-                ));
-            }
+    /// The staged read that looks through the indexes for the keys of
+    /// `elsewhere`, each in the one table named with it. Returned with the keys
+    /// in the order its tables cover them.
+    pub(super) fn looking_again<K: AsRef<[u8]>>(
+        mut elsewhere: Vec<Elsewhere<'a>>,
+        keys: &'a [K],
+        comparator: &dyn crate::comparator::UserComparator,
+        seqno: SeqNo,
+        metadata_budget: u64,
+    ) -> (Self, Vec<(usize, u64)>) {
+        let key_of = |one: &Elsewhere<'_>| keys.get(one.key.0).map_or(&[][..], AsRef::as_ref);
+        // Tables in level order, newest run first, and the keys of each in
+        // key order: they come from the blocks named for them, in no order.
+        elsewhere.sort_unstable_by(|a, b| {
+            (a.at.run, a.at.pos)
+                .cmp(&(b.at.run, b.at.pos))
+                .then_with(|| comparator.compare(key_of(a), key_of(b)))
+        });
+        let mut spans: Vec<TableSpan<'a>> = Vec::with_capacity(elsewhere.len());
+        for (key, one) in elsewhere.iter().enumerate() {
+            TableSpan::add(&mut spans, one.table, one.at, key);
         }
+        let batch = elsewhere
+            .iter()
+            .filter_map(|one| Some((keys.get(one.key.0)?.as_ref(), one.key.1)))
+            .collect();
+        let staged = elsewhere.iter().map(|one| one.key).collect();
+        let stages = Self::of_spans(spans, Locators::Nones, batch, seqno, metadata_budget);
+        (stages, staged)
+    }
 
+    fn of_spans(
+        spans: Vec<TableSpan<'a>>,
+        locators: Locators,
+        batch: Vec<(&'a [u8], u64)>,
+        seqno: SeqNo,
+        metadata_budget: u64,
+    ) -> Self {
+        let tables: Vec<LevelTable<'a>> = spans
+            .into_iter()
+            .map(|TableSpan { table, at, keys }| LevelTable::new(table, at, keys))
+            .collect();
         let open_cap = Tree::open_cap(tables.iter().map(|entry| entry.table));
         Self {
+            keep_files: tables.len() <= open_cap,
             tables,
+            locators,
             batch,
             seqno,
             metadata_budget,
@@ -154,12 +217,22 @@ impl<'a> LevelStages<'a> {
                     self.deferred = true;
                     continue;
                 }
-                entry.read =
-                    match StagedRead::start(entry.table, keys, self.seqno, out.leads_loads()) {
-                        StagedStart::Nothing => LevelRead::Nothing,
-                        StagedStart::Serial => LevelRead::Serial,
-                        StagedStart::Staged(read) => LevelRead::Staged(read),
-                    };
+                let ask_locator = match self.locators {
+                    Locators::All => true,
+                    Locators::OfNewestSeen => entry.table.newest_seen_at(self.seqno),
+                    Locators::Nones => false,
+                };
+                entry.read = match StagedRead::start(
+                    entry.table,
+                    keys,
+                    self.seqno,
+                    out.leads_loads(),
+                    ask_locator,
+                ) {
+                    StagedStart::Nothing => LevelRead::Nothing,
+                    StagedStart::Serial => LevelRead::Serial,
+                    StagedStart::Staged(read) => LevelRead::Staged(read),
+                };
             }
             // Whether the table's next stage is to be read through the file it
             // holds.
@@ -189,14 +262,16 @@ impl<'a> LevelStages<'a> {
                 // its own visit, earlier in the pass, the moment it is over.
                 if entry.file.is_none() && self.in_stage >= self.open_cap {
                     self.deferred = true;
+                    entry.passed_over = true;
                     break;
                 }
                 // Nor is any allocated for a stage past the budget, unless no
                 // table before this one holds blocks: then it goes on even
                 // alone above the budget, or the level would stop.
-                let asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
+                let mut asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
                 if !first_holder && self.meta_total + asked_bytes > self.metadata_budget {
                     self.deferred = true;
+                    entry.passed_over = true;
                     break;
                 }
                 // A size no block can have is refused before any buffer is
@@ -218,14 +293,17 @@ impl<'a> LevelStages<'a> {
                 // Admitted: the blocks other reads cached while the stage
                 // waited are held, and the loads of the rest are claimed now,
                 // not when they were found, so a deferred stage leads none.
-                read.take_cached();
-                let (_, need) = read.need();
-                if need.is_empty() {
-                    continue;
+                if core::mem::take(&mut entry.passed_over) {
+                    read.take_cached();
+                    let (_, need) = read.need();
+                    if need.is_empty() {
+                        continue;
+                    }
+                    asked_bytes = need.iter().map(|handle| u64::from(handle.size())).sum();
                 }
-                let asked_bytes: u64 = need.iter().map(|handle| u64::from(handle.size())).sum();
                 read.claim_loads();
                 if entry.file.is_none() {
+                    out.expect_jobs(self.batch.len() - entry.keys.start);
                     out.job(Job::Open {
                         tag: at,
                         table: entry.at,
@@ -246,12 +324,14 @@ impl<'a> LevelStages<'a> {
             }
             let entry = &mut self.tables[at];
             // A table whose stages are over, or that is left to the serial
-            // planner, needs its file no more: its data blocks are read
-            // through the file their chunk opens, and holding it would keep a
-            // descriptor per table of the level open until the whole level is
-            // read.
+            // planner, lets its file go on a level wider than the cap: its
+            // data blocks are then read through the file their chunk opens,
+            // and holding this one would keep a descriptor per table of the
+            // level open until the whole level is read.
             if entry.waiting == 0 && entry.read.is_over() {
-                entry.file = None;
+                if !self.keep_files {
+                    entry.file = None;
+                }
                 if entry.staged {
                     entry.staged = false;
                     self.in_stage -= 1;
@@ -279,6 +359,11 @@ impl<'a> LevelStages<'a> {
             table.record_batched_read(block_type, need);
             entry.meta.in_flight += asked_bytes;
             entry.meta.settle(&mut self.meta_total, read.held_bytes());
+            if self.asked.capacity() == 0 {
+                // A stage reads at most a block a key, whatever tables ask.
+                self.asked.reserve(self.batch.len());
+                out.expect_reads(self.batch.len());
+            }
             for handle in need {
                 out.read(BlockRequest {
                     tag: self.asked.len(),
@@ -287,6 +372,8 @@ impl<'a> LevelStages<'a> {
                     file: Arc::clone(file),
                     offset: *handle.offset(),
                     buf: crate::fs::QueuedBuf::new(handle.size() as usize),
+                    // Only values and data blocks are read in parts.
+                    parts: 1,
                 });
                 self.asked.push((at, *handle));
                 // Counted once the request is out: an unwind in the loop
@@ -320,9 +407,7 @@ impl<'a> LevelStages<'a> {
                 self.ask_stage(at, out);
             }
             Err(error) => {
-                log::debug!(
-                    "a staged level read could not open a table, it is planned serially: {error}"
-                );
+                left_to_planner("could not open a table", &error);
                 entry.read = LevelRead::Serial;
                 entry.meta.settle(&mut self.meta_total, 0);
             }
@@ -357,9 +442,7 @@ impl<'a> LevelStages<'a> {
                 .into_slice()
                 .is_some_and(|frame| read.supply(handle, frame).is_ok()),
             Err(error) => {
-                log::debug!(
-                    "a staged level read lost a block, its table is planned serially: {error}"
-                );
+                left_to_planner("lost a block of a table", &error);
                 false
             }
         };
@@ -372,6 +455,11 @@ impl<'a> LevelStages<'a> {
         }
     }
 
+    /// Whether [`Self::serial_plans`] has any.
+    pub(super) fn needs_plans(&self) -> bool {
+        self.tables.iter().any(|entry| entry.read.needs_plan())
+    }
+
     /// The tables the stages left to the serial planner, in level order, once
     /// no stage is in flight: those a stage gave up on, and any whose stages
     /// did not finish.
@@ -379,11 +467,7 @@ impl<'a> LevelStages<'a> {
         self.tables
             .iter()
             .enumerate()
-            .filter(|(_, entry)| match &entry.read {
-                LevelRead::Staged(read) => !read.is_done(),
-                LevelRead::Pending | LevelRead::Serial => true,
-                LevelRead::Planned(..) | LevelRead::Nothing => false,
-            })
+            .filter(|(_, entry)| entry.read.needs_plan())
             .map(|(at, entry)| StagePlan {
                 at,
                 table: entry.at,
@@ -411,26 +495,44 @@ impl<'a> LevelStages<'a> {
     /// The level's data block tasks in level order, each with the indices
     /// into the caller's keys of the keys it reads, from the positions of
     /// `remaining` the batch was built from; and per table the filter probes
-    /// planning took, not yet counted.
+    /// planning took, not yet counted. They follow the tasks in `located`,
+    /// planned before with keys of their own.
     #[expect(
         clippy::indexing_slicing,
         reason = "a plan's positions lie in its table's span, which lies in the batch built from `remaining`"
     )]
-    pub(super) fn into_tasks(self, remaining: &[(usize, u64)]) -> LevelTasks<'a> {
-        let mut tasks: Vec<BlockTask<'a>> = Vec::new();
-        let mut task_keys: TaskKeys = Vec::new();
-        let mut probes: Vec<(&'a Table, PlanCounts)> = Vec::new();
+    pub(super) fn into_tasks(
+        self,
+        remaining: &[(usize, u64)],
+        located: (Vec<BlockTask<'a>>, TaskKeys),
+    ) -> LevelTasks<'a> {
+        let (mut tasks, mut task_keys) = located;
+        // Most keys are read in one block of their own.
+        tasks.reserve(remaining.len());
+        task_keys.reserve(remaining.len());
+        let mut probes: Vec<(&'a Table, PlanCounts)> = Vec::with_capacity(self.tables.len());
         for LevelTable {
             table,
             at,
             keys,
             read,
+            mut file,
             ..
         } in self.tables
         {
-            let (table_seqno, blocks, mut tally) = match read {
+            let StagedPlan {
+                table_seqno,
+                located,
+                blocks,
+                mut tally,
+            } = match read {
                 LevelRead::Staged(read) => read.into_plan(),
-                LevelRead::Planned(table_seqno, blocks, tally) => (table_seqno, blocks, tally),
+                LevelRead::Planned(table_seqno, blocks, tally) => StagedPlan {
+                    table_seqno,
+                    located: PlannedBlocks::default(),
+                    blocks,
+                    tally,
+                },
                 LevelRead::Pending | LevelRead::Serial | LevelRead::Nothing => continue,
             };
             // Every key a block task reads passed the table's gates, once
@@ -451,23 +553,24 @@ impl<'a> LevelStages<'a> {
             if tally != PlanCounts::default() {
                 probes.push((table, tally));
             }
-            if blocks.is_empty() {
-                continue;
-            }
             let special = table.is_chunk_special();
-            tasks.reserve(blocks.len());
-            task_keys.reserve(blocks.key_count());
-            for (handle, positions) in blocks.iter() {
-                let start = task_keys.len();
-                task_keys.extend(positions.iter().map(|&pos| remaining[keys.start + pos]));
-                tasks.push(BlockTask {
-                    table,
-                    at,
-                    handle,
-                    table_seqno,
-                    special,
-                    keys: start..task_keys.len(),
-                });
+            tasks.reserve(located.len() + blocks.len());
+            task_keys.reserve(located.key_count() + blocks.key_count());
+            for (plan, located) in [(&located, true), (&blocks, false)] {
+                for (handle, positions) in plan.iter() {
+                    let start = task_keys.len();
+                    task_keys.extend(positions.iter().map(|&pos| remaining[keys.start + pos]));
+                    tasks.push(BlockTask {
+                        table,
+                        at,
+                        handle,
+                        table_seqno,
+                        special,
+                        located,
+                        keys: start..task_keys.len(),
+                        file: file.take(),
+                    });
+                }
             }
         }
         (tasks, task_keys, probes)

@@ -24,7 +24,7 @@ const PREFIX_SIZE: usize = 4;
 const RECYCLED: u64 = 1 << 63;
 
 /// Where a recycled allocation's count names its [`recycle::Home`].
-const HOME_SHIFT: u32 = 56;
+const HOME_SHIFT: u32 = RECYCLED.trailing_zeros() - recycle::Home::BITS;
 
 /// The references themselves.
 const COUNT: u64 = (1 << HOME_SHIFT) - 1;
@@ -238,6 +238,34 @@ impl Drop for Mutator<'_> {
     }
 }
 
+/// Memory set aside for a view by [`ByteView::reserve`], and not touched yet:
+/// the thread that makes the view takes its page faults.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) struct ReservedView {
+    len: u32,
+    /// `None` for a view that holds its bytes inline.
+    memory: Option<recycle::Reserved>,
+}
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+impl ReservedView {
+    /// The view, its bytes uninitialized.
+    ///
+    /// # Safety
+    ///
+    /// As [`ByteView::with_size_unzeroed`].
+    pub(crate) unsafe fn open(self) -> ByteView {
+        // SAFETY: the memory was set aside for a header and these bytes, and
+        // the caller's promise is the same.
+        unsafe {
+            match self.memory {
+                Some(memory) => ByteView::in_recycled(memory.open(), self.len),
+                None => ByteView::with_size_unzeroed(self.len as usize),
+            }
+        }
+    }
+}
+
 impl ByteView {
     #[doc(hidden)]
     #[must_use]
@@ -285,7 +313,7 @@ impl ByteView {
         // Relaxed: all but the count is set before the view exists.
         let count = self.get_heap_region().ref_count.load(Ordering::Relaxed);
         let size = if count & RECYCLED != 0 {
-            recycle::capacity(size)
+            recycle::held(size, Self::home_of(count))
         } else {
             size
         };
@@ -323,7 +351,7 @@ impl ByteView {
         ((count & !RECYCLED) >> HOME_SHIFT) as recycle::Home
     }
 
-    /// Whether the view's memory goes to a later read of a value once freed
+    /// Whether the view's memory goes to the next batched read once freed
     /// (see [`Self::with_size_recycled`]).
     pub(crate) fn is_recycled(&self) -> bool {
         // Relaxed: set before the view exists and never changed.
@@ -573,7 +601,7 @@ impl ByteView {
 
     /// [`Self::with_size_unzeroed`] in memory a view made here before gave
     /// back, if there is some, which goes back there when the last view of it
-    /// does: for the values a read hands out.
+    /// does: for the values of a batched read, freed together.
     ///
     /// # Safety
     ///
@@ -593,6 +621,27 @@ impl ByteView {
         let memory = recycle::take(core::mem::size_of::<HeapAllocationHeader>() + slice_len);
         // SAFETY: the memory was taken for a header and these bytes.
         unsafe { Self::in_recycled(memory, len) }
+    }
+
+    /// Sets memory aside for views of `lens` bytes, the values of one batched
+    /// read, in the order asked; `together` as [`recycle::reserve`] has it.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pub(crate) fn reserve(lens: impl Iterator<Item = usize>, together: bool) -> Vec<ReservedView> {
+        let lens: Vec<_> = lens
+            .map(|len| u32::try_from(len).expect("byte slice too long"))
+            .collect();
+        let on_heap = |len: &u32| *len as usize > INLINE_SIZE;
+        let sizes = lens
+            .iter()
+            .filter(|len| on_heap(len))
+            .map(|&len| core::mem::size_of::<HeapAllocationHeader>() + len as usize);
+        let mut reserved = recycle::reserve(sizes, together).into_iter();
+        lens.iter()
+            .map(|len| ReservedView {
+                len: *len,
+                memory: on_heap(len).then(|| reserved.next()).flatten(),
+            })
+            .collect()
     }
 
     /// A view of `len` bytes in `heap`, uninitialized, which goes back to

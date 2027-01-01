@@ -22,8 +22,12 @@ impl UnfilledSlice {
         }
     }
 
-    /// [`Self::new`] for a value: `Bytes` frees its memory itself, so none is
-    /// kept.
+    /// [`Self::new`]: `Bytes` frees its memory itself, so none is kept.
+    pub(crate) fn recycled(len: usize) -> Self {
+        Self::new(len)
+    }
+
+    /// [`Self::new`] for a value read alone.
     pub(crate) fn for_value(len: usize) -> Self {
         Self::new(len)
     }
@@ -77,6 +81,22 @@ impl UnfilledSlice {
             self.builder.set_len(self.len);
         }
         Slice(self.builder.freeze())
+    }
+}
+
+/// The length of an [`UnfilledSlice`] of a batch: `Bytes` frees its memory
+/// itself, so each is allocated on its own.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) struct ReservedSlice(usize);
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+impl ReservedSlice {
+    pub(crate) fn for_batch(lens: impl Iterator<Item = usize>, _together: bool) -> Vec<Self> {
+        lens.map(Self).collect()
+    }
+
+    pub(crate) fn open(self) -> UnfilledSlice {
+        UnfilledSlice::new(self.0)
     }
 }
 

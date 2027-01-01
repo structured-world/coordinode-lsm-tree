@@ -87,6 +87,10 @@ mod strview;
 pub(crate) use byteview::ByteView;
 #[cfg(not(feature = "bytes_1"))]
 pub(crate) use byteview::INLINE_SIZE;
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) use byteview::ReservedView;
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) use recycle::region::detect_huge_pages;
 #[cfg(feature = "std")]
 pub use recycle::{DEFAULT_READ_BUFFER_SIZE, read_buffer_size, set_read_buffer_size};
 pub(crate) use strview::StrView;

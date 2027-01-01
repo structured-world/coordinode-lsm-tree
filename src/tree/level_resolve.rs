@@ -9,12 +9,14 @@
 //! block read cannot express as jobs the driver may run anywhere, and takes
 //! each back as it finishes.
 
-use super::data_stage::{ChunkFile, ChunkRead};
-use super::level_stages::LevelStages;
+use super::data_stage::{ChunkFile, ChunkRead, MissedKey};
+use super::level_at_hand::NotTold;
+use super::level_stages::{Elsewhere, LevelStages};
 use super::read_job::{Job, JobDone, ReadSink};
 use super::{BlockTask, TaskBlock, TaskKeys, Tree};
 use crate::table::probe_stats::PlanCounts;
-use crate::{InternalValue, SeqNo, Table, TableId};
+use crate::value::KeyVersion;
+use crate::{SeqNo, Table, TableId};
 use alloc::vec::Vec;
 
 /// Where a level's resolve stands after a [`LevelResolve::pump`].
@@ -27,6 +29,41 @@ pub(super) enum LevelStep {
     /// A table could not be planned, or a block of the plan read: the level
     /// is the serial resolve's, from no answer, and nothing is out.
     Serial,
+}
+
+// A batch runs the code of each phase once, between reads that push it out of
+// the processor's caches, so what the common read never runs is kept out of
+// the way of what it does.
+
+/// Tells that `what`, for `why`, and the level goes to the serial resolve.
+#[cold]
+#[inline(never)]
+fn left_to_serial(what: &str, why: &dyn core::fmt::Display) {
+    log::debug!("{what}, the level is read serially: {why}");
+}
+
+/// Asks `out` for the serial plans of the tables the stages cannot serve,
+/// whose keys are spans of `staged`, counting each in `left`.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a serial plan's span lies in the batch built from `staged`"
+)]
+fn ask_plans<'a>(
+    stages: &LevelStages<'a>,
+    staged: &[(usize, u64)],
+    left: &mut usize,
+    out: &mut impl ReadSink<'a>,
+) {
+    for plan in stages.serial_plans() {
+        out.job(Job::Plan {
+            at: plan.at,
+            table: plan.table,
+            keys: staged[plan.keys].to_vec(),
+        });
+        *left += 1;
+    }
 }
 
 /// The data block phase: the level's tasks read chunk by chunk.
@@ -48,6 +85,13 @@ struct Chunks<'a, K> {
     /// read in that block and the next, so a miss is a pair no read of it
     /// found, not one block that came back empty.
     found: Option<Vec<(TableId, usize)>>,
+    /// The keys the blocks named ahead of the stages do not hold, each with the
+    /// position of its task in `tasks`.
+    missed: Vec<MissedKey>,
+    /// Whether a key found makes the phase fail: a look again among several
+    /// runs comes after the older runs have answered, too late to keep the
+    /// order of the runs at an equal seqno.
+    late: bool,
     /// A chunk opens the files of the tables it reads blocks of, so it spans
     /// at most as many of them as the descriptor cache keeps.
     open_cap: usize,
@@ -74,7 +118,7 @@ impl<'a, K: AsRef<[u8]>> Current<'a, K> {
         match self.read.take_reads(chunk, carried, out) {
             Ok(reads) => self.reads = reads,
             Err(error) => {
-                log::debug!("a batched level read failed, the level is read serially: {error}");
+                left_to_serial("a batched level read failed", &error);
                 self.failed = true;
             }
         }
@@ -113,40 +157,98 @@ enum Phase<'a, K> {
 
 /// The resolve of one level for the keys of `remaining`.
 pub(super) struct LevelResolve<'a, K> {
+    level: &'a crate::version::Level,
     keys: &'a [K],
-    /// `(key index, filter hash)` of the keys still to resolve, sorted.
+    comparator: &'a dyn crate::comparator::UserComparator,
+    seqno: SeqNo,
+    metadata_budget: u64,
+    /// `(key index, filter hash)` of the keys still to resolve, in key order
+    /// and each once, as `staged` is.
     remaining: Vec<(usize, u64)>,
+    /// The ones of them the stages locate; once some are looked for again,
+    /// those, by the tables they are looked for in.
+    staged: Vec<(usize, u64)>,
+    /// Whether the keys the blocks named do not hold are being looked for
+    /// again.
+    again: bool,
+    /// The reads of the blocks named already, until the data block phase
+    /// takes them.
+    located: (Vec<BlockTask<'a>>, TaskKeys),
     phase: Phase<'a, K>,
 }
 
 impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
-    /// The resolve of `level`, the version's level `level_idx`, at the
-    /// snapshot `seqno` for the keys of `remaining` (indices into `keys` with
-    /// their filter hashes, sorted under `comparator`), whose filter and
-    /// index blocks the tables hold within `metadata_budget`.
+    /// The resolve of `level` at the snapshot `seqno` for the keys of `not_told` (indices into `keys` with
+    /// their filter hashes), whose filter and index blocks the tables hold
+    /// within `metadata_budget`.
     pub(super) fn new(
         level: &'a crate::version::Level,
-        level_idx: usize,
-        remaining: Vec<(usize, u64)>,
+        not_told: NotTold<'a>,
         keys: &'a [K],
-        comparator: &dyn crate::comparator::UserComparator,
+        comparator: &'a dyn crate::comparator::UserComparator,
         seqno: SeqNo,
         metadata_budget: u64,
     ) -> Self {
-        let stages = LevelStages::new(
+        let NotTold {
+            answered: _,
+            keys: remaining,
+            staged,
+            spans,
+            located,
+            located_keys,
+        } = not_told;
+        let (located, phase) = if staged.is_empty() {
+            // Every block is named already, none of them in the cache a
+            // moment ago: there is no stage to go through.
+            let cached = located.iter().map(|_| TaskBlock::Read).collect();
+            let chunks = Chunks::new(located, located_keys, Vec::new(), cached, false);
+            let phase = chunks.map_or(Phase::Over, Phase::Chunks);
+            ((Vec::new(), Vec::new()), phase)
+        } else {
+            // The keys are in key order: the stages walk each table's index
+            // once for all of them.
+            let stages = LevelStages::new(
+                level,
+                spans,
+                located.len(),
+                &staged,
+                keys,
+                seqno,
+                metadata_budget,
+            );
+            ((located, located_keys), Phase::Stages(stages))
+        };
+        Self {
             level,
-            level_idx,
-            &remaining,
             keys,
             comparator,
             seqno,
             metadata_budget,
-        );
-        Self {
-            keys,
             remaining,
-            phase: Phase::Stages(stages),
+            staged,
+            again: false,
+            located,
+            phase,
         }
+    }
+
+    /// Whether a key may lie in several of the level's tables.
+    fn has_runs(&self) -> bool {
+        self.level.run_count() > 1
+    }
+
+    /// Keeps the keys neither answered nor, among several runs, looked for
+    /// again: there an older run may have answered one already, and its answer
+    /// stands only once the newer run has none.
+    fn retain_unanswered(&mut self, results: &[Option<KeyVersion>], elsewhere: &[Elsewhere<'_>]) {
+        let mut open: Vec<usize> = Vec::new();
+        if self.has_runs() {
+            open.extend(elsewhere.iter().map(|one| one.key.0));
+            open.sort_unstable();
+        }
+        self.remaining.retain(|&(idx, _)| {
+            results.get(idx).is_some_and(Option::is_none) || open.binary_search(&idx).is_ok()
+        });
     }
 
     /// The keys still to resolve: the ones the level did not answer once it
@@ -159,13 +261,9 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
     /// the work it needs next. An answer is kept in `results` (the
     /// highest-seqno version per key); a level handed to the serial resolve
     /// clears the answers of its keys first.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "a serial plan's span lies in the batch built from `remaining`"
-    )]
     pub(super) fn pump(
         &mut self,
-        results: &mut [Option<InternalValue>],
+        results: &mut [Option<KeyVersion>],
         out: &mut impl ReadSink<'a>,
     ) -> LevelStep {
         loop {
@@ -201,13 +299,8 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
                 } => {
                     if !*asked {
                         *asked = true;
-                        for plan in stages.serial_plans() {
-                            out.job(Job::Plan {
-                                at: plan.at,
-                                table: plan.table,
-                                keys: self.remaining[plan.keys].to_vec(),
-                            });
-                            *left += 1;
+                        if stages.needs_plans() {
+                            ask_plans(stages, &self.staged, left, out);
                         }
                     }
                     if *left > 0 {
@@ -221,10 +314,14 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
                     else {
                         unreachable!("matched above");
                     };
-                    let (tasks, task_keys, probes) = stages.into_tasks(&self.remaining);
-                    let Some(chunks) = Chunks::new(tasks, task_keys, probes) else {
+                    let located = core::mem::take(&mut self.located);
+                    let (tasks, task_keys, probes) = stages.into_tasks(&self.staged, located);
+                    let late = self.again && self.has_runs();
+                    let cached = tasks.iter().map(TaskBlock::of).collect();
+                    let Some(chunks) = Chunks::new(tasks, task_keys, probes, cached, late) else {
                         // No key of the batch reaches a block of this level:
                         // the filter probes that found so are its answer.
+                        self.retain_unanswered(results, &[]);
                         return LevelStep::Resolved;
                     };
                     self.phase = Phase::Chunks(chunks);
@@ -238,10 +335,24 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
                         else {
                             unreachable!("matched above");
                         };
-                        chunks.count();
-                        self.remaining
-                            .retain(|&(idx, _)| results.get(idx).is_some_and(Option::is_none));
-                        return LevelStep::Resolved;
+                        let elsewhere = chunks.count();
+                        self.retain_unanswered(results, &elsewhere);
+                        if elsewhere.is_empty() {
+                            return LevelStep::Resolved;
+                        }
+                        // The block named for them did not hold these: they
+                        // are absent, or the snapshot sees an older version
+                        // in a later block. The index of the table tells.
+                        let (stages, staged) = LevelStages::looking_again(
+                            elsewhere,
+                            self.keys,
+                            self.comparator,
+                            self.seqno,
+                            self.metadata_budget,
+                        );
+                        self.again = true;
+                        self.staged = staged;
+                        self.phase = Phase::Stages(stages);
                     }
                 },
                 Phase::Over => return LevelStep::Resolved,
@@ -252,7 +363,9 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
     /// The level goes to the serial resolve, from no answer: on level 0 a key
     /// it finds at the read's ceiling only skips the older runs when it sets
     /// that answer itself.
-    fn hand_back(&mut self, results: &mut [Option<InternalValue>]) -> LevelStep {
+    #[cold]
+    #[inline(never)]
+    fn hand_back(&mut self, results: &mut [Option<KeyVersion>]) -> LevelStep {
         for &(idx, _) in &self.remaining {
             if let Some(slot) = results.get_mut(idx) {
                 *slot = None;
@@ -281,9 +394,7 @@ impl<'a, K: AsRef<[u8]>> LevelResolve<'a, K> {
                 match plan {
                     Ok(plan) => stages.planned(at, plan, tally),
                     Err(error) => {
-                        log::debug!(
-                            "a staged level plan failed, the level is read serially: {error}"
-                        );
+                        left_to_serial("a staged level plan failed", &error);
                         *failed = true;
                     }
                 }
@@ -317,11 +428,14 @@ enum ChunkStep {
 }
 
 impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
-    /// The data block phase of `tasks`, or `None` when there are none.
+    /// The data block phase of `tasks`, whose blocks are `cached`, or `None`
+    /// when there are none. A key found makes it fail if it is `late`.
     fn new(
         tasks: Vec<BlockTask<'a>>,
         task_keys: TaskKeys,
         probes: Vec<(&'a Table, PlanCounts)>,
+        cached: Vec<TaskBlock>,
+        late: bool,
     ) -> Option<Self> {
         let Some(first) = tasks.first() else {
             for (table, counts) in probes {
@@ -329,24 +443,6 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
             }
             return None;
         };
-        // Each task's block, when the cache holds it; the others are read. A
-        // Page-ECC or columnar table's block the cache lacks is read and
-        // rebuilt by its table, or loaded through its own path, when its chunk
-        // is read, so the blocks loaded stay within the chunk budget too.
-        let cached: Vec<TaskBlock> = tasks
-            .iter()
-            .map(|task| {
-                if task.special {
-                    task.table
-                        .cached_special_block(&task.handle)
-                        .map_or(TaskBlock::Load, TaskBlock::Held)
-                } else {
-                    task.table
-                        .cached_data_block(&task.handle)
-                        .map_or(TaskBlock::Read, TaskBlock::Held)
-                }
-            })
-            .collect();
         let capacity = first.table.cache_capacity();
         let found = tasks
             .iter()
@@ -361,6 +457,8 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
             keep_room: capacity / 2,
             budget: (capacity / 2).max(1),
             found,
+            missed: Vec::new(),
+            late,
             open_cap,
             carried: None,
             start: 0,
@@ -409,7 +507,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
     fn pump(
         &mut self,
         keys: &'a [K],
-        results: &mut [Option<InternalValue>],
+        results: &mut [Option<KeyVersion>],
         out: &mut impl ReadSink<'a>,
     ) -> ChunkStep {
         loop {
@@ -429,9 +527,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
                 ) {
                     Ok(started) => started,
                     Err(error) => {
-                        log::debug!(
-                            "a batched level read failed, the level is read serially: {error}"
-                        );
+                        left_to_serial("a batched level read failed", &error);
                         return ChunkStep::Failed;
                     }
                 };
@@ -458,14 +554,19 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
             else {
                 unreachable!("matched above");
             };
-            if failed {
+            if failed || (self.late && read.found_any()) {
                 return ChunkStep::Failed;
             }
-            if let Err(error) =
-                read.finish(&self.tasks[self.start..end], results, self.found.as_mut())
-            {
-                log::debug!("a batched level read failed, the level is read serially: {error}");
-                return ChunkStep::Failed;
+            match read.finish(&self.tasks[self.start..end], results, self.found.as_mut()) {
+                Ok(missed) => self.missed.extend(
+                    missed
+                        .into_iter()
+                        .map(|(task, key)| (self.start + task, key)),
+                ),
+                Err(error) => {
+                    left_to_serial("a batched level read failed", &error);
+                    return ChunkStep::Failed;
+                }
             }
             self.start = end;
         }
@@ -500,7 +601,7 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
             }
         };
         if let Err(error) = failure {
-            log::debug!("a batched level read failed, the level is read serially: {error}");
+            left_to_serial("a batched level read failed", &error);
             current.failed = true;
         }
         current.ask_reads(chunk, &mut self.carried, out);
@@ -525,11 +626,11 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
                 &mut self.keep_room,
             ),
             Ok(None) => {
-                log::debug!("a batched level read came back short, the level is read serially");
+                left_to_serial("a batched level read failed", &"it came back short");
                 current.failed = true;
             }
             Err(error) => {
-                log::debug!("a batched level read failed, the level is read serially: {error}");
+                left_to_serial("a batched level read failed", &error);
                 current.failed = true;
             }
         }
@@ -539,12 +640,40 @@ impl<'a, K: AsRef<[u8]>> Chunks<'a, K> {
     /// queries and skips, and the keys a filter let through that no read
     /// found. A level handed back is probed and counted by the serial
     /// resolve.
-    fn count(self) {
+    ///
+    /// Returns the keys the blocks named for them do not hold, not
+    /// counted: the index is asked for them, and they count there.
+    fn count(self) -> Vec<Elsewhere<'a>> {
         for (table, counts) in self.probes {
             table.count_plan(counts);
+        }
+        let mut elsewhere = Vec::with_capacity(self.missed.len());
+        // The blocks came back in no order.
+        let mut missed = self.missed;
+        missed.sort_unstable_by_key(|&(task, _)| task);
+        let mut missed = missed.into_iter().peekable();
+        for (index, task) in self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| task.located)
+        {
+            let mut found = task.keys.len();
+            while let Some((_, key)) = missed.next_if(|&(at, _)| at == index) {
+                found -= 1;
+                elsewhere.push(Elsewhere {
+                    table: task.table,
+                    at: task.at,
+                    key,
+                });
+            }
+            if found > 0 {
+                task.table.count_located(found);
+            }
         }
         if let Some(found) = self.found {
             Tree::count_chunked_false_positives(&self.tasks, &self.task_keys, found);
         }
+        elsewhere
     }
 }

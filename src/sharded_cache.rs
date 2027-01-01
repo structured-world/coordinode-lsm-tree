@@ -981,6 +981,12 @@ pub(crate) struct Aimed<'a, K, V> {
 }
 
 impl<'a, K: Eq, V> Aimed<'a, K, V> {
+    /// Asks for the memory of the key's entry.
+    #[inline]
+    pub(crate) fn ask(&self) {
+        self.shard.table.ask_slot(self.hash);
+    }
+
     /// Holds the key's value in place, counting the access as a hit: for a
     /// reader that only looks at it, which then costs no clone.
     #[inline]
@@ -1770,6 +1776,16 @@ where
     pub(crate) fn place(&self, key: K) -> Aimed<'_, K, V> {
         let (hash, shard) = self.locate(&key);
         Aimed { shard, hash, key }
+    }
+
+    /// [`Self::place`], asking for the memory a lookup starts at. A reader of
+    /// many keys aims at all of them, then has each [`Aimed::ask`] for its
+    /// entry, and looks them up last, so their cache misses overlap.
+    #[inline]
+    pub(crate) fn aim(&self, key: K) -> Aimed<'_, K, V> {
+        let aimed = self.place(key);
+        aimed.shard.table.ask_head(aimed.hash);
+        aimed
     }
 
     /// Returns the value for `key`, counting the access as a hit (promotes).

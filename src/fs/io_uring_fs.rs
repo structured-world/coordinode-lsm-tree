@@ -4,13 +4,16 @@
 
 //! `io_uring`-backed [`Fs`] implementation for high-throughput I/O on Linux.
 //!
-//! Requires the `io-uring` feature flag and Linux 5.6+. Uses a dedicated
-//! I/O thread that owns the `io_uring` ring instance. Submissions from
-//! multiple threads are batched opportunistically — when several threads
-//! submit I/O concurrently, their SQEs are combined into a single
-//! `io_uring_enter` syscall.
+//! Requires the `io-uring` feature flag and Linux 5.6+. A [`ReadQueue`]
+//! submits its reads itself, to a ring lent to it for as long as it lives:
+//! what the page cache holds is there when the one system call returns, and
+//! no thread is woken for it. Batches handed over whole, and queues that wake
+//! a caller reading from several backends, go to a dedicated I/O thread that
+//! owns a ring of its own. Submissions from multiple threads are batched
+//! there opportunistically: when several threads submit I/O concurrently,
+//! their SQEs are combined into a single `io_uring_enter` syscall.
 //!
-//! Batched reads go through the ring. Everything else delegates to
+//! Batched reads go through a ring. Everything else delegates to
 //! [`std::fs`] on the caller's thread: a lone read, write or sync has nothing
 //! to batch with, and a trip to the ring thread costs more than the syscall.
 
@@ -48,11 +51,13 @@ pub fn is_io_uring_available() -> bool {
 
 /// `io_uring`-backed [`Fs`] implementation.
 ///
-/// Routes batched reads through a dedicated `io_uring` ring thread. Every
-/// other operation delegates to [`std::fs`] on the caller's thread.
+/// Batched reads go through `io_uring`: a read queue's on the calling thread,
+/// through a ring lent to it, the others through a dedicated ring thread.
+/// Every other operation delegates to [`std::fs`] on the caller's thread.
 ///
-/// Multiple `IoUringFs` clones and all the file handles opened
-/// through them share the same ring thread.
+/// Multiple `IoUringFs` clones and all the file handles opened through them
+/// share the same ring thread and the same rings to lend, at most one per
+/// core.
 ///
 /// # Example
 ///
@@ -804,9 +809,54 @@ unsafe impl Send for UnsafeSendMutPtr {}
 /// batch, so one channel serves the whole batch.
 struct BatchRead {
     fd: i32,
-    buf: UnsafeSendMutPtr,
-    len: u32,
+    into: ReadInto,
     offset: u64,
+}
+
+/// Where a [`BatchRead`] goes.
+enum ReadInto {
+    Buffer {
+        buf: UnsafeSendMutPtr,
+        len: u32,
+    },
+    /// Buffers filled one after another, which their owner keeps in place, as
+    /// the list of them, until the completion is received.
+    Spans {
+        spans: *const Span,
+        count: u32,
+    },
+}
+
+// SAFETY: as for `UnsafeSendMutPtr`: the pointed-to list stays valid until the
+// completion is received.
+#[expect(unsafe_code, reason = "marking raw-pointer wrapper as Send")]
+unsafe impl Send for ReadInto {}
+
+/// One buffer of a [`ReadInto::Spans`], as the kernel takes it.
+#[repr(transparent)]
+struct Span(libc::iovec);
+
+// SAFETY: as for `UnsafeSendMutPtr`.
+#[expect(unsafe_code, reason = "marking raw-pointer wrapper as Send")]
+unsafe impl Send for Span {}
+
+impl BatchRead {
+    /// The submission entry of the read, reported under `user_data`; `None`
+    /// for an offset no file reaches, which past `i64::MAX` the ring would
+    /// take for the descriptor's own position and read the wrong bytes.
+    fn entry(&self, user_data: u64) -> Option<io_uring::squeue::Entry> {
+        i64::try_from(self.offset).ok()?;
+        let fd = types::Fd(self.fd);
+        let entry = match &self.into {
+            ReadInto::Buffer { buf, len } => opcode::Read::new(fd, buf.0, *len)
+                .offset(self.offset)
+                .build(),
+            ReadInto::Spans { spans, count } => opcode::Readv::new(fd, spans.cast(), *count)
+                .offset(self.offset)
+                .build(),
+        };
+        Some(entry.user_data(user_data))
+    }
 }
 
 /// What the ring thread is sent: a whole batch of reads handed over in one
@@ -893,6 +943,8 @@ impl Completion {
 struct SubmitCounts {
     channels: core::sync::atomic::AtomicUsize,
     locks: core::sync::atomic::AtomicUsize,
+    /// Requests the read queues made of the reads given to them.
+    requests: core::sync::atomic::AtomicUsize,
 }
 
 /// Dedicated thread that owns the `io_uring` ring.
@@ -903,9 +955,8 @@ struct SubmitCounts {
 struct RingThread {
     tx: Mutex<Option<mpsc::SyncSender<Submission>>>,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
-    /// Whether the kernel refused a read that must not wait (`RWF_NOWAIT`)
-    /// through this backend; once it has, every read goes to the ring.
-    nowait_refused: core::sync::atomic::AtomicBool,
+    /// The rings read queues submit to themselves.
+    lent: LentRings,
     #[cfg(test)]
     counts: SubmitCounts,
 }
@@ -937,7 +988,7 @@ impl RingThread {
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             handle: Mutex::new(Some(handle)),
-            nowait_refused: core::sync::atomic::AtomicBool::new(false),
+            lent: LentRings::new(sq_entries),
             #[cfg(test)]
             counts: SubmitCounts::default(),
         })
@@ -1075,21 +1126,13 @@ impl RingThread {
         read: &BatchRead,
         completion: Completion,
     ) {
-        // No file reaches past `i64::MAX`, and the ring reads offset `-1` as
-        // the descriptor's own position: such a read fails as `pread` would
-        // instead of reading the wrong bytes.
-        if i64::try_from(read.offset).is_err() {
+        let id = *next_id;
+        // Such a read fails as `pread` would.
+        let Some(sqe) = read.entry(id) else {
             completion.deliver(-libc::EINVAL);
             return;
-        }
-
-        let id = *next_id;
+        };
         *next_id = next_id.wrapping_add(1);
-
-        let sqe = opcode::Read::new(types::Fd(read.fd), read.buf.0, read.len)
-            .offset(read.offset)
-            .build()
-            .user_data(id);
 
         // SAFETY: SQE references memory that the calling thread keeps alive
         // (blocked on the result channel — see UnsafeSend safety contract).
@@ -1274,8 +1317,10 @@ impl RingThread {
             }
             reads.push(BatchRead {
                 fd,
-                buf: UnsafeSendMutPtr(buf),
-                len,
+                into: ReadInto::Buffer {
+                    buf: UnsafeSendMutPtr(buf),
+                    len,
+                },
                 offset,
             });
             expected.push(region_len);
@@ -1391,8 +1436,10 @@ impl RingThread {
                 .cast::<u8>();
             reads.push(BatchRead {
                 fd,
-                buf: UnsafeSendMutPtr(dst),
-                len,
+                into: ReadInto::Buffer {
+                    buf: UnsafeSendMutPtr(dst),
+                    len,
+                },
                 offset,
             });
             ats.push(at);
@@ -1439,22 +1486,201 @@ impl RingThread {
     }
 }
 
+/// The rings lent to read queues, each to one queue at a time, so its owner
+/// submits to it and reaps it without a lock.
+///
+/// At most one per core is ever opened. A ring of its own spares a queue the
+/// trip through the ring thread, which matters while threads compute; past
+/// one running thread per core the others wait for the device, and theirs go
+/// through the ring thread. The bound also keeps the descriptors held from
+/// growing with the callers.
+struct LentRings {
+    state: Mutex<LentState>,
+    limit: usize,
+    entries: u32,
+}
+
+#[derive(Default)]
+struct LentState {
+    /// The last one handed back is lent first: its memory is the warmest.
+    #[expect(
+        clippy::vec_box,
+        reason = "a ring moves between here and a queue's route as one pointer"
+    )]
+    idle: Vec<Box<LentRing>>,
+    /// Rings opened, or refused by the kernel: a refusal counts, so a process
+    /// at its limits does not ask again for every batch.
+    opened: usize,
+}
+
+impl LentRings {
+    fn new(entries: u32) -> Self {
+        Self {
+            state: Mutex::default(),
+            limit: thread::available_parallelism().map_or(1, core::num::NonZero::get),
+            entries,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LentState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A ring with nothing in flight, or `None` with every one lent.
+    fn lend(&self) -> Option<Box<LentRing>> {
+        {
+            let mut state = self.state();
+            if let Some(ring) = state.idle.pop() {
+                return Some(ring);
+            }
+            if state.opened >= self.limit {
+                return None;
+            }
+            state.opened += 1;
+        }
+        IoUring::new(self.entries)
+            .inspect_err(|e| log::debug!("no io_uring ring of its own for a read queue: {e}"))
+            .ok()
+            .map(|ring| {
+                Box::new(LentRing {
+                    ring,
+                    arrived: std::collections::VecDeque::new(),
+                })
+            })
+    }
+
+    /// Takes back a ring whose every read has completed and been handed over.
+    fn give_back(&self, ring: Box<LentRing>) {
+        debug_assert!(ring.arrived.is_empty(), "a completion left on the ring");
+        self.state().idle.push(ring);
+    }
+}
+
+/// A ring of [`LentRings`].
+struct LentRing {
+    ring: IoUring,
+    /// Completions reaped and not yet handed over.
+    arrived: std::collections::VecDeque<(usize, i32)>,
+}
+
+impl LentRing {
+    /// Enters the kernel with what is queued on the ring, waits for `want`
+    /// completions and moves the completions there are to `arrived`.
+    fn enter(&mut self, want: usize) {
+        match self.ring.submit_and_wait(want) {
+            Ok(_) => {}
+            Err(e) => match e.raw_os_error() {
+                // Interrupted: every caller enters again until it has what it
+                // came for.
+                Some(libc::EINTR) => {}
+                // No memory for another request, or no room for completions
+                // until those below are reaped.
+                Some(libc::EAGAIN | libc::EBUSY) => thread::yield_now(),
+                _ => {
+                    // Reads submitted before may still be in flight, and
+                    // returning would let their buffers be freed under the
+                    // kernel.
+                    log::error!(
+                        "io_uring submit_and_wait failed: {e}; aborting process to avoid UB"
+                    );
+                    std::process::abort();
+                }
+            },
+        }
+        self.reap();
+    }
+
+    /// Moves the completions the ring holds to `arrived`.
+    fn reap(&mut self) {
+        self.arrived.extend(self.ring.completion().map(|cqe| {
+            // Only positions, `usize` themselves, are ever submitted.
+            let position = usize::try_from(cqe.user_data()).unwrap_or(usize::MAX);
+            (position, cqe.result())
+        }));
+    }
+
+    /// Hands every read queued on the ring to the kernel, which copies at
+    /// once what the page cache holds.
+    fn flush(&mut self) {
+        while !self.ring.submission().is_empty() {
+            self.enter(0);
+        }
+    }
+
+    /// Submits `reads`, the first at queue position `first`.
+    fn submit(&mut self, reads: &[BatchRead], first: usize) {
+        for (index, read) in reads.iter().enumerate() {
+            let position = first + index;
+            // As in `RingThread::enqueue`.
+            let Some(sqe) = read.entry(position as u64) else {
+                self.arrived.push_back((position, -libc::EINVAL));
+                continue;
+            };
+            // SAFETY: the queue owns the buffer the entry names until its
+            // completion is received (see `UringReadQueue`).
+            #[expect(unsafe_code, reason = "see safety")]
+            while unsafe { self.ring.submission().push(&sqe) }.is_err() {
+                self.flush();
+            }
+        }
+        self.flush();
+    }
+
+    /// The next completion; with `wait`, one still to come. Asked to wait
+    /// only with a read in flight.
+    fn next(&mut self, wait: bool) -> Option<(usize, i32)> {
+        if self.arrived.is_empty() {
+            self.reap();
+            while wait && self.arrived.is_empty() {
+                self.enter(1);
+            }
+        }
+        self.arrived.pop_front()
+    }
+}
+
+/// How a [`UringReadQueue`]'s reads reach the kernel.
+enum Route {
+    /// Submitted by the queue itself to a ring lent to it.
+    Lent(Box<LentRing>),
+    /// Sent to the ring thread, which reports to `sink`.
+    Thread {
+        sink: Arc<QueueSink>,
+        done_rx: mpsc::Receiver<(usize, i32)>,
+    },
+}
+
+impl Route {
+    fn through_thread(wake: Option<Arc<dyn crate::fs::ReadWake>>) -> Self {
+        let (done, done_rx) = mpsc::channel();
+        Self::Thread {
+            sink: Arc::new(QueueSink { done, wake }),
+            done_rx,
+        }
+    }
+}
+
 /// The [`ReadQueue`] of an [`IoUringFs`]: the reads submitted since the last
-/// wait go to the ring in one message when the queue is waited on, and each
-/// is handed back the moment its completion arrives, while reads submitted
+/// wait go to the kernel together when the queue is waited on, and each is
+/// handed back the moment its completion arrives, while reads submitted
 /// earlier or later may still be in flight.
 ///
 /// The queue owns every buffer on the ring until its completion is received,
 /// and dropping it receives the completions still owed first, so no buffer is
 /// freed while the kernel may still write into it. That receive cannot hang:
-/// the queue borrows the backend, which keeps the ring thread alive, and the
-/// ring thread delivers every completion it was handed.
+/// the kernel completes every read of a lent ring, and for the ring thread's
+/// the queue borrows the backend, which keeps that thread alive, and it
+/// delivers every completion it was handed.
 struct UringReadQueue<'r> {
     ring: &'r RingThread,
-    /// Where the reads it sends report; replaced when the queue is given a
-    /// wake, which reads sent earlier do not ring.
-    sink: Arc<QueueSink>,
-    done_rx: mpsc::Receiver<(usize, i32)>,
+    /// Rung as reads come back, once the queue was given one. Only the ring
+    /// thread sees a read finish while the queue's own thread sleeps, so a
+    /// queue with a wake reads through it.
+    wake: Option<Arc<dyn crate::fs::ReadWake>>,
+    /// Chosen with the first reads issued, and again after a wake is given.
+    route: Option<Route>,
     /// Not yet on the ring: submitted since the last wait, or kept by a wait
     /// for none that found no room or no lock to send them.
     submitted: Vec<QueuedRead>,
@@ -1462,7 +1688,7 @@ struct UringReadQueue<'r> {
     /// less `base`; `None` once handed back. Handed-back reads at either end
     /// are dropped, so a long-lived queue keeps the span of its reads in
     /// flight, not one slot per read it ever sent.
-    sent: std::collections::VecDeque<Option<QueuedRead>>,
+    sent: std::collections::VecDeque<Option<SentReads>>,
     /// The position of `sent`'s first slot.
     base: usize,
     /// Reads on the ring whose completion has not arrived.
@@ -1470,38 +1696,114 @@ struct UringReadQueue<'r> {
     /// Reads finished without the ring (empty, read serially, or refused),
     /// waiting to be handed back.
     finished: Vec<ReadDone>,
-    /// Reads of a file with no descriptor the ring can take: read serially
-    /// on the calling thread, so only by a wait for at least one read, never
-    /// by a look at what is ready.
+    /// Reads of a file with no descriptor the ring can take, and those a
+    /// request they shared did not bring: read serially on the calling
+    /// thread, so only by a wait for at least one read, never by a look at
+    /// what is ready.
     serial: Vec<QueuedRead>,
-    /// The smallest read whose cached bytes are read on the calling thread.
-    cached_min: usize,
 }
+
+/// The reads one request of the ring brings.
+struct SentReads {
+    first: QueuedRead,
+    /// Those that lie one after another right behind it in its file: a device
+    /// charges a request far more than its bytes, so neighbours share one.
+    behind: Vec<QueuedRead>,
+    /// Their buffers, when there is more than one, for the kernel.
+    spans: Vec<Span>,
+}
+
+impl SentReads {
+    fn len(&self) -> usize {
+        1 + self.behind.len()
+    }
+
+    fn into_reads(self) -> impl Iterator<Item = QueuedRead> {
+        core::iter::once(self.first).chain(self.behind)
+    }
+
+    /// What a request for all of the reads is read into.
+    fn shared(&mut self) -> ReadInto {
+        self.spans = core::iter::once(&mut self.first)
+            .chain(&mut self.behind)
+            .map(|read| {
+                let (buf, len) = unfilled(read);
+                Span(libc::iovec {
+                    iov_base: buf.cast(),
+                    iov_len: len,
+                })
+            })
+            .collect();
+        ReadInto::Spans {
+            spans: self.spans.as_ptr(),
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "at most `MOST_SPANS` reads share a request"
+            )]
+            count: self.spans.len() as u32,
+        }
+    }
+}
+
+/// Where the kernel is to write what `read` still lacks. The pointer is into
+/// the buffer's heap allocation, which moving the read does not move; the
+/// buffer is not touched again until its completion is received (see
+/// [`UringReadQueue`]).
+fn unfilled(read: &mut QueuedRead) -> (*mut u8, usize) {
+    // SAFETY: the kernel only writes the span, and the buffer is counted
+    // filled only once its completion reports it whole.
+    #[expect(unsafe_code, reason = "see safety")]
+    unsafe {
+        read.buf.unfilled_ptr()
+    }
+}
+
+/// The most buffers the kernel takes in one request.
+const MOST_SPANS: usize = libc::UIO_MAXIOV as usize;
 
 impl<'r> UringReadQueue<'r> {
     fn new(ring: &'r RingThread) -> Self {
-        let (done, done_rx) = mpsc::channel();
         Self {
             ring,
-            sink: Arc::new(QueueSink { done, wake: None }),
-            done_rx,
+            wake: None,
+            route: None,
             submitted: Vec::new(),
             sent: std::collections::VecDeque::new(),
             base: 0,
             on_ring: 0,
             finished: Vec::new(),
             serial: Vec::new(),
-            cached_min: CACHED_MIN,
         }
     }
 
-    /// A queue that reads the cached bytes of reads from `cached_min` up on
-    /// the calling thread; `usize::MAX` sends every read to the ring.
+    /// A queue that reads through the ring thread, as one with a wake does.
     #[cfg(test)]
-    fn with_cached_min(ring: &'r RingThread, cached_min: usize) -> Self {
+    fn through_thread(ring: &'r RingThread) -> Self {
         let mut queue = Self::new(ring);
-        queue.cached_min = cached_min;
+        queue.route = Some(Route::through_thread(None));
         queue
+    }
+
+    /// Lets go of the route, with nothing in flight on it.
+    fn leave_route(&mut self) {
+        if let Some(Route::Lent(ring)) = self.route.take() {
+            self.ring.lent.give_back(ring);
+        }
+    }
+
+    /// The next completion of a read in flight; with `wait`, one still to
+    /// come. Asked to wait only with a read in flight.
+    fn next_completion(&mut self, wait: bool) -> Option<(usize, i32)> {
+        match self.route.as_mut()? {
+            Route::Lent(ring) => ring.next(wait),
+            Route::Thread { done_rx, .. } => {
+                if wait {
+                    done_rx.recv().ok()
+                } else {
+                    done_rx.try_recv().ok()
+                }
+            }
+        }
     }
 
     /// Reads the reads held for a serial read, each into its own buffer.
@@ -1524,24 +1826,32 @@ impl<'r> UringReadQueue<'r> {
         }
     }
 
-    /// Sends every read submitted since the last wait to the ring in one
-    /// message. A read the ring cannot take is finished here or held: an
-    /// empty one is read, one without a descriptor is held for a serial read,
-    /// one too long for an SQE fails. Without `block`, a submission channel
-    /// with no room keeps the reads submitted, for the next wait to send.
+    /// Sends every read submitted since the last wait to the kernel together.
+    /// A read a ring cannot take is finished here or held: an empty one is
+    /// read, one without a descriptor is held for a serial read, one too long
+    /// for an SQE fails. Without `block`, a submission channel of the ring
+    /// thread with no room keeps the reads submitted, for the next wait to
+    /// send.
     fn issue(&mut self, block: bool) {
         if self.submitted.is_empty() {
             return;
         }
         let first = self.base + self.sent.len();
-        let mut reads = Vec::with_capacity(self.submitted.len());
+        let mut reads: Vec<BatchRead> = Vec::with_capacity(self.submitted.len());
+        self.sent.reserve(self.submitted.len());
+        // The file, end and bytes of the last request: a read right behind it
+        // goes with it, up to the piece a device takes at once.
+        let mut last: Option<(i32, Option<u64>, u32)> = None;
+        let mut shared = false;
+        // The reads sent below, however many share a request.
+        let mut count = 0usize;
         // A wait for none reads nothing serially: a read without a descriptor
         // stays submitted, in its place among any the channel has no room
-        // for, for the wait that reads it or a wrapper that takes it back.
+        // for (after how many of those sent), for the wait that reads it or a
+        // wrapper that takes it back.
         let mut deferred: Vec<(usize, QueuedRead)> = Vec::new();
-        // The submission place of each read sent below, in order.
-        let mut places: Vec<usize> = Vec::new();
-        for (place, mut read) in core::mem::take(&mut self.submitted).into_iter().enumerate() {
+        // Drained, not taken: the next reads go where these were.
+        for mut read in self.submitted.drain(..) {
             if read.buf.capacity() == 0 {
                 self.finished.push(done(read, Ok(())));
                 continue;
@@ -1550,19 +1860,10 @@ impl<'r> UringReadQueue<'r> {
                 if block {
                     self.serial.push(read);
                 } else {
-                    deferred.push((place, read));
+                    deferred.push((count, read));
                 }
                 continue;
             };
-            // What the page cache holds is copied here, on the reader's core,
-            // so its bytes are checked while still in that core's cache and no
-            // thread is woken for it; what it lacks goes to the ring.
-            if read.buf.capacity() >= self.cached_min
-                && read_cached(fd, &mut read, &self.ring.nowait_refused)
-            {
-                self.finished.push(done(read, Ok(())));
-                continue;
-            }
             let Some(offset) = resume_offset(&read) else {
                 self.finished.push(done(read, Err(past_last_offset())));
                 continue;
@@ -1577,33 +1878,78 @@ impl<'r> UringReadQueue<'r> {
                 ));
                 continue;
             };
-            // The pointer is into the buffer's heap allocation, which moving
-            // the read into `sent` does not move; the buffer is not touched
-            // again until its completion is received (see the type's docs).
-            // SAFETY: the kernel only writes the span, and the buffer is
-            // counted filled only once its completion reports it whole.
-            #[expect(unsafe_code, reason = "see safety")]
-            let (dst, _) = unsafe { read.buf.unfilled_ptr() };
+            let len = len.unsigned_abs();
+            count += 1;
+            // None past every offset: no read goes on from there.
+            let end = offset.checked_add(u64::from(len));
+            if let Some((last_fd, last_end, last_len)) = &mut last
+                && *last_end == Some(offset)
+                && *last_fd == fd
+                && u64::from(*last_len) + u64::from(len) <= crate::file::ASK_PIECE
+                && let Some(Some(sent)) = self.sent.back_mut()
+                && sent.len() < MOST_SPANS
+            {
+                *last_end = end;
+                *last_len += len;
+                sent.behind.push(read);
+                shared = true;
+                continue;
+            }
+            last = Some((fd, end, len));
+            let (buf, _) = unfilled(&mut read);
             reads.push(BatchRead {
                 fd,
-                buf: UnsafeSendMutPtr(dst),
-                len: len.unsigned_abs(),
+                into: ReadInto::Buffer {
+                    buf: UnsafeSendMutPtr(buf),
+                    len,
+                },
                 offset,
             });
-            self.sent.push_back(Some(read));
-            places.push(place);
+            self.sent.push_back(Some(SentReads {
+                first: read,
+                behind: Vec::new(),
+                spans: Vec::new(),
+            }));
         }
         if reads.is_empty() {
             self.submitted
                 .extend(deferred.into_iter().map(|(_, read)| read));
             return;
         }
-        let count = reads.len();
-        let submission = Submission::Queued {
-            reads,
-            first,
-            sink: Arc::clone(&self.sink),
+        if shared {
+            let sent = self.sent.iter_mut().skip(first - self.base).flatten();
+            for (sent, read) in sent.zip(&mut reads) {
+                if !sent.behind.is_empty() {
+                    read.into = sent.shared();
+                }
+            }
+        }
+        #[cfg(test)]
+        self.ring
+            .counts
+            .requests
+            .fetch_add(reads.len(), core::sync::atomic::Ordering::Relaxed);
+        let route = self.route.get_or_insert_with(|| {
+            let lent = match &self.wake {
+                Some(_) => None,
+                None => self.ring.lent.lend(),
+            };
+            match lent {
+                Some(ring) => Route::Lent(ring),
+                None => Route::through_thread(self.wake.clone()),
+            }
+        });
+        let sink = match route {
+            Route::Lent(ring) => {
+                self.on_ring += count;
+                ring.submit(&reads, first);
+                self.submitted
+                    .extend(deferred.into_iter().map(|(_, read)| read));
+                return;
+            }
+            Route::Thread { sink, .. } => Arc::clone(sink),
         };
+        let submission = Submission::Queued { reads, first, sink };
         let sent = if block {
             self.ring.send(submission)
         } else {
@@ -1614,14 +1960,17 @@ impl<'r> UringReadQueue<'r> {
                 // in the kernel's hands: the reads go back to wait their turn.
                 Err(TrySend::Full) => {
                     let kept = self.sent.split_off(first - self.base);
-                    let mut back: Vec<(usize, QueuedRead)> = places
-                        .into_iter()
-                        .zip(kept.into_iter().flatten())
-                        .chain(deferred)
-                        .collect();
-                    back.sort_unstable_by_key(|(place, _)| *place);
-                    self.submitted
-                        .extend(back.into_iter().map(|(_, read)| read));
+                    let kept = kept.into_iter().flatten().flat_map(SentReads::into_reads);
+                    let mut deferred = deferred.into_iter().peekable();
+                    for (sent_before, read) in kept.enumerate() {
+                        while let Some((_, read)) =
+                            deferred.next_if(|(after, _)| *after <= sent_before)
+                        {
+                            self.submitted.push(read);
+                        }
+                        self.submitted.push(read);
+                    }
+                    self.submitted.extend(deferred.map(|(_, read)| read));
                     return;
                 }
             }
@@ -1634,7 +1983,7 @@ impl<'r> UringReadQueue<'r> {
             // no buffer is in the kernel's hands.
             Err(error) => {
                 for slot in self.sent.iter_mut().skip(first - self.base) {
-                    if let Some(read) = slot.take() {
+                    for read in slot.take().into_iter().flat_map(SentReads::into_reads) {
                         let failure = io::Error::new(error.kind(), error.to_string());
                         self.finished
                             .push(done(read, Err(crate::io::Error::from(failure))));
@@ -1645,14 +1994,14 @@ impl<'r> UringReadQueue<'r> {
         }
     }
 
-    /// Takes the read sent at `position` out of its slot.
-    fn take_sent(&mut self, position: usize) -> Option<QueuedRead> {
-        let read = self
+    /// Takes the reads of the request at `position` out of its slot.
+    fn take_sent(&mut self, position: usize) -> Option<SentReads> {
+        let sent = self
             .sent
             .get_mut(position.checked_sub(self.base)?)?
             .take()?;
         self.trim();
-        Some(read)
+        Some(sent)
     }
 
     /// Drops the handed-back slots at either end, keeping the positions of
@@ -1667,10 +2016,48 @@ impl<'r> UringReadQueue<'r> {
         }
     }
 
-    /// The read at `position` with the ring's `result` for it.
-    fn complete(&mut self, position: usize, result: i32) -> Option<ReadDone> {
-        let mut read = self.take_sent(position)?;
-        self.on_ring -= 1;
+    /// Hands over the reads of the request at `position`, which the ring's
+    /// `result` is for, and returns how many. Where several shared it, those
+    /// it did not bring are kept to be read each on its own: the failure, or
+    /// the end of the file, may be another's.
+    fn complete(
+        &mut self,
+        position: usize,
+        result: i32,
+        on_done: &mut dyn FnMut(ReadDone),
+    ) -> usize {
+        let Some(sent) = self.take_sent(position) else {
+            return 0;
+        };
+        self.on_ring -= sent.len();
+        if sent.behind.is_empty() {
+            on_done(Self::alone_done(sent.first, result));
+            return 1;
+        }
+        let mut brought = usize::try_from(result).unwrap_or_default();
+        let mut handed = 0;
+        for mut read in sent.into_reads() {
+            let want = read.buf.capacity() - read.buf.filled();
+            if brought < want {
+                brought = 0;
+                self.serial.push(read);
+                continue;
+            }
+            brought -= want;
+            // SAFETY: the kernel fills the buffers of a request in their
+            // order, and reports it wrote to the end of this one.
+            #[expect(unsafe_code, reason = "see safety")]
+            unsafe {
+                read.buf.assume_written(want);
+            }
+            on_done(done(read, Ok(())));
+            handed += 1;
+        }
+        handed
+    }
+
+    /// `read`, alone in its request, with the ring's `result` for it.
+    fn alone_done(mut read: QueuedRead, result: i32) -> ReadDone {
         let want = read.buf.capacity() - read.buf.filled();
         let result = match usize::try_from(result) {
             Ok(n) if n == want => {
@@ -1688,16 +2075,9 @@ impl<'r> UringReadQueue<'r> {
                 -result,
             ))),
         };
-        Some(done(read, result))
+        done(read, result)
     }
 }
-
-/// The smallest read a queue copies from the page cache on the calling
-/// thread. Below it the syscall costs more than the copy, and the ring takes
-/// a batch of such reads in one submission: copying every read in place made
-/// a blob tree's multi-get of small values 1.7x dearer, a floor of 64 KiB
-/// left part of that, 256 KiB none.
-const CACHED_MIN: usize = 256 << 10;
 
 /// Where `read` goes on from: past what its buffer already holds, as a read
 /// handed back to wait its turn keeps what it was given before. `None` past
@@ -1713,68 +2093,6 @@ fn past_last_offset() -> crate::io::Error {
         io::ErrorKind::InvalidInput,
         "read offset past the last file offset",
     ))
-}
-
-/// Copies into `read` what the page cache holds of it, without waiting for
-/// the device: `true` when the buffer is full, `false` when the rest is for
-/// the ring, which also tells the end of the file apart. A kernel refusing
-/// such reads sets `refused`, and every later read of the backend goes to
-/// the ring.
-fn read_cached(fd: i32, read: &mut QueuedRead, refused: &core::sync::atomic::AtomicBool) -> bool {
-    use core::sync::atomic::Ordering;
-    if refused.load(Ordering::Relaxed) {
-        return false;
-    }
-    // The whole span must lie below the largest offset: a kernel answers a
-    // read ending past it with `EINVAL`, which would read as a refusal of
-    // reads that must not wait and turn the fast path off.
-    let rest = read.buf.capacity() - read.buf.filled();
-    let Some(offset) = resume_offset(read).filter(|&at| {
-        u64::try_from(rest)
-            .ok()
-            .and_then(|rest| at.checked_add(rest))
-            .is_some_and(|end| i64::try_from(end).is_ok())
-    }) else {
-        return false;
-    };
-    // A file read past the page cache would wait for the device here: the
-    // ring overlaps those.
-    // SAFETY: F_GETFL only reads the descriptor's flags.
-    #[expect(unsafe_code, reason = "see safety")]
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || flags & libc::O_DIRECT != 0 {
-        return false;
-    }
-    // SAFETY: the kernel only writes the span, and only the bytes it reports
-    // are counted filled below.
-    #[expect(unsafe_code, reason = "see safety")]
-    let (dst, len) = unsafe { read.buf.unfilled_ptr() };
-    // SAFETY: `dst` names `len` writable bytes of the buffer, alive for the
-    // call.
-    #[expect(unsafe_code, reason = "see safety")]
-    let n = match unsafe { super::std_fs::read_nowait(fd, dst.cast(), len, offset) } {
-        Ok(n) => n,
-        Err(error) => {
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
-            ) {
-                refused.store(true, Ordering::Relaxed);
-            }
-            // Not cached (EAGAIN), or a failure the ring reports as it would.
-            return false;
-        }
-    };
-    // SAFETY: the kernel wrote the `n` bytes it reports.
-    #[expect(unsafe_code, reason = "see safety")]
-    unsafe {
-        read.buf.assume_written(n);
-    }
-    // A part read, or nothing, may only be the rest being out of the cache:
-    // some kernels (5.9, 5.10) answer a read that must not wait with zero
-    // bytes before the end of the file. The ring reads on, and reports the
-    // end of the file as a short read.
-    read.buf.is_full()
 }
 
 /// `read` handed back with `result`.
@@ -1795,6 +2113,10 @@ fn short_read() -> crate::io::Error {
 }
 
 impl ReadQueue for UringReadQueue<'_> {
+    fn reserve(&mut self, reads: usize) {
+        self.submitted.reserve(reads);
+    }
+
     fn submit(&mut self, read: QueuedRead) {
         self.submitted.push(read);
     }
@@ -1839,31 +2161,28 @@ impl ReadQueue for UringReadQueue<'_> {
         // What has arrived, then, while fewer than `min` were handed over,
         // what arrives next.
         while self.on_ring > 0 {
-            let next = if handed < min {
-                self.done_rx.recv().ok()
-            } else {
-                self.done_rx.try_recv().ok()
-            };
-            let Some((position, result)) = next else {
+            let Some((position, result)) = self.next_completion(handed < min) else {
                 break;
             };
-            if let Some(read) = self.complete(position, result) {
+            handed += self.complete(position, result, on_done);
+        }
+        // What the requests above did not bring for all of their reads.
+        if handed < min && !self.serial.is_empty() {
+            self.read_serial();
+            for read in core::mem::take(&mut self.finished) {
                 on_done(read);
-                handed += 1;
             }
         }
     }
 
     fn set_wake(&mut self, wake: Arc<dyn crate::fs::ReadWake>) -> bool {
-        // A read already sent reports to the sink it went with, which has no
-        // wake: declined, so no caller sleeps waiting for it.
+        // A read already sent finishes where no wake is rung: declined, so no
+        // caller sleeps waiting for it.
         if self.on_ring > 0 {
             return false;
         }
-        self.sink = Arc::new(QueueSink {
-            done: self.sink.done.clone(),
-            wake: Some(wake),
-        });
+        self.leave_route();
+        self.wake = Some(wake);
         true
     }
 }
@@ -1873,13 +2192,14 @@ impl Drop for UringReadQueue<'_> {
         // The kernel may still be writing into the buffers of reads on the
         // ring: receive their completions before `sent` frees them.
         while self.on_ring > 0 {
-            let Ok((position, _)) = self.done_rx.recv() else {
+            let Some((position, _)) = self.next_completion(true) else {
                 break;
             };
-            if self.take_sent(position).is_some() {
-                self.on_ring -= 1;
+            if let Some(sent) = self.take_sent(position) {
+                self.on_ring -= sent.len();
             }
         }
+        self.leave_route();
     }
 }
 

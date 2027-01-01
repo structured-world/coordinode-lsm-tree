@@ -139,6 +139,18 @@ impl KeyVersion {
             value_type: entry.key.value_type,
         }
     }
+
+    /// This version as the entry of `key`, which is copied.
+    pub(crate) fn into_entry(self, key: &[u8]) -> InternalValue {
+        InternalValue {
+            key: InternalKey {
+                user_key: key.into(),
+                seqno: self.seqno,
+                value_type: self.value_type,
+            },
+            value: self.value,
+        }
+    }
 }
 
 impl From<InternalValue> for KeyVersion {

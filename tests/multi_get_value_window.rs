@@ -7,8 +7,8 @@ use lsm_tree::{
     AbstractTree, Cache, CompressionType, Config, SeqNo, SequenceNumberCounter,
     config::{BlobCacheFill, CompressionPolicy, KvSeparationOptions},
     fs::{
-        Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, QueuedRead, ReadDone, ReadQueue,
-        ReadWake, StdFs,
+        FaultFs, Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, QueuedRead, ReadDone,
+        ReadQueue, ReadWake, StdFs,
     },
     io,
 };
@@ -98,7 +98,9 @@ impl Fs for PeakFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        // Lends no descriptor, or bytes the page cache holds would be read
+        // through it, past the queue.
+        FaultFs::new(StdFs).open(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {

@@ -37,6 +37,7 @@
 use alloc::vec::Vec;
 
 use crate::config::LocatorPrecision;
+use crate::table::filter::ribbon::burr::wire::{AimedHash, BURR_RETRIEVAL_TYPE_BYTE, WireProbes};
 use crate::table::filter::ribbon::burr::{BurrBuilder, BurrParams};
 
 /// Section format version. Bumped only if this section's framing changes
@@ -233,23 +234,33 @@ pub(crate) fn build_locator_section(
 /// Returns [`crate::Error::InvalidHeader`] if the section is shorter than its
 /// fixed header or carries an unrecognised section version, or propagates a
 /// wire-parse error from the retrieval ribbon.
+#[inline]
+pub(crate) fn locate(section: &[u8], hash: u64) -> crate::Result<Option<(u64, u64)>> {
+    use crate::table::filter::ribbon::burr::recover_value_from_bytes;
+    let (slot_bits, ribbon) = split_section(section)?;
+    Ok(recover_value_from_bytes(ribbon, hash)?.map(|packed| unpack(packed, slot_bits)))
+}
+
+/// The slot width and the retrieval ribbon of a framed `section`.
+#[inline]
 #[expect(
     clippy::indexing_slicing,
     reason = "header bytes [0..4) are gated by the `section.len() < SECTION_HEADER_LEN` \
               check on the line above; the wire slice starts at the validated header end"
 )]
-pub(crate) fn locate(section: &[u8], hash: u64) -> crate::Result<Option<(u64, u64)>> {
-    use crate::table::filter::ribbon::burr::recover_value_from_bytes;
+fn split_section(section: &[u8]) -> crate::Result<(u8, &[u8])> {
     if section.len() < SECTION_HEADER_LEN {
         return Err(crate::Error::InvalidHeader("LocatorSection"));
     }
     if section[0] != SECTION_VERSION {
         return Err(crate::Error::InvalidHeader("LocatorSection version"));
     }
-    let slot_bits = section[3];
-    let Some(packed) = recover_value_from_bytes(&section[SECTION_HEADER_LEN..], hash)? else {
-        return Ok(None);
-    };
+    Ok((section[3], &section[SECTION_HEADER_LEN..]))
+}
+
+/// Splits a recovered value into `(block_id, slot)`.
+#[inline]
+const fn unpack(packed: u64, slot_bits: u8) -> (u64, u64) {
     let slot_mask = if slot_bits == 0 {
         0
     } else if slot_bits >= 64 {
@@ -266,7 +277,7 @@ pub(crate) fn locate(section: &[u8], hash: u64) -> crate::Result<Option<(u64, u6
     } else {
         packed >> slot_bits
     };
-    Ok(Some((block_id, packed & slot_mask)))
+    (block_id, packed & slot_mask)
 }
 
 /// A loaded `locator` section ready for point-read resolution: the framed
@@ -289,6 +300,9 @@ pub(crate) struct LoadedLocator {
 /// straight to the restart head (`is_entry` selects entry-index vs restart-index
 /// semantics); `None` (per-block precision) leaves the in-block binary search.
 pub(crate) type Located = (crate::table::BlockHandle, Option<(u64, bool)>);
+
+/// [`Located`] with the handle lent where the table keeps it.
+pub(crate) type LentLocated<'a> = (&'a crate::table::BlockHandle, Option<(u64, bool)>);
 
 impl LoadedLocator {
     /// Wrap the framed section bytes and the ordinal → handle map. The precision
@@ -316,16 +330,18 @@ impl LoadedLocator {
     ///
     /// Propagates a parse error from [`locate`].
     pub(crate) fn locate_block(&self, key_hash: u64) -> crate::Result<Option<Located>> {
-        let Some((block_id, slot)) = locate(&self.section, key_hash)? else {
-            return Ok(None);
-        };
-        let Some(handle) = usize::try_from(block_id)
+        Ok(locate(&self.section, key_hash)?
+            .and_then(|at| self.block_at(at))
+            .map(|(handle, hint)| (*handle, hint)))
+    }
+
+    /// The block, its handle lent unread, and the slot hint of a recovered
+    /// `(block_id, slot)`.
+    #[inline]
+    fn block_at(&self, (block_id, slot): (u64, u64)) -> Option<LentLocated<'_>> {
+        let handle = usize::try_from(block_id)
             .ok()
-            .and_then(|i| self.blocks.get(i))
-            .copied()
-        else {
-            return Ok(None);
-        };
+            .and_then(|i| self.blocks.get(i))?;
         let hint = match self.precision {
             PRECISION_RESTART => Some((slot, false)),
             PRECISION_ENTRY => Some((slot, true)),
@@ -333,7 +349,51 @@ impl LoadedLocator {
             // own point_read does the in-block lookup.
             _ => None,
         };
-        Ok(Some((handle, hint)))
+        Some((handle, hint))
+    }
+
+    /// The section parsed once for the lookups of many keys.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::locate_block`].
+    pub(crate) fn probes(&self) -> crate::Result<LocatorProbes<'_>> {
+        let (slot_bits, ribbon) = split_section(&self.section)?;
+        Ok(LocatorProbes {
+            locator: self,
+            slot_bits,
+            ribbon: WireProbes::parse(ribbon)?,
+        })
+    }
+}
+
+/// A locator parsed once for the lookups of many keys, whose cache misses
+/// overlap: every key is aimed at first and located afterwards.
+pub(crate) struct LocatorProbes<'a> {
+    locator: &'a LoadedLocator,
+    slot_bits: u8,
+    ribbon: WireProbes<'a, BURR_RETRIEVAL_TYPE_BYTE>,
+}
+
+impl<'a> LocatorProbes<'a> {
+    /// Aims at a key, asking for the memory its lookup reads.
+    #[inline]
+    pub(crate) fn aim(&self, key_hash: u64) -> AimedHash {
+        self.ribbon.aim(key_hash)
+    }
+
+    /// [`LoadedLocator::locate_block`] of an aimed key, asking for the memory
+    /// of the handle, which the caller reads once it has located every key.
+    #[inline]
+    pub(crate) fn locate(&self, aimed: &AimedHash) -> crate::Result<Option<LentLocated<'a>>> {
+        let located = self
+            .ribbon
+            .recover(aimed)?
+            .and_then(|packed| self.locator.block_at(unpack(packed, self.slot_bits)));
+        if let Some((handle, _)) = &located {
+            crate::prefetch::prefetch_value(*handle);
+        }
+        Ok(located)
     }
 }
 

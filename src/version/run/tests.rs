@@ -191,19 +191,110 @@ fn a_run_is_searched_in_the_order_its_comparator_says() {
     let ascending = run(vec![s(0, "a", "d"), s(1, "e", "j"), s(2, "p", "z")]);
     let reverse: &dyn UserComparator = &ReverseCmp;
     let bytes: &dyn UserComparator = &Bytes;
-    for (key, index) in [("z", Some(0)), ("m", Some(1)), ("e", Some(2)), ("a", None)] {
+    for (key, index, from) in [
+        ("z", Some(0), 0),
+        ("m", Some(1), 1),
+        ("e", Some(2), 2),
+        ("a", None, 3),
+    ] {
         assert_eq!(
             descending.index_for_key_cmp(key.as_bytes(), reverse),
             index,
             "{key}"
         );
+        assert_eq!(
+            descending.seek_from(key.as_bytes(), 0, 1, reverse),
+            from,
+            "{key}"
+        );
     }
-    for (key, index) in [("a", Some(0)), ("j", Some(1)), ("m", None), ("zz", None)] {
+    for (key, index, from) in [
+        ("a", Some(0), 0),
+        ("j", Some(1), 1),
+        ("m", None, 2),
+        ("zz", None, 3),
+    ] {
         assert_eq!(
             ascending.index_for_key_cmp(key.as_bytes(), bytes),
             index,
             "{key}"
         );
+        assert_eq!(
+            ascending.seek_from(key.as_bytes(), 0, 1, bytes),
+            from,
+            "{key}"
+        );
+    }
+}
+
+/// A run of `n` tables, table `i` holding the keys from `10 * i` to
+/// `10 * i + 5`, so there is a gap behind each.
+fn run_with_gaps(n: u64) -> Run<FakeTable> {
+    run((0..n)
+        .map(|i| s(i, &format!("{:06}", 10 * i), &format!("{:06}", 10 * i + 5)))
+        .collect())
+}
+
+/// Seeking on from any place before a key finds the table a search of the
+/// whole run finds, whatever the stride: in a table, on its last key, in the
+/// gap behind it and past the last table.
+#[test]
+fn seek_from_any_place_before_the_key_finds_the_first_table_not_ending_before_it() {
+    let run = run_with_gaps(23);
+    for key in 0..240 {
+        let bytes = format!("{key:06}");
+        let expected = (0..23).filter(|i| 10 * i + 5 < key).count();
+        for from in 0..=expected {
+            for stride in [0, 1, 2, 7, 23, 100] {
+                assert_eq!(
+                    expected,
+                    run.seek_from(bytes.as_bytes(), from, stride, &DefaultUserComparator),
+                    "key {key} from {from} by {stride}",
+                );
+            }
+        }
+    }
+}
+
+/// Keys in order are found in the comparisons the method promises, spread
+/// over the run or crowded at one end of it, and in fewer than a search of the
+/// whole run for each takes.
+#[test]
+fn seek_from_for_keys_in_order_compares_less_than_a_search_for_each() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Counting(AtomicUsize);
+    impl UserComparator for Counting {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+            self.0.fetch_add(1, Relaxed);
+            a.cmp(b)
+        }
+    }
+
+    const TABLES: usize = 1024;
+    const KEYS: usize = 64;
+    let run = run_with_gaps(TABLES as u64);
+    let spread: Vec<usize> = (0..KEYS).map(|i| i * TABLES / KEYS).collect();
+    let at_the_front: Vec<usize> = (0..KEYS).collect();
+    let at_the_back: Vec<usize> = (TABLES - KEYS..TABLES).collect();
+    for tables in [spread, at_the_front, at_the_back] {
+        let counting = Counting(AtomicUsize::new(0));
+        let mut from = 0;
+        for &table in &tables {
+            let key = format!("{:06}", 10 * table);
+            let pos = run.seek_from(key.as_bytes(), from, TABLES / KEYS, &counting);
+            assert_eq!(table, pos);
+            from = pos + 1;
+        }
+        // Per key: log2 of the stride, one step that ends the walk, and what
+        // doubling adds, which is below two a key over the whole run.
+        let most = KEYS * ((TABLES / KEYS).ilog2() as usize + 3);
+        let taken = counting.0.load(Relaxed);
+        assert!(taken <= most, "{taken} comparisons, at most {most}");
+        assert!(taken < KEYS * TABLES.ilog2() as usize);
     }
 }
 

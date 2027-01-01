@@ -2,6 +2,7 @@
 // Copyright (c) 2025-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
+pub(crate) mod at_hand;
 pub mod block;
 pub(crate) mod block_index;
 pub(crate) mod block_layout;
@@ -407,8 +408,9 @@ pub(crate) enum FilterSource<'a> {
     None,
     /// The table's whole filter, pinned in memory.
     Pinned(&'a FilterBlock),
-    /// The filter block, or the filter partition holding the key, to read.
-    Block(BlockHandle),
+    /// The filter block, or the filter partition holding the key, to read. Lent
+    /// unread, so a reader of many keys can ask for the handles of them all.
+    Block(&'a BlockHandle),
     /// The key sorts past the last filter partition.
     PastPartitions,
 }
@@ -2778,9 +2780,9 @@ impl Table {
         Ok(())
     }
 
-    /// [`Self::columnar_point_versions`] as entries, each with its seqno
-    /// translated as [`Self::point_read_translated`] translates it: the same
-    /// answers as that read of the loaded group gives, with no block built.
+    /// [`Self::columnar_point_versions`], each with its seqno translated as
+    /// [`Self::point_read_translated`] translates it: the same answers as that
+    /// read of the loaded group gives, with no block built.
     ///
     /// # Errors
     ///
@@ -2793,7 +2795,7 @@ impl Table {
         key_at: impl Fn(usize) -> &'k [u8],
         table_seqno: SeqNo,
         fd: &LookupFd,
-        found: impl FnMut(usize, InternalValue),
+        found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         self.columnar_entries(handle, None, count, key_at, table_seqno, fd, found)
     }
@@ -2814,7 +2816,7 @@ impl Table {
         count: usize,
         key_at: impl Fn(usize) -> &'k [u8],
         table_seqno: SeqNo,
-        found: impl FnMut(usize, InternalValue),
+        found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         let fd = LookupFd::default();
         let whole = self
@@ -2846,28 +2848,19 @@ impl Table {
         key_at: impl Fn(usize) -> &'k [u8],
         table_seqno: SeqNo,
         fd: &LookupFd,
-        mut found: impl FnMut(usize, InternalValue),
+        mut found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         let global_seqno = self.global_seqno();
         self.columnar_point_versions(
             handle,
             whole,
             count,
-            &key_at,
+            key_at,
             table_seqno,
             fd,
-            |at, version| {
-                found(
-                    at,
-                    InternalValue {
-                        key: crate::key::InternalKey {
-                            user_key: crate::Slice::from(key_at(at)),
-                            seqno: apply_global_seqno(version.seqno, global_seqno),
-                            value_type: version.value_type,
-                        },
-                        value: version.value,
-                    },
-                );
+            |at, mut version| {
+                version.seqno = apply_global_seqno(version.seqno, global_seqno);
+                found(at, version);
             },
         )
     }
@@ -7747,7 +7740,7 @@ impl Table {
                 if let Some(block) = crate::table::util::cached_held_block(
                     self.global_id(),
                     &self.cache,
-                    &handle,
+                    handle,
                     BlockType::Filter,
                     #[cfg(feature = "metrics")]
                     &self.metrics,
@@ -7755,7 +7748,7 @@ impl Table {
                 )? {
                     return Self::answer_bloom(Some(FilterBlock::view(&block)), key_hash);
                 }
-                let block = self.load_missed_filter_block(&handle, fd)?;
+                let block = self.load_missed_filter_block(handle, fd)?;
                 Self::answer_bloom(Some(FilterBlock::view(&block)), key_hash)
             }
             FilterSource::PastPartitions => Ok(BloomResult::PastPartitions),
@@ -7803,7 +7796,7 @@ impl Table {
             // out.
             FilterSource::None
         } else if let Some(handle) = &self.regions.filter {
-            FilterSource::Block(*handle)
+            FilterSource::Block(handle)
         } else {
             FilterSource::None
         }
@@ -8545,7 +8538,10 @@ impl Table {
                     |n| sorted_keys[here[n]].0,
                     table_seqno,
                     &fd,
-                    |n, item| results[here[n]] = Some(item),
+                    |n, version| {
+                        let at = here[n];
+                        results[at] = Some(version.into_entry(sorted_keys[at].0));
+                    },
                 )?;
                 // A key equal to the block's end key that this block holds
                 // no visible version of may continue in the next: it stays
@@ -9248,7 +9244,7 @@ impl Table {
         key: &[u8],
         key_hash: u64,
         table_seqno: SeqNo,
-    ) -> Option<InternalValue> {
+    ) -> Option<crate::value::KeyVersion> {
         let global_seqno = self.global_seqno();
         block
             .point_read_in_layout(
@@ -9258,11 +9254,11 @@ impl Table {
                 table_seqno,
                 &self.comparator,
                 None,
-                crate::table::data_block::DataBlockParsedItem::materialize,
+                crate::table::data_block::value_of,
             )
-            .map(|mut item| {
-                item.key.seqno = apply_global_seqno(item.key.seqno, global_seqno);
-                item
+            .map(|mut version| {
+                version.seqno = apply_global_seqno(version.seqno, global_seqno);
+                version
             })
     }
 
@@ -12490,6 +12486,29 @@ impl Table {
         util::ColdReads::default()
     }
 
+    /// Whether the device under its tree is known not to rotate.
+    fn on_solid_device(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            self.0
+                .runtime_config
+                .get()
+                .is_some_and(|runtime| runtime.cold_reads().solid)
+        }
+        #[cfg(not(feature = "std"))]
+        false
+    }
+
+    /// The parts a lookup reads a data block of `size` bytes in when it is
+    /// cold.
+    pub(crate) fn read_parts(&self, size: usize) -> u8 {
+        #[cfg(feature = "std")]
+        if size < crate::file::SPLIT_MIN {
+            return 1;
+        }
+        crate::file::parts_of(size, self.cold_reads())
+    }
+
     /// The most a scan of this table opened now reads ahead in one request:
     /// its tree's limit as it stands, or the default for a table no tree
     /// owns.
@@ -12977,7 +12996,7 @@ impl Table {
                 partitions.handle(partitions.seek(key, self.comparator.as_ref()))
             {
                 let block = self.load_block(
-                    &filter_block_handle,
+                    filter_block_handle,
                     BlockType::Filter,
                     CompressionType::None,
                     #[cfg(zstd_any)]

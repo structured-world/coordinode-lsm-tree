@@ -15,6 +15,7 @@
 //! twice; the blocks it decodes go into the cache as well.
 
 use alloc::vec::Vec;
+use smallvec::SmallVec;
 
 use super::block_index::{BlockIndexImpl, iter::OwnedIndexBlockIter};
 use super::filter::block::FilterBlock;
@@ -53,17 +54,22 @@ enum Stage {
 }
 
 /// A staged read of one table for a key batch; see the module docs.
+///
+/// Its lists hold in place what one key needs: in a large tree the keys of a
+/// batch rarely share a table, and each list would be an allocation per key.
 pub(crate) struct StagedRead<'t> {
     table: &'t Table,
     /// The snapshot in the table's local seqno space.
     table_seqno: SeqNo,
     stage: Stage,
     /// The positions (into the key batch) still being read.
-    passing: Vec<usize>,
+    passing: SmallVec<usize, 2>,
+    /// Where the filter of each of them is, until the filters are asked.
+    filters: SmallVec<FilterSource<'t>, 1>,
     /// The blocks this stage lacks, cold in the cache.
-    need: Vec<BlockHandle>,
+    need: SmallVec<BlockHandle, 1>,
     /// The blocks held, by their offset in the table file.
-    held: Vec<(u64, Block)>,
+    held: SmallVec<(u64, Block), 1>,
     /// The loads of needed blocks this read leads, by offset: published as
     /// each block is supplied, given up when the read ends before that.
     leads: Vec<(u64, crate::cache::BlockLead<'t>)>,
@@ -72,19 +78,43 @@ pub(crate) struct StagedRead<'t> {
     lead_loads: bool,
     /// What the filters answered, counted once the plan is.
     tally: PlanCounts,
-    /// Once planned: each data block and the positions of the keys in it.
+    /// Whether the table's locator is asked for the data blocks of the keys
+    /// that passed, before the index.
+    ask_locator: bool,
+    /// The data blocks the locator named, each with the positions of the keys
+    /// it named it for.
+    located: PlannedBlocks,
+    /// Once planned: each data block of the index and the positions of the
+    /// keys in it.
     blocks: PlannedBlocks,
+}
+
+/// What a finished [`StagedRead`] plans.
+pub(crate) struct StagedPlan {
+    /// The snapshot in the table's local seqno space.
+    pub(crate) table_seqno: SeqNo,
+    /// The blocks the table's locator named, in file order. A key its block
+    /// does not hold is to be looked for through the index, and counts nothing
+    /// in `tally`.
+    pub(crate) located: PlannedBlocks,
+    /// The blocks the index names, in key order, for the other keys.
+    pub(crate) blocks: PlannedBlocks,
+    /// What the filters answered.
+    pub(crate) tally: PlanCounts,
 }
 
 impl<'t> StagedRead<'t> {
     /// Opens the staged read of `table` for `sorted_keys` (each with its hash,
     /// sorted by the table's comparator) at the snapshot `seqno`. `lead_loads`
-    /// says whether it may lead the cold loads of the blocks it needs.
+    /// says whether it may lead the cold loads of the blocks it needs, and
+    /// `ask_locator` whether the table's locator, if it has one, names the data
+    /// blocks: the index block a key would read is then not read at all.
     pub(crate) fn start(
         table: &'t Table,
         sorted_keys: &[(&[u8], u64)],
         seqno: SeqNo,
         lead_loads: bool,
+        ask_locator: bool,
     ) -> StagedStart<'t> {
         if table.metadata.ecc_params.is_some() {
             return StagedStart::Serial;
@@ -103,7 +133,7 @@ impl<'t> StagedRead<'t> {
         // superseded the punched-out prefix.
         // Sized for the whole batch, which a filter of the collect would not
         // hint: it is grown key by key otherwise.
-        let mut passing = Vec::with_capacity(sorted_keys.len());
+        let mut passing = SmallVec::with_capacity(sorted_keys.len());
         for (pos, (key, _)) in sorted_keys.iter().enumerate() {
             if !table.is_below_restriction(key) {
                 passing.push(pos);
@@ -116,12 +146,16 @@ impl<'t> StagedRead<'t> {
             table,
             table_seqno,
             stage: Stage::Filter,
+            filters: SmallVec::with_capacity(passing.len()),
             passing,
-            need: Vec::new(),
-            held: Vec::new(),
+            need: SmallVec::new(),
+            held: SmallVec::new(),
             leads: Vec::new(),
             lead_loads,
             tally: PlanCounts::default(),
+            // The pages of a columnar table are read by a load of its own.
+            ask_locator: ask_locator && !table.is_chunk_special(),
+            located: PlannedBlocks::default(),
             blocks: PlannedBlocks::default(),
         };
         for at in 0..read.passing.len() {
@@ -130,10 +164,11 @@ impl<'t> StagedRead<'t> {
                 reason = "`at` indexes `passing`, whose entries index `sorted_keys`, by construction"
             )]
             let (key, _) = sorted_keys[read.passing[at]];
-            match table.filter_source(key) {
-                FilterSource::Block(handle) => read.want(handle, BlockType::Filter),
-                FilterSource::None | FilterSource::Pinned(_) | FilterSource::PastPartitions => {}
+            let filter = table.filter_source(key);
+            if let FilterSource::Block(handle) = &filter {
+                read.want(**handle, BlockType::Filter);
             }
+            read.filters.push(filter);
         }
         StagedStart::Staged(read)
     }
@@ -200,11 +235,12 @@ impl<'t> StagedRead<'t> {
         loop {
             match self.stage {
                 Stage::Filter => {
-                    self.check_filters(sorted_keys)?;
+                    let filtered = self.check_filters(sorted_keys)?;
                     // The filters are answered: none of their blocks is read
                     // again, so none is kept beyond what the cache keeps.
                     self.held
                         .retain(|(_, block)| block.header.block_type != BlockType::Filter);
+                    self.ask_locator(sorted_keys, filtered)?;
                     if self.passing.is_empty() {
                         self.stage = Stage::Done;
                         self.held.clear();
@@ -219,7 +255,7 @@ impl<'t> StagedRead<'t> {
                         // the plan holds the keys each data block reads.
                         self.stage = Stage::Done;
                         self.held.clear();
-                        self.passing = Vec::new();
+                        self.passing = SmallVec::new();
                     }
                 }
                 Stage::Done => return Ok(()),
@@ -232,8 +268,13 @@ impl<'t> StagedRead<'t> {
 
     /// The planned data blocks, each with the positions of the keys in it,
     /// and what the filters answered.
-    pub(crate) fn into_plan(self) -> (SeqNo, PlannedBlocks, PlanCounts) {
-        (self.table_seqno, self.blocks, self.tally)
+    pub(crate) fn into_plan(self) -> StagedPlan {
+        StagedPlan {
+            table_seqno: self.table_seqno,
+            located: self.located,
+            blocks: self.blocks,
+            tally: self.tally,
+        }
     }
 
     /// Holds the needed blocks another read has cached since the stage found
@@ -313,33 +354,86 @@ impl<'t> StagedRead<'t> {
     }
 
     /// Checks every key against its filter, keeping the ones that pass, in
-    /// place: the keys kept are moved down over the ones skipped.
+    /// place: the keys kept are moved down over the ones skipped, which are
+    /// counted here. Returns whether a filter let the kept ones through.
     #[expect(
         clippy::indexing_slicing,
         reason = "`at` and `kept <= at` index `passing`, whose entries index `sorted_keys`, by construction"
     )]
-    fn check_filters(&mut self, sorted_keys: &[(&[u8], u64)]) -> crate::Result<()> {
+    fn check_filters(&mut self, sorted_keys: &[(&[u8], u64)]) -> crate::Result<bool> {
+        let mut filtered = false;
         let mut kept = 0;
-        for at in 0..self.passing.len() {
+        for (at, filter) in core::mem::take(&mut self.filters).iter().enumerate() {
             let pos = self.passing[at];
-            let (key, hash) = sorted_keys[pos];
-            let answer = match self.table.filter_source(key) {
+            let (_, hash) = sorted_keys[pos];
+            let answer = match filter {
                 FilterSource::None => Table::answer_bloom(None, hash)?,
                 FilterSource::Pinned(block) => Table::answer_bloom(Some(block), hash)?,
                 FilterSource::Block(handle) => {
                     let block = self.held(*handle.offset()).ok_or_else(not_held)?;
-                    Table::answer_bloom(Some(&FilterBlock::new(block.clone())), hash)?
+                    Table::answer_bloom(Some(FilterBlock::view(block)), hash)?
                 }
                 FilterSource::PastPartitions => super::BloomResult::PastPartitions,
             };
-            Table::tally_bloom(&mut self.tally, &answer);
-            if !answer.should_skip() {
+            if answer.should_skip() {
+                Table::tally_bloom(&mut self.tally, &answer);
+            } else {
+                filtered |= answer.has_filter();
                 // `kept <= at`: the slot is one already checked.
                 self.passing[kept] = pos;
                 kept += 1;
             }
         }
         self.passing.truncate(kept);
+        Ok(filtered)
+    }
+
+    /// Plans the data blocks the table's locator names for the passing keys,
+    /// and leaves passing the ones it names none for, counted as let through
+    /// if a filter answered (`filtered`).
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`passing` indexes `sorted_keys`, by construction"
+    )]
+    fn ask_locator(&mut self, sorted_keys: &[(&[u8], u64)], filtered: bool) -> crate::Result<()> {
+        if self.ask_locator
+            && !self.passing.is_empty()
+            && let Some(locator) = &self.table.locator_index
+        {
+            let locator = locator.probes()?;
+            // Every key's memory is asked for before any of it is read.
+            let aimed: SmallVec<_, 1> = self
+                .passing
+                .iter()
+                .map(|&pos| locator.aim(sorted_keys[pos].1))
+                .collect();
+            let mut located: SmallVec<(BlockHandle, usize), 1> =
+                SmallVec::with_capacity(aimed.len());
+            let mut kept = 0;
+            for (at, aimed) in aimed.iter().enumerate() {
+                let pos = self.passing[at];
+                if let Some((handle, _)) = locator.locate(aimed)? {
+                    located.push((*handle, pos));
+                } else {
+                    // `kept <= at`: the slot is one already asked about.
+                    self.passing[kept] = pos;
+                    kept += 1;
+                }
+            }
+            self.passing.truncate(kept);
+            // A locator names any block for a key the table does not hold, so
+            // the keys of one block need not be neighbours.
+            located.sort_unstable_by_key(|&(handle, pos)| (*handle.offset(), pos));
+            for of_block in located.chunk_by(|(a, _), (b, _)| a.offset() == b.offset()) {
+                for &(_, pos) in of_block {
+                    self.located.push_key(pos);
+                }
+                self.located.end_block(of_block[0].0);
+            }
+        }
+        if filtered {
+            self.tally.probes.probes += self.passing.len() as u64;
+        }
         Ok(())
     }
 

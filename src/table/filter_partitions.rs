@@ -76,8 +76,8 @@ impl FilterPartitions {
     }
 
     /// The handle of partition `at`.
-    pub(crate) fn handle(&self, at: usize) -> Option<BlockHandle> {
-        self.handles.get(at).copied()
+    pub(crate) fn handle(&self, at: usize) -> Option<&BlockHandle> {
+        self.handles.get(at)
     }
 
     /// Every partition's handle, in key order.

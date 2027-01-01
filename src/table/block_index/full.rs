@@ -77,13 +77,15 @@ pub(super) enum Walk<T> {
     Past,
     /// The index block ran out first: the key may be in the next one.
     Exhausted,
+    /// The walk needs an index block that is not at hand.
+    Lacks,
 }
 
 impl<T> Walk<T> {
     pub(super) fn found(self) -> Option<T> {
         match self {
             Self::Found(found) => Some(found),
-            Self::Past | Self::Exhausted => None,
+            Self::Past | Self::Exhausted | Self::Lacks => None,
         }
     }
 }

@@ -39,7 +39,8 @@ fn a_read_holds_its_blocks_at_their_decoded_size() {
     );
     let keys = batch();
     let keys: Vec<(&[u8], u64)> = keys.iter().map(|(k, h)| (k.as_slice(), *h)).collect();
-    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true) else {
+    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true, false)
+    else {
         panic!("an unpinned table is staged");
     };
     let file = std::fs::read(&*table.path).expect("table file");
@@ -98,7 +99,8 @@ fn a_staged_read_claims_its_loads_only_when_its_stage_is_handed_out() {
     );
     let keys = batch();
     let keys: Vec<(&[u8], u64)> = keys.iter().map(|(k, h)| (k.as_slice(), *h)).collect();
-    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true) else {
+    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true, false)
+    else {
         panic!("an unpinned table is staged");
     };
     let needed = read.need().1.len();
@@ -135,7 +137,8 @@ fn a_stage_takes_blocks_cached_while_it_waited() {
     );
     let keys = batch();
     let keys: Vec<(&[u8], u64)> = keys.iter().map(|(k, h)| (k.as_slice(), *h)).collect();
-    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true) else {
+    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true, false)
+    else {
         panic!("an unpinned table is staged");
     };
     read.claim_loads();
@@ -161,6 +164,76 @@ fn a_stage_takes_blocks_cached_while_it_waited() {
     assert!(read.need().1.is_empty(), "nothing is left to read");
     assert!(read.held_bytes() > 0, "the cached blocks are held");
     assert_eq!(table.cache.loads_in_flight(), 0, "the led loads are closed");
+}
+
+/// Asked for them, the locator plans the data blocks of the keys, those of one
+/// block together, and no index block is read; the blocks are the ones the
+/// index names. A table without a locator is planned by its index.
+#[test]
+fn a_read_asking_the_locator_plans_the_same_blocks_without_the_index() {
+    for with_locator in [true, false] {
+        let dir = tempdir().expect("tempdir");
+        let table = table(
+            dir.path(),
+            |w| {
+                let w = w.use_data_block_size(64);
+                if with_locator {
+                    w.use_locator(crate::config::LocatorPolicyEntry::Enabled {
+                        precision: crate::config::LocatorPrecision::Block,
+                        block_id_bits: None,
+                        slot_bits: None,
+                    })
+                } else {
+                    w
+                }
+            },
+            false,
+            false,
+            1_000_000,
+        );
+        let present: Vec<(Vec<u8>, u64)> = batch()
+            .into_iter()
+            .step_by(2)
+            .chain((400..420).step_by(2).map(|i: u32| {
+                let key = format!("key{i:06}").into_bytes();
+                let hash = hash64(&key);
+                (key, hash)
+            }))
+            .collect();
+        let mut keys: Vec<(&[u8], u64)> = present.iter().map(|(k, h)| (k.as_slice(), *h)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let (by_locator, asked) = drive_asking(&table, &keys, true).expect("staged");
+        let (_, by_index, tally, _) = drive(&table, &keys).expect("staged");
+        let (planned, unused) = if with_locator {
+            assert!(asked.iter().all(|&(role, _)| role == BlockType::Filter));
+            assert_eq!(by_locator.tally, PlanCounts::default(), "not counted yet");
+            (&by_locator.located, &by_locator.blocks)
+        } else {
+            assert!(asked.iter().any(|&(role, _)| role == BlockType::Index));
+            assert_eq!(by_locator.tally, tally);
+            (&by_locator.blocks, &by_locator.located)
+        };
+        assert!(unused.is_empty());
+        let offsets = |blocks: &PlannedBlocks| -> Vec<(u64, Vec<usize>)> {
+            blocks
+                .iter()
+                .map(|(handle, keys)| (*handle.offset(), keys.to_vec()))
+                .collect()
+        };
+        let index_names = offsets(&by_index);
+        // The index lists a key equal to a block's end key in the next one too.
+        for (offset, keys) in offsets(planned) {
+            let (_, listed) = index_names
+                .iter()
+                .find(|(at, _)| *at == offset)
+                .expect("the index names the block");
+            assert!(keys.iter().all(|key| listed.contains(key)));
+        }
+        let listed: usize = planned.iter().map(|(_, keys)| keys.len()).sum();
+        assert!(listed >= keys.len(), "every key is planned");
+    }
 }
 
 /// A read that must leave no trace feeds no load-time estimate, while a read
@@ -251,7 +324,28 @@ fn table_with(
 /// block it asks for from the table file, and returns the plan and what it
 /// asked for.
 fn drive(table: &Table, keys: &[(&[u8], u64)]) -> Option<Driven> {
-    let StagedStart::Staged(mut read) = StagedRead::start(table, keys, SeqNo::MAX, true) else {
+    let (
+        StagedPlan {
+            table_seqno,
+            located,
+            blocks,
+            tally,
+        },
+        asked,
+    ) = drive_asking(table, keys, false)?;
+    assert!(located.is_empty(), "no locator was asked");
+    Some((table_seqno, blocks, tally, asked))
+}
+
+/// [`drive`], asking the table's locator if `ask_locator`.
+fn drive_asking(
+    table: &Table,
+    keys: &[(&[u8], u64)],
+    ask_locator: bool,
+) -> Option<(StagedPlan, Asked)> {
+    let StagedStart::Staged(mut read) =
+        StagedRead::start(table, keys, SeqNo::MAX, true, ask_locator)
+    else {
         return None;
     };
     let file = std::fs::read(&*table.path).expect("table file");
@@ -287,8 +381,7 @@ fn drive(table: &Table, keys: &[(&[u8], u64)]) -> Option<Driven> {
         }
     }
     assert!(read.held.is_empty(), "a planned read holds no block");
-    let (seqno, blocks, tally) = read.into_plan();
-    Some((seqno, blocks, tally, asked))
+    Some((read.into_plan(), asked))
 }
 
 /// A plan as comparable values: each block's offset and size with its keys.
@@ -710,7 +803,7 @@ fn a_snapshot_below_the_global_seqno_reads_nothing() {
         },
     );
     assert!(matches!(
-        StagedRead::start(&table, &keys, 50, true),
+        StagedRead::start(&table, &keys, 50, true, false),
         StagedStart::Nothing
     ));
 }
@@ -724,11 +817,11 @@ fn a_staged_read_starts_only_where_it_can_answer() {
     let dir = tempdir().expect("dir");
     let table = table(dir.path(), |w| w, false, false, 1_000_000);
     assert!(matches!(
-        StagedRead::start(&table, &keys, 1, true),
+        StagedRead::start(&table, &keys, 1, true, false),
         StagedStart::Nothing
     ));
     assert!(matches!(
-        StagedRead::start(&table, &[], SeqNo::MAX, true),
+        StagedRead::start(&table, &[], SeqNo::MAX, true, false),
         StagedStart::Nothing
     ));
 }
@@ -743,7 +836,8 @@ fn a_stage_advanced_without_its_blocks_is_refused() {
     let keys: Vec<(&[u8], u64)> = batch.iter().map(|(k, h)| (k.as_slice(), *h)).collect();
     let dir = tempdir().expect("dir");
     let table = table(dir.path(), |w| w, false, false, 1_000_000);
-    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true) else {
+    let StagedStart::Staged(mut read) = StagedRead::start(&table, &keys, SeqNo::MAX, true, false)
+    else {
         panic!("an unpinned table is staged");
     };
     assert!(

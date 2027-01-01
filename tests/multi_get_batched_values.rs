@@ -30,15 +30,20 @@ fn value_for(i: usize) -> Vec<u8> {
 /// frame of its own so each is a read of its own, reopened so no value is in
 /// the cache, on the backend `fs`.
 fn cold_tree(dir: &std::path::Path, fs: &BatchCountFs) -> lsm_tree::Result<AnyTree> {
+    cold_tree_with(dir, fs, &KvSeparationOptions::default().block_size(0))
+}
+
+/// As [`cold_tree`], with the values laid out as `options` has it.
+fn cold_tree_with(
+    dir: &std::path::Path,
+    fs: &BatchCountFs,
+    options: &KvSeparationOptions,
+) -> lsm_tree::Result<AnyTree> {
     let seqno = SequenceNumberCounter::default();
     let config = || {
         Config::new(dir, seqno.clone(), SequenceNumberCounter::default())
             .with_shared_fs(Arc::new(fs.clone()))
-            .with_kv_separation(Some(
-                KvSeparationOptions::default()
-                    .separation_threshold(1)
-                    .block_size(0),
-            ))
+            .with_kv_separation(Some(options.clone().separation_threshold(1)))
     };
     {
         let tree = config().open()?;
@@ -77,30 +82,35 @@ fn a_blob_tree_multi_get_reads_its_values_in_one_batch() -> lsm_tree::Result<()>
 
 /// A key asked several times in one multi-get reads its separated value once:
 /// the batch carries no more reads than the same keys asked once, and every
-/// occurrence answers the value.
+/// occurrence answers the value, whether it has a frame of its own or is a
+/// record of a block of many.
 #[test]
 fn a_key_asked_again_reads_its_separated_value_once() -> lsm_tree::Result<()> {
     let once: Vec<String> = (0..4).map(key_for).collect();
     let mut repeated = once.clone();
     repeated.extend(std::iter::repeat_n(key_for(0), 8));
-    let mut reads = Vec::new();
-    for keys in [&once, &repeated] {
-        let dir = tempfile::tempdir()?;
-        let fs = BatchCountFs::default();
-        let tree = cold_tree(dir.path(), &fs)?;
-        fs.take();
-        let values = tree.multi_get(keys, SeqNo::MAX)?;
-        reads.push(fs.take().iter().sum::<usize>());
-        for (key, value) in keys.iter().zip(&values) {
-            let i: usize = key.trim_start_matches("key").parse().expect("a key index");
-            assert_eq!(value.as_deref(), Some(value_for(i).as_slice()), "{key}");
+    let framed = KvSeparationOptions::default().block_size(0);
+    let packed = KvSeparationOptions::default();
+    for (layout, options) in [("framed", framed), ("packed", packed)] {
+        let mut reads = Vec::new();
+        for keys in [&once, &repeated] {
+            let dir = tempfile::tempdir()?;
+            let fs = BatchCountFs::default();
+            let tree = cold_tree_with(dir.path(), &fs, &options)?;
+            fs.take();
+            let values = tree.multi_get(keys, SeqNo::MAX)?;
+            reads.push(fs.take().iter().sum::<usize>());
+            for (key, value) in keys.iter().zip(&values) {
+                let i: usize = key.trim_start_matches("key").parse().expect("a key index");
+                assert_eq!(value.as_deref(), Some(value_for(i).as_slice()), "{key}");
+            }
         }
+        assert_eq!(
+            reads.first(),
+            reads.last(),
+            "a repeated key adds no read, {layout}: {reads:?}"
+        );
     }
-    assert_eq!(
-        reads.first(),
-        reads.last(),
-        "a repeated key adds no read: {reads:?}"
-    );
     Ok(())
 }
 
