@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798687797202,
+  "lastUpdate": 1798796266730,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -108190,6 +108190,102 @@ window.BENCHMARK_DATA = {
             "value": 392396.8703673442,
             "unit": "ops/sec",
             "extra": "P50: 2.2us | P99: 11.1us | P99.9: 37.5us\nthreads: 1 | elapsed: 0.51s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3e1de6f8a288905b03584a64807bb535abfdaee0",
+          "message": "feat(table): record what was lost and fail reads of it (#1211)\n\n## Summary\n\n- A table can record what was lost to damage: a range of keys, or an\nentry whose value, or a cell of it, is gone.\n- A read that would have to answer with a lost version, or with\nsomething older, fails with `Error::Damaged`. An older version or a\ndeleted key never shows in its place.\n- Nothing in this change writes such a record yet. The compaction that\nfinds damage and records it is #1209, which builds on this one. Trees\nwithout records read and compact as before, and the files they write are\nunchanged.\n\n## Changes\n\n- **Format:** lost key ranges lie in a section of their own,\n`damaged_ranges`; an entry whose value alone was lost keeps its key and\nseqno under `ValueType::DamagedValue`; a row of cells marks only the\nlost cell. Only a table with a record is written with `table_version` 4,\nwhich earlier releases refuse. Existing tables read as they are.\n- **Reads:** point reads, batches, suspended multi-gets, scans in both\ndirections, repositioned and projected scans, merges and change queries\nfail where they would need what was lost. Versions newer than everything\nlost read as usual.\n- **Compactions** carry the record along, split it between their\noutputs, and keep the rows under it and their seqnos. A newer range\ndeletion below the GC watermark clears it, so `remove_range` followed by\nwrites fills a range on the open tree; snapshots below that watermark\nare refused from then on. A compaction filter is not asked about a lost\nvalue.\n- **A manifest rebuild and a salvage** keep the record.\n- **`AbstractTree::damaged_ranges()`** lists what the tree holds as\nlost.\n- `ValueType` and `BlockType` each gain a variant, so code that matches\nthem exhaustively needs the new case.\n\nDefects in the same code, fixed here:\n\n- A scan repositioned over a partitioned or unpinned block index skipped\nrows.\n- The standalone table check (`verify_sst_file`, `sst-dump verify`)\ncondemned every table but the one with id 0.\n- The coverage job ran out of disk on a profile per test process. The\nprocesses of a test binary now merge theirs.\n\nThe rules are in `docs/data-integrity.md` (\"Recorded losses\") and\n`docs/INVARIANTS.md`.\n\n## Performance\n\nMeasured on the branch of #1209, which holds the same read path.\n\nA tree without recorded losses pays one check of a cached flag per read.\n\n`seek_random` opens a scan and reads one row, so it is the most\nsensitive to code added on the scan path. Built as the linker lays it\nout by default, the branch is 2 to 14% slower than main there, with an\nequal instruction count and more instruction cache misses. With the\nfunctions of both sides shuffled in five random orders the difference is\ngone, which makes it the placement of the code and not work it does.\nMean of ten runs a side:\n\n| `seek_random` | main | branch | change |\n|---|---|---|---|\n| 1,000 keys | 1777 ns | 1786 ns | +0.5% |\n| 10,000 keys | 1981 ns | 1979 ns | -0.1% |\n| 70,000 keys | 4841 ns | 4872 ns | +0.6% |\n| 1,000 keys, zstd 22 | 1778 ns | 1785 ns | +0.4% |\n\nOne side alone moves by up to 8% between orders, so a difference under\nabout 2% is below what this resolves. Point reads, multi-gets and\nsubcompaction show no clear slowdown. The table was taken before the\nlast fixes to the scan and multi-get paths; against that revision\n`seek_random` is 2.5 to 5% faster, which is within what placement moves.\n\nA compaction looks through the version's tables for recorded losses only\nwhen there are any. For a small compaction in a tree of 3,429 tables\nthat is 1.32 ms instead of 1.87 ms, with equal allocations.\n\nA version keeps its recorded losses ordered by key, built on the first\nread that asks, so a read looks only at those near its keys. Against\nwalking all of them, 200,000 keys, median of six processes a side, ns\nper operation:\n\n| Read | losses recorded | walk all | ordered |\n|---|---|---|---|\n| get | 0 | 628 | 641 |\n| get | 10 | 1,002 | 752 |\n| get | 2,000 | 63,043 | 932 |\n| multi-get of 64 keys | 0 | 292,452 | 317,635 |\n| multi-get of 64 keys | 10 | 319,992 | 307,415 |\n| multi-get of 64 keys | 2,000 | 4,232,362 | 305,867 |\n| scan of 10 keys | 0 | 8,955 | 8,968 |\n| scan of 10 keys | 10 | 11,597 | 11,132 |\n| scan of 10 keys | 2,000 | 372,678 | 292,098 |\n| scan of one key | 0 | 5,810 | 5,824 |\n| scan of one key | 10 | 6,277 | 6,087 |\n| scan of one key | 2,000 | 65,788 | 5,969 |\n\nThe multi-get without losses is 8.6% slower in this table, which is the\nplacement of the code again. With the functions of both sides shuffled\nin six random orders, twelve runs a side, it takes 338.2 us walking all\nand 340.3 us ordered by the mean, 338.5 and 338.2 us by the median, with\nan equal instruction count. The scan of 10 keys over 2,000 losses\nallocates 3.4% more bytes.\n\nA point read of a key inside a recorded range, written again since,\nlooks the key up once: the version found is both held against the lost\none and returned. Against a lookup for each, 2,000 losses, median of six\nprocesses a side, ns per operation:\n\n| Read of a key inside a lost range | two lookups | one |\n|---|---|---|\n| get, cached | 1,001 | 814 |\n| get_pinned, cached | 1,875 | 1,587 |\n| get of a merge, cached | 8,493 | 4,946 |\n| get, no cache | 8,352 | 4,444 |\n| get_pinned, no cache | 8,486 | 4,598 |\n| get of a merge, no cache | 22,939 | 12,110 |\n\nWithout a cache such a read allocates half as much. In a tree without\nlosses a cached get runs as many instructions as with two lookups (1,995\nagainst 1,998) where the newest table holds the key, and 15 more of\n3,482 where an older one does; `get_pinned` and merges show no\ndifference beyond the spread of the runs.\n\nWith a merge operator configured, a scan tells whether a merge chain\nreaches a lost version by the versions it read for the chain, without\nlooking the key up again. A write that lands during the scan therefore\ncannot hide the loss. Against a lookup per merged row, scans of 100\nkeys, each written again since the loss, median of six processes a side:\n\n| Scan of 100 keys | lookup per row | none | allocations |\n|---|---|---|---|\n| merged rows over a loss | 430.6 us | 107.0 us | 1,586 to 738 |\n| plain rows over a loss | 30.3 us | 29.8 us | 29 to 28 |\n| merged rows, no loss | 139.6 us | 139.7 us | 752, equal |\n| plain rows, no loss | 53.0 us | 52.6 us | 43, equal |\n\n## Testing\n\nCI runs the full test suite, the lints, formatting, the no-std build and\nthe `sst-dump` tool, on Linux, macOS and Windows.\n\nPart of #1204\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added damage tracking and inspection, including damaged-range and\ndamaged-value counts in table properties and dump output.\n* Reads, scans, and change queries now report an error when recorded\ndata loss may affect their results. Newer writes and visible deletes can\nsupersede recorded losses.\n* Compaction, recovery, and salvage preserve damage records so affected\ndata is not silently treated as intact.\n* **Documentation**\n* Added guidance on recorded data loss, read behavior, repair, and\ncompatibility with older releases.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-01T09:49:12+02:00",
+          "tree_id": "33e528951c6dc4120272b52c8dd486f63e875062",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/3e1de6f8a288905b03584a64807bb535abfdaee0"
+        },
+        "date": 1798796265274,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 152053.43883733702,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.0us | P99.9: 29.4us\nthreads: 1 | elapsed: 3.52s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3038459.6370869884,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.9us\nthreads: 1 | elapsed: 0.07s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 907299.0594339132,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.1us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 444140.6078546111,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 6.9us | P99.9: 35.3us\nthreads: 1 | elapsed: 0.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3512050.8297711774,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.8us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 331884.88150727353,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.2us | P99.9: 15.3us\nthreads: 1 | elapsed: 0.60s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 189805.26735942913,
+            "unit": "ops/sec",
+            "extra": "P50: 4.5us | P99: 9.9us | P99.9: 23.2us\nthreads: 1 | elapsed: 1.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 643531.3623915458,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 2.2us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.31s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 511489.7803510715,
+            "unit": "ops/sec",
+            "extra": "P50: 1.8us | P99: 2.2us | P99.9: 13.2us\nthreads: 1 | elapsed: 0.39s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 961807.5040673516,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1102648.8995158758,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 0.6us\nthreads: 1 | elapsed: 0.18s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 412468.3957692416,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 9.7us | P99.9: 41.1us\nthreads: 1 | elapsed: 0.48s | num: 200000 | iterations: 3"
           }
         ]
       }
