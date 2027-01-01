@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798822602256,
+  "lastUpdate": 1798838728050,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -108382,6 +108382,102 @@ window.BENCHMARK_DATA = {
             "value": 392560.85558858304,
             "unit": "ops/sec",
             "extra": "P50: 2.3us | P99: 7.3us | P99.9: 42.3us\nthreads: 1 | elapsed: 0.51s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2cc9e1ca8030253be3426282a9170eb749e84540",
+          "message": "perf(ingest): hold the read back of a verified finish to the compaction rate (#1213)\n\n## Summary\n\n- `finish_verified` keeps the read back of its prepared files to the\ntree's compaction rate limit, so a large replacement no longer competes\nwith foreground reads unbounded.\n- A tree with no rate set reads as before; `finish` and ordinary reads\nare never charged.\n\n## Changes\n\n- `read_back` takes the tree's `compaction_rate_limiter` from both the\ntable and the blob ingestion, and charges it every byte it reads. It\nruns before the install's locks, so waiting holds none of them.\n- Under a rate the files are read in the 64 KiB portions every paced\nread uses, so other users of a shared limiter are served in between.\nWithout one the chunk stays 1 MiB.\n- While a latency backoff is set, the reads report their latency to the\nlimiter, as its other paced readers do. Without one the clock is not\nread.\n- The docs of `finish_verified`, `compaction_rate_limit`,\n`compaction_rate_limiter`, the rate limiter module and\n`docs/manifest-recovery.md` name the read back as paced work.\n- `benches/verified_ingest.rs` measures the cost of the read back and\nthe point reads beside it.\n\n## Testing\n\nRegression tests cover the exact charge, the portions and the backoff\nfor table and blob ingestions. Tests, lints, formatting, the docs build\nand the no_std check run in CI on macOS, Linux and Windows.\n\nMeasured with `cargo bench --bench verified_ingest` against `main`, the\nsame bench source on both sides, two runs of each side on one Linux host\n(Btrfs). Both runs are given.\n\nTime of the finish, 64 MiB on the in-memory file system, median:\n\n| | `main` | this PR |\n|---|---|---|\n| tables, no rate | 15.8 / 15.8 ms | 16.0 / 15.5 ms |\n| tables, a rate that never waits | 15.7 / 16.1 ms | 15.6 / 15.2 ms |\n| blob files, no rate | 14.9 / 14.5 ms | 14.6 / 14.4 ms |\n| blob files, a rate that never waits | 14.8 / 14.5 ms | 14.1 / 14.2 ms\n|\n\nRandom point reads of another tree on the same device while 256 MiB of\ntables are verified, the page cache dropped first:\n\n| | `main` | this PR |\n|---|---|---|\n| 64 MiB/s, read P99 | 4.76 / 4.00 ms | 0.44 / 0.52 ms |\n| 64 MiB/s, reads per second | 807 / 897 | 4899 / 5356 |\n| 64 MiB/s, time of the finish | 0.25 / 0.24 s | 3.38 / 3.14 s |\n| no rate, read P99 | 4.05 / 2.97 ms | 3.32 / 4.71 ms |\n| no rate, reads per second | 1464 / 1974 | 1242 / 776 |\n| no rate, time of the finish | 0.29 / 0.30 s | 0.25 / 0.27 s |\n\nWith no verification running, the read P99 is 0.34 to 0.41 ms. `main`\ndoes not apply the rate to the read back, so its 64 MiB/s rows are two\nmore unpaced samples: an unpaced finish is over in about 0.3 s, and the\nreads that fit beside it vary between 807 and 1974 per second on `main`\nalone.\n\nCloses #1210\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Updates**\n* Verified ingestion now applies the configured compaction rate limit to\nreading ingested data back. When a limit is set, this work shares the\nlimit with compactions; flushes and user reads remain unaffected.\n* **Documentation**\n* Clarified how rate limiting applies during verified ingestion and how\nthe operation proceeds.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-01T21:37:22+02:00",
+          "tree_id": "b025d95a1e149124f62413a2a7a16997af8bb6a2",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2cc9e1ca8030253be3426282a9170eb749e84540"
+        },
+        "date": 1798838726253,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 150347.003420389,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 15.0us | P99.9: 27.6us\nthreads: 1 | elapsed: 3.56s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3100317.548474744,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.7us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 944106.9608232052,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.2us | P99.9: 11.3us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 462556.8605248251,
+            "unit": "ops/sec",
+            "extra": "P50: 2.0us | P99: 7.0us | P99.9: 35.5us\nthreads: 1 | elapsed: 0.43s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3556250.936960989,
+            "unit": "ops/sec",
+            "extra": "P50: 0.1us | P99: 1.7us | P99.9: 10.7us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 314789.8492399325,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.5us | P99.9: 15.0us\nthreads: 1 | elapsed: 0.64s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 190146.97001231115,
+            "unit": "ops/sec",
+            "extra": "P50: 4.5us | P99: 9.7us | P99.9: 23.2us\nthreads: 1 | elapsed: 1.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 633801.6028589016,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.8us | P99.9: 12.2us\nthreads: 1 | elapsed: 0.32s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 500494.74781687505,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 2.2us | P99.9: 13.3us\nthreads: 1 | elapsed: 0.40s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 989312.3743285766,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.8us | P99.9: 11.0us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 1016977.9278466568,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 1.1us\nthreads: 1 | elapsed: 0.20s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 429183.4349528835,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 7.3us | P99.9: 39.5us\nthreads: 1 | elapsed: 0.47s | num: 200000 | iterations: 3"
           }
         ]
       }
