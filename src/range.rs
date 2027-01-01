@@ -578,14 +578,6 @@ where
 /// the table is its only source and can be read without the indirection.
 enum Source<'a> {
     Table(crate::table::Table, FilterAnswer),
-    /// A memtable's rows within the bounds and below the seqno. Its cursor is
-    /// placed only once the scan has looked for what was lost: a write that
-    /// lookup took to end a loss is one the cursor then meets.
-    Memtable(
-        &'a Memtable,
-        (Bound<InternalKey>, Bound<InternalKey>),
-        SeqNo,
-    ),
     Boxed(ScanBox<'a>),
 }
 
@@ -593,7 +585,6 @@ impl<'a> Source<'a> {
     fn into_boxed(self, user_range: &UserBounds, seqno: SeqNo) -> ScanBox<'a> {
         match self {
             Self::Table(table, answer) => table_reader(answer, table, user_range.clone(), seqno),
-            Self::Memtable(memtable, range, cutoff) => memtable_source(memtable, range, cutoff),
             Self::Boxed(iter) => iter,
         }
     }
@@ -865,8 +856,7 @@ impl TreeIter {
                 }
             }
 
-            // Sealed memtables
-            let table_source_count = iters.len();
+            // The memtables' tombstones; their rows become sources further down.
             for memtable in lock.version.sealed_memtables.iter() {
                 all_range_tombstones.extend(
                     memtable
@@ -881,52 +871,17 @@ impl TreeIter {
                         })
                         .map(|rt| (rt, seqno)),
                 );
-
-                // A memtable holding no row adds nothing to merge; its range
-                // tombstones were collected above and still apply.
-                if memtable.items.is_empty() {
-                    continue;
-                }
-
-                one_version.push(false);
-                iters.push(Source::Memtable(memtable, range.clone(), seqno));
             }
-
-            // Active memtable
-            {
-                all_range_tombstones.extend(
-                    lock.version
-                        .active_memtable
-                        .range_tombstones_sorted()
-                        .into_iter()
-                        .filter(|rt| {
-                            range_tombstone_overlaps_bounds(
-                                rt,
-                                &user_range,
-                                lock.comparator.as_ref(),
-                            )
-                        })
-                        .map(|rt| (rt, seqno)),
-                );
-
-                // Empty when the scan is built, it holds no row the snapshot
-                // can see: a write is published as visible only once it is in
-                // the memtable, so one below the scan's seqno is already there.
-                // A write backdated below the seqno after the scan began is
-                // one the live walk could miss anyway. Over a loss it is not
-                // left out: what ends the loss may be written to it until the
-                // scan has looked.
-                if !lock.version.active_memtable.items.is_empty()
-                    || lock.version.version.holds_damaged_ranges()
-                {
-                    one_version.push(false);
-                    iters.push(Source::Memtable(
-                        &lock.version.active_memtable,
-                        range.clone(),
-                        seqno,
-                    ));
-                }
-            }
+            all_range_tombstones.extend(
+                lock.version
+                    .active_memtable
+                    .range_tombstones_sorted()
+                    .into_iter()
+                    .filter(|rt| {
+                        range_tombstone_overlaps_bounds(rt, &user_range, lock.comparator.as_ref())
+                    })
+                    .map(|rt| (rt, seqno)),
+            );
 
             if let Some((mt, eph_seqno)) = &lock.ephemeral {
                 all_range_tombstones.extend(
@@ -941,32 +896,7 @@ impl TreeIter {
                         })
                         .map(|rt| (rt, *eph_seqno)),
                 );
-
-                if !mt.items.is_empty() || lock.version.version.holds_damaged_ranges() {
-                    one_version.push(false);
-                    iters.push(Source::Memtable(mt, range, *eph_seqno));
-                }
             }
-
-            // Tie-break order: the merger resolves identical (key, seqno)
-            // entries to the LOWEST source index, so sources must run NEWEST
-            // FIRST — the point read's order (ephemeral overlay, active
-            // memtable, sealed newest first, then tables). The blocks above
-            // push tables first and memtables oldest-first (their RT
-            // collection deliberately trails the table-skip sort, which wants
-            // the SST-only subset), so reverse the memtable segment and
-            // rotate it to the front rather than reordering the collection.
-            if let Some(memtable_segment) = iters.get_mut(table_source_count..) {
-                memtable_segment.reverse();
-            }
-            iters.rotate_left(table_source_count);
-
-            // A lone source needs no merge, and a lone source holding one
-            // version of each key needs no version grouping either, unless a
-            // merge operator has operands to resolve.
-            let lone = (iters.len() == 1).then(|| iters.pop()).flatten();
-            let lone_one_version = one_version.len() == 1 && one_version.first() == Some(&true);
-            let groups_versions = !(lone_one_version && lock.merge_operator.is_none());
 
             // Deduplicate: MultiWriter rotation copies the same RTs into each
             // output table, so collected tombstones can contain duplicates.
@@ -996,6 +926,57 @@ impl TreeIter {
                 (&user_range.0, &user_range.1),
                 seqno,
             );
+
+            // The memtables' rows, only now that the scan has looked for what
+            // was lost: a write that lookup took to end a loss is then in the
+            // memtable, and the cursor placed here meets it.
+            //
+            // A memtable holding no row adds nothing to merge. The active one,
+            // empty here, holds none the snapshot can see: a write is published
+            // as visible only once it is in the memtable, so one below the
+            // scan's seqno is already there. A write backdated below the seqno
+            // after the scan began is one the live walk could miss anyway.
+            let table_source_count = iters.len();
+            let memtables = lock
+                .version
+                .sealed_memtables
+                .iter()
+                .map(|memtable| (memtable.as_ref(), seqno))
+                .chain([(lock.version.active_memtable.as_ref(), seqno)])
+                .chain(
+                    lock.ephemeral
+                        .iter()
+                        .map(|(mt, cutoff)| (mt.as_ref(), *cutoff)),
+                );
+            for (memtable, cutoff) in memtables {
+                if !memtable.items.is_empty() {
+                    one_version.push(false);
+                    iters.push(Source::Boxed(memtable_source(
+                        memtable,
+                        range.clone(),
+                        cutoff,
+                    )));
+                }
+            }
+
+            // Tie-break order: the merger resolves identical (key, seqno)
+            // entries to the LOWEST source index, so sources must run NEWEST
+            // FIRST, the point read's order (ephemeral overlay, active
+            // memtable, sealed newest first, then tables). Tables were pushed
+            // first and memtables oldest-first, so reverse the memtable segment
+            // and rotate it to the front.
+            if let Some(memtable_segment) = iters.get_mut(table_source_count..) {
+                memtable_segment.reverse();
+            }
+            iters.rotate_left(table_source_count);
+
+            // A lone source needs no merge, and a lone source holding one
+            // version of each key needs no version grouping either, unless a
+            // merge operator has operands to resolve.
+            let lone = (iters.len() == 1).then(|| iters.pop()).flatten();
+            let lone_one_version = one_version.len() == 1 && one_version.first() == Some(&true);
+            let groups_versions = !(lone_one_version && lock.merge_operator.is_none());
+
             let rows = match lone {
                 Some(Source::Table(table, answer)) if !groups_versions => {
                     lone_table_scan(answer, table, user_range, seqno, tombstones, comparator)
