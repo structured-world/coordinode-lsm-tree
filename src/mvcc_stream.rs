@@ -2,6 +2,7 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
+use crate::damaged_range::scan::LostUnderMerges;
 use crate::double_ended_peekable::{DoubleEndedPeekable, DoubleEndedPeekableExt};
 use crate::merge_operator::MergeOperator;
 use crate::range_tombstone::RangeTombstone;
@@ -9,7 +10,7 @@ use crate::range_tombstone_index::ScanTombstones;
 use crate::{InternalValue, SeqNo, UserKey, UserValue, ValueType, comparator::SharedComparator};
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 /// Reads a merge base kept in the value log, as `RocksDB`'s merge reads a
 /// blob base before merging onto it.
@@ -248,6 +249,10 @@ pub struct MvccStream<
     /// entry, as at a tombstone.
     suppression: Suppression,
 
+    /// What was lost to damage under the chains the stream merges; `None` where
+    /// nothing was, or where the stream's owner looks for it.
+    lost: Option<Box<LostUnderMerges>>,
+
     /// Reusable buffer for reverse-iteration merge resolution. Avoids
     /// allocating a fresh `Vec` on every `next_back()` call.
     key_entries_buf: Vec<InternalValue>,
@@ -289,6 +294,7 @@ impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>> MvccStream<I> 
             comparator,
             value_log: NoValueLog,
             suppression: Suppression::None,
+            lost: None,
             key_entries_buf: Vec::new(),
             skip_front: None,
             skip_back: None,
@@ -307,6 +313,7 @@ impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>, P> MvccStream<
             comparator: self.comparator,
             value_log,
             suppression: self.suppression,
+            lost: self.lost,
             key_entries_buf: self.key_entries_buf,
             skip_front: self.skip_front,
             skip_back: self.skip_back,
@@ -329,6 +336,7 @@ impl<I: DoubleEndedIterator<Item = crate::Result<InternalValue>>, L> MvccStream<
             comparator: self.comparator,
             value_log: self.value_log,
             suppression: self.suppression,
+            lost: self.lost,
             key_entries_buf: self.key_entries_buf,
             skip_front: self.skip_front,
             skip_back: self.skip_back,
@@ -371,16 +379,50 @@ impl<
         self
     }
 
+    /// Installs what was lost under the chains the stream merges. One that
+    /// reaches a lost version is not merged, its base being the wrong one: the
+    /// stream yields a [`ValueType::DamagedValue`] at the lost version's seqno
+    /// for it.
+    #[must_use]
+    pub(crate) fn with_lost(mut self, lost: Option<Box<LostUnderMerges>>) -> Self {
+        self.lost = lost;
+        self
+    }
+
+    /// What stands for a chain of `key` that reaches a lost version, `None` for
+    /// one that does not. `ended_at` is the seqno of the base or the tombstone
+    /// the chain ended at. Told from what the stream read and the tombstones it
+    /// reads under, not from a lookup, which could see a later write.
+    fn lost_under(&self, key: &UserKey, ended_at: Option<SeqNo>) -> Option<InternalValue> {
+        let highest = self
+            .lost
+            .as_ref()?
+            .highest_of(key, self.comparator.as_ref())?;
+        if ended_at.is_some_and(|base| base > highest) || self.suppresses(key, highest) {
+            return None;
+        }
+        Some(InternalValue::from_components(
+            key.clone(),
+            UserValue::empty(),
+            highest,
+            ValueType::DamagedValue,
+        ))
+    }
+
     /// Returns true if the entry is suppressed by any installed range tombstone.
     fn is_rt_suppressed(&self, entry: &InternalValue) -> bool {
+        self.suppresses(&entry.key.user_key, entry.key.seqno)
+    }
+
+    /// Whether an installed range tombstone deletes the version of `key` at
+    /// `seqno`.
+    fn suppresses(&self, key: &[u8], seqno: SeqNo) -> bool {
         match &self.suppression {
             Suppression::None => false,
-            Suppression::Below(seqno) => entry.key.seqno < *seqno,
-            Suppression::Scan(tombstones) => tombstones.suppresses(
-                &entry.key.user_key,
-                entry.key.seqno,
-                self.comparator.as_ref(),
-            ),
+            Suppression::Below(below) => seqno < *below,
+            Suppression::Scan(tombstones) => {
+                tombstones.suppresses(key, seqno, self.comparator.as_ref())
+            }
         }
     }
 
@@ -399,6 +441,7 @@ impl<
         // A base written as cells that merges field by field, kept as its
         // row: its objects are read only as the operator asks.
         let mut base_row: Option<UserValue> = None;
+        let mut ended_at = None;
 
         // Collect remaining same-key entries
         loop {
@@ -425,6 +468,9 @@ impl<
             if self.is_rt_suppressed(&next) {
                 found_base = true;
                 break;
+            }
+            if !next.key.value_type.is_merge_operand() {
+                ended_at = Some(next.key.seqno);
             }
 
             match next.key.value_type {
@@ -479,6 +525,9 @@ impl<
         if found_base {
             self.drain_key_min(user_key)?;
         }
+        if let Some(lost) = self.lost_under(user_key, ended_at) {
+            return Ok(lost);
+        }
 
         // Reverse to chronological order (ascending seqno)
         operands.reverse();
@@ -530,12 +579,16 @@ impl<
         let mut base_row: Option<UserValue> = None;
         let result_seqno = newest.key.seqno;
         let result_key = newest.key.user_key.clone();
+        let mut ended_at = None;
 
         // Process in descending seqno order (newest first) to match forward merge semantics
         for entry in entries.into_iter().rev() {
             // RT-suppressed entries are logically deleted — treat as tombstone.
             if self.is_rt_suppressed(&entry) {
                 break;
+            }
+            if !entry.key.value_type.is_merge_operand() {
+                ended_at = Some(entry.key.seqno);
             }
 
             match entry.key.value_type {
@@ -560,6 +613,10 @@ impl<
                     break;
                 }
             }
+        }
+
+        if let Some(lost) = self.lost_under(&result_key, ended_at) {
+            return Ok(lost);
         }
 
         // Reverse operands to chronological order (ascending seqno)

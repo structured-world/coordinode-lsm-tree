@@ -5,7 +5,7 @@
 use crate::{
     InternalValue,
     comparator::SharedComparator,
-    damaged_range::scan::{LostChain, LostInScan, ScanPastLost, Side, scan_operator},
+    damaged_range::scan::{LostInScan, LostUnderMerges, ScanPastLost, Side},
     key::InternalKey,
     memtable::Memtable,
     merge_operator::MergeOperator,
@@ -578,6 +578,14 @@ where
 /// the table is its only source and can be read without the indirection.
 enum Source<'a> {
     Table(crate::table::Table, FilterAnswer),
+    /// A memtable's rows within the bounds and below the seqno. Its cursor is
+    /// placed only once the scan has looked for what was lost: a write that
+    /// lookup took to end a loss is one the cursor then meets.
+    Memtable(
+        &'a Memtable,
+        (Bound<InternalKey>, Bound<InternalKey>),
+        SeqNo,
+    ),
     Boxed(ScanBox<'a>),
 }
 
@@ -585,6 +593,7 @@ impl<'a> Source<'a> {
     fn into_boxed(self, user_range: &UserBounds, seqno: SeqNo) -> ScanBox<'a> {
         match self {
             Self::Table(table, answer) => table_reader(answer, table, user_range.clone(), seqno),
+            Self::Memtable(memtable, range, cutoff) => memtable_source(memtable, range, cutoff),
             Self::Boxed(iter) => iter,
         }
     }
@@ -880,11 +889,7 @@ impl TreeIter {
                 }
 
                 one_version.push(false);
-                iters.push(Source::Boxed(memtable_source(
-                    memtable,
-                    range.clone(),
-                    seqno,
-                )));
+                iters.push(Source::Memtable(memtable, range.clone(), seqno));
             }
 
             // Active memtable
@@ -908,14 +913,18 @@ impl TreeIter {
                 // can see: a write is published as visible only once it is in
                 // the memtable, so one below the scan's seqno is already there.
                 // A write backdated below the seqno after the scan began is
-                // one the live walk could miss anyway.
-                if !lock.version.active_memtable.items.is_empty() {
+                // one the live walk could miss anyway. Over a loss it is not
+                // left out: what ends the loss may be written to it until the
+                // scan has looked.
+                if !lock.version.active_memtable.items.is_empty()
+                    || lock.version.version.holds_damaged_ranges()
+                {
                     one_version.push(false);
-                    iters.push(Source::Boxed(memtable_source(
+                    iters.push(Source::Memtable(
                         &lock.version.active_memtable,
                         range.clone(),
                         seqno,
-                    )));
+                    ));
                 }
             }
 
@@ -933,9 +942,9 @@ impl TreeIter {
                         .map(|rt| (rt, *eph_seqno)),
                 );
 
-                if !mt.items.is_empty() {
+                if !mt.items.is_empty() || lock.version.version.holds_damaged_ranges() {
                     one_version.push(false);
-                    iters.push(Source::Boxed(memtable_source(mt, range, *eph_seqno)));
+                    iters.push(Source::Memtable(mt, range, *eph_seqno));
                 }
             }
 
@@ -981,18 +990,11 @@ impl TreeIter {
             let tombstones = (!all_range_tombstones.is_empty())
                 .then(|| Arc::new(ScanTombstones::new(all_range_tombstones)));
             let comparator = lock.comparator.clone();
-            let (operator, chain) = if groups_versions {
-                scan_operator(lock, seqno)
-            } else {
-                // Lone versions: nothing is merged.
-                (None, LostChain::default())
-            };
             let lost = LostInScan::of(
                 lock,
                 tombstones.as_ref().map_or(&[], |t| t.list()),
                 (&user_range.0, &user_range.1),
                 seqno,
-                &chain,
             );
             let rows = match lone {
                 Some(Source::Table(table, answer)) if !groups_versions => {
@@ -1006,12 +1008,13 @@ impl TreeIter {
                 Some(source) => finish_scan(
                     MvccStream::new_with_comparator(
                         source.into_boxed(&user_range, seqno),
-                        operator,
+                        lock.merge_operator.clone(),
                         lock.comparator.clone(),
                     )
                     .jumping()
                     .with_value_log(lock.value_log())
                     .with_scan_tombstones(tombstones.clone())
+                    .with_lost(LostUnderMerges::of(lock, seqno))
                     .filter(is_live),
                     tombstones,
                     comparator,
@@ -1025,12 +1028,13 @@ impl TreeIter {
                                 .collect(),
                             lock.comparator.clone(),
                         ),
-                        operator,
+                        lock.merge_operator.clone(),
                         lock.comparator.clone(),
                     )
                     .jumping()
                     .with_value_log(lock.value_log())
                     .with_scan_tombstones(tombstones.clone())
+                    .with_lost(LostUnderMerges::of(lock, seqno))
                     .filter(is_live),
                     tombstones,
                     comparator,
@@ -1549,7 +1553,7 @@ fn build_seek_pipeline<'a>(
     lower: Bound<UserKey>,
     upper: Bound<UserKey>,
     seqno: SeqNo,
-) -> (SeekPipeline<'a>, LostChain) {
+) -> SeekPipeline<'a> {
     let user_range: UserBounds = (lower, upper);
     let internal = user_to_internal_bounds(&user_range);
 
@@ -1601,22 +1605,25 @@ fn build_seek_pipeline<'a>(
     }
 
     let merged = SeekingMerger::new(sources, state.comparator.clone());
-    let (operator, chain) = scan_operator(state, seqno);
-    let mvcc = MvccStream::new_with_comparator(merged, operator, state.comparator.clone())
-        .jumping()
-        .with_value_log(state.value_log())
-        .with_scan_tombstones(Some(Arc::clone(&collected.range_tombstones)));
+    let mvcc = MvccStream::new_with_comparator(
+        merged,
+        state.merge_operator.clone(),
+        state.comparator.clone(),
+    )
+    .jumping()
+    .with_value_log(state.value_log())
+    .with_scan_tombstones(Some(Arc::clone(&collected.range_tombstones)))
+    .with_lost(LostUnderMerges::of(state, seqno));
     let skip = TombstoneSkip { inner: mvcc };
     // Always wrap in the range-tombstone filter: with an empty or all-invisible
     // tombstone set it suppresses nothing (a per-item visibility check), so the
     // result matches the non-seekable path's fast-path-or-filter branch while
     // staying a single concrete reseekable type.
-    let rows = RangeTombstoneFilter::new_with_comparator(
+    RangeTombstoneFilter::new_with_comparator(
         skip,
         Arc::clone(&collected.range_tombstones),
         state.comparator.clone(),
-    );
-    (rows, chain)
+    )
 }
 
 /// Owner half of [`SeekableTreeIter`]'s self-cell.
@@ -1651,8 +1658,6 @@ self_cell!(
 struct SeekScan<'a> {
     rows: SeekPipeline<'a>,
     lost: Option<Box<LostInScan<'a>>>,
-    /// Of the operator of `rows`, for the `lost` of the bounds sought next.
-    chain: LostChain,
 }
 
 impl SeekableOwner {
@@ -1660,14 +1665,12 @@ impl SeekableOwner {
     fn lost_within(
         &self,
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
-        chain: &LostChain,
     ) -> Option<Box<LostInScan<'_>>> {
         LostInScan::of(
             &self.state,
             self.collected.range_tombstones.list(),
             bounds,
             self.seqno,
-            chain,
         )
     }
 }
@@ -1675,18 +1678,17 @@ impl SeekableOwner {
 impl SeekableCell {
     fn build(owner: SeekableOwner) -> Self {
         Self::new(owner, |o| {
-            let (rows, chain) = build_seek_pipeline(
+            // Before the cursors are placed: they then meet a write this took
+            // to end a loss.
+            let lost = o.lost_within((&o.lower, &o.upper));
+            let rows = build_seek_pipeline(
                 &o.state,
                 &o.collected,
                 o.lower.clone(),
                 o.upper.clone(),
                 o.seqno,
             );
-            SeekScan {
-                rows,
-                lost: o.lost_within((&o.lower, &o.upper), &chain),
-                chain,
-            }
+            SeekScan { rows, lost }
         })
     }
 
@@ -1695,9 +1697,9 @@ impl SeekableCell {
     /// is untouched.
     fn reseek(&mut self, ctx: &ReseekCtx) {
         self.with_dependent_mut(|owner, scan| {
+            // In this order for the reason given in `build`.
+            scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1));
             scan.rows.reseek(ctx);
-            scan.chain.clear();
-            scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1), &scan.chain);
         });
     }
 }
