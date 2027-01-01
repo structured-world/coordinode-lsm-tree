@@ -634,8 +634,21 @@ pub(crate) fn mark_lost_cells(
     row: &[u8],
     mut is_lost: impl FnMut(&BlobIndirection) -> bool,
 ) -> crate::Result<Option<MarkedRow>> {
+    // Most rows hold none: found out without allocating.
+    let mut lost = 0;
+    RowLayout::of(row)?.visit_fields(|field| {
+        if let RowCell::Ref { indirection, .. } = field.cell
+            && is_lost(&indirection)
+        {
+            lost += 1;
+        }
+    })?;
+    if lost == 0 {
+        return Ok(None);
+    }
+
     let mut fields = decode_row(row)?;
-    let mut released = Vec::new();
+    let mut released = Vec::with_capacity(lost);
     for field in &mut fields {
         if let RowCell::Ref { indirection, .. } = field.cell
             && is_lost(&indirection)
@@ -645,9 +658,6 @@ pub(crate) fn mark_lost_cells(
                 size: indirection.size,
             };
         }
-    }
-    if released.is_empty() {
-        return Ok(None);
     }
     Ok(Some(MarkedRow {
         row: encode_row(&fields)?,
@@ -868,75 +878,114 @@ fn bit(bitmap: &[u8], i: usize) -> bool {
 /// indirection or a lost cell that is not one size, or holds a fixed-width
 /// field of another width.
 pub(crate) fn decode_row(row: &[u8]) -> crate::Result<Vec<RowField<'_>>> {
-    let count = row
-        .first_chunk::<2>()
-        .map(|b| usize::from(u16::from_le_bytes(*b)))
-        .ok_or(CORRUPT)?;
-    let bitmap_len = count.div_ceil(8);
-    let refs = row.get(2..2 + bitmap_len).ok_or(CORRUPT)?;
-    let owners = row.get(2 + bitmap_len..2 + 2 * bitmap_len).ok_or(CORRUPT)?;
-    let descriptors_at = 2 + 2 * bitmap_len;
-    let descriptors = row
-        .get(descriptors_at..descriptors_at + count * DESCRIPTOR_LEN)
-        .ok_or(CORRUPT)?;
-    let mut pos = descriptors_at + count * DESCRIPTOR_LEN;
-    let mut fields = Vec::with_capacity(count);
-    let mut previous = None;
-    // `descriptors` is exactly `count` descriptors long, so no remainder.
-    let (descriptors, _) = descriptors.as_chunks::<DESCRIPTOR_LEN>();
-    for (i, &[c0, c1, tag, width]) in descriptors.iter().enumerate() {
-        let column = u16::from_le_bytes([c0, c1]);
-        // A written row holds field ids in ascending order; anything else is
-        // damage, not a layout to read.
-        if !is_field_column(column) || previous.is_some_and(|previous| column <= previous) {
-            return Err(CORRUPT);
-        }
-        previous = Some(column);
-        let tag = TypeTag::from_wire(tag, width).map_err(|_| CORRUPT)?;
-        let len = row
-            .get(pos..)
-            .and_then(<[u8]>::first_chunk::<4>)
-            .map(|b| u32::from_le_bytes(*b) as usize)
-            .ok_or(CORRUPT)?;
-        let start = pos + 4;
-        let end = start.checked_add(len).ok_or(CORRUPT)?;
-        let bytes = row.get(start..end).ok_or(CORRUPT)?;
-        let owner = bit(owners, i);
-        let cell = if bit(refs, i) {
-            let mut reader = bytes;
-            let indirection = BlobIndirection::take_from(&mut reader).ok_or(CORRUPT)?;
-            if !reader.is_empty() {
-                return Err(CORRUPT);
-            }
-            RowCell::Ref { indirection, owner }
-        } else if owner {
-            let size = <[u8; LOST_CELL_LEN]>::try_from(bytes).map_err(|_| CORRUPT)?;
-            RowCell::Lost {
-                size: u32::from_le_bytes(size),
-            }
-        } else {
-            RowCell::Value(bytes)
-        };
-        // A write refuses a fixed-width field of another width, so a stored
-        // one is damage: read on, the row would be framed with the wrong
-        // field boundaries.
-        if let Some(width) = tag.fixed_width() {
-            let len = match &cell {
-                RowCell::Value(bytes) => bytes.len(),
-                RowCell::Ref { indirection, .. } => indirection.size as usize,
-                RowCell::Lost { size } => *size as usize,
-            };
-            if len != usize::from(width) {
-                return Err(CORRUPT);
-            }
-        }
-        fields.push(RowField { column, tag, cell });
-        pos = end;
-    }
-    if pos != row.len() {
-        return Err(CORRUPT);
-    }
+    let layout = RowLayout::of(row)?;
+    let mut fields = Vec::with_capacity(layout.descriptors.len());
+    layout.visit_fields(|field| fields.push(field))?;
     Ok(fields)
+}
+
+/// Where the parts of an encoded row lie.
+struct RowLayout<'a> {
+    row: &'a [u8],
+    refs: &'a [u8],
+    owners: &'a [u8],
+    descriptors: &'a [[u8; DESCRIPTOR_LEN]],
+    /// Where the first cell starts.
+    cells_at: usize,
+}
+
+impl<'a> RowLayout<'a> {
+    /// # Errors
+    ///
+    /// Returns an error if the row ends before its first cell.
+    #[inline]
+    fn of(row: &'a [u8]) -> crate::Result<Self> {
+        let count = row
+            .first_chunk::<2>()
+            .map(|b| usize::from(u16::from_le_bytes(*b)))
+            .ok_or(CORRUPT)?;
+        let bitmap_len = count.div_ceil(8);
+        let refs = row.get(2..2 + bitmap_len).ok_or(CORRUPT)?;
+        let owners = row.get(2 + bitmap_len..2 + 2 * bitmap_len).ok_or(CORRUPT)?;
+        let descriptors_at = 2 + 2 * bitmap_len;
+        let cells_at = descriptors_at + count * DESCRIPTOR_LEN;
+        let descriptors = row.get(descriptors_at..cells_at).ok_or(CORRUPT)?;
+        // Exactly `count` descriptors long, so no remainder.
+        let (descriptors, _) = descriptors.as_chunks::<DESCRIPTOR_LEN>();
+        Ok(Self {
+            row,
+            refs,
+            owners,
+            descriptors,
+            cells_at,
+        })
+    }
+
+    /// Hands every field to `visit`, in order, without allocating.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode_row`]; the fields before the fault were visited then.
+    #[inline]
+    fn visit_fields(self, mut visit: impl FnMut(RowField<'a>)) -> crate::Result<()> {
+        let mut pos = self.cells_at;
+        let mut previous = None;
+        for (i, &[c0, c1, tag, width]) in self.descriptors.iter().enumerate() {
+            let column = u16::from_le_bytes([c0, c1]);
+            // A written row holds field ids in ascending order; anything else is
+            // damage, not a layout to read.
+            if !is_field_column(column) || previous.is_some_and(|previous| column <= previous) {
+                return Err(CORRUPT);
+            }
+            previous = Some(column);
+            let tag = TypeTag::from_wire(tag, width).map_err(|_| CORRUPT)?;
+            let len = self
+                .row
+                .get(pos..)
+                .and_then(<[u8]>::first_chunk::<4>)
+                .map(|b| u32::from_le_bytes(*b) as usize)
+                .ok_or(CORRUPT)?;
+            let start = pos + 4;
+            let end = start.checked_add(len).ok_or(CORRUPT)?;
+            let bytes = self.row.get(start..end).ok_or(CORRUPT)?;
+            let owner = bit(self.owners, i);
+            let cell = if bit(self.refs, i) {
+                let mut reader = bytes;
+                let indirection = BlobIndirection::take_from(&mut reader).ok_or(CORRUPT)?;
+                if !reader.is_empty() {
+                    return Err(CORRUPT);
+                }
+                RowCell::Ref { indirection, owner }
+            } else if owner {
+                let size = <[u8; LOST_CELL_LEN]>::try_from(bytes).map_err(|_| CORRUPT)?;
+                RowCell::Lost {
+                    size: u32::from_le_bytes(size),
+                }
+            } else {
+                RowCell::Value(bytes)
+            };
+            // A write refuses a fixed-width field of another width, so a stored
+            // one is damage: read on, the row would be framed with the wrong
+            // field boundaries.
+            if let Some(width) = tag.fixed_width() {
+                let len = match &cell {
+                    RowCell::Value(bytes) => bytes.len(),
+                    RowCell::Ref { indirection, .. } => indirection.size as usize,
+                    RowCell::Lost { size } => *size as usize,
+                };
+                if len != usize::from(width) {
+                    return Err(CORRUPT);
+                }
+            }
+            visit(RowField { column, tag, cell });
+            pos = end;
+        }
+        if pos == self.row.len() {
+            Ok(())
+        } else {
+            Err(CORRUPT)
+        }
+    }
 }
 
 /// The references of an encoded row, in field order, each with whether the
