@@ -34,7 +34,7 @@ fn ring_queue(fs: &IoUringFs) -> Box<dyn ReadQueue + '_> {
 
 /// `(idle, opened)` of the rings `fs` lends to read queues.
 fn lent_rings(fs: &IoUringFs) -> (usize, usize) {
-    let state = fs.inner.lent.state();
+    let state = fs.inner.lent.state.lock();
     (state.idle.len(), state.opened)
 }
 

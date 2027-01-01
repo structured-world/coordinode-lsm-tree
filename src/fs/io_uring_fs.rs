@@ -1495,7 +1495,7 @@ impl RingThread {
 /// through the ring thread. The bound also keeps the descriptors held from
 /// growing with the callers.
 struct LentRings {
-    state: Mutex<LentState>,
+    state: parking_lot::Mutex<LentState>,
     limit: usize,
     entries: u32,
 }
@@ -1516,22 +1516,16 @@ struct LentState {
 impl LentRings {
     fn new(entries: u32) -> Self {
         Self {
-            state: Mutex::default(),
+            state: parking_lot::Mutex::default(),
             limit: thread::available_parallelism().map_or(1, core::num::NonZero::get),
             entries,
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, LentState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// A ring with nothing in flight, or `None` with every one lent.
     fn lend(&self) -> Option<Box<LentRing>> {
         {
-            let mut state = self.state();
+            let mut state = self.state.lock();
             if let Some(ring) = state.idle.pop() {
                 return Some(ring);
             }
@@ -1554,7 +1548,7 @@ impl LentRings {
     /// Takes back a ring whose every read has completed and been handed over.
     fn give_back(&self, ring: Box<LentRing>) {
         debug_assert!(ring.arrived.is_empty(), "a completion left on the ring");
-        self.state().idle.push(ring);
+        self.state.lock().idle.push(ring);
     }
 }
 

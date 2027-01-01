@@ -43,8 +43,9 @@ pub(super) struct Pool {
     /// left, the oldest in the pool.
     earlier: usize,
     /// The bytes asked for since memory was last kept, without those let go of
-    /// since: what the batch being read has.
-    asked: usize,
+    /// since: what the batch being read has. A batch asks for all of its values
+    /// before any is allocated, so it may be more than the address space.
+    asked: u64,
 }
 
 // SAFETY: the pointers are to allocations the pool alone owns.
@@ -79,9 +80,8 @@ impl Pool {
     /// A value larger than `most` counts as any other: what is read after it
     /// lies above it, until [`Self::let_go`] is told that it is gone.
     pub(super) fn ask(&mut self, class: usize, most: usize) -> bool {
-        // All of it is memory in use, so the sum fits the address space.
-        self.asked += class_bytes(class);
-        self.asked <= most
+        self.asked += class_bytes(class) as u64;
+        self.asked <= most as u64
     }
 
     /// Counts an allocation of `class` that [`Self::ask`] refused out of the
@@ -91,7 +91,7 @@ impl Pool {
         // then counts out bytes of this one. Not told apart: a value kept too
         // high in the heap is the worst of it, as for one read right after
         // [`Self::put`] while the rest of its batch is held.
-        self.asked -= class_bytes(class).min(self.asked);
+        self.asked -= self.asked.min(class_bytes(class) as u64);
     }
 
     /// Takes `kept` out.

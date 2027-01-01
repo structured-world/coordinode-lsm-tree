@@ -49,7 +49,8 @@ fn huge_pages_are_granted_unless_never() {
 }
 
 /// No region is made where there are no huge pages, for what does not fill
-/// one, or past the most mapped at once, and a refusal is not counted.
+/// one or adds up to more than the address space, or past the most mapped at
+/// once, and a refusal is not counted.
 #[test]
 fn a_region_not_to_be_had_is_refused() {
     HUGE_PAGE.store(0, Ordering::Release);
@@ -57,6 +58,8 @@ fn a_region_not_to_be_had_is_refused() {
     allow(1);
     assert!(map(&[]).is_none());
     assert!(map(&[HUGE / 4; 3]).is_none());
+    assert!(map(&[usize::MAX / 4; 5]).is_none());
+    assert!(map(&[usize::MAX - HUGE]).is_none(), "once rounded up");
     let places = map(&[HUGE]).unwrap();
     assert!(map(&[HUGE]).is_none(), "one is mapped");
     assert_eq!(1, MAPPED.load(Ordering::Relaxed));

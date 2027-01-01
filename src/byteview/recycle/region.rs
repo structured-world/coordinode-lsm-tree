@@ -162,18 +162,22 @@ pub(super) fn map(sizes: &[usize]) -> Option<Vec<Place>> {
     if huge == 0 {
         return None;
     }
-    let total: usize = sizes.iter().map(|&size| slot_len(size)).sum();
+    // Nobody has allocated these: what they add up to may not fit the address
+    // space of a system of 32 bits.
+    let total = sizes
+        .iter()
+        .try_fold(0_usize, |total, &size| total.checked_add(slot_len(size)))?;
     if total < huge {
-        return None;
-    }
-    if MAPPED.fetch_add(1, Ordering::Relaxed) >= MOST.load(Ordering::Relaxed) {
-        MAPPED.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
     // Whole huge pages, and room to start at one; what is not touched takes no
     // memory.
     let pages = total.div_ceil(huge);
-    let len = (pages + 1) * huge;
+    let len = (pages + 1).checked_mul(huge)?;
+    if MAPPED.fetch_add(1, Ordering::Relaxed) >= MOST.load(Ordering::Relaxed) {
+        MAPPED.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
     // SAFETY: a new mapping, of nothing that exists.
     let base = unsafe {
         libc::mmap(
