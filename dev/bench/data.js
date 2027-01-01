@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798838733323,
+  "lastUpdate": 1798838738855,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -172038,6 +172038,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.439916835,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2cc9e1ca8030253be3426282a9170eb749e84540",
+          "message": "perf(ingest): hold the read back of a verified finish to the compaction rate (#1213)\n\n## Summary\n\n- `finish_verified` keeps the read back of its prepared files to the\ntree's compaction rate limit, so a large replacement no longer competes\nwith foreground reads unbounded.\n- A tree with no rate set reads as before; `finish` and ordinary reads\nare never charged.\n\n## Changes\n\n- `read_back` takes the tree's `compaction_rate_limiter` from both the\ntable and the blob ingestion, and charges it every byte it reads. It\nruns before the install's locks, so waiting holds none of them.\n- Under a rate the files are read in the 64 KiB portions every paced\nread uses, so other users of a shared limiter are served in between.\nWithout one the chunk stays 1 MiB.\n- While a latency backoff is set, the reads report their latency to the\nlimiter, as its other paced readers do. Without one the clock is not\nread.\n- The docs of `finish_verified`, `compaction_rate_limit`,\n`compaction_rate_limiter`, the rate limiter module and\n`docs/manifest-recovery.md` name the read back as paced work.\n- `benches/verified_ingest.rs` measures the cost of the read back and\nthe point reads beside it.\n\n## Testing\n\nRegression tests cover the exact charge, the portions and the backoff\nfor table and blob ingestions. Tests, lints, formatting, the docs build\nand the no_std check run in CI on macOS, Linux and Windows.\n\nMeasured with `cargo bench --bench verified_ingest` against `main`, the\nsame bench source on both sides, two runs of each side on one Linux host\n(Btrfs). Both runs are given.\n\nTime of the finish, 64 MiB on the in-memory file system, median:\n\n| | `main` | this PR |\n|---|---|---|\n| tables, no rate | 15.8 / 15.8 ms | 16.0 / 15.5 ms |\n| tables, a rate that never waits | 15.7 / 16.1 ms | 15.6 / 15.2 ms |\n| blob files, no rate | 14.9 / 14.5 ms | 14.6 / 14.4 ms |\n| blob files, a rate that never waits | 14.8 / 14.5 ms | 14.1 / 14.2 ms\n|\n\nRandom point reads of another tree on the same device while 256 MiB of\ntables are verified, the page cache dropped first:\n\n| | `main` | this PR |\n|---|---|---|\n| 64 MiB/s, read P99 | 4.76 / 4.00 ms | 0.44 / 0.52 ms |\n| 64 MiB/s, reads per second | 807 / 897 | 4899 / 5356 |\n| 64 MiB/s, time of the finish | 0.25 / 0.24 s | 3.38 / 3.14 s |\n| no rate, read P99 | 4.05 / 2.97 ms | 3.32 / 4.71 ms |\n| no rate, reads per second | 1464 / 1974 | 1242 / 776 |\n| no rate, time of the finish | 0.29 / 0.30 s | 0.25 / 0.27 s |\n\nWith no verification running, the read P99 is 0.34 to 0.41 ms. `main`\ndoes not apply the rate to the read back, so its 64 MiB/s rows are two\nmore unpaced samples: an unpaced finish is over in about 0.3 s, and the\nreads that fit beside it vary between 807 and 1974 per second on `main`\nalone.\n\nCloses #1210\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Updates**\n* Verified ingestion now applies the configured compaction rate limit to\nreading ingested data back. When a limit is set, this work shares the\nlimit with compactions; flushes and user reads remain unaffected.\n* **Documentation**\n* Clarified how rate limiting applies during verified ingestion and how\nthe operation proceeds.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-01T21:37:22+02:00",
+          "tree_id": "b025d95a1e149124f62413a2a7a16997af8bb6a2",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/2cc9e1ca8030253be3426282a9170eb749e84540"
+        },
+        "date": 1798838737026,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 660.476,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 163.121226ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 271.382,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 189.556073ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1246.2040000000002,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 279.575878ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 5852.902,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21704.132,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 24.191,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 55.574527,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.421058775,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 26.719,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 61.439999,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.430760237,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
