@@ -87,7 +87,10 @@ impl Pool {
     /// Counts an allocation of `class` that [`Self::ask`] refused out of the
     /// batch being read: its caller is done with it.
     pub(super) fn let_go(&mut self, class: usize) {
-        // It may be of a batch before, of which nothing counts any more.
+        // It may be of a batch before, of which nothing counts any more, and
+        // then counts out bytes of this one. Not told apart: a value kept too
+        // high in the heap is the worst of it, as for one read right after
+        // [`Self::put`] while the rest of its batch is held.
         self.asked -= class_bytes(class).min(self.asked);
     }
 
