@@ -300,6 +300,45 @@ fn verify_sst_file_detects_a_rotted_parity_trailer() {
     );
 }
 
+/// A file verified on its own, without a manifest to name its table, is
+/// checked as the table its meta block names: the block checksums are bound to
+/// the table id, and any table but the first has one other than zero.
+#[test]
+fn standalone_verify_of_a_later_table_checks_it_as_that_table() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = crate::Config::new(
+        dir.path(),
+        crate::SequenceNumberCounter::default(),
+        crate::SequenceNumberCounter::default(),
+    )
+    .open()?;
+    for seqno in 0..3 {
+        tree.insert("key", "value", seqno);
+        tree.flush_active_memtable(0)?;
+    }
+    let version = tree.current_version();
+    let table = version.iter_tables().max_by_key(|t| t.id()).unwrap();
+    assert!(table.id() > 0, "self-check: not the first table");
+
+    let report = verify_sst_file(&table.path);
+    assert!(report.is_ok(), "{report:?}");
+
+    let mut bytes = std::fs::read(&*table.path)?;
+    let payload = Header::header_len(crate::table::block::BlockType::Data);
+    *bytes.get_mut(payload).unwrap() ^= 0xFF;
+    let copy = dir.path().join("damaged");
+    std::fs::write(&copy, bytes)?;
+    let report = verify_sst_file(&copy);
+    assert!(
+        matches!(
+            report.errors.as_slice(),
+            [BlockVerifyError::DataCorrupted { table_id, offset: 0, .. }] if *table_id == table.id()
+        ),
+        "{report:?}"
+    );
+    Ok(())
+}
+
 /// Returns the on-disk path of the first SST registered with the
 /// tree's current version. Drops the tree before returning so the
 /// caller can mutate the file safely (no descriptor cache, no

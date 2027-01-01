@@ -885,6 +885,10 @@ pub(super) trait CompactionFlavour {
     /// `outside`'s that fall past them (see [`TombstonesOutside`]).
     fn write_range_tombstones(&mut self, tombstones: &[RangeTombstone], outside: TombstonesOutside);
 
+    /// Has the output tables not finished yet list `ranges` as lost to damage,
+    /// in place of those given before.
+    fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>);
+
     /// Ends the keys this merge answers for before `end`, a key it found the
     /// end of only as it ran (a tight-space slice): no piece of a range
     /// tombstone written beside its outputs reaches `end`, the last output
@@ -2455,6 +2459,10 @@ impl CompactionFlavour for RelocatingCompaction {
         self.inner.write_range_tombstones(tombstones, outside);
     }
 
+    fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>) {
+        self.inner.write_damaged_ranges(ranges);
+    }
+
     #[cfg(feature = "std")]
     fn end_before(&mut self, end: UserKey) {
         self.inner.end_before(end.clone());
@@ -2873,6 +2881,10 @@ impl CompactionFlavour for StandardCompaction {
     ) {
         self.table_writer.set_range_tombstones(tombstones.to_vec());
         self.table_writer.keep_tombstones_outside(outside);
+    }
+
+    fn write_damaged_ranges(&mut self, ranges: Vec<crate::DamagedRange>) {
+        self.table_writer.set_damaged_ranges(ranges);
     }
 
     #[cfg(feature = "std")]

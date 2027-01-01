@@ -344,6 +344,37 @@ parity alone is damaged: the digest recorded is that of the intact bytes.
 
 Without an intact copy, see salvage below.
 
+## Recorded losses
+
+A table can record what was lost to damage: a range of keys, with the lowest and
+highest seqno the lost versions can have, or an entry whose value, or a cell of it,
+is gone. Without the record an older version of a key in a lower level, or a key
+deleted since, would show again.
+
+A read that would have to answer with a lost version, or with something older than
+one, fails with `Error::Damaged`, which carries the range. A version newer than
+everything lost reads as usual, and so does a delete. A merge chain that reaches the
+lost part fails. A scan yields the error where the range begins. `scan_since_seqno`,
+`has_changed_in_range` and `columnar_scan` report it when the question touches the
+range. `contains_key` answers for an entry whose value alone is lost, since its key is
+there.
+
+Compactions, a manifest rebuild and a salvage of the table carry the record along. A
+compaction filter is not asked about an entry whose value, or a cell of it, was lost:
+the entry is kept.
+
+`AbstractTree::damaged_ranges()` lists what the tree holds as lost. A range is filled
+on the open tree: `remove_range` over it, then its rows written back at newer seqnos.
+A range that ends at a key includes that key, and `remove_range` excludes its end, so give
+it an end past that key, such as the key with a zero byte appended. A point delete or a
+write of the end key makes the key readable, but only a range deletion takes it out of the
+record. The record goes once the deletion lies below a compaction's GC watermark;
+snapshots below that watermark are refused from then on, as after any collection.
+
+A table that records a loss is written with a table version that older releases refuse.
+A tree without recorded losses pays one check of a flag per read. In one with them a
+read looks up the ranges near its keys in an ordered list, however many the tree holds.
+
 ## Out-of-band verification & repair
 
 - **`verify::verify_integrity(tree) -> IntegrityReport`**: walk the whole tree and

@@ -2728,27 +2728,23 @@ fn range_tombstone_at_exact_watermark_is_not_applied_or_gced() -> crate::Result<
 fn compaction_stream_run_not_found() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
 
-    let tree = crate::Config::new(
+    let crate::AnyTree::Standard(tree) = crate::Config::new(
         folder,
         SequenceNumberCounter::default(),
         SequenceNumberCounter::default(),
     )
-    .open()?;
+    .open()?
+    else {
+        panic!("a standard tree");
+    };
 
     tree.insert("a", "a", 0);
     tree.flush_active_memtable(0)?;
 
+    let strategy = Arc::new(crate::compaction::Leveled::default());
+    let opts = super::Options::from_tree(&tree, strategy);
     assert!(
-        create_compaction_stream(
-            &tree.current_version(),
-            &[666],
-            0,
-            None,
-            crate::comparator::default_comparator(),
-            None,
-            None,
-        )?
-        .is_none()
+        create_compaction_stream(&opts, &tree.current_version(), &[666], None, None)?.is_none()
     );
 
     Ok(())

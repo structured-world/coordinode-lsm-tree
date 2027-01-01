@@ -5,6 +5,7 @@
 use crate::{
     InternalValue,
     comparator::SharedComparator,
+    damaged_range::scan::{LostInScan, LostUnderMerges, ScanPastLost, Side},
     key::InternalKey,
     memtable::Memtable,
     merge_operator::MergeOperator,
@@ -855,8 +856,7 @@ impl TreeIter {
                 }
             }
 
-            // Sealed memtables
-            let table_source_count = iters.len();
+            // The memtables' tombstones; their rows become sources further down.
             for memtable in lock.version.sealed_memtables.iter() {
                 all_range_tombstones.extend(
                     memtable
@@ -871,52 +871,17 @@ impl TreeIter {
                         })
                         .map(|rt| (rt, seqno)),
                 );
-
-                // A memtable holding no row adds nothing to merge; its range
-                // tombstones were collected above and still apply.
-                if memtable.items.is_empty() {
-                    continue;
-                }
-
-                one_version.push(false);
-                iters.push(Source::Boxed(memtable_source(
-                    memtable,
-                    range.clone(),
-                    seqno,
-                )));
             }
-
-            // Active memtable
-            {
-                all_range_tombstones.extend(
-                    lock.version
-                        .active_memtable
-                        .range_tombstones_sorted()
-                        .into_iter()
-                        .filter(|rt| {
-                            range_tombstone_overlaps_bounds(
-                                rt,
-                                &user_range,
-                                lock.comparator.as_ref(),
-                            )
-                        })
-                        .map(|rt| (rt, seqno)),
-                );
-
-                // Empty when the scan is built, it holds no row the snapshot
-                // can see: a write is published as visible only once it is in
-                // the memtable, so one below the scan's seqno is already there.
-                // A write backdated below the seqno after the scan began is
-                // one the live walk could miss anyway.
-                if !lock.version.active_memtable.items.is_empty() {
-                    one_version.push(false);
-                    iters.push(Source::Boxed(memtable_source(
-                        &lock.version.active_memtable,
-                        range.clone(),
-                        seqno,
-                    )));
-                }
-            }
+            all_range_tombstones.extend(
+                lock.version
+                    .active_memtable
+                    .range_tombstones_sorted()
+                    .into_iter()
+                    .filter(|rt| {
+                        range_tombstone_overlaps_bounds(rt, &user_range, lock.comparator.as_ref())
+                    })
+                    .map(|rt| (rt, seqno)),
+            );
 
             if let Some((mt, eph_seqno)) = &lock.ephemeral {
                 all_range_tombstones.extend(
@@ -931,32 +896,7 @@ impl TreeIter {
                         })
                         .map(|rt| (rt, *eph_seqno)),
                 );
-
-                if !mt.items.is_empty() {
-                    one_version.push(false);
-                    iters.push(Source::Boxed(memtable_source(mt, range, *eph_seqno)));
-                }
             }
-
-            // Tie-break order: the merger resolves identical (key, seqno)
-            // entries to the LOWEST source index, so sources must run NEWEST
-            // FIRST — the point read's order (ephemeral overlay, active
-            // memtable, sealed newest first, then tables). The blocks above
-            // push tables first and memtables oldest-first (their RT
-            // collection deliberately trails the table-skip sort, which wants
-            // the SST-only subset), so reverse the memtable segment and
-            // rotate it to the front rather than reordering the collection.
-            if let Some(memtable_segment) = iters.get_mut(table_source_count..) {
-                memtable_segment.reverse();
-            }
-            iters.rotate_left(table_source_count);
-
-            // A lone source needs no merge, and a lone source holding one
-            // version of each key needs no version grouping either, unless a
-            // merge operator has operands to resolve.
-            let lone = (iters.len() == 1).then(|| iters.pop()).flatten();
-            let lone_one_version = one_version.len() == 1 && one_version.first() == Some(&true);
-            let groups_versions = !(lone_one_version && lock.merge_operator.is_none());
 
             // Deduplicate: MultiWriter rotation copies the same RTs into each
             // output table, so collected tombstones can contain duplicates.
@@ -980,7 +920,64 @@ impl TreeIter {
             let tombstones = (!all_range_tombstones.is_empty())
                 .then(|| Arc::new(ScanTombstones::new(all_range_tombstones)));
             let comparator = lock.comparator.clone();
-            match lone {
+            let lost = LostInScan::of(
+                lock,
+                tombstones.as_ref().map_or(&[], |t| t.list()),
+                (&user_range.0, &user_range.1),
+                seqno,
+            );
+
+            // The memtables' rows, only now that the scan has looked for what
+            // was lost: a write that lookup took to end a loss is then in the
+            // memtable, and the cursor placed here meets it.
+            //
+            // A memtable holding no row adds nothing to merge. The active one,
+            // empty here, holds none the snapshot can see: a write is published
+            // as visible only once it is in the memtable, so one below the
+            // scan's seqno is already there. A write backdated below the seqno
+            // after the scan began is one the live walk could miss anyway.
+            let table_source_count = iters.len();
+            let memtables = lock
+                .version
+                .sealed_memtables
+                .iter()
+                .map(|memtable| (memtable.as_ref(), seqno))
+                .chain([(lock.version.active_memtable.as_ref(), seqno)])
+                .chain(
+                    lock.ephemeral
+                        .iter()
+                        .map(|(mt, cutoff)| (mt.as_ref(), *cutoff)),
+                );
+            for (memtable, cutoff) in memtables {
+                if !memtable.items.is_empty() {
+                    one_version.push(false);
+                    iters.push(Source::Boxed(memtable_source(
+                        memtable,
+                        range.clone(),
+                        cutoff,
+                    )));
+                }
+            }
+
+            // Tie-break order: the merger resolves identical (key, seqno)
+            // entries to the LOWEST source index, so sources must run NEWEST
+            // FIRST, the point read's order (ephemeral overlay, active
+            // memtable, sealed newest first, then tables). Tables were pushed
+            // first and memtables oldest-first, so reverse the memtable segment
+            // and rotate it to the front.
+            if let Some(memtable_segment) = iters.get_mut(table_source_count..) {
+                memtable_segment.reverse();
+            }
+            iters.rotate_left(table_source_count);
+
+            // A lone source needs no merge, and a lone source holding one
+            // version of each key needs no version grouping either, unless a
+            // merge operator has operands to resolve.
+            let lone = (iters.len() == 1).then(|| iters.pop()).flatten();
+            let lone_one_version = one_version.len() == 1 && one_version.first() == Some(&true);
+            let groups_versions = !(lone_one_version && lock.merge_operator.is_none());
+
+            let rows = match lone {
                 Some(Source::Table(table, answer)) if !groups_versions => {
                     lone_table_scan(answer, table, user_range, seqno, tombstones, comparator)
                 }
@@ -998,6 +995,7 @@ impl TreeIter {
                     .jumping()
                     .with_value_log(lock.value_log())
                     .with_scan_tombstones(tombstones.clone())
+                    .with_lost(LostUnderMerges::of(lock, seqno))
                     .filter(is_live),
                     tombstones,
                     comparator,
@@ -1017,10 +1015,15 @@ impl TreeIter {
                     .jumping()
                     .with_value_log(lock.value_log())
                     .with_scan_tombstones(tombstones.clone())
+                    .with_lost(LostUnderMerges::of(lock, seqno))
                     .filter(is_live),
                     tombstones,
                     comparator,
                 ),
+            };
+            match lost {
+                Some(lost) => Box::new(ScanPastLost { rows, lost }),
+                None => rows,
             }
         })
     }
@@ -1590,7 +1593,8 @@ fn build_seek_pipeline<'a>(
     )
     .jumping()
     .with_value_log(state.value_log())
-    .with_scan_tombstones(Some(Arc::clone(&collected.range_tombstones)));
+    .with_scan_tombstones(Some(Arc::clone(&collected.range_tombstones)))
+    .with_lost(LostUnderMerges::of(state, seqno));
     let skip = TombstoneSkip { inner: mvcc };
     // Always wrap in the range-tombstone filter: with an empty or all-invisible
     // tombstone set it suppresses nothing (a per-item visibility check), so the
@@ -1627,20 +1631,45 @@ self_cell!(
         owner: SeekableOwner,
 
         #[covariant]
-        dependent: SeekPipeline,
+        dependent: SeekScan,
     }
 );
+
+/// A seekable pipeline with the damaged ranges within its bounds.
+struct SeekScan<'a> {
+    rows: SeekPipeline<'a>,
+    lost: Option<Box<LostInScan<'a>>>,
+}
+
+impl SeekableOwner {
+    /// The damaged ranges a scan of `bounds` meets.
+    fn lost_within(
+        &self,
+        bounds: (&Bound<UserKey>, &Bound<UserKey>),
+    ) -> Option<Box<LostInScan<'_>>> {
+        LostInScan::of(
+            &self.state,
+            self.collected.range_tombstones.list(),
+            bounds,
+            self.seqno,
+        )
+    }
+}
 
 impl SeekableCell {
     fn build(owner: SeekableOwner) -> Self {
         Self::new(owner, |o| {
-            build_seek_pipeline(
+            // Before the cursors are placed: they then meet a write this took
+            // to end a loss.
+            let lost = o.lost_within((&o.lower, &o.upper));
+            let rows = build_seek_pipeline(
                 &o.state,
                 &o.collected,
                 o.lower.clone(),
                 o.upper.clone(),
                 o.seqno,
-            )
+            );
+            SeekScan { rows, lost }
         })
     }
 
@@ -1648,7 +1677,11 @@ impl SeekableCell {
     /// without rebuilding it. The owner (version snapshot + collected sources)
     /// is untouched.
     fn reseek(&mut self, ctx: &ReseekCtx) {
-        self.with_dependent_mut(|_, pipeline| pipeline.reseek(ctx));
+        self.with_dependent_mut(|owner, scan| {
+            // In this order for the reason given in `build`.
+            scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1));
+            scan.rows.reseek(ctx);
+        });
     }
 }
 
@@ -1656,13 +1689,19 @@ impl Iterator for SeekableCell {
     type Item = crate::Result<InternalValue>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|_, iter| iter.next())
+        self.with_dependent_mut(|_, SeekScan { rows, lost, .. }| match lost {
+            Some(lost) => lost.next(Side::Front, || rows.next()),
+            None => rows.next(),
+        })
     }
 }
 
 impl DoubleEndedIterator for SeekableCell {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.with_dependent_mut(|_, iter| iter.next_back())
+        self.with_dependent_mut(|_, SeekScan { rows, lost, .. }| match lost {
+            Some(lost) => lost.next(Side::Back, || rows.next_back()),
+            None => rows.next_back(),
+        })
     }
 }
 

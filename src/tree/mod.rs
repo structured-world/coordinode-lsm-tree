@@ -9,6 +9,7 @@ pub(crate) mod ingest;
 pub(crate) mod inner;
 mod level_resolve;
 mod level_stages;
+pub(crate) mod lost_versions;
 mod multi_get_read;
 pub(crate) mod read_job;
 pub mod resumable;
@@ -63,24 +64,37 @@ pub(crate) const MIN_RESERVED_HEADROOM: u64 = 1024 * 1024;
 const ADMISSION_DISK_FREE_TTL: core::time::Duration = core::time::Duration::from_secs(1);
 
 /// Iterator value guard
-pub struct Guard(crate::Result<(UserKey, UserValue)>);
+pub struct Guard(crate::Result<InternalValue>);
+
+/// The key and value of `entry`, one whose value a scan returns.
+///
+/// # Errors
+///
+/// [`Error::Damaged`](crate::Error::Damaged) when the value was lost to damage.
+#[inline]
+fn key_and_value(entry: InternalValue) -> crate::Result<KvPair> {
+    if entry.key.value_type.is_damaged() {
+        return Err(entry.key.damaged());
+    }
+    Ok((entry.key.user_key, entry.value))
+}
 
 impl IterGuard for Guard {
     fn into_inner_if(
         self,
         pred: impl Fn(&UserKey) -> bool,
     ) -> crate::Result<(UserKey, Option<UserValue>)> {
-        let (k, v) = self.0?;
+        let entry = self.0?;
 
-        if pred(&k) {
-            Ok((k, Some(v)))
+        if pred(&entry.key.user_key) {
+            key_and_value(entry).map(|(k, v)| (k, Some(v)))
         } else {
-            Ok((k, None))
+            Ok((entry.key.user_key, None))
         }
     }
 
     fn key(self) -> crate::Result<UserKey> {
-        self.0.map(|(k, _)| k)
+        self.0.map(|entry| entry.key.user_key)
     }
 
     fn size(self) -> crate::Result<u32> {
@@ -89,7 +103,7 @@ impl IterGuard for Guard {
     }
 
     fn into_inner(self) -> crate::Result<(UserKey, UserValue)> {
-        self.0
+        self.0.and_then(key_and_value)
     }
 }
 
@@ -512,7 +526,7 @@ impl Tree {
 
 /// Maps a raw merge-pipeline item into a standard-tree iterator guard.
 fn standard_guard(item: crate::Result<InternalValue>) -> IterGuardImpl {
-    IterGuardImpl::Standard(Guard(item.map(|iv| (iv.key.user_key, iv.value))))
+    IterGuardImpl::Standard(Guard(item))
 }
 
 /// A guard carrying only an error: the single item an iterator surface yields
@@ -1016,8 +1030,15 @@ impl AbstractTree for Tree {
         seqno: SeqNo,
         index: Option<(Arc<Memtable>, SeqNo)>,
     ) -> Box<dyn DoubleEndedIterator<Item = IterGuardImpl> + Send + 'static> {
-        match self.create_prefix(&prefix, seqno, index) {
-            Ok(iter) => Box::new(iter.map(|kv| IterGuardImpl::Standard(Guard(kv)))),
+        let rows = self.create_internal_prefix(
+            prefix.as_ref(),
+            seqno,
+            index,
+            self.config.merge_operator.clone(),
+            self.blob_source(),
+        );
+        match rows {
+            Ok(iter) => Box::new(iter.map(standard_guard)),
             Err(e) => Box::new(core::iter::once(error_guard(e))),
         }
     }
@@ -1028,8 +1049,8 @@ impl AbstractTree for Tree {
         seqno: SeqNo,
         index: Option<(Arc<Memtable>, SeqNo)>,
     ) -> Box<dyn DoubleEndedIterator<Item = IterGuardImpl> + Send + 'static> {
-        match self.create_range(&range, seqno, index) {
-            Ok(iter) => Box::new(iter.map(|kv| IterGuardImpl::Standard(Guard(kv)))),
+        match self.create_resolved_range(&range, seqno, index) {
+            Ok(iter) => Box::new(iter.map(standard_guard)),
             Err(e) => Box::new(core::iter::once(error_guard(e))),
         }
     }
@@ -2304,6 +2325,16 @@ impl AbstractTree for Tree {
         self.version_history.read().durable_highest_seqno()
     }
 
+    fn damaged_ranges(&self) -> crate::Result<Vec<crate::DamagedRange>> {
+        let version = self.current_version();
+        let mut lost: Vec<_> = version.listed_damaged_ranges().collect();
+        for table in version.iter_tables() {
+            table.collect_damaged_values(&mut lost)?;
+        }
+        lost.sort_by(|a, b| self.config.comparator.compare(a.start(), b.start()));
+        Ok(lost)
+    }
+
     fn oldest_retained_seqno(&self) -> SeqNo {
         // The read boundary is the persisted floor, live and after a reopen.
         self.retention_floor()
@@ -2995,6 +3026,9 @@ impl Tree {
         ) {
             return resolve_indirection(version, entry);
         }
+        if entry.key.value_type.is_damaged() {
+            return Err(entry.key.damaged());
+        }
         let seqno = entry.key.seqno;
         let key = entry.key.user_key;
         Ok(match entry.key.value_type {
@@ -3016,8 +3050,8 @@ impl Tree {
             // diverge from the source.
             ValueType::Tombstone => ScanSinceEvent::PointTombstone { key, seqno },
             ValueType::WeakTombstone => ScanSinceEvent::WeakTombstone { key, seqno },
-            ValueType::Indirection | ValueType::CellRow => {
-                unreachable!("Indirection and CellRow handled above")
+            ValueType::Indirection | ValueType::CellRow | ValueType::DamagedValue => {
+                unreachable!("Indirection, CellRow and DamagedValue handled above")
             }
         })
     }
@@ -3201,6 +3235,18 @@ impl Tree {
             }
         }
         let ref_bounds = key_range.map(|(lo, hi)| (as_ref_bound(lo), as_ref_bound(hi)));
+
+        // A change of the window that was lost cannot be delivered, nor its
+        // absence go unsaid.
+        if version.holds_damaged_ranges()
+            && let Some(lost) = version.damaged_range_within(
+                ref_bounds.unwrap_or((Bound::Unbounded, Bound::Unbounded)),
+                (target_seqno, end_seqno),
+                cmp.as_ref(),
+            )
+        {
+            return Err(crate::Error::Damaged(Box::new(lost)));
+        }
 
         // Active memtable — mapped from the frozen capture above, not walked
         // again: a second walk would reintroduce exactly the race the freeze
@@ -3541,7 +3587,9 @@ impl Tree {
     /// # Errors
     ///
     /// Returns `Err` if reading the index or a data block fails, or if an entry
-    /// is a KV-separated value (see above).
+    /// is a KV-separated value (see above). Returns
+    /// [`Error::Damaged`](crate::Error::Damaged) when a compaction recorded as
+    /// lost what may have been written since `target_seqno`.
     pub fn scan_since_seqno(
         &self,
         target_seqno: SeqNo,
@@ -3707,6 +3755,8 @@ impl Tree {
     ///
     /// - [`SnapshotBelowRetention`](crate::Error::SnapshotBelowRetention) for
     ///   a window the tree no longer holds whole (see above).
+    /// - [`Damaged`](crate::Error::Damaged) when no record left is a change, but
+    ///   a compaction recorded records of the range and window as lost.
     /// - A failed read of an index block, a data block or a separated value,
     ///   and an entry that does not decode.
     /// - The first error `predicate` returns.
@@ -4071,6 +4121,9 @@ impl Tree {
                     Ok(Some(value))
                 }
             }
+            Some((ValueType::DamagedValue, entry_seqno, _)) => {
+                Err(InternalKey::new(key, entry_seqno, ValueType::DamagedValue).damaged())
+            }
             Some((_, _, value)) => Ok(Some(value)),
             None => Ok(None),
         }
@@ -4120,6 +4173,9 @@ impl Tree {
             )
             .map(|opt| opt.map(PinnableSlice::owned));
         }
+        if entry.key.value_type.is_damaged() {
+            return Err(entry.key.damaged());
+        }
         Ok(Some(wrap(entry.value)))
     }
 
@@ -4134,6 +4190,18 @@ impl Tree {
         blob_source: impl FnOnce() -> Option<crate::blob_tree::BlobSource>,
     ) -> crate::Result<Option<crate::PinnableSlice>> {
         use crate::PinnableSlice;
+
+        if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
+            return Self::pinned_above_lost(
+                super_version,
+                key,
+                seqno,
+                merge_operator,
+                comparator,
+                blob_source,
+                lost,
+            );
+        }
 
         // Check memtables first — always Owned
         if let Some(entry) = super_version.active_memtable.get(key, seqno) {
@@ -4344,6 +4412,9 @@ impl Tree {
         seqno: SeqNo,
         comparator: &dyn crate::comparator::UserComparator,
     ) -> crate::Result<Option<InternalValue>> {
+        if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
+            return Self::entry_above_lost(super_version, key, seqno, comparator, lost);
+        }
         // Search order: active → sealed → SST (newest first). A point
         // tombstone in a newer source is authoritative — no older source
         // can contain a newer value, so returning None is correct.
@@ -4419,6 +4490,9 @@ impl Tree {
         seqno: SeqNo,
         comparator: &dyn crate::comparator::UserComparator,
     ) -> crate::Result<Option<(ValueType, SeqNo, crate::Slice)>> {
+        if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
+            return Self::value_above_lost(super_version, key, seqno, comparator, lost);
+        }
         if let Some(entry) = super_version.active_memtable.get(key, seqno) {
             let Some(entry) = ignore_tombstone_value(entry) else {
                 return Ok(None);
@@ -5944,6 +6018,19 @@ impl Tree {
         seqno: SeqNo,
         ephemeral: Option<(Arc<Memtable>, SeqNo)>,
     ) -> crate::Result<impl DoubleEndedIterator<Item = crate::Result<KvPair>> + 'static> {
+        Ok(self
+            .create_resolved_range(range, seqno, ephemeral)?
+            .map(|item| item.and_then(key_and_value)))
+    }
+
+    /// [`Self::create_range`], each key with the version it resolves to.
+    fn create_resolved_range<'a, K: AsRef<[u8]> + 'a, R: RangeBounds<K> + 'a>(
+        &self,
+        range: &'a R,
+        seqno: SeqNo,
+        ephemeral: Option<(Arc<Memtable>, SeqNo)>,
+    ) -> crate::Result<impl DoubleEndedIterator<Item = crate::Result<InternalValue>> + 'static>
+    {
         let super_version = self.get_version_for_snapshot(seqno)?;
 
         Ok(Self::create_internal_range_with_prefix_hash(
@@ -5955,11 +6042,7 @@ impl Tree {
             self.config.comparator.clone(),
             None,
             self.blob_source(),
-        )
-        .map(|item| match item {
-            Ok(kv) => Ok((kv.key.user_key, kv.value)),
-            Err(e) => Err(e),
-        }))
+        ))
     }
 
     /// Build a [`SeekableTreeIter`](crate::range::SeekableTreeIter) over
@@ -6040,10 +6123,7 @@ impl Tree {
                 self.config.merge_operator.clone(),
                 self.blob_source(),
             )?
-            .map(|item| match item {
-                Ok(kv) => Ok((kv.key.user_key, kv.value)),
-                Err(e) => Err(e),
-            }))
+            .map(|item| item.and_then(key_and_value)))
     }
 
     /// Versions visible at `seqno` under `prefix`, a merge chain resolved by

@@ -5,7 +5,7 @@
 use crate::path::Path;
 use crate::{
     BlobIndirection, InternalValue, KvSeparationOptions, SeqNo, UserKey, UserValue, ValueType,
-    coding::{Decode, Encode},
+    coding::Encode,
     compaction::{
         stream::{StreamFilter, StreamFilterVerdict},
         worker::Options,
@@ -213,8 +213,7 @@ impl<'a> ItemAccessor<'a> {
             crate::ValueType::Value | crate::ValueType::MergeOperand => Ok(self.item.value.clone()),
             crate::ValueType::Indirection => {
                 // Resolve and read the value from a blob file.
-                let mut reader = &self.item.value[..];
-                let indirection = BlobIndirection::decode_from(&mut reader)?;
+                let indirection = BlobIndirection::decode_slice(&self.item.value)?;
                 let vhandle = indirection.vhandle;
 
                 let value = self
@@ -232,8 +231,11 @@ impl<'a> ItemAccessor<'a> {
                 }
             }
             crate::ValueType::CellRow => {
-                let value = crate::blob_tree::field_row::resolve_row(&self.item.value, |vptr| {
-                    self.shared
+                let value = crate::blob_tree::field_row::resolve_row(
+                    &self.item.key,
+                    &self.item.value,
+                    |vptr| {
+                        self.shared
                         .get_indirect_value(&self.item.key.user_key, &vptr.vhandle)?
                         .ok_or_else(|| {
                             log::error!(
@@ -242,11 +244,14 @@ impl<'a> ItemAccessor<'a> {
                             );
                             crate::Error::Unrecoverable
                         })
-                })?;
+                    },
+                )?;
                 Ok(UserValue::from(value))
             }
-            crate::ValueType::WeakTombstone | crate::ValueType::Tombstone => {
-                unreachable!("tombstones are filtered out before calling filter")
+            crate::ValueType::WeakTombstone
+            | crate::ValueType::Tombstone
+            | crate::ValueType::DamagedValue => {
+                unreachable!("tombstones and lost values never reach the filter")
             }
         }
     }
@@ -539,6 +544,13 @@ impl<'a, 'b: 'a> StreamFilter for StreamFilterAdapter<'a, 'b> {
         let Some(filter) = self.filter.as_mut() else {
             return Ok(StreamFilterVerdict::Keep);
         };
+        // A row that lost a cell has no whole value to show, as a value lost
+        // to damage has none, and stays as it is.
+        if item.key.value_type.is_cell_row()
+            && crate::blob_tree::field_row::holds_lost_cell(&item.value)?
+        {
+            return Ok(StreamFilterVerdict::Keep);
+        }
 
         let verdict = filter.filter_item(
             ItemAccessor {

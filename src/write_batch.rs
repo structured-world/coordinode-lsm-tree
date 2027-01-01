@@ -219,13 +219,14 @@ impl WriteBatch {
         }
         field_row::order_fields(&mut row)?;
         let encoded = field_row::encode_row(&row)?;
-        // At most the encoded row's length, which is allocated: the sum fits.
+        // The fields may share their bytes, so memory does not bound the sum:
+        // the row just encoded, which holds each of them, does.
         #[cfg(feature = "metrics")]
         let payload = row
             .iter()
             .map(|field| match field.cell {
                 field_row::RowCell::Value(bytes) => bytes.len(),
-                field_row::RowCell::Ref { .. } => 0,
+                _ => 0,
             })
             .sum();
         self.entries.push(WriteBatchEntry::CellRow {

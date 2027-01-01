@@ -617,6 +617,10 @@ impl AbstractTree for AnyTree {
     }
 
     #[inline]
+    fn damaged_ranges(&self) -> crate::Result<Vec<crate::DamagedRange>> {
+        forward!(self.damaged_ranges())
+    }
+
     fn oldest_retained_seqno(&self) -> SeqNo {
         forward!(self.oldest_retained_seqno())
     }

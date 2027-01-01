@@ -758,9 +758,9 @@ pub(crate) fn merge_would_fit(
 /// its inputs record before any of them is read: their entries' uncompressed
 /// bytes as `probe`, a writer of the merge's output settings, bounds them,
 /// whatever codec the inputs stored them under; an output more for each key
-/// of the level below the merge ends one on and each key domain past the
-/// first its inputs hold; and the files relocating `stale` writes, linked
-/// from the outputs.
+/// of the level below the merge ends one on, each boundary it is split between
+/// threads at and each key domain past the first its inputs hold; and the files
+/// relocating `stale` writes, linked from the outputs.
 ///
 /// When the outputs split cell rows, a table of cells records the field
 /// columns its groups hold; any other table has its rows read for them.
@@ -840,6 +840,7 @@ fn recorded_table_demand(
             more_domains += key_range_domains(policy, cmp, table, &mut domains);
         }
     }
+    take_damaged_ranges(&mut load, opts, tables.iter().copied(), version, probe);
     tombstones.sort();
     tombstones.dedup();
     for rt in tombstones {
@@ -854,7 +855,22 @@ fn recorded_table_demand(
     }
     load.cell_columns = cells.columns_with(&CellShapes::default());
     let cut_keys = super::flavour::output_cut_keys(version, opts, payload).len() as u64;
-    Ok(probe.rewrite_bound(&load, cut_keys + domain_count - 1))
+    // Each part a merge is split into ends an output, and clips what reaches
+    // over its boundaries to them. They are keys of tables that need not be
+    // inputs, so they may be longer than any of these hold.
+    #[cfg(feature = "std")]
+    let split = {
+        let boundaries = split_boundaries(version, opts, payload, &tables, !stale.is_empty());
+        if load.damaged_ranges > 0 || load.range_tombstones > 0 {
+            let longest = boundaries.iter().map(|key| key.len() as u64).max();
+            load.longest_key = load.longest_key.max(longest.unwrap_or(0));
+        }
+        boundaries.len() as u64
+    };
+    // no-std: a merge is never split.
+    #[cfg(not(feature = "std"))]
+    let split = 0;
+    Ok(probe.rewrite_bound(&load, cut_keys + split + domain_count - 1))
 }
 
 /// The bytes a full compaction of `tree` at `version` writes, bounded as the
@@ -1230,15 +1246,104 @@ fn merge_estimate(
     )
 }
 
+/// The ranges of keys `tables` of `version` list as lost within `[lower, upper)`,
+/// `None` for an end of the key space, without what a range tombstone every
+/// servable snapshot sees has deleted since; and whether that is anything.
+fn damaged_ranges_left<'t>(
+    opts: &Options,
+    tables: impl Iterator<Item = &'t Table>,
+    version: &Version,
+    (lower, upper): (Option<&UserKey>, Option<&UserKey>),
+) -> (Vec<crate::DamagedRange>, bool) {
+    if !version.holds_damaged_ranges() {
+        return (Vec::new(), false);
+    }
+    let comparator = opts.config.comparator.as_ref();
+    let ranges: Vec<_> = tables
+        .flat_map(Table::listed_damaged_ranges)
+        .filter_map(|range| match lower {
+            Some(lower) => range.part_from_key(lower, comparator),
+            None => Some(range),
+        })
+        .filter_map(|range| match upper {
+            Some(upper) => range.part_before_key(upper, comparator),
+            None => Some(range),
+        })
+        .collect();
+    if ranges.is_empty() {
+        return (ranges, false);
+    }
+    let mut tombstones = collect_version_tombstones(version);
+    tombstones.retain(|rt| rt.visible_at(opts.gc_watermark));
+    let mut deleted = false;
+    let mut left = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let parts = range.clone().not_deleted_by(tombstones.iter(), comparator);
+        deleted |= parts != [range];
+        left.extend(parts);
+    }
+    (left, deleted)
+}
+
+/// Takes into `load` what a merge of `tables` of `version` may list as lost.
+/// The tombstones of the whole version cut the ranges, and which of them a
+/// merge's watermark lets do it is not asked: the bound holds for any.
+fn take_damaged_ranges<'t>(
+    load: &mut crate::table::writer::RewriteLoad,
+    opts: &Options,
+    tables: impl Iterator<Item = &'t Table>,
+    version: &Version,
+    probe: &crate::table::multi_writer::BoundProbe,
+) {
+    if !version.holds_damaged_ranges() {
+        return;
+    }
+    let ranges: Vec<_> = tables.flat_map(Table::listed_damaged_ranges).collect();
+    if ranges.is_empty() {
+        return;
+    }
+    let tombstones = collect_version_tombstones(version);
+    let comparator = opts.config.comparator.as_ref();
+    for part in ranges
+        .iter()
+        .flat_map(|range| range.room_of_parts(tombstones.iter(), comparator))
+    {
+        load.take_damaged_range(&part, probe.filter_hashes_bound(part.start()));
+    }
+}
+
+/// What every table of `version` lost, for the decisions that read the rows of
+/// a key as all it has.
+fn every_damaged_range(opts: &Options, version: &Version) -> Vec<crate::DamagedRange> {
+    damaged_ranges_left(opts, version.iter_tables(), version, (None, None)).0
+}
+
+/// What the inputs that are `taken` over by the outputs lost within `bounds`,
+/// for the outputs to list; and whether a deletion took any of it out. The
+/// snapshots below that deletion then have nothing left to fail with, so a
+/// merge that took some out refuses them, as one that collected a version does.
+fn input_damaged_ranges(
+    opts: &Options,
+    taken: impl Fn(&Table) -> bool,
+    version: &Version,
+    bounds: (Option<&UserKey>, Option<&UserKey>),
+) -> (Vec<crate::DamagedRange>, bool) {
+    damaged_ranges_left(
+        opts,
+        version.iter_tables().filter(|table| taken(table)),
+        version,
+        bounds,
+    )
+}
+
 fn create_compaction_stream<'a>(
+    opts: &Options,
     version: &Version,
     to_compact: &[TableId],
-    gc_watermark: SeqNo,
-    merge_operator: Option<Arc<dyn crate::merge_operator::MergeOperator>>,
-    comparator: crate::comparator::SharedComparator,
     pace: Option<&crate::table::util::Pacer>,
     carry: Option<&crate::table::group_carry::CarryTarget>,
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
+    let comparator = &opts.config.comparator;
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
     let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
@@ -1296,10 +1401,11 @@ fn create_compaction_stream<'a>(
         let prefix = inputs_common_prefix(version, |id| to_compact.contains(id));
         Some(
             CompactionStream::new(
-                Merger::new(readers, comparator).with_common_prefix(prefix),
-                gc_watermark,
+                Merger::new(readers, comparator.clone()).with_common_prefix(prefix),
+                opts.gc_watermark,
             )
-            .with_merge_operator(merge_operator),
+            .with_merge_operator(opts.config.merge_operator.clone())
+            .with_damaged_ranges(every_damaged_range(opts, version), comparator),
         )
     } else {
         None
@@ -1314,20 +1420,15 @@ fn create_compaction_stream<'a>(
 /// slice. The bounds must partition the key space across sub-compactions
 /// (`Excluded(lo)..=Included(hi)`) so every entry lands in exactly one.
 #[cfg(feature = "std")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the serial stream's inputs plus the range and the carry plan"
-)]
 fn create_bounded_compaction_stream<'a>(
+    opts: &Options,
     version: &'a Version,
     to_compact: &HashSet<TableId>,
     bounds: (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
-    gc_watermark: SeqNo,
-    merge_operator: Option<Arc<dyn crate::merge_operator::MergeOperator>>,
-    comparator: crate::comparator::SharedComparator,
     pace: Option<&crate::table::util::Pacer>,
     carry: Option<&crate::table::group_carry::CarryTarget>,
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
+    let comparator = &opts.config.comparator;
     let mut readers: Vec<CompactionReader<'_>> = vec![];
     let mut found = 0;
     let rowless = inputs_without_written_rows(version, |id| to_compact.contains(id), pace);
@@ -1372,21 +1473,23 @@ fn create_bounded_compaction_stream<'a>(
     Ok((found == to_compact.len()).then(|| {
         let prefix = inputs_common_prefix(version, |id| to_compact.contains(id));
         CompactionStream::new(
-            Merger::new(readers, comparator).with_common_prefix(prefix),
-            gc_watermark,
+            Merger::new(readers, comparator.clone()).with_common_prefix(prefix),
+            opts.gc_watermark,
         )
-        .with_merge_operator(merge_operator)
+        .with_merge_operator(opts.config.merge_operator.clone())
+        .with_damaged_ranges(every_damaged_range(opts, version), comparator)
     }))
 }
 
-/// The inputs a merge takes no row of: tables of range tombstones alone, whose
-/// one entry the writer made up. Written beside other rows it could not be told
-/// from a weak deletion somebody asked for.
+/// The inputs a merge takes no row of: tables of range tombstones or of damaged
+/// ranges alone, whose one entry the writer made up. Written beside other rows
+/// it could not be told from a weak deletion somebody asked for.
 ///
-/// One tied with an entry of its key stays: a range tombstone hides only what
-/// is strictly older, so at that key it is this entry a read finds first, and
-/// without it the merge would bring the other one back. The other may lie in a
-/// table the merge does not take, so every table that can hold it is asked.
+/// One of range tombstones tied with an entry of its key stays: a range
+/// tombstone hides only what is strictly older, so at that key it is this entry
+/// a read finds first, and without it the merge would bring the other one back.
+/// The other may lie in a table the merge does not take, so every table that can
+/// hold it is asked.
 ///
 /// `pace` is told of the reads of inputs alone: it counts the run's input
 /// bytes.
@@ -1401,6 +1504,9 @@ fn inputs_without_written_rows(
         .iter_tables()
         .filter(|table| is_input(&table.id()))
         .filter(|table| {
+            if table.holds_marks_alone() {
+                return true;
+            }
             // One that cannot be read is left for the merge to fail on.
             let made_up = table.holds_no_written_entry(pace).unwrap_or(None);
             made_up.is_some_and(|(key, seqno)| {
@@ -1880,9 +1986,12 @@ impl OutsideSpans {
                 .flat_map(|level| level.iter())
                 .flat_map(|run| run.iter())
                 .filter(|t| !input_ids.contains(&t.id()))
-                .map(|t| {
+                .flat_map(|t| {
                     let kr = &t.metadata.key_range;
-                    (kr.min().clone(), kr.max().clone())
+                    // What a table lost can reach past the keys it has.
+                    t.listed_damaged_ranges()
+                        .map(|range| (range.start().clone(), range.end_key().clone()))
+                        .chain(core::iter::once((kr.min().clone(), kr.max().clone())))
                 })
                 .collect(),
             cmp,
@@ -2006,6 +2115,30 @@ fn boundary_candidates(
     keys.dedup_by(|a, b| comparator.compare(a, b).is_eq());
     keys.pop();
     keys
+}
+
+/// The keys the merge of `tables` by `payload` is split at, to run on several
+/// threads; none when it runs on one: a small merge, one that relocates blob
+/// files, or one into a level without boundaries.
+#[cfg(feature = "std")]
+fn split_boundaries<T: core::borrow::Borrow<Table>>(
+    version: &Version,
+    opts: &Options,
+    payload: &CompactionPayload,
+    tables: &[T],
+    relocating: bool,
+) -> Vec<UserKey> {
+    let threads = opts.config.compaction_threads;
+    let input_bytes = || -> u64 { tables.iter().map(|table| table.borrow().file_size()).sum() };
+    if threads < 2 || relocating || input_bytes() < opts.config.subcompaction_min_bytes {
+        return Vec::new();
+    }
+    subcompaction_boundaries(
+        version,
+        payload.dest_level.into(),
+        threads,
+        &opts.config.comparator,
+    )
 }
 
 /// Interior split-boundary keys for a parallel compaction, derived from the
@@ -2754,6 +2887,13 @@ fn run_tight_space_compaction(
         tombstones.range_tombstone_bytes += start + end;
         tombstones.longest_key = tombstones.longest_key.max(start).max(end);
     }
+    take_damaged_ranges(
+        &mut tombstones,
+        opts,
+        inputs.iter(),
+        &latest.version,
+        &probe,
+    );
 
     drop(latest);
     drop(version_history_lock);
@@ -3208,10 +3348,7 @@ fn run_tight_space_compaction(
             #[cfg(feature = "page_ecc")]
             let heal_locks: Vec<Arc<parking_lot::Mutex<()>>> = current_views
                 .iter()
-                .filter(|v| {
-                    comparator.compare(v.metadata.key_range.max(), boundary)
-                        != core::cmp::Ordering::Less
-                })
+                .filter(|view| !ends_before(view, boundary))
                 .map(Table::heal_lock_arc)
                 .collect();
             #[cfg(feature = "page_ecc")]
@@ -3277,9 +3414,7 @@ fn run_tight_space_compaction(
             let mut removed_ids: Vec<TableId> = Vec::new();
             let mut next_views: Vec<Table> = Vec::new();
             for view in &current_views {
-                if comparator.compare(view.metadata.key_range.max(), boundary)
-                    == core::cmp::Ordering::Less
-                {
+                if ends_before(view, boundary) {
                     removed_ids.push(view.id());
                 } else {
                     // Open the restricted view over the same physical SST. This is an
@@ -3577,6 +3712,16 @@ fn run_tight_space_compaction(
     })
 }
 
+/// Whether every row of `table` lies below `key`: a slice that ends before the
+/// key has consumed the table, and one that does not keeps a view of the rest.
+#[cfg(feature = "std")]
+fn ends_before(table: &Table, key: &UserKey) -> bool {
+    table
+        .comparator
+        .compare(table.metadata.key_range.max(), key)
+        == core::cmp::Ordering::Less
+}
+
 /// Per-slice relocation inputs for the tight-space blob-defrag path: the stale
 /// blob files to rewrite and, per file, the absolute data-section offset to
 /// resume its scan at (the prior slice's consumed frontier, with everything
@@ -3688,12 +3833,10 @@ fn run_subcompaction(
     let answered = answered_span(&bounds);
     // This range's writer does not wait for a boundary past its upper bound,
     // which another range's writer reaches.
-    let range_upper = match &bounds.1 {
-        core::ops::Bound::Included(upper) | core::ops::Bound::Excluded(upper) => {
-            Some(upper.clone())
-        }
+    let [range_lower, range_upper] = [&bounds.0, &bounds.1].map(|bound| match bound {
+        core::ops::Bound::Included(key) | core::ops::Bound::Excluded(key) => Some(key.clone()),
         core::ops::Bound::Unbounded => None,
-    };
+    });
 
     // Row groups and data blocks of this range the merge leaves as they were
     // are copied into the output instead of being encoded again (see
@@ -3716,12 +3859,10 @@ fn run_subcompaction(
     let pace = input_pacer(opts);
 
     let Some(mut merge_iter) = create_bounded_compaction_stream(
+        opts,
         version,
         &payload.table_ids,
         bounds,
-        opts.gc_watermark,
-        opts.config.merge_operator.clone(),
-        opts.config.comparator.clone(),
         Some(&pace),
         carry.as_ref(),
     )?
@@ -3840,7 +3981,8 @@ fn run_subcompaction(
         opts.gc_watermark,
         opts.config.comparator.clone(),
         Arc::clone(&gc_balance),
-    );
+    )
+    .with_damaged_ranges(every_damaged_range(opts, version));
 
     // block_parallel = false: this sub-compaction already runs on a pool thread,
     // so its block compression must stay serial (nested-pool deadlock otherwise).
@@ -3860,7 +4002,7 @@ fn run_subcompaction(
         rc,
         deferred,
     )?;
-    if let Some(upper) = range_upper {
+    if let Some(upper) = range_upper.clone() {
         table_writer.limit_cut_alignment(upper);
     }
     let mut compactor: Box<dyn CompactionFlavour> = match relocation {
@@ -3977,6 +4119,13 @@ fn run_subcompaction(
             compactor.write_range_tombstones(&output_rts, outside);
         }
     }
+    let (damaged, mut loss_deleted) = input_damaged_ranges(
+        opts,
+        |table| payload.table_ids.contains(&table.id()),
+        version,
+        (range_lower.as_ref(), range_upper.as_ref()),
+    );
+    compactor.write_damaged_ranges(damaged);
 
     let mut matcher = compactor.carrying().and(carry.as_ref()).map(|carry| {
         super::carry::CarryMatcher::new(Arc::clone(&carry.queue), opts.config.comparator.clone())
@@ -4086,6 +4235,24 @@ fn run_subcompaction(
         _ => super::carry::Carried::default(),
     };
     if let Some(end) = governor.as_deref().and_then(governor::SliceGovernor::end) {
+        // An input whose rows all lie below the end is removed with this slice,
+        // so all it lost is taken over now, past the end too; one that is kept
+        // goes on listing the rest itself.
+        let mut damaged = Vec::new();
+        loss_deleted = false;
+        for (consumed, upper) in [(true, None), (false, Some(end))] {
+            let (left, deleted) = input_damaged_ranges(
+                opts,
+                |table| {
+                    payload.table_ids.contains(&table.id()) && ends_before(table, end) == consumed
+                },
+                version,
+                (range_lower.as_ref(), upper),
+            );
+            damaged.extend(left);
+            loss_deleted |= deleted;
+        }
+        compactor.write_damaged_ranges(damaged);
         compactor.end_before(end.clone());
     }
     let mut produced = compactor.produce(opts, dst_lvl, blob_frag_map, extra_blob_files)?;
@@ -4094,7 +4261,7 @@ fn run_subcompaction(
     if filter_marker.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produced.mark_filter_transformed();
     }
-    if gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
+    if loss_deleted || gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produced.mark_collected_below_watermark();
     }
     Ok(produced)
@@ -4625,6 +4792,8 @@ fn plan_merge_on_read(
         // starts at its bound — and the relocation would additionally copy the
         // punched prefix and publish it unrestricted.
         || source.restrict_lower_bound().is_some()
+        // The relocation would list no damaged range.
+        || source.lists_damage()
     {
         return Ok(None);
     }
@@ -4925,28 +5094,18 @@ fn merge_tables(
     // falls through to the serial path below.
     #[cfg(feature = "std")]
     {
-        let threads = opts.config.compaction_threads;
         let dst_lvl: usize = payload.canonical_level.into();
 
         // Only KV-separated trees with blob files to relocate get here with a
         // non-empty set; that path is not split.
         let relocating = !blob_files_to_rewrite.is_empty();
-
-        let total_input_bytes: u64 = tables.iter().map(Table::file_size).sum();
-
-        let boundaries = if threads > 1
-            && !relocating
-            && total_input_bytes >= opts.config.subcompaction_min_bytes
-        {
-            subcompaction_boundaries(
-                &current_super_version.version,
-                payload.dest_level as usize,
-                threads,
-                &opts.config.comparator,
-            )
-        } else {
-            Vec::new()
-        };
+        let boundaries = split_boundaries(
+            &current_super_version.version,
+            opts,
+            payload,
+            &tables,
+            relocating,
+        );
 
         if !boundaries.is_empty() {
             let blobs_folder = opts.config.path.join(BLOBS_FOLDER);
@@ -5181,11 +5340,9 @@ fn merge_tables(
     };
 
     let Some(mut merge_iter) = create_compaction_stream(
+        opts,
         &current_super_version.version,
         &payload.table_ids.iter().copied().collect::<Vec<_>>(),
-        opts.gc_watermark,
-        opts.config.merge_operator.clone(),
-        opts.config.comparator.clone(),
         Some(&pace),
         carry.as_ref(),
     )?
@@ -5428,6 +5585,13 @@ fn merge_tables(
         );
         compactor.write_range_tombstones(&input_range_tombstones, outside);
     }
+    let (damaged, loss_deleted) = input_damaged_ranges(
+        opts,
+        |table| payload.table_ids.contains(&table.id()),
+        &current_super_version.version,
+        (None, None),
+    );
+    compactor.write_damaged_ranges(damaged);
 
     // Every row the merge emits goes to the output through here: written, or,
     // when a run of them is an input's row group or data block as it was
@@ -5476,7 +5640,8 @@ fn merge_tables(
             opts.gc_watermark,
             opts.config.comparator.clone(),
             Arc::clone(&gc_balance),
-        );
+        )
+        .with_damaged_ranges(every_damaged_range(opts, &current_super_version.version));
 
         let mut idx = 0_usize;
         let mut starts_key = false;
@@ -5611,7 +5776,7 @@ fn merge_tables(
     if filter_marker.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produce_output.mark_filter_transformed();
     }
-    if gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
+    if loss_deleted || gc_balance.load(core::sync::atomic::Ordering::Relaxed) > 0 {
         produce_output.mark_collected_below_watermark();
     }
 
