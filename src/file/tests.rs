@@ -96,18 +96,21 @@ fn a_read_issued_in_parts_returns_what_one_request_returns() -> crate::Result<()
         (4_097, (1 << 21) + 13),
         (0, bytes.len()),
     ] {
-        let split = read_exact_split(&file, offset as u64, size)?;
-        assert_eq!(
-            &*split,
-            &bytes[offset..offset + size],
-            "{size} bytes at {offset}"
-        );
-        assert_eq!(&*split, &*read_exact(&file, offset as u64, size)?);
+        // Past the most parts there are, the read is issued in those.
+        for parts in [0, 1, 2, 3, 4, 5, u8::MAX] {
+            let split = read_exact_split(&file, offset as u64, size, parts)?;
+            assert_eq!(
+                &*split,
+                &bytes[offset..offset + size],
+                "{size} bytes at {offset} in {parts}"
+            );
+            assert_eq!(&*split, &*read_exact(&file, offset as u64, size)?);
+        }
     }
 
-    let err = read_exact_split(&file, 10, bytes.len()).unwrap_err();
+    let err = read_exact_split(&file, 10, bytes.len(), 4).unwrap_err();
     assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof);
-    let err = read_exact_split(&file, u64::MAX - 1, 16).unwrap_err();
+    let err = read_exact_split(&file, u64::MAX - 1, 16, 4).unwrap_err();
     assert!(matches!(
         err.kind(),
         crate::io::ErrorKind::InvalidInput | crate::io::ErrorKind::UnexpectedEof
@@ -215,6 +218,46 @@ fn checksum_with_zeroed_extents_is_that_of_the_punched_file() -> crate::Result<(
         }
     }
     assert_eq!(std::fs::read(&path)?, bytes, "the file is only read");
+    Ok(())
+}
+
+/// A read of more than the device takes at once tells before any of it is
+/// brought in when the page cache does not hold it: asked to read without
+/// waiting, the kernel read a cold 2 MiB from the device, for 9 ms. Held, it is
+/// read and nothing is told.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_cold_read_tells_before_the_device_is_asked() -> crate::Result<()> {
+    const LEN: usize = 2 << 20;
+
+    // On the disk under the build's own folder: a memory file system keeps
+    // the pages a drop asks to free, and no read is cold.
+    let dir = crate::table::tests::build_disk_folder()?;
+    let path = dir.path().join("large.bin");
+    let bytes: Vec<u8> = (0..2_u32 << 20)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    std::fs::write(&path, &bytes)?;
+    let file = File::open(&path)?;
+    file.sync_all()?;
+    if crate::table::tests::refuses_nowait(&file)? || !crate::table::tests::evicts(&file)? {
+        return Ok(());
+    }
+    let held = || {
+        (0..LEN as u64)
+            .step_by(4_096)
+            .filter(|&at| is_warm(&file, at) != Some(false))
+            .count()
+    };
+
+    assert_eq!(held(), 0, "the case under test: nothing is held");
+    let mut when_told = None;
+    let read = read_exact_or(&file, 0, LEN, |refused| when_told = Some((refused, held())))?;
+    assert_eq!(when_told, Some((false, 0)), "told before anything was read");
+    assert_eq!(*read, bytes[..]);
+
+    let read = read_exact_or(&file, 0, LEN, |_| panic!("nothing to wait for"))?;
+    assert_eq!(*read, bytes[..]);
     Ok(())
 }
 

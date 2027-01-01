@@ -485,6 +485,9 @@ mod slice_windows;
 pub mod stop_signal;
 
 mod format_version;
+// no-std: no threads to tell apart, one shard.
+#[cfg(feature = "std")]
+mod thread_shard;
 mod time;
 mod tree;
 
@@ -495,6 +498,9 @@ pub use time::Clock;
 pub use time::SystemClock;
 #[cfg(not(feature = "std"))]
 pub use time::set_clock;
+
+#[cfg(feature = "std")]
+pub use byteview::{DEFAULT_READ_BUFFER_SIZE, read_buffer_size, set_read_buffer_size};
 
 /// Utility functions
 pub mod util;

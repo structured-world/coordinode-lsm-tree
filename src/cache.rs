@@ -53,6 +53,28 @@ impl HeldBlock<'_> {
     }
 }
 
+/// A row lookup aimed at its entry (see [`ShardedCache::place`]).
+pub(crate) struct AimedRow<'a>(crate::sharded_cache::Aimed<'a, CacheKey, Item>);
+
+impl AimedRow<'_> {
+    /// What `take` takes of the row where the cache holds it, if it is one of
+    /// `user_key`.
+    #[inline]
+    fn take<R>(&self, user_key: &[u8], take: impl FnOnce(&InternalValue) -> R) -> Option<R> {
+        row_of(&*self.0.get_held()?, user_key).map(take)
+    }
+}
+
+/// The row `item` holds, if it is one of `user_key`. A row of a different key
+/// hashed to the same entry is a miss, so the caller does the real lookup.
+#[inline]
+fn row_of<'a>(item: &'a Item, user_key: &[u8]) -> Option<&'a InternalValue> {
+    match item {
+        Item::Row(iv) if crate::comparator::same_user_key(&iv.key.user_key, user_key) => Some(iv),
+        _ => None,
+    }
+}
+
 impl core::ops::Deref for HeldBlock<'_> {
     type Target = Block;
 
@@ -1686,55 +1708,45 @@ impl Cache {
         )
     }
 
-    /// Looks up the cached point-read result for `user_key` in SST `id`. The
-    /// stored key is verified against `user_key` so a hash collision on the
-    /// cache slot is rejected (returns `None`) rather than serving a wrong value.
-    /// `key_hash` is the same hash the bloom filter uses, so the caller passes
-    /// the value it already computed.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn get_row(
+    /// Looks up the cached point-read result for `user_key` in SST `id` and
+    /// returns what `take` takes of it, or
+    /// returns the place [`Self::insert_row`] puts it at once read, so its
+    /// key is hashed once. A row of another key with the same hash is not
+    /// served: the stored key is compared with `user_key`. `key_hash` is the
+    /// hash the table's filter is asked for.
+    pub(crate) fn get_row<R>(
         &self,
         id: GlobalTableId,
         key_hash: u64,
         user_key: &[u8],
-    ) -> Option<InternalValue> {
-        if !self.row_cache_enabled {
-            return None;
-        }
-        let key: CacheKey = (TAG_ROW, id.tree_id(), id.table_id(), key_hash).into();
-        self.take(&key, true, |item| match item {
-            Item::Row(iv) if crate::comparator::same_user_key(&iv.key.user_key, user_key) => {
-                Some(iv.clone())
-            }
-            // Hash collision (a different key hashed to this slot) or a foreign
-            // item kind: treat as a miss so the caller does the real lookup.
-            _ => None,
-        })
+        take: impl FnOnce(&InternalValue) -> R,
+    ) -> Result<R, AimedRow<'_>> {
+        let place = AimedRow(
+            self.data
+                .place((TAG_ROW, id.tree_id(), id.table_id(), key_hash).into()),
+        );
+        place.take(user_key, take).ok_or(place)
     }
 
     /// Caches the resolved point-read result (`user_key`, `seqno`,
-    /// `value_type`, `value`) for SST `id`, keyed by `key_hash`, and returns
-    /// the bytes it copied to own the row (zero when the row cache is off or
-    /// the row is too heavy to admit). Only a newest-version result (from a
+    /// `value_type`, `value`) at its `place`, and returns the bytes it copied
+    /// to own the row (zero when the row is not admitted). For a cache that
+    /// keeps rows: a reader of one that does not takes no place. Only a
+    /// newest-version result (from a
     /// latest-version read) should be inserted, so the seqno-visibility check
     /// on lookup stays correct. SSTs are immutable, so an entry stays valid
     /// until its SST is compacted away (after which its `table_id` is never
     /// read again and the entry ages out of the cache).
-    #[doc(hidden)]
     #[must_use = "the bytes copied belong to the reading caller's gather count"]
-    pub fn insert_row(
+    pub(crate) fn insert_row(
         &self,
-        id: GlobalTableId,
-        key_hash: u64,
+        place: AimedRow<'_>,
         user_key: &[u8],
         seqno: crate::SeqNo,
         value_type: crate::ValueType,
         value: &[u8],
     ) -> usize {
-        if !self.row_cache_enabled {
-            return 0;
-        }
+        debug_assert!(self.row_cache_enabled);
         // A row the cache cannot keep at all is refused first, before its key
         // is looked up or remembered: a value that big is re-read as often as
         // any other, and each of those reads would otherwise take the shard's
@@ -1746,12 +1758,11 @@ impl Cache {
             self.refuse(weight);
             return 0;
         }
-        let cache_key: CacheKey = (TAG_ROW, id.tree_id(), id.table_id(), key_hash).into();
         // A row is taken at once while its shard has room, and into a full
         // one only on its second miss: a key read once then costs a
         // fingerprint, not a copy of the row, an insert and the eviction of
         // something that may be read again.
-        if !self.data.admit(&cache_key, weight) {
+        if !self.data.admit_at(&place.0, weight) {
             return 0;
         }
         // The point-read path hands over a key and value that may be SUBSLICES
@@ -1774,7 +1785,7 @@ impl Cache {
         // read beside many cold keys was evicted by their blocks before its
         // key came back, and nine reads in ten of such a set found no row.
         self.data
-            .insert_with_priority(cache_key, Item::Row(iv), Priority::Normal);
+            .insert_at(place.0, Item::Row(iv), Priority::Normal);
         user_key.len() + value.len()
     }
 

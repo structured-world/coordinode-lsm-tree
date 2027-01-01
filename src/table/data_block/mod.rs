@@ -19,6 +19,7 @@ use crate::io::{LittleEndian, ReadBytesExt};
 use crate::key::InternalKey;
 use crate::table::block::hash_index::{MARKER_CONFLICT, MARKER_FREE};
 use crate::table::util::{SliceIndexes, compare_prefixed_slice};
+use crate::value::KeyVersion;
 use crate::{InternalValue, SeqNo, Slice, ValueType};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -31,14 +32,23 @@ fn undecodable_entry() -> crate::Error {
     crate::Error::InvalidHeader("data block: an entry does not decode")
 }
 
-/// The value-only result of a point read: the matched entry's value type,
-/// seqno and value, the value a slice of the block's bytes.
-pub(crate) fn value_of(item: &DataBlockParsedItem, bytes: &Slice) -> (ValueType, SeqNo, Slice) {
-    let value = item
-        .value
-        .as_ref()
-        .map_or_else(Slice::empty, |v| bytes.slice(v.0..v.1));
-    (item.value_type, item.seqno, value)
+/// The value-only result of a point read: the matched entry's version, its
+/// value a slice of the block's bytes.
+pub(crate) fn value_of(item: &DataBlockParsedItem, bytes: &Slice) -> KeyVersion {
+    KeyVersion {
+        value: item
+            .value
+            .as_ref()
+            .map_or_else(Slice::empty, |v| bytes.slice(v.0..v.1)),
+        seqno: item.seqno,
+        value_type: item.value_type,
+    }
+}
+
+/// [`value_of`] as the block's public reads return it.
+fn value_parts(item: &DataBlockParsedItem, bytes: &Slice) -> (ValueType, SeqNo, Slice) {
+    let version = value_of(item, bytes);
+    (version.value_type, version.seqno, version.value)
 }
 
 impl Decodable<DataBlockParsedItem> for InternalValue {
@@ -1095,19 +1105,7 @@ impl DataBlock {
         seqno: SeqNo,
         comparator: &crate::comparator::SharedComparator,
     ) -> crate::Result<Option<(ValueType, SeqNo, Slice)>> {
-        self.point_read_value_hashed(needle, None, seqno, comparator)
-    }
-
-    /// [`Self::point_read_value`], given the needle's hash as
-    /// [`Self::point_read_hashed`] takes it.
-    pub(crate) fn point_read_value_hashed(
-        &self,
-        needle: &[u8],
-        key_hash: Option<u64>,
-        seqno: SeqNo,
-        comparator: &crate::comparator::SharedComparator,
-    ) -> crate::Result<Option<(ValueType, SeqNo, Slice)>> {
-        self.point_read_with(needle, key_hash, seqno, comparator, None, value_of)
+        self.point_read_with(needle, None, seqno, comparator, None, value_parts)
     }
 
     /// [`Self::point_read_found`] on a data block whose role was checked and
@@ -1209,7 +1207,7 @@ impl DataBlock {
             seqno,
             comparator,
             Some((slot, is_entry)),
-            value_of,
+            value_parts,
         )
     }
 
@@ -1309,8 +1307,11 @@ impl DataBlock {
             seek_data_block(&mut decoder, needle, seqno, comparator);
         }
 
-        // Linear scan (forward-only; the decoder is its own Iterator).
-        for item in decoder.by_ref() {
+        // Linear scan (forward-only; the decoder is its own Iterator). An entry
+        // is looked at where it was parsed to: moved out, its fields just
+        // stored one by one are loaded two at a time, and each of those loads
+        // waits for the stores to reach the cache.
+        while let Some(item) = &decoder.next() {
             match item.compare_key(needle, &self.inner.data, comparator.as_ref()) {
                 core::cmp::Ordering::Greater => {
                     // We are past our searched key
@@ -1329,7 +1330,7 @@ impl DataBlock {
                 continue;
             }
 
-            return Some(extract(&item, &self.inner.data));
+            return Some(extract(item, &self.inner.data));
         }
 
         None

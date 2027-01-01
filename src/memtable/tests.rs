@@ -182,6 +182,41 @@ fn rwlock_read_while_read_held_succeeds() {
     });
 }
 
+/// A memtable no range was deleted in answers without its tombstones' lock,
+/// which every read of the tree would otherwise write to, and asks them from
+/// the first deletion on.
+#[test]
+fn a_memtable_without_range_tombstones_answers_past_their_lock() {
+    let mt = new_memtable(0);
+    let (answered_tx, answered_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let writing = mt.range_tombstones.write();
+        let mt = &mt;
+        scope.spawn(move || {
+            let mut met = 0;
+            mt.for_each_range_tombstone_containing(b"f", |_| met += 1);
+            let answers = (
+                mt.is_key_suppressed_by_range_tombstone(b"f", 5, SeqNo::MAX),
+                mt.range_tombstone_count(),
+                mt.range_tombstones_sorted().len(),
+                met,
+            );
+            // Nobody takes it once the wait below is over.
+            let _ = answered_tx.send(answers);
+        });
+        let answers = answered_rx.recv_timeout(std::time::Duration::from_secs(10));
+        // Let go of before the check: the thread is joined either way.
+        drop(writing);
+        assert_eq!(answers, Ok((false, 0, 0, 0)));
+    });
+
+    let _ = mt.insert_range_tombstone(b"a".to_vec().into(), b"m".to_vec().into(), 10);
+    assert!(mt.is_key_suppressed_by_range_tombstone(b"f", 5, SeqNo::MAX));
+    assert!(!mt.is_key_suppressed_by_range_tombstone(b"n", 5, SeqNo::MAX));
+    assert_eq!(mt.range_tombstone_count(), 1);
+    assert_eq!(mt.range_tombstones_sorted().len(), 1);
+}
+
 #[test]
 #[expect(clippy::expect_used, reason = "tests use expect for thread join")]
 fn suppression_queries_concurrent_readers_no_panic() {

@@ -192,7 +192,11 @@ fn column_word(z: &[u8], word_index: usize) -> Option<u64> {
 /// because it costs nothing measurable either and it starts to matter as `r`
 /// grows past a line's worth of words, but the packing's payoff is the ~6x
 /// memory reduction, not this.
-#[inline]
+///
+/// Out of line: it takes all it needs in registers, where in the middle of a
+/// probe its loop is short of them and reads its operands back from memory at
+/// every column.
+#[inline(never)]
 pub(crate) fn walk_band<const EARLY_OUT: bool>(
     z: &[u8],
     r: u8,

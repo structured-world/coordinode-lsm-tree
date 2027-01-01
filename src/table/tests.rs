@@ -12094,10 +12094,21 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
         assert_eq!(*read_ahead, crate::file_accessor::ReadAhead::Off, "advice");
         tree.0.runtime_config.set_io_strategy(in_parts);
         let cold = table.cold_reads();
-        assert_eq!(cold.splits, large_blocks, "in parts under BFQ");
+        assert_eq!(cold.parts > 1, large_blocks, "in parts under BFQ");
+        // In as many as a read may run threads.
+        for (threads, parts) in [(3, 3), (1, 1), (0, 1), (64, 4)] {
+            tree.update_runtime_config(|runtime| runtime.read_threads = threads)?;
+            let in_parts = crate::file::may_split(crate::file::SPLIT_MIN, table.cold_reads());
+            assert_eq!(in_parts, large_blocks && parts > 1, "{threads} threads");
+            if large_blocks {
+                // Below two is one request.
+                let issued = table.cold_reads().parts.max(1);
+                assert_eq!(issued, parts, "{threads} threads");
+            }
+        }
         for strategy in [not_idling, whole, unknown] {
             tree.0.runtime_config.set_io_strategy(strategy);
-            assert!(!table.cold_reads().splits, "whole");
+            assert!(table.cold_reads().parts <= 1, "whole");
         }
     }
     Ok(())
@@ -12187,7 +12198,7 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
         .runtime_config
         .set_io_strategy(crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)));
     for table in tree.current_version().iter_tables() {
-        assert!(table.cold_reads().splits, "the lookups read in parts");
+        assert_eq!(table.cold_reads().parts, 4, "the lookups read in parts");
         let file = std::fs::File::open(&*table.path)?;
         file.sync_all()?;
         file.hint(crate::fs::FileHint::WriteOnce)?;

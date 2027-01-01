@@ -22,6 +22,17 @@ impl UnfilledSlice {
         }
     }
 
+    /// [`Self::new`] for a value: `Bytes` frees its memory itself, so none is
+    /// kept.
+    pub(crate) fn for_value(len: usize) -> Self {
+        Self::new(len)
+    }
+
+    /// Memory for what the bytes of `_source` decode to.
+    pub(crate) fn decoded_from(_source: &Slice, len: usize) -> Self {
+        Self::new(len)
+    }
+
     /// The whole allocation as a read target.
     pub(crate) fn target(&mut self) -> crate::fs::ReadBuf<'_> {
         crate::fs::ReadBuf::uninit(self.uninit_mut())
@@ -103,6 +114,20 @@ impl Slice {
         }
 
         builder
+    }
+
+    /// [`Self::builder_unzeroed`] for what this slice's bytes decode to.
+    #[cfg(any(feature = "lz4", zstd_any))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the other slice backend recycles memory"
+    )]
+    pub(crate) unsafe fn builder_for_decoded(&self, len: usize) -> Builder {
+        // SAFETY: the caller promises the same.
+        #[expect(unsafe_code, reason = "see safety")]
+        unsafe {
+            Self::builder_unzeroed(len)
+        }
     }
 
     #[doc(hidden)]

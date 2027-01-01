@@ -302,14 +302,14 @@ fn the_scan_read_ahead_word_follows_the_published_snapshot() {
 }
 
 /// The cold-read shape a lookup loads from the handle is the published
-/// strategy's: the one the handle was built with, then each new strategy's,
-/// and kept across a config update, which keeps the strategy too.
+/// snapshot's: the one the handle was built with, then each new strategy's and
+/// each new limit of threads', and kept across an update of anything else.
 #[test]
-fn the_cold_reads_word_follows_the_published_strategy() {
+fn the_cold_reads_word_follows_the_published_strategy_and_threads() {
     use crate::io_policy::IoStrategy;
 
     let handle = RuntimeConfigHandle::new(RuntimeConfig::default());
-    assert_eq!(handle.cold_reads(), handle.load().io.cold_reads());
+    assert_eq!(handle.cold_reads(), handle.load().cold_reads());
 
     for strategy in [
         IoStrategy::for_scheduler(true).on_device(Some(false)),
@@ -317,25 +317,58 @@ fn the_cold_reads_word_follows_the_published_strategy() {
         IoStrategy::NONE,
     ] {
         handle.set_io_strategy(strategy);
-        assert_eq!(handle.cold_reads(), strategy.cold_reads(), "{strategy:?}");
+        let expected = strategy.cold_reads(RuntimeConfig::DEFAULT_READ_THREADS);
+        assert_eq!(handle.cold_reads(), expected, "{strategy:?}");
     }
     let splitting = IoStrategy::for_scheduler(true).on_device(Some(false));
     handle.set_io_strategy(splitting);
     handle
         .try_update(|cfg| cfg.scan_read_ahead = 8_192)
         .unwrap();
-    assert_eq!(handle.cold_reads(), splitting.cold_reads());
+    assert_eq!(handle.cold_reads().parts, 4);
+
+    handle.try_update(|cfg| cfg.read_threads = 2).unwrap();
+    assert_eq!(handle.cold_reads().parts, 2);
+    handle.set_io_strategy(IoStrategy::NONE);
+    assert_eq!(handle.cold_reads().parts, 1);
+    handle.set_io_strategy(splitting);
+    assert_eq!(handle.cold_reads().parts, 2, "the limit is kept");
 }
 
-/// The answer survives the byte a lookup loads it from.
+/// A strategy and a limit of threads set side by side leave the cold-read word
+/// at what the snapshot published last says. Guards against the one that
+/// published first storing its word last, which every later lookup would read.
 #[test]
-fn cold_reads_round_trip_their_bits() {
-    use crate::table::util::ColdReads;
+fn the_cold_reads_word_set_by_two_at_once_is_the_last_snapshots() {
+    use crate::io_policy::IoStrategy;
 
-    for splits in [false, true] {
-        let cold = ColdReads { splits };
-        assert_eq!(ColdReads::from_bits(cold.to_bits()), cold);
-    }
+    let handle = RuntimeConfigHandle::new(RuntimeConfig::default());
+    let splitting = IoStrategy::for_scheduler(true).on_device(Some(false));
+    let barrier = Barrier::new(2);
+    // Counted, and asserted once both are done: a panic between two waits
+    // would leave the other thread at the barrier.
+    let mut stale = 0;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..STRESS_READS_PER_THREAD {
+                barrier.wait();
+                handle.set_io_strategy(if round % 2 == 0 {
+                    splitting
+                } else {
+                    IoStrategy::NONE
+                });
+                barrier.wait();
+            }
+        });
+        for round in 0..STRESS_READS_PER_THREAD {
+            barrier.wait();
+            let updated = handle.try_update(|cfg| cfg.read_threads = 2 + round % 3);
+            barrier.wait();
+            stale +=
+                usize::from(updated.is_err() || handle.cold_reads() != handle.load().cold_reads());
+        }
+    });
+    assert_eq!(stale, 0);
 }
 
 #[test]

@@ -5,14 +5,10 @@
 
 use crate::memtable::Memtable;
 use crate::memtable::own_line::OwnLine;
+use crate::thread_shard::{SHARDS, this_threads_shard};
 use alloc::sync::Arc;
-use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-/// Shards of the gate: more than the writers that usually insert at once, so
-/// two of them seldom share one.
-const SHARDS: usize = 64;
 
 /// Lets inserts through without a lock word every writer shares, hands them
 /// the active memtable, and lets a version change that replaces it wait for
@@ -67,25 +63,6 @@ impl Closed<'_> {
         // other `Closed` exists: this is the only access to `active`.
         unsafe { *self.gate.active.get() = memtable };
     }
-}
-
-/// Gives each thread its shard, in the order threads first insert.
-static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-
-std::thread_local! {
-    /// The shard of this thread; `usize::MAX` until its first insert.
-    static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
-}
-
-fn this_threads_shard() -> usize {
-    SHARD.with(|shard| {
-        let mut index = shard.get();
-        if index == usize::MAX {
-            index = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
-            shard.set(index);
-        }
-        index
-    })
 }
 
 impl InsertGate {

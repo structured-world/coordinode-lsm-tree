@@ -18,6 +18,41 @@ impl UnfilledSlice {
         Self(unsafe { ByteView::with_size_unzeroed(len) })
     }
 
+    /// [`Self::new`] in the memory of a value an earlier read handed out and
+    /// its caller let go of.
+    fn recycled(len: usize) -> Self {
+        // SAFETY: as in `new`.
+        Self(unsafe { ByteView::with_size_recycled(len) })
+    }
+
+    /// [`Self::new`] for a value. One of a page or more is recycled:
+    /// the allocator may give its memory back to the system, and the next read
+    /// then waits for as much to be zeroed. It does for a large value each time
+    /// (10 values of 128 KiB out of the page cache took 1.4 ms so, against 0.24
+    /// ms), and for many smaller ones a caller lets go of together, where
+    /// nothing lies above them in its heap (1,000 of 16 KiB took 28 ms, against
+    /// 10 ms).
+    pub(crate) fn for_value(len: usize) -> Self {
+        if len < Self::PAGE {
+            return Self::new(len);
+        }
+        Self::recycled(len)
+    }
+
+    /// The length from which a value has pages of its own to be zeroed: a
+    /// shorter one shares its page, and none is kept of it.
+    const PAGE: usize = 4 << 10;
+
+    /// Memory for what the bytes of `source` decode to: recycled if theirs is,
+    /// or if they decode to a page or more, however few they are themselves.
+    pub(crate) fn decoded_from(source: &Slice, len: usize) -> Self {
+        if len >= Self::PAGE || source.0.is_recycled() {
+            Self::recycled(len)
+        } else {
+            Self::new(len)
+        }
+    }
+
     /// The whole allocation as a read target.
     pub(crate) fn target(&mut self) -> crate::fs::ReadBuf<'_> {
         crate::fs::ReadBuf::uninit(self.0.unfilled_mut())
@@ -82,6 +117,13 @@ impl Slice {
         // SAFETY: callers opt into the uninitialized builder contract via this
         // unsafe API and must fully initialize the returned buffer before any read.
         unsafe { ByteView::builder_unzeroed(len) }
+    }
+
+    /// [`Self::builder_unzeroed`] for what this slice's bytes decode to, in the
+    /// memory [`UnfilledSlice::decoded_from`] picks.
+    #[cfg(any(feature = "lz4", zstd_any))]
+    pub(crate) unsafe fn builder_for_decoded(&self, len: usize) -> Builder {
+        Builder::new(UnfilledSlice::decoded_from(self, len).0)
     }
 
     pub(crate) fn slice(&self, range: impl core::ops::RangeBounds<usize>) -> Self {

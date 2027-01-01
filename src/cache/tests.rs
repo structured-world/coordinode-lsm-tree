@@ -40,13 +40,16 @@ fn row_cache_when_given_block_subslices_stores_detached_copies() {
         "precondition: a subslice past the inline threshold points into the block's own buffer",
     );
 
-    let copied = cache.insert_row(id, 1, &user_key, 1, crate::ValueType::Value, &value);
+    let Err(place) = cache.get_row(id, 1, &user_key, crate::InternalValue::clone) else {
+        panic!("nothing was inserted yet");
+    };
+    let copied = cache.insert_row(place, &user_key, 1, crate::ValueType::Value, &value);
     assert_eq!(
         copied, 96,
         "the row owns a copy of its 32-byte key and 64-byte value"
     );
 
-    let Some(got) = cache.get_row(id, 1, &user_key) else {
+    let Ok(got) = cache.get_row(id, 1, &user_key, crate::InternalValue::clone) else {
         panic!("the row was just inserted, so the lookup must hit");
     };
 
@@ -60,6 +63,31 @@ fn row_cache_when_given_block_subslices_stores_detached_copies() {
     // And the copy has to be a faithful one.
     assert_eq!(&*got.value, &[7_u8; 64][..]);
     assert_eq!(&*got.key.user_key, &[7_u8; 32][..]);
+}
+
+/// A lookup whose key hashes as a cached row's key does, and is another key, is
+/// a miss. Guards against serving it the value of the other key.
+#[test]
+fn a_row_of_another_key_with_the_same_hash_is_not_served() {
+    let cache = Cache::with_capacity_bytes(1024 * 1024);
+    let id = crate::table::GlobalTableId::from((0, 0));
+
+    let Err(place) = cache.get_row(id, 1, b"cached", crate::InternalValue::clone) else {
+        panic!("nothing was inserted yet");
+    };
+    let copied = cache.insert_row(
+        place,
+        &crate::Slice::from(b"cached"),
+        1,
+        crate::ValueType::Value,
+        &crate::Slice::from(b"value"),
+    );
+    assert_eq!(copied, 11, "the row is kept");
+
+    let other = cache.get_row(id, 1, b"another", crate::InternalValue::clone);
+    assert!(other.is_err(), "the row is of another key");
+    let own = cache.get_row(id, 1, b"cached", |row| row.value.clone());
+    assert!(own.is_ok_and(|value| &*value == b"value"));
 }
 
 /// A cache whose loads were never measured slow lets concurrent misses of one

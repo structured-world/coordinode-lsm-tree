@@ -13,6 +13,78 @@ where
     assert!(slice >= v, "slice_arc: {slice:?}, v: {v:?}");
 }
 
+/// A separated value read by `get`, whole or a range of it, lies in memory the
+/// next read takes over, whether it is stored in one piece or in chunks, as it
+/// is or compressed. One of a few pages does too: a thousand of them freed
+/// together are a free end of the heap, which the allocator gives back.
+#[cfg(not(feature = "bytes_1"))]
+#[test]
+fn a_get_reads_a_separated_value_into_recycled_memory() -> crate::Result<()> {
+    use crate::{AbstractTree, AnyTree, CompressionType, Config, KvSeparationOptions, SeqNo};
+
+    const LARGE: usize = 256 << 10;
+    const SMALL: usize = 16 << 10;
+    for compression in [
+        CompressionType::None,
+        #[cfg(feature = "lz4")]
+        CompressionType::Lz4,
+    ] {
+        for chunk in [None, core::num::NonZeroU32::new(64 << 10)] {
+            let folder = tempfile::tempdir()?;
+            let mut separation = KvSeparationOptions::default();
+            if let Some(chunk) = chunk {
+                separation = separation.chunk_size(chunk);
+            }
+            let AnyTree::Blob(tree) = Config::new(
+                folder.path(),
+                crate::SequenceNumberCounter::default(),
+                crate::SequenceNumberCounter::default(),
+            )
+            .blob_cache_fill(crate::config::BlobCacheFill::Never)
+            .blob_compression(compression)
+            .with_kv_separation(Some(separation))
+            .open()?
+            else {
+                panic!("a tree with kv separation opens as a blob tree");
+            };
+            let value = |len: usize| -> Vec<u8> { (0..=250).cycle().take(len).collect() };
+            tree.insert("large", value(LARGE), 0);
+            tree.insert("small", value(SMALL), 0);
+            tree.flush_active_memtable(0)?;
+
+            let case = format!("{compression:?}, chunks of {chunk:?}");
+            let large = tree.get("large", SeqNo::MAX)?.expect("written");
+            assert_eq!(*large, value(LARGE)[..], "{case}");
+            assert!(large.0.is_recycled(), "{case}");
+            let part = tree.get_range("large", 1..LARGE as u64 - 1, SeqNo::MAX)?;
+            let part = part.expect("written");
+            assert_eq!(Some(&*part), value(LARGE).get(1..LARGE - 1), "{case}");
+            assert!(part.0.is_recycled(), "{case}");
+            let small = tree.get("small", SeqNo::MAX)?.expect("written");
+            assert_eq!(*small, value(SMALL)[..], "{case}");
+            assert!(small.0.is_recycled(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A value smaller than a page costs no look for memory to recycle: it shares
+/// its page with others, and none is kept of that size.
+#[cfg(not(feature = "bytes_1"))]
+#[test]
+fn a_value_below_a_page_is_read_into_memory_of_the_allocator() {
+    use super::slice_default::UnfilledSlice;
+
+    for (len, recycled) in [(100, false), (4_095, false), (4_096, true)] {
+        let mut slice = UnfilledSlice::for_value(len);
+        slice.uninit_mut().fill(core::mem::MaybeUninit::new(7));
+        // SAFETY: every byte was just written.
+        #[expect(unsafe_code, reason = "see safety")]
+        let slice = unsafe { slice.assume_filled() };
+        assert_eq!(slice.0.is_recycled(), recycled, "{len} bytes");
+    }
+}
+
 #[test]
 fn slice_empty() {
     assert_eq!(Slice::empty(), []);

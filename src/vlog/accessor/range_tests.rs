@@ -145,6 +145,49 @@ fn a_whole_read_asks_once_for_each_run_of_chunks_it_lacks() -> crate::Result<()>
     Ok(())
 }
 
+/// The chunks of a value whose head is cached are read straight into the value
+/// as a value of one frame is: cold in parts where the strategy splits, and
+/// otherwise, or held by the page cache, in one request.
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_chunks_of_a_cached_head_are_read_in_parts_as_a_value_is() -> crate::Result<()> {
+    use crate::fs::FsFile as _;
+    use crate::io_policy::IoStrategy;
+
+    for (splits, cold, requests) in [(true, true, 4), (true, false, 1), (false, true, 1)] {
+        // On the disk under the build's own folder: a memory file system keeps
+        // the pages a drop asks to free, and no read is cold.
+        let folder = crate::table::tests::build_disk_folder()?;
+        let fill = BlobCacheFill::Always;
+        let (tree, value, injector) = tree_of_chunks(folder.path(), fill, CompressionType::None)?;
+        tree.index
+            .runtime_config
+            .set_io_strategy(IoStrategy::for_scheduler(splits).on_device(Some(false)));
+        let version = tree.current_version();
+        let blob_file = version.blob_files.iter().next().expect("one blob file");
+        let file = std::fs::File::open(&blob_file.0.path)?;
+        file.sync_all()?;
+        if !crate::table::tests::evicts(&file)? {
+            return Ok(());
+        }
+        if !cold {
+            std::fs::read(&blob_file.0.path)?;
+        }
+        file.hint(crate::fs::FileHint::Random)?;
+        // The table's blocks are cached first: only the value is read.
+        tree.index.get("k", SeqNo::MAX)?.expect("present");
+        injector.clear();
+        let got = injector.lending_descriptors(|| tree.get("k", SeqNo::MAX))?;
+        assert_eq!(got.as_deref(), Some(&value[..]));
+        assert_eq!(
+            injector.read_count(),
+            requests,
+            "splits {splits}, cold {cold}"
+        );
+    }
+    Ok(())
+}
+
 /// A value cached whole weighs what it keeps in memory: read at once and
 /// handed out as it lies it keeps its head's table too, and put together out of
 /// its chunks it keeps nothing of the head's read but a copy of its entries.
@@ -669,7 +712,7 @@ fn a_long_run_of_a_file_that_stops_telling_asks_for_what_follows_it() -> crate::
         eprintln!("the page cache does not tell of what was just written: none to test");
         return Ok(());
     }
-    let splitting = accessor(&version, fill).splitting(true);
+    let splitting = accessor(&version, fill).splitting(crate::table::util::ColdReads { parts: 4 });
     let head = splitting.frame(id, blob_file, 0, None)?;
     let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
         let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);
@@ -813,7 +856,8 @@ fn a_cold_read_in_order_asks_only_for_what_is_not_held() -> crate::Result<()> {
         let id = tree.index.id();
         let streams = &tree.index.config.cache;
         let cache = fill.fills().then_some(&**streams);
-        let splitting = accessor(&version, fill).splitting(true);
+        let splitting =
+            accessor(&version, fill).splitting(crate::table::util::ColdReads { parts: 4 });
         let head = splitting.frame(id, blob_file, 0, None)?;
         let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
             let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);

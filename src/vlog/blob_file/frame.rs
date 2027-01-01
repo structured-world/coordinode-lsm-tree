@@ -1252,7 +1252,7 @@ pub(super) fn decompress_to(
     )
 )]
 fn decompress(
-    stored: &[u8],
+    stored: &Slice,
     raw_len: usize,
     compression: CompressionType,
     #[cfg(zstd_any)] dictionary: Option<&crate::compression::ZstdDictionary>,
@@ -1277,7 +1277,7 @@ fn decompress(
             // over them. Every other read is of bytes already written, whatever
             // the stream holds, and the length check below rejects a short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
-            let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
+            let mut builder = unsafe { stored.builder_for_decoded(raw_len) };
             let written = lz4_flex::block::decompress_into(stored, &mut builder)
                 .map_err(|_| crate::Error::Decompress(compression))?;
             *decoded = written;
@@ -1296,7 +1296,7 @@ fn decompress(
             // so it never reads an unwritten position whatever the frame
             // holds; the length check below rejects a short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
-            let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
+            let mut builder = unsafe { stored.builder_for_decoded(raw_len) };
             let written = crate::compression::ZstdBackend::decompress_into(stored, &mut builder)
                 .map_err(|_| crate::Error::Decompress(compression))?;
             *decoded = written;
@@ -1317,7 +1317,7 @@ fn decompress(
             // reads an unwritten position; the length check below rejects a
             // short fill.
             #[expect(unsafe_code, reason = "fill an uninitialized Slice via decompress")]
-            let mut builder = unsafe { Slice::builder_unzeroed(raw_len) };
+            let mut builder = unsafe { stored.builder_for_decoded(raw_len) };
             let written = crate::compression::ZstdBackend::decompress_with_dict_into(
                 stored,
                 dict,
@@ -1412,7 +1412,7 @@ pub(crate) fn compress_payload(payload: &[u8], codec: Codec<'_>) -> crate::Resul
 ///
 /// A decompression that fails or produces another length.
 pub(crate) fn decompress_payload(
-    stored: &[u8],
+    stored: &Slice,
     raw_len: usize,
     compression: CompressionType,
     #[cfg(zstd_any)] dictionary: Option<&crate::compression::ZstdDictionary>,

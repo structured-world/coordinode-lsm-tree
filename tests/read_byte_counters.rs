@@ -28,11 +28,12 @@ use lsm_tree::table::columnar::{
 };
 use lsm_tree::table::columnar_predicate::{ColumnRangePredicate, PredicateApply};
 use lsm_tree::{
-    AbstractTree, AnyTree, CompressionType, Config, Guard, InternalValue, SeqNo,
+    AbstractTree, AnyTree, Cache, CompressionType, Config, Guard, InternalValue, SeqNo,
     SequenceNumberCounter, Tree, UserKey, ValueType,
     config::{BlobCacheFill, CompressionPolicy},
     get_tmp_folder,
 };
+use std::sync::Arc;
 use tempfile::TempDir;
 use test_log::test;
 
@@ -854,6 +855,10 @@ fn a_multi_get_of_chunked_values_reads_them_into_place() -> lsm_tree::Result<()>
     .blob_compression(CompressionType::None)
     .with_kv_separation(Some(Default::default()))
     .blob_cache_fill(BlobCacheFill::Never)
+    // A row it admits is copied, key and handle, and counted as well.
+    .use_cache(Arc::new(
+        Cache::with_capacity_bytes(1 << 20).with_row_cache(false),
+    ))
     .open()?;
     for i in 0..n {
         tree.insert(key(i), vec![b'v'; value_len], u64::from(i));
