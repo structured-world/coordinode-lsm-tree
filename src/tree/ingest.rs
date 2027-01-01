@@ -152,13 +152,16 @@ fn digest_paced(
 ) -> crate::Result<crate::Checksum> {
     // The time a read takes is what a latency backoff on the limiter steers
     // by; the wait for the limiter is not part of it. Hashing the portion is,
-    // microseconds beside a ceiling of milliseconds.
+    // microseconds beside a ceiling of milliseconds. Without a backoff to steer
+    // the clock is not read.
     // no-std: a caller-provided monotonic clock passed to record_read_latency_at
     #[cfg(feature = "std")]
-    let mut started = std::time::Instant::now();
+    let start = || limiter.steers_by_latency().then(std::time::Instant::now);
+    #[cfg(feature = "std")]
+    let mut started = start();
     crate::file::digest_from(file, 0, chunk, |read| {
         #[cfg(feature = "std")]
-        if limiter.steers_by_latency() {
+        if let Some(started) = started {
             limiter.record_read_latency(started.elapsed());
         }
         // The ingestion borrows the tree, which is therefore not stopped.
@@ -166,7 +169,7 @@ fn digest_paced(
         debug_assert!(!stopped, "a read back is never stopped midway");
         #[cfg(feature = "std")]
         {
-            started = std::time::Instant::now();
+            started = start();
         }
         Ok(())
     })
