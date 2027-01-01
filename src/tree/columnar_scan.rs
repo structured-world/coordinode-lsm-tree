@@ -1756,10 +1756,23 @@ impl ColumnarScan {
     }
 
     /// Whether a row returned with its value lost to damage fails the scan: one
-    /// of a standard tree that reads the values, whole or by declared field. A
-    /// blob tree reads each returned row's value by its type, and fails there.
+    /// of a standard tree that reads or judges any column but the key, the seqno
+    /// and the value type. The rest, whole or split, was the value. A blob tree
+    /// reads each returned row's value by its type, and fails there.
     fn fails_on_lost_values(&self) -> bool {
-        self.cells.is_none() && (self.declared || self.raw_value_read())
+        let judged = self.predicate.as_ref().map(|p| p.column_id);
+        self.cells.is_none()
+            && self
+                .fields
+                .iter()
+                .map(projection::ProjectedField::column_id)
+                .chain(judged)
+                .any(|id| {
+                    !matches!(
+                        id,
+                        COL_USER_KEY | COL_SEQNO | crate::table::columnar::COL_VALUE_TYPE
+                    )
+                })
     }
 
     /// Whether the scan has to look for lost values among the rows of `seg`.

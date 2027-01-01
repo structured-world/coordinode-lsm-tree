@@ -1696,6 +1696,7 @@ impl SeekableCell {
     fn reseek(&mut self, ctx: &ReseekCtx) {
         self.with_dependent_mut(|owner, scan| {
             scan.rows.reseek(ctx);
+            scan.chain.clear();
             scan.lost = owner.lost_within((&ctx.user.0, &ctx.user.1), &scan.chain);
         });
     }

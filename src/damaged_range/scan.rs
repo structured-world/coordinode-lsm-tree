@@ -51,6 +51,15 @@ impl LostChain {
             .is_some_and(|last| last.lock().as_ref() == Some(key))
     }
 
+    /// Forgets the chain, for a scan moved to where it may meet its key again:
+    /// a row written over the chain since then is not merged, so the operator
+    /// would not be asked about it.
+    pub(crate) fn clear(&self) {
+        if let Some(last) = &self.0 {
+            *last.lock() = None;
+        }
+    }
+
     fn note(&self, key: &[u8]) {
         if let Some(last) = &self.0 {
             *last.lock() = Some(UserKey::from(key));
