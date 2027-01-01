@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798822597577,
+  "lastUpdate": 1798822602256,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -171006,6 +171006,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.4189641,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "edfbabf502a19575b59233693c983acb13c0fe56",
+          "message": "feat(compaction): salvage damaged blocks and mark what was lost (#1209)\n\n## Summary\n\n- `Config::salvage_on_compaction(true)`, off by default, lets a\ncompaction go on over a data block or blob value it cannot read back:\nevery other row is kept, and what was lost is recorded.\n- The record itself, and the reads that fail with `Error::Damaged`\ninstead of answering with older data, came with #1211.\n- With the option off, compactions and the files they write are\nunchanged.\n\n## Changes\n\n- **What counts as damage:** bytes that fail their checksum or do not\ndecode, that Page ECC does not recover, and that fail again when read\nfrom the file a second time. An I/O error, also one met while looking\nfor the damage, fails the compaction and records nothing; so does damage\nto the block index, the range tombstones or the delete bitmap.\n- **How it runs:** a merge that fails on damage looks for every\nunreadable block and value of its inputs and runs again past them, so a\ncompaction over intact files does no extra pass. With the option on,\nvalues copied as stored are checked against their checksums and decoded.\nThe work a compaction reports holds every attempt and the search for\nwhat is lost.\n- **Packed values:** a compaction records every value of a damaged block\nas lost. Until then a value of it whose own checksum holds may still\nread.\n- **Tight space:** a pass punches the damage out of the part of a file\nit keeps and records the digest of the result. Those reads fail with\n`Error::Excised` until the slice that reaches them records the loss, and\n`restore_file` refuses such a file and any copy of it. A table whose\nblob links do not cover what its readable rows reference is not cut: the\nlinks carry no checksum. A crash can come between the record and the\npunch: where several files bear the id, the recorded one is then told by\nthe digest it has with its damage punched out.\n- **Repair after such a pass:** a blob file whose every frame is gone\ncosts a table the entries that point into it, and no other row, with the\nmanifest or without it. A table rewritten for values its blob files lost\nkeeps the ranges it deletes. Without the manifest, another copy of the\nfile that still holds its values is taken instead.\n- **Blob values of a lost block** become garbage only where the counts\nof all tables and the garbage add up to the blob file's totals.\nOtherwise they stay counted as live.\n- **Restoring a file** forgets what was found lost in the damaged one. A\ncompaction that meant to record that loss is declined, so the file put\nback is compacted whole.\n- **Reporting:** `CompactionResult::damage_recorded` counts what one run\nadded to `AbstractTree::damaged_ranges()`, and each loss is logged with\nits file and offset.\n- `CompactionResult` gains a field, so code that constructs it\nexhaustively needs it.\n\nA defect in the same code, fixed here: salvage dropped the intact first\nkey after a lost block even where the index shows the block ended with\nanother key.\n\nThe cost is described in `docs/data-integrity.md`: the compaction\nremoves the damaged file, so `restore_file` can no longer bring the lost\nrows back from an intact copy.\n\n## Performance\n\nWith the option on, a value copied as stored is checked by its decode\nalone. Hashing it before as well made a relocating compaction 6 to 28%\nslower, and values in chunks allocated 17 to 33% more. Cells of 8 KiB\nwithout compression are the exception: their times fall in two groups,\n19 to 55 ms on both sides, and show no difference either way.\n\nMarking lost cells in rows of cells allocates nothing for a row that\nlost none: a salvaging compaction of 20,000 such rows takes 364 ms and\nabout 400,000 allocations, against 367 ms and 420,000 when every row was\ndecoded into a list first.\n\n## Testing\n\nTests of the changed areas, lints with all and default features,\nformatting, docs and the no-std build pass on macOS. The full suite and\nmatrix, Linux and Windows included, runs in CI. A pass over damage is\nalso cut by a power loss at each of its syncs.\n\nReplaces #1208.\n\nCloses #1204\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added optional salvage during compaction. When enabled, readable data\nis retained while unreadable values are recorded as lost; the feature is\noff by default.\n* Lost data is reported through damaged ranges, and reads that may\nreturn incomplete or outdated results report damage. Lost ranges can be\nrestored by filling them on the open tree.\n* Tight-space compaction can recover around certain damaged regions\nwhile preserving readable data.\n* **Bug Fixes**\n* Improved recovery and restoration handling for damaged table and blob\ndata, including clearer errors when a copy cannot repair previously\nexcised content.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-01T15:06:27Z",
+          "tree_id": "ff3735f1d4bb5f7498a0ec0e3dda882663960b16",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/edfbabf502a19575b59233693c983acb13c0fe56"
+        },
+        "date": 1798822600862,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 718.165,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 160.830863ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 271.747,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 186.777134ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1332.145,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 263.377317ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6162.273999999999,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 30311.893,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 26.143,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 59.506687,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.439009107,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 25.791,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 59.572223,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.439916835,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
