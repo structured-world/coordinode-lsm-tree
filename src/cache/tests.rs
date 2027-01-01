@@ -40,13 +40,16 @@ fn row_cache_when_given_block_subslices_stores_detached_copies() {
         "precondition: a subslice past the inline threshold points into the block's own buffer",
     );
 
-    let copied = cache.insert_row(id, 1, &user_key, 1, crate::ValueType::Value, &value);
+    let Err(place) = cache.get_row(id, 1, &user_key, crate::InternalValue::clone) else {
+        panic!("nothing was inserted yet");
+    };
+    let copied = cache.insert_row(place, &user_key, 1, crate::ValueType::Value, &value);
     assert_eq!(
         copied, 96,
         "the row owns a copy of its 32-byte key and 64-byte value"
     );
 
-    let Some(got) = cache.get_row(id, 1, &user_key) else {
+    let Ok(got) = cache.get_row(id, 1, &user_key, crate::InternalValue::clone) else {
         panic!("the row was just inserted, so the lookup must hit");
     };
 

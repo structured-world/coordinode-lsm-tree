@@ -156,11 +156,11 @@ pub(crate) enum FrameRead<'a> {
     Whole,
     /// A portion at a time, each told to the pacer just before it is read.
     Paced(&'a dyn crate::table::util::ReadPacer),
-    /// In parts issued at once when the page cache holds none of it, and
-    /// in one request otherwise ([`crate::file::read_exact_split`]). An
+    /// In so many parts issued at once when the page cache holds none of it,
+    /// and in one request otherwise ([`crate::file::read_exact_split`]). An
     /// encrypted frame is read in one request.
     #[cfg(feature = "std")]
-    PartsIfCold,
+    PartsIfCold(u8),
 }
 
 impl<'a> FrameRead<'a> {
@@ -1757,8 +1757,8 @@ impl Block {
             let (offset, size) = (*handle.offset(), handle.size() as usize);
             #[cfg(feature = "std")]
             let buf = match read {
-                FrameRead::PartsIfCold if crate::file::is_cold(file, offset) => {
-                    crate::file::read_exact_split(file, offset, size)?
+                FrameRead::PartsIfCold(parts) if crate::file::is_cold(file, offset) => {
+                    crate::file::read_exact_split(file, offset, size, parts)?
                 }
                 _ => crate::file::read_exact_paced(file, offset, size, pace)?,
             };

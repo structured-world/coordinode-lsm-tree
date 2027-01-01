@@ -2026,7 +2026,7 @@ fn a_last_output_keeps_its_last_key_under_its_tombstone_in_comparator_order() ->
 /// number of comparisons each, however many outputs the flush writes.
 #[test]
 fn a_flush_cuts_each_zone_without_rescanning_every_tombstone() -> crate::Result<()> {
-    use crate::{InternalValue, UserKey, fs::StdFs, range_tombstone::RangeTombstone};
+    use crate::{InternalValue, UserKey, fs::MemFs, range_tombstone::RangeTombstone};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -2047,17 +2047,14 @@ fn a_flush_cuts_each_zone_without_rescanning_every_tombstone() -> crate::Result<
     // Comparisons a flush of `n` keys, each followed by a tombstone of its
     // own and each filling an output, makes.
     let comparisons = |n: u32| -> crate::Result<u64> {
-        let folder = tempfile::tempdir()?;
-        let fs: Arc<dyn crate::fs::Fs> = Arc::new(StdFs);
+        // In memory: a device would sync each of the many outputs, for up to a
+        // minute, and the comparisons are the same.
+        let folder = std::path::PathBuf::from("/tables");
+        let fs: Arc<dyn crate::fs::Fs> = Arc::new(MemFs::new());
+        fs.create_dir_all(&folder)?;
         let comparator = Arc::new(CountingComparator::default());
-        let mut mw = super::MultiWriter::new(
-            folder.path().to_path_buf(),
-            SequenceNumberCounter::default(),
-            1,
-            1,
-            fs,
-        )?
-        .set_comparator(comparator.clone());
+        let mut mw = super::MultiWriter::new(folder, SequenceNumberCounter::default(), 1, 1, fs)?
+            .set_comparator(comparator.clone());
         let key = |i: u32| format!("k{i:06}").into_bytes();
         mw.set_range_tombstones(
             (0..n)

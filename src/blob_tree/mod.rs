@@ -523,6 +523,24 @@ pub(crate) struct BlobSource {
 }
 
 impl BlobSource {
+    /// The source of a read beginning now, under `runtime`: one snapshot of it
+    /// for every setting.
+    pub(crate) fn new(
+        tree_id: TreeId,
+        cache: &Arc<crate::Cache>,
+        runtime: &crate::runtime_config::RuntimeConfig,
+        #[cfg(feature = "metrics")] metrics: &Arc<crate::metrics::Metrics>,
+    ) -> Self {
+        Self {
+            tree_id,
+            cache: Arc::clone(cache),
+            fill: runtime.blob_cache_fill,
+            cold: runtime.cold_reads(),
+            #[cfg(feature = "metrics")]
+            metrics: Arc::clone(metrics),
+        }
+    }
+
     /// How a lookup through this source reads a value.
     const fn lookup(&self) -> crate::vlog::ValueRead {
         crate::vlog::ValueRead::Lookup { cold: self.cold }
@@ -1451,22 +1469,19 @@ impl BlobTree {
     /// rewards it.
     fn value_lookup(&self) -> crate::vlog::ValueRead {
         crate::vlog::ValueRead::Lookup {
-            cold: self.index.runtime_config.load().io.cold_reads(),
+            cold: self.index.runtime_config.load().cold_reads(),
         }
     }
 
     /// Where this tree's values kept in the value log are read from.
     fn blob_source(&self) -> BlobSource {
-        // One snapshot of the runtime config for both settings.
-        let runtime = self.index.runtime_config.load();
-        BlobSource {
-            tree_id: self.id(),
-            cache: Arc::clone(&self.index.config.cache),
-            fill: runtime.blob_cache_fill,
-            cold: runtime.io.cold_reads(),
+        BlobSource::new(
+            self.id(),
+            &self.index.config.cache,
+            &self.index.runtime_config.load(),
             #[cfg(feature = "metrics")]
-            metrics: Arc::clone(self.metrics()),
-        }
+            self.metrics(),
+        )
     }
 
     /// Range-scoped variant of [`Self::scan_since_seqno`], with the same

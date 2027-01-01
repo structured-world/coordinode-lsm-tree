@@ -669,7 +669,7 @@ fn a_long_run_of_a_file_that_stops_telling_asks_for_what_follows_it() -> crate::
         eprintln!("the page cache does not tell of what was just written: none to test");
         return Ok(());
     }
-    let splitting = accessor(&version, fill).splitting(true);
+    let splitting = accessor(&version, fill).splitting(crate::table::util::ColdReads { parts: 4 });
     let head = splitting.frame(id, blob_file, 0, None)?;
     let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
         let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);
@@ -813,7 +813,8 @@ fn a_cold_read_in_order_asks_only_for_what_is_not_held() -> crate::Result<()> {
         let id = tree.index.id();
         let streams = &tree.index.config.cache;
         let cache = fill.fills().then_some(&**streams);
-        let splitting = accessor(&version, fill).splitting(true);
+        let splitting =
+            accessor(&version, fill).splitting(crate::table::util::ColdReads { parts: 4 });
         let head = splitting.frame(id, blob_file, 0, None)?;
         let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
             let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);

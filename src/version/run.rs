@@ -239,6 +239,17 @@ impl<T: Ranged> Run<T> {
         key: &[u8],
         cmp: &C,
     ) -> Option<usize> {
+        // Asked once for the search, in place of a call for every comparison.
+        if cmp.is_lexicographic() {
+            self.search_for_key(key, &crate::comparator::DefaultUserComparator)
+        } else {
+            self.search_for_key(key, cmp)
+        }
+    }
+
+    /// The search of [`Self::index_for_key_cmp`].
+    #[inline]
+    fn search_for_key<C: UserComparator + ?Sized>(&self, key: &[u8], cmp: &C) -> Option<usize> {
         let idx = self.partition_point(|x| {
             cmp.compare(x.key_range().max(), key) == core::cmp::Ordering::Less
         });

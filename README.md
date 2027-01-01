@@ -48,12 +48,14 @@ tree.flush_active_memtable(0)?;
 - `PinnableSlice` for zero-copy reads.
 - `BurrFilter` AMQ filter (Bumped Ribbon Retrieval, Walzer & Dillinger 2022): ~1% memory overhead vs the information-theoretic minimum: ~30% smaller filter blocks than a same-FPR Bloom filter, or ~10× tighter FPR at the same memory budget. Used for both per-key and per-prefix membership checks.
 - Forward and reverse range / prefix iteration.
+- Limits an operator sets, each changed while the trees are open: `Config::read_threads`, the most threads one read runs on (4 by default, 1 for reads that start none), and `set_read_buffer_size`, the memory the process keeps between reads for separated values of 4 KiB or more (16 MiB by default, 0 for none).
 - Block cache with size cap.
 - File-descriptor cache to bound `fopen` syscalls.
 
 ### Write path
 
 - `WriteBatch` with seqno-grouped batch writes: caller-controlled atomic visibility.
+- `Config::write_buffer_size`: the most memory writes not flushed yet are to take, past which `write_backpressure` tells the writer to stop until a flush; `Config::write_buffer_budget` holds several trees to it together. Threads of compactions are `Config::compaction_threads`.
 - Single deletion tombstones (`remove_weak`).
 - Range tombstones (`delete_range` / `delete_prefix`).
 - Optional caller-defined **key domains** (`Config::key_domains`), such as retention epochs of time-bucketed keys: flush, ingest and compaction never put rows of two domains in one table or values of two in one blob file, so once a range tombstone expiring a domain is flushed and below the compaction watermark, the next compaction over the domain's tables removes them whole instead of rewriting the survivors that would share them; see [docs/key-domains.md](docs/key-domains.md).

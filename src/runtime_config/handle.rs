@@ -70,9 +70,8 @@ pub(crate) struct RuntimeConfigHandle {
     /// an iterator over each table it reads: one word to load there, where a
     /// load of the snapshot would cost the scan more than the word tells it.
     scan_read_ahead: core::sync::atomic::AtomicU32,
-    /// The published snapshot's [`crate::io_policy::IoStrategy::cold_reads`]
-    /// ([`crate::table::util::ColdReads::to_bits`]), for the lookup of a
-    /// table of large blocks, which asks it before its filter and caches:
+    /// The published snapshot's [`RuntimeConfig::cold_reads`], for the lookup
+    /// of a table of large blocks, which asks it before its filter and caches:
     /// one byte to load there, where a load of the snapshot would cost every
     /// lookup a guard, the ones the filter or a cache answers too.
     cold_reads: core::sync::atomic::AtomicU8,
@@ -84,7 +83,7 @@ impl RuntimeConfigHandle {
     pub(crate) fn new(initial: RuntimeConfig) -> Self {
         Self {
             scan_read_ahead: core::sync::atomic::AtomicU32::new(initial.scan_read_ahead),
-            cold_reads: core::sync::atomic::AtomicU8::new(initial.io.cold_reads().to_bits()),
+            cold_reads: core::sync::atomic::AtomicU8::new(initial.cold_reads().to_byte()),
             #[cfg(feature = "std")]
             inner: ArcSwap::from_pointee(initial),
             #[cfg(not(feature = "std"))]
@@ -157,22 +156,31 @@ impl RuntimeConfigHandle {
             next.io = io;
             *current = Arc::new(next);
         }
-        // After the swap, from the strategy now published; only this call
-        // changes it, and the device's strategy is set by one caller at a time.
-        self.cold_reads.store(
-            self.load().io.cold_reads().to_bits(),
-            core::sync::atomic::Ordering::Relaxed,
-        );
+        self.publish_cold_reads();
+    }
+
+    /// Takes the word a lookup loads from the snapshot now published. After
+    /// each swap that may change it: a new strategy and a config update, which
+    /// may run side by side. Stored until it is what the snapshot says, so the
+    /// one that stores last leaves the word of the last snapshot.
+    fn publish_cold_reads(&self) {
+        use core::sync::atomic::Ordering::SeqCst;
+        loop {
+            let published = self.load().cold_reads();
+            self.cold_reads.store(published.to_byte(), SeqCst);
+            if self.load().cold_reads() == published {
+                return;
+            }
+        }
     }
 
     /// How a lookup beginning now takes a cold large block or value: the
-    /// published strategy's [`crate::io_policy::IoStrategy::cold_reads`].
-    /// Relaxed: a lookup beside a change takes either answer, and both pick
-    /// only a read shape.
+    /// published snapshot's [`RuntimeConfig::cold_reads`]. Relaxed: a lookup
+    /// beside a change takes either answer, and both pick only a read shape.
     #[cfg(feature = "std")]
     #[inline]
     pub(crate) fn cold_reads(&self) -> crate::table::util::ColdReads {
-        crate::table::util::ColdReads::from_bits(
+        crate::table::util::ColdReads::from_byte(
             self.cold_reads.load(core::sync::atomic::Ordering::Relaxed),
         )
     }
@@ -349,6 +357,7 @@ impl RuntimeConfigHandle {
             self.load().scan_read_ahead,
             core::sync::atomic::Ordering::Relaxed,
         );
+        self.publish_cold_reads();
         Ok(())
     }
 }

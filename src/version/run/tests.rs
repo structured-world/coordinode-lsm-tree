@@ -170,6 +170,43 @@ fn run_point_lookup() {
     assert!(run.get_for_key(b"zzz").is_none());
 }
 
+/// A run ordered by a comparator of its own is searched by it, and one that
+/// says it orders as bytes do is searched without a call for each comparison.
+#[test]
+fn a_run_is_searched_in_the_order_its_comparator_says() {
+    struct Bytes;
+    impl UserComparator for Bytes {
+        fn name(&self) -> &'static str {
+            "bytes"
+        }
+        fn compare(&self, _: &[u8], _: &[u8]) -> core::cmp::Ordering {
+            panic!("compared as bytes")
+        }
+        fn is_lexicographic(&self) -> bool {
+            true
+        }
+    }
+
+    let descending = run(vec![s(0, "z", "p"), s(1, "o", "k"), s(2, "j", "e")]);
+    let ascending = run(vec![s(0, "a", "d"), s(1, "e", "j"), s(2, "p", "z")]);
+    let reverse: &dyn UserComparator = &ReverseCmp;
+    let bytes: &dyn UserComparator = &Bytes;
+    for (key, index) in [("z", Some(0)), ("m", Some(1)), ("e", Some(2)), ("a", None)] {
+        assert_eq!(
+            descending.index_for_key_cmp(key.as_bytes(), reverse),
+            index,
+            "{key}"
+        );
+    }
+    for (key, index) in [("a", Some(0)), ("j", Some(1)), ("m", None), ("zz", None)] {
+        assert_eq!(
+            ascending.index_for_key_cmp(key.as_bytes(), bytes),
+            index,
+            "{key}"
+        );
+    }
+}
+
 #[test]
 fn run_range_culling() {
     let items = vec![

@@ -8,7 +8,7 @@
 //! hand rather than by parsing the index block, as both did on every call.
 
 use super::{BlockHandle, IndexBlock};
-use crate::comparator::{SharedComparator, UserComparator};
+use crate::comparator::{DefaultUserComparator, SharedComparator, UserComparator};
 use alloc::vec::Vec;
 
 /// A partitioned filter's partitions, each as its last key and its handle.
@@ -89,6 +89,17 @@ impl FilterPartitions {
     /// holds `key` if any does, or [`Self::len`] when `key` sorts past them
     /// all.
     pub(crate) fn seek(&self, key: &[u8], comparator: &dyn UserComparator) -> usize {
+        // Asked once for the search, in place of a call for every comparison.
+        if comparator.is_lexicographic() {
+            self.search(key, &DefaultUserComparator)
+        } else {
+            self.search(key, comparator)
+        }
+    }
+
+    /// The search of [`Self::seek`].
+    #[inline]
+    fn search<C: UserComparator + ?Sized>(&self, key: &[u8], comparator: &C) -> usize {
         let (mut low, mut high) = (0, self.len());
         while low < high {
             let middle = low + (high - low) / 2;
