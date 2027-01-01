@@ -22,6 +22,9 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use test_log::test;
 
+/// Losses met by the less common readers and by compactions.
+mod other_readers;
+
 const KEYS: u32 = 120;
 /// The keys whose second versions were lost.
 const LOST: RangeInclusive<u32> = 40..=49;
@@ -709,16 +712,10 @@ fn compaction_past_a_deleted_loss_refuses_the_snapshots_below_the_deletion() -> 
     Ok(())
 }
 
-/// Tombstones of tables a compaction does not read cut a range its input lost
-/// into many parts: the bound it is admitted by covers the table listing them.
-#[test]
-fn compaction_bound_covers_the_parts_a_lost_range_is_cut_into() -> crate::Result<()> {
-    const CUT: u32 = 4_000;
-    let scene = Scene::new(|config| Layout::Row.apply(config))?;
-    let range = DamagedRange::new(key(0).into(), key(CUT).into(), 1, 5);
-    // A value no codec shortens makes its level the largest one.
+/// 400 KB no codec shortens.
+fn incompressible() -> Vec<u8> {
     let mut state = 1u64;
-    let value: Vec<u8> = core::iter::repeat_with(|| {
+    core::iter::repeat_with(|| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -726,8 +723,18 @@ fn compaction_bound_covers_the_parts_a_lost_range_is_cut_into() -> crate::Result
     })
     .take(50_000)
     .flatten()
-    .collect();
-    let row = InternalValue::from_components(key(CUT + 1), value, 6, ValueType::Value);
+    .collect()
+}
+
+/// Tombstones of tables a compaction does not read cut a range its input lost
+/// into many parts: the bound it is admitted by covers the table listing them.
+#[test]
+fn compaction_bound_covers_the_parts_a_lost_range_is_cut_into() -> crate::Result<()> {
+    const CUT: u32 = 4_000;
+    let scene = Scene::new(|config| Layout::Row.apply(config))?;
+    let range = DamagedRange::new(key(0).into(), key(CUT).into(), 1, 5);
+    // Its value makes its level the largest one.
+    let row = InternalValue::from_components(key(CUT + 1), incompressible(), 6, ValueType::Value);
     scene.register(vec![row], &[range])?;
     scene.tree().compact(Arc::new(MoveDown(0, 3)), 0)?;
     for i in (0..CUT).step_by(2) {
@@ -747,6 +754,72 @@ fn compaction_bound_covers_the_parts_a_lost_range_is_cut_into() -> crate::Result
             written += table.live_file_size()?;
         }
     }
+    assert!(written <= bound, "{written} bytes written, {bound} bounded");
+    Ok(())
+}
+
+/// Merges level 3 into the last one without the tables that lie there.
+struct PastLastLevel;
+
+impl crate::compaction::CompactionStrategy for PastLastLevel {
+    fn get_name(&self) -> &'static str {
+        "PastLastLevel"
+    }
+
+    fn choose(
+        &self,
+        version: &crate::version::Version,
+        _: &Config,
+        _: &crate::compaction::state::CompactionState,
+    ) -> crate::compaction::Choice {
+        crate::compaction::Choice::Merge(crate::compaction::Input {
+            table_ids: version.level(3).unwrap().list_ids(),
+            dest_level: 6,
+            canonical_level: 6,
+            target_size: 64_000_000,
+        })
+    }
+}
+
+/// A compaction split between threads cuts a range where its parts meet, at
+/// keys of tables it does not read: the bound covers an output for each part
+/// and the length of those keys.
+#[test]
+fn compaction_bound_covers_a_lost_range_split_between_threads() -> crate::Result<()> {
+    let scene = Scene::new(|config| {
+        Layout::Row
+            .apply(config)
+            .compaction_threads(4)
+            .subcompaction_min_bytes(0)
+    })?;
+    for i in [10, 20, 30, 40] {
+        let mut long = key(i);
+        long.resize(30_000, b'x');
+        let row = InternalValue::from_components(long, b"", 1, ValueType::Value);
+        scene.register(vec![row], &[])?;
+    }
+    scene.tree().compact(Arc::new(MoveDown(0, 6)), 0)?;
+    let range = DamagedRange::new(key(0).into(), key(50).into(), 2, 5);
+    // Its value makes its level the largest one.
+    let row = InternalValue::from_components(key(60), incompressible(), 6, ValueType::Value);
+    scene.register(vec![row], &[range])?;
+    scene.tree().compact(Arc::new(MoveDown(0, 3)), 0)?;
+
+    let AnyTree::Standard(tree) = scene.tree() else {
+        unreachable!("no blob files");
+    };
+    let (bound, _) =
+        crate::compaction::worker::full_compaction_demand(tree, &tree.current_version())?;
+    scene.tree().compact(Arc::new(PastLastLevel), 0)?;
+    let mut parts = 0;
+    let mut written = 0;
+    for table in tree.current_version().iter_tables() {
+        if table.lists_damage() {
+            parts += 1;
+            written += table.live_file_size()?;
+        }
+    }
+    assert_eq!(parts, 4, "self-check: it was split");
     assert!(written <= bound, "{written} bytes written, {bound} bounded");
     Ok(())
 }
@@ -1128,7 +1201,10 @@ fn lost_value_in_a_tree_without_blob_files_fails_its_reads() -> crate::Result<()
 #[cfg(feature = "columnar")]
 #[test]
 fn projected_scan_of_values_fails_at_a_lost_one() -> crate::Result<()> {
-    use crate::table::columnar::{COL_USER_KEY, COL_VALUE};
+    use crate::table::{
+        columnar::{COL_SEQNO, COL_USER_KEY, COL_VALUE},
+        columnar_predicate::{ColumnRangePredicate, PredicateApply},
+    };
 
     for layout in [Layout::Row, Layout::Columnar] {
         for overwritten in [false, true] {
@@ -1155,12 +1231,28 @@ fn projected_scan_of_values_fails_at_a_lost_one() -> crate::Result<()> {
             };
             let all = SeqNo::MAX;
             let both = &[COL_USER_KEY, COL_VALUE][..];
+            // The keys, of the rows whose `column_id` is not below the first.
+            let judged = |column_id: u16| {
+                let predicate = ColumnRangePredicate {
+                    column_id,
+                    lower: Some(key(0)),
+                    upper: None,
+                    apply: PredicateApply::Filter,
+                };
+                let bounds = crate::UserKey::from(key(0))..;
+                let mut rows = 0;
+                for batch in tree.columnar_scan(&[COL_USER_KEY], Some(&predicate), all, bounds)? {
+                    rows += batch?.row_count as usize;
+                }
+                crate::Result::Ok(rows)
+            };
             for step in 0..3 {
                 for read in [
                     rows(both, 0..=9, all),
                     rows(&[COL_VALUE], 0..=9, all),
                     rows(both, 2..=3, all),
                     rows(both, 0..=9, 3),
+                    judged(COL_VALUE),
                 ] {
                     assert!(
                         matches!(read, Err(Error::Damaged(_))),
@@ -1168,6 +1260,8 @@ fn projected_scan_of_values_fails_at_a_lost_one() -> crate::Result<()> {
                     );
                 }
                 assert_eq!(rows(&[COL_USER_KEY], 0..=9, all)?, 3);
+                assert_eq!(rows(&[COL_USER_KEY, COL_SEQNO], 0..=9, all)?, 3);
+                assert_eq!(judged(COL_USER_KEY)?, 3);
                 assert_eq!(rows(both, 3..=3, all)?, 1);
                 assert_eq!(rows(both, 0..=9, 2)?, 1);
                 if step == 0 {

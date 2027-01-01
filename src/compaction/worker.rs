@@ -868,9 +868,9 @@ pub(crate) fn merge_would_fit(
 /// its inputs record before any of them is read: their entries' uncompressed
 /// bytes as `probe`, a writer of the merge's output settings, bounds them,
 /// whatever codec the inputs stored them under; an output more for each key
-/// of the level below the merge ends one on and each key domain past the
-/// first its inputs hold; and the files relocating `stale` writes, linked
-/// from the outputs.
+/// of the level below the merge ends one on, each boundary it is split between
+/// threads at and each key domain past the first its inputs hold; and the files
+/// relocating `stale` writes, linked from the outputs.
 ///
 /// When the outputs split cell rows, a table of cells records the field
 /// columns its groups hold; any other table has its rows read for them.
@@ -966,7 +966,22 @@ fn recorded_table_demand(
     }
     load.cell_columns = cells.columns_with(&CellShapes::default());
     let cut_keys = super::flavour::output_cut_keys(version, opts, payload).len() as u64;
-    Ok(probe.rewrite_bound(&load, cut_keys + domain_count - 1))
+    // Each part a merge is split into ends an output, and clips what reaches
+    // over its boundaries to them. They are keys of tables that need not be
+    // inputs, so they may be longer than any of these hold.
+    #[cfg(feature = "std")]
+    let split = {
+        let boundaries = split_boundaries(version, opts, payload, &tables, !stale.is_empty());
+        if load.damaged_ranges > 0 || load.range_tombstones > 0 {
+            let longest = boundaries.iter().map(|key| key.len() as u64).max();
+            load.longest_key = load.longest_key.max(longest.unwrap_or(0));
+        }
+        boundaries.len() as u64
+    };
+    // no-std: a merge is never split.
+    #[cfg(not(feature = "std"))]
+    let split = 0;
+    Ok(probe.rewrite_bound(&load, cut_keys + split + domain_count - 1))
 }
 
 /// The bytes a full compaction of `tree` at `version` writes, bounded as the
@@ -2265,6 +2280,30 @@ fn boundary_candidates(
     keys.dedup_by(|a, b| comparator.compare(a, b).is_eq());
     keys.pop();
     keys
+}
+
+/// The keys the merge of `tables` by `payload` is split at, to run on several
+/// threads; none when it runs on one: a small merge, one that relocates blob
+/// files, or one into a level without boundaries.
+#[cfg(feature = "std")]
+fn split_boundaries<T: core::borrow::Borrow<Table>>(
+    version: &Version,
+    opts: &Options,
+    payload: &CompactionPayload,
+    tables: &[T],
+    relocating: bool,
+) -> Vec<UserKey> {
+    let threads = opts.config.compaction_threads;
+    let input_bytes = || -> u64 { tables.iter().map(|table| table.borrow().file_size()).sum() };
+    if threads < 2 || relocating || input_bytes() < opts.config.subcompaction_min_bytes {
+        return Vec::new();
+    }
+    subcompaction_boundaries(
+        version,
+        payload.dest_level.into(),
+        threads,
+        &opts.config.comparator,
+    )
 }
 
 /// Interior split-boundary keys for a parallel compaction, derived from the
@@ -5322,28 +5361,18 @@ fn merge_tables(
     // falls through to the serial path below.
     #[cfg(feature = "std")]
     {
-        let threads = opts.config.compaction_threads;
         let dst_lvl: usize = payload.canonical_level.into();
 
         // Only KV-separated trees with blob files to relocate get here with a
         // non-empty set; that path is not split.
         let relocating = !blob_files_to_rewrite.is_empty();
-
-        let total_input_bytes: u64 = tables.iter().map(Table::file_size).sum();
-
-        let boundaries = if threads > 1
-            && !relocating
-            && total_input_bytes >= opts.config.subcompaction_min_bytes
-        {
-            subcompaction_boundaries(
-                &current_super_version.version,
-                payload.dest_level as usize,
-                threads,
-                &opts.config.comparator,
-            )
-        } else {
-            Vec::new()
-        };
+        let boundaries = split_boundaries(
+            &current_super_version.version,
+            opts,
+            payload,
+            &tables,
+            relocating,
+        );
 
         if !boundaries.is_empty() {
             let blobs_folder = opts.config.path.join(BLOBS_FOLDER);

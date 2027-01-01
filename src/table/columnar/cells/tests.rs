@@ -288,9 +288,21 @@ fn a_malformed_references_cell_is_refused() {
             "cut to {cut}"
         );
     }
-    let mut owner = refs.clone();
-    owner[4] = 2;
-    assert!(decode_refs(&owner, &mut Vec::new()).is_err());
+    // No kind of field, and a lost one with more than its size behind it.
+    for kind in [LOST + 1, LOST] {
+        let mut other = refs.clone();
+        other[4] = kind;
+        assert!(decode_refs(&other, &mut Vec::new()).is_err(), "kind {kind}");
+    }
+    let lost = encode_refs(&[RowField::bytes(STATUS, RowCell::Lost { size: 5 })])
+        .unwrap()
+        .unwrap();
+    for cut in 1..lost.len() {
+        assert!(
+            decode_refs(&lost[..cut], &mut Vec::new()).is_err(),
+            "lost, cut to {cut}"
+        );
+    }
     let mut column = refs;
     column[..2].copy_from_slice(&0u16.to_le_bytes());
     assert!(decode_refs(&column, &mut Vec::new()).is_err());
