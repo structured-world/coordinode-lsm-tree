@@ -1914,6 +1914,47 @@ fn a_shared_request_cut_short_fails_only_the_reads_past_the_end() -> io::Result<
     Ok(())
 }
 
+/// One wait for all of the reads hands all of them back, those a shared
+/// request did not bring among them.
+#[test]
+fn a_wait_for_all_hands_back_what_a_shared_request_did_not_bring() -> io::Result<()> {
+    let Some(fs) = try_io_uring() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 192)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let mut queue = fs.read_queue();
+    // The file holds three blocks: the last two reads have none.
+    for tag in 0..5usize {
+        queue.submit(QueuedRead {
+            tag,
+            file: Arc::clone(&files[0]),
+            offset: (tag * 64) as u64,
+            buf: QueuedBuf::new(64),
+        });
+    }
+    let mut got = Vec::new();
+    queue.wait(5, &mut |done| {
+        got.push((done.tag, done.result.map_err(|e| e.kind())));
+    });
+    let short = Err(crate::io::ErrorKind::UnexpectedEof);
+    assert_eq!(
+        got,
+        [
+            (0, Ok(())),
+            (1, Ok(())),
+            (2, Ok(())),
+            (3, short),
+            (4, short)
+        ]
+    );
+    assert_eq!(queue.outstanding(), 0);
+    Ok(())
+}
+
 /// A failed shared request says nothing of which read failed it: each is read
 /// again alone, held for a wait that may block, and none is lost.
 #[test]
