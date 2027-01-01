@@ -7,6 +7,8 @@ pub(crate) mod columnar_scan;
 mod data_stage;
 pub(crate) mod ingest;
 pub(crate) mod inner;
+mod key_order;
+mod level_at_hand;
 mod level_resolve;
 mod level_stages;
 pub(crate) mod lost_versions;
@@ -32,7 +34,7 @@ use crate::{
     scan_since::ScanSinceEvent,
     slice::Slice,
     table::{Table, probe_stats::PlanCounts},
-    value::InternalValue,
+    value::{InternalValue, KeyVersion},
     version::{SuperVersion, SuperVersions, Version, recovery::recover},
     vlog::BlobFile,
 };
@@ -120,7 +122,9 @@ trait TablePointLookup: Sized {
         key_hash: u64,
     ) -> crate::Result<Option<Self>>;
     fn entry_seqno(&self) -> SeqNo;
-    fn filter_tombstone(self) -> Option<Self>;
+    /// Asked of the entry where it lies: handing it through a call moves it
+    /// through memory, on every read.
+    fn is_tombstone(&self) -> bool;
 }
 
 /// Lookup result for standard `get()` — entry only, no block retained.
@@ -129,11 +133,6 @@ type TableEntry = InternalValue;
 /// One covered key in a batched run resolution: `(input index, key hash,
 /// resolved item)`. Aliased to keep `resolve_run_batched`'s return readable.
 type CoveredKey = (usize, u64, Option<InternalValue>);
-
-/// `(miss_keys, duplicates)` from [`Tree::dedup_sorted_miss_keys`]: `miss_keys`
-/// is `(key_index, bloom_hash)` for the strictly-sorted-unique batched resolver,
-/// `duplicates` is `(duplicate_index, representative_index)` for the fan-out.
-type DedupedMissKeys = (Vec<(usize, u64)>, Vec<(usize, usize)>);
 
 /// The outcome of resolving a key batch against one run (see `resolve_run_batched`).
 struct RunResolve {
@@ -156,9 +155,16 @@ struct BlockTask<'a> {
     handle: crate::table::BlockHandle,
     table_seqno: SeqNo,
     special: bool,
+    /// Whether the block was named ahead of the stages, by the table's locator
+    /// or its cached index, rather than planned by them: a key it does not
+    /// hold is then looked for, and counted, through the index.
+    located: bool,
     /// Its keys: a run of the level's [`TaskKeys`], which every task of the
     /// level shares, so a task allocates nothing for them.
     keys: core::ops::Range<usize>,
+    /// The table's file, where its stages left it open: on the first of the
+    /// table's tasks.
+    file: Option<Arc<dyn crate::fs::FsFile>>,
 }
 
 /// The `(key index, hash)` of the keys a level's block tasks read, each task
@@ -196,6 +202,9 @@ struct LevelTable<'a> {
     waiting: usize,
     /// Whether it holds a place under the level's cap on open files.
     staged: bool,
+    /// Whether a pass left its stage waiting, for a place or for room, so
+    /// other reads may have cached its blocks since they were found missing.
+    passed_over: bool,
     /// The bytes it holds for the stage its file is being opened for:
     /// counted against the budget as in flight, so the tables after it see
     /// the level as they would with that stage's reads out.
@@ -216,6 +225,7 @@ impl<'a> LevelTable<'a> {
             file: None,
             waiting: 0,
             staged: false,
+            passed_over: false,
             opening: 0,
             meta: MetaHeld::default(),
         }
@@ -223,6 +233,10 @@ impl<'a> LevelTable<'a> {
 }
 
 /// How a table of a level is read for its keys.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per table read, begun and ended in place: a box is an allocation per table"
+)]
 enum LevelRead<'a> {
     /// Not begun: nothing past its span of keys is built until it has a
     /// place to read in, so a level wider than the descriptor cache holds the
@@ -242,6 +256,15 @@ enum LevelRead<'a> {
 }
 
 impl LevelRead<'_> {
+    /// Whether the table is the serial planner's, once no stage is in flight.
+    fn needs_plan(&self) -> bool {
+        match self {
+            Self::Staged(read) => !read.is_done(),
+            Self::Pending | Self::Serial => true,
+            Self::Planned(..) | Self::Nothing => false,
+        }
+    }
+
     /// Whether the table needs no more stages: planned, or left to the
     /// serial planner, or with nothing to read.
     fn is_over(&self) -> bool {
@@ -265,6 +288,24 @@ enum TaskBlock {
     Load,
 }
 
+impl TaskBlock {
+    /// The block of `task`, when the cache holds it; otherwise it is read. A
+    /// Page-ECC or columnar table's block the cache lacks is read and rebuilt
+    /// by its table, or loaded through its own path, when its chunk is read,
+    /// so the blocks loaded stay within the chunk budget too.
+    fn of(task: &BlockTask<'_>) -> Self {
+        if task.special {
+            task.table
+                .cached_special_block(&task.handle)
+                .map_or(Self::Load, Self::Held)
+        } else {
+            task.table
+                .cached_data_block(&task.handle)
+                .map_or(Self::Read, Self::Held)
+        }
+    }
+}
+
 /// The read queue of one backend a level's tables were opened through.
 struct LevelQueue<'a> {
     fs: &'a Arc<dyn crate::fs::Fs>,
@@ -282,18 +323,40 @@ struct DriveSink<'a> {
     /// One queue per backend, opened when a table first asks it for a block,
     /// so a read answered from the cache opens none.
     queues: Vec<LevelQueue<'a>>,
+    /// What the queues wake, made with the second of them: one queue alone is
+    /// waited on itself, and one given no wake may read on the calling thread.
     #[cfg(feature = "std")]
-    wake: Arc<LevelWake>,
+    wake: Option<Arc<LevelWake>>,
     jobs: Vec<read_job::Job>,
     /// The cache of the first table a block was read for, which the waits
     /// on the queues are timed into for the estimate that decides whether
     /// misses share loads.
     cache: Option<&'a crate::cache::Cache>,
+    /// The large reads a single read issues in parts if they are cold, which
+    /// the driver reads one by one as that does, whatever the backend. A
+    /// device that gains from the parts of one read serves several whole ones
+    /// asked for at once slower than one after another: from a ring they took
+    /// 1.4 to 1.65 times as long as single reads of the same values.
+    #[cfg(feature = "std")]
+    large: alloc::collections::VecDeque<read_job::BlockRequest<'a>>,
+    /// How many reads are about to come, until the queue of the first of them
+    /// is told: a level's tables mostly share a backend.
+    expected: usize,
 }
 
 impl<'a> read_job::ReadSink<'a> for DriveSink<'a> {
     fn job(&mut self, job: read_job::Job) {
         self.jobs.push(job);
+    }
+
+    fn expect_jobs(&mut self, jobs: usize) {
+        if self.jobs.capacity() == 0 {
+            self.jobs.reserve(jobs);
+        }
+    }
+
+    fn reads_in_memory(&self) -> bool {
+        true
     }
 
     /// The blocking driver completes every read itself, on the calling
@@ -302,28 +365,48 @@ impl<'a> read_job::ReadSink<'a> for DriveSink<'a> {
         crate::inflight::batches_may_lead()
     }
 
+    fn expect_reads(&mut self, reads: usize) {
+        self.expected = reads;
+    }
+
     #[expect(clippy::indexing_slicing, reason = "a slot is a position in `queues`")]
     fn read(&mut self, read: read_job::BlockRequest<'a>) {
         if self.cache.is_none() {
             self.cache = Some(read.cache);
         }
+        #[cfg(feature = "std")]
+        if read.parts > 1 {
+            self.large.push_back(read);
+            return;
+        }
         let slot = if let Some(slot) = self.queues.iter().position(|q| Arc::ptr_eq(q.fs, read.fs)) {
             slot
         } else {
-            #[cfg_attr(not(feature = "std"), expect(unused_mut))]
-            let mut queue = read.fs.read_queue();
-            #[cfg(feature = "std")]
-            let wakes = queue.set_wake(Arc::clone(&self.wake) as Arc<dyn crate::fs::ReadWake>);
-            #[cfg(not(feature = "std"))]
-            let wakes = false;
             self.queues.push(LevelQueue {
                 fs: read.fs,
-                queue,
-                wakes,
+                queue: read.fs.read_queue(),
+                wakes: false,
             });
+            // The first queue is offered the wake with the second; it may
+            // decline with reads in flight, and is then waited on itself.
+            #[cfg(feature = "std")]
+            if self.queues.len() > 1 {
+                let wake = self
+                    .wake
+                    .get_or_insert_with(|| Arc::new(LevelWake::for_this_thread()));
+                for q in self.queues.iter_mut().filter(|q| !q.wakes) {
+                    q.wakes = q
+                        .queue
+                        .set_wake(Arc::clone(wake) as Arc<dyn crate::fs::ReadWake>);
+                }
+            }
             self.queues.len() - 1
         };
-        self.queues[slot].queue.submit(crate::fs::QueuedRead {
+        let queue = &mut self.queues[slot].queue;
+        if self.expected > 0 {
+            queue.reserve(core::mem::take(&mut self.expected));
+        }
+        queue.submit(crate::fs::QueuedRead {
             tag: read.tag,
             file: read.file,
             offset: read.offset,
@@ -372,6 +455,18 @@ struct LevelWake {
 }
 
 #[cfg(feature = "std")]
+impl LevelWake {
+    /// A wake for a level the calling thread drives.
+    fn for_this_thread() -> Self {
+        Self {
+            generation: core::sync::atomic::AtomicU64::new(0),
+            sleeping: core::sync::atomic::AtomicBool::new(false),
+            thread: std::thread::current(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
 impl crate::fs::ReadWake for LevelWake {
     fn wake(&self) {
         self.generation
@@ -396,8 +491,8 @@ impl TablePointLookup for TableEntry {
         self.key.seqno
     }
 
-    fn filter_tombstone(self) -> Option<Self> {
-        ignore_tombstone_value(self)
+    fn is_tombstone(&self) -> bool {
+        self.key.is_tombstone()
     }
 }
 
@@ -418,16 +513,14 @@ impl TablePointLookup for TableEntryWithBlock {
         self.0.key.seqno
     }
 
-    fn filter_tombstone(self) -> Option<Self> {
-        ignore_tombstone_value(self.0).map(|iv| (iv, self.1))
+    fn is_tombstone(&self) -> bool {
+        self.0.key.is_tombstone()
     }
 }
 
-/// Lookup result for the value-returning `get()` path: `(value_type, seqno,
-/// value)`, no key reconstruction (the caller has the needle).
-type TableValue = (ValueType, SeqNo, crate::Slice);
-
-impl TablePointLookup for TableValue {
+/// Lookup result for the value-returning `get()` path: no key reconstruction
+/// (the caller has the needle).
+impl TablePointLookup for KeyVersion {
     fn lookup(
         table: &Table,
         key: &[u8],
@@ -438,15 +531,11 @@ impl TablePointLookup for TableValue {
     }
 
     fn entry_seqno(&self) -> SeqNo {
-        self.1
+        self.seqno
     }
 
-    fn filter_tombstone(self) -> Option<Self> {
-        if self.0.is_tombstone() {
-            None
-        } else {
-            Some(self)
-        }
+    fn is_tombstone(&self) -> bool {
+        self.value_type.is_tombstone()
     }
 }
 
@@ -4097,10 +4186,12 @@ impl Tree {
         comparator: &dyn crate::comparator::UserComparator,
         blob_source: impl FnOnce() -> Option<crate::blob_tree::BlobSource>,
     ) -> crate::Result<Option<UserValue>> {
-        let entry = Self::get_value(super_version, key, seqno, comparator)?;
-
-        match entry {
-            Some((ValueType::MergeOperand, entry_seqno, value)) => {
+        match Self::get_value(super_version, key, seqno, comparator)? {
+            Some(KeyVersion {
+                value,
+                seqno: entry_seqno,
+                value_type: ValueType::MergeOperand,
+            }) => {
                 if let Some(merge_op) = merge_operator {
                     Self::resolve_point_merge(
                         super_version,
@@ -4121,10 +4212,10 @@ impl Tree {
                     Ok(Some(value))
                 }
             }
-            Some((ValueType::DamagedValue, entry_seqno, _)) => {
-                Err(InternalKey::new(key, entry_seqno, ValueType::DamagedValue).damaged())
+            Some(version) if version.value_type.is_damaged() => {
+                Err(InternalKey::new(key, version.seqno, version.value_type).damaged())
             }
-            Some((_, _, value)) => Ok(Some(value)),
+            Some(version) => Ok(Some(version.value)),
             None => Ok(None),
         }
     }
@@ -4273,21 +4364,15 @@ impl Tree {
     /// Where this tree's values kept in the value log are read from; only the
     /// index of a blob tree has any.
     pub(crate) fn blob_source(&self) -> Option<crate::blob_tree::BlobSource> {
-        self.config
-            .kv_separation_opts
-            .is_some()
-            .then(|| {
-                let runtime = self.runtime_config.load();
-                (runtime.blob_cache_fill, runtime.io.cold_reads())
-            })
-            .map(|(fill, cold)| crate::blob_tree::BlobSource {
-                tree_id: self.id,
-                cache: Arc::clone(&self.config.cache),
-                fill,
-                cold,
+        self.config.kv_separation_opts.is_some().then(|| {
+            crate::blob_tree::BlobSource::new(
+                self.id,
+                &self.config.cache,
+                &self.runtime_config.load(),
                 #[cfg(feature = "metrics")]
-                metrics: Arc::clone(&self.0.metrics),
-            })
+                &self.0.metrics,
+            )
+        })
     }
 
     /// Resolves the merge of `key` for a point read whose newest visible
@@ -4478,10 +4563,10 @@ impl Tree {
 
     /// Value-only mirror of [`Self::get_internal_entry_from_version`].
     ///
-    /// Returns `(value_type, seqno, value)` for the newest visible entry without
+    /// Returns the newest visible version without
     /// reconstructing the entry key. Same search order (active -> sealed -> SST,
     /// newest first), tombstone filtering, and range-tombstone suppression; only
-    /// the SST path differs, using the value-only [`TableValue`] lookup that
+    /// the SST path differs, using the value-only [`KeyVersion`] lookup that
     /// skips the delta-key fusion of the full `InternalValue` path. Used by the
     /// value-returning `get` path, which never reads the matched key.
     pub(crate) fn get_value(
@@ -4489,7 +4574,7 @@ impl Tree {
         key: &[u8],
         seqno: SeqNo,
         comparator: &dyn crate::comparator::UserComparator,
-    ) -> crate::Result<Option<(ValueType, SeqNo, crate::Slice)>> {
+    ) -> crate::Result<Option<KeyVersion>> {
         if let Some(lost) = Self::lost_version(super_version, key, seqno, comparator) {
             return Self::value_above_lost(super_version, key, seqno, comparator, lost);
         }
@@ -4506,7 +4591,7 @@ impl Tree {
             ) {
                 return Ok(None);
             }
-            return Ok(Some((entry.key.value_type, entry.key.seqno, entry.value)));
+            return Ok(Some(entry.into()));
         }
 
         if let Some(entry) =
@@ -4524,31 +4609,29 @@ impl Tree {
             ) {
                 return Ok(None);
             }
-            return Ok(Some((entry.key.value_type, entry.key.seqno, entry.value)));
+            return Ok(Some(entry.into()));
         }
 
         let key_hash = crate::hash::hash64(key);
-        let entry = Self::find_in_tables::<TableValue>(
+        let found = Self::find_in_tables::<KeyVersion>(
             &super_version.version,
             key,
             seqno,
             key_hash,
             comparator,
-        )?;
-        if let Some((value_type, entry_seqno, value)) = entry {
-            if Self::is_suppressed_by_range_tombstones(
+        );
+        if let Ok(Some(version)) = &found
+            && Self::is_suppressed_by_range_tombstones(
                 super_version,
                 key,
-                entry_seqno,
+                version.seqno,
                 seqno,
                 comparator,
-            ) {
-                return Ok(None);
-            }
-            return Ok(Some((value_type, entry_seqno, value)));
+            )
+        {
+            return Ok(None);
         }
-
-        Ok(None)
+        found
     }
 
     /// Checks if a key at `key_seqno` is suppressed by any range tombstone
@@ -4561,7 +4644,6 @@ impl Tree {
         comparator: &dyn crate::comparator::UserComparator,
     ) -> bool {
         // Check active memtable range tombstones.
-        // Future optimization: skip lock when memtable has no RTs (atomic count).
         if super_version
             .active_memtable
             .is_key_suppressed_by_range_tombstone(key, key_seqno, read_seqno)
@@ -4614,60 +4696,6 @@ impl Tree {
                 .any(|run| run.holds_range_tombstones())
     }
 
-    /// De-duplicates equal query keys in a comparator-sorted `remaining` index
-    /// list, returning the `(key_index, bloom_hash)` pairs for the batched
-    /// on-disk resolver (which requires strictly-sorted-unique input) and a
-    /// `(duplicate_index, representative_index)` map. Pair with
-    /// [`Self::fan_out_duplicates`] after the batch resolves.
-    ///
-    /// Shared by [`Self::multi_get`] and the `BlobTree` multi-get so the two
-    /// cannot silently diverge: forwarding duplicate miss keys into the
-    /// strictly-sorted-unique resolver was exactly the regression class this
-    /// guards against. `remaining` must already be sorted by `comparator`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "remaining/miss_keys carry batch-local key indices < keys.len()"
-    )]
-    pub(crate) fn dedup_sorted_miss_keys<K: AsRef<[u8]>>(
-        remaining: &[usize],
-        keys: &[K],
-        comparator: &dyn crate::comparator::UserComparator,
-    ) -> DedupedMissKeys {
-        let mut miss_keys: Vec<(usize, u64)> = Vec::with_capacity(remaining.len());
-        let mut duplicates: Vec<(usize, usize)> = Vec::new();
-        for &idx in remaining {
-            let key = keys[idx].as_ref();
-            match miss_keys.last() {
-                Some(&(rep_idx, _))
-                    if comparator.compare(keys[rep_idx].as_ref(), key)
-                        == core::cmp::Ordering::Equal =>
-                {
-                    duplicates.push((idx, rep_idx));
-                }
-                _ => miss_keys.push((idx, crate::hash::hash64(key))),
-            }
-        }
-        (miss_keys, duplicates)
-    }
-
-    /// Fans each representative's answer out to its duplicate positions, so
-    /// every input slot carries the same answer the per-key path would have
-    /// produced. Counterpart to [`Self::dedup_sorted_miss_keys`]; call once the
-    /// representatives' answers are in `answers`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "duplicate/representative indices are batch-local key indices < answers.len()"
-    )]
-    pub(crate) fn fan_out_duplicates<T: Clone>(
-        duplicates: &[(usize, usize)],
-        answers: &mut [Option<T>],
-    ) {
-        for &(dup_idx, rep_idx) in duplicates {
-            let resolved = answers[rep_idx].clone();
-            answers[dup_idx] = resolved;
-        }
-    }
-
     /// Resolves the keys of `remaining` (sorted under `comparator`) against
     /// `level` key by key, run by run, and returns the versions found by key
     /// index and the keys left for the levels below, still sorted.
@@ -4700,7 +4728,7 @@ impl Tree {
             // at the seqno ceiling (seqno + 1 == read_seqno): no other L0 run
             // can beat them, so skip them in subsequent runs. Both are dense
             // over 0..keys.len().
-            let mut found: Vec<Option<InternalValue>> = vec![None; keys.len()];
+            let mut found: Vec<Option<KeyVersion>> = vec![None; keys.len()];
             let mut at_ceiling = vec![false; keys.len()];
 
             for run in level.iter() {
@@ -4714,12 +4742,12 @@ impl Tree {
                 for (idx, _hash, item) in resolved.covered {
                     let Some(item) = item else { continue };
                     match &found[idx] {
-                        Some(current) if current.key.seqno >= item.key.seqno => {}
+                        Some(current) if current.seqno >= item.key.seqno => {}
                         _ => {
                             if item.key.seqno.checked_add(1) == Some(seqno) {
                                 at_ceiling[idx] = true;
                             }
-                            found[idx] = Some(item);
+                            found[idx] = Some(item.into());
                         }
                     }
                 }
@@ -4741,7 +4769,7 @@ impl Tree {
         // run resolves a key definitively: a hit is found, a covering miss
         // drops it to lower levels (`covered_miss`), and an uncovered key
         // tries the next run in this level (`not_covered`).
-        let mut found: Vec<(usize, InternalValue)> = Vec::new();
+        let mut found: Vec<(usize, KeyVersion)> = Vec::new();
         let mut covered_miss: Vec<(usize, u64)> = Vec::new();
 
         for run in level.iter() {
@@ -4749,7 +4777,7 @@ impl Tree {
                 Self::resolve_run_batched(run, &remaining, keys, seqno, comparator, |_| false)?;
             for (idx, hash, item) in resolved.covered {
                 if let Some(item) = item {
-                    found.push((idx, item));
+                    found.push((idx, item.into()));
                 } else {
                     // Covering run found, key absent: no other run in this
                     // level can have it. Keep for lower levels.
@@ -4908,13 +4936,12 @@ impl Tree {
         let mut sink = DriveSink {
             queues: Vec::new(),
             #[cfg(feature = "std")]
-            wake: Arc::new(LevelWake {
-                generation: core::sync::atomic::AtomicU64::new(0),
-                sleeping: core::sync::atomic::AtomicBool::new(false),
-                thread: std::thread::current(),
-            }),
+            wake: None,
             jobs: Vec::new(),
             cache: None,
+            #[cfg(feature = "std")]
+            large: alloc::collections::VecDeque::new(),
+            expected: 0,
         };
         // The jobs being run; those their results ask for collect in the
         // sink meanwhile.
@@ -4941,25 +4968,47 @@ impl Tree {
             let cache = sink.cache;
             let queues = &mut sink.queues;
             #[cfg(feature = "std")]
-            let wake = &sink.wake;
+            let wake = sink.wake.as_ref();
             // What has finished on any backend, without waiting. The wake's
             // generation is taken first, so a read back after this look is
             // seen by the sleep below.
             #[cfg(feature = "std")]
-            let seen = wake.generation.load(core::sync::atomic::Ordering::SeqCst);
+            let seen = wake.map(|wake| wake.generation.load(core::sync::atomic::Ordering::SeqCst));
+            let mut handed = 0usize;
             // Timed as a wait is: a ring copies a large read the page cache
             // holds right here, and its decode follows, which no wait sees.
-            let timer = crate::cache::Cache::time_load();
-            let mut handed = 0usize;
-            for q in queues.iter_mut() {
+            let mut timer = None;
+            // A queue that reads only while it is waited on has nothing ready.
+            for q in queues.iter_mut().filter(|q| {
+                q.queue.issues_at_wait_for_none() || q.queue.held() < q.queue.outstanding()
+            }) {
+                timer.get_or_insert_with(crate::cache::Cache::time_load);
                 q.queue.wait(0, &mut |done| {
                     handed += 1;
                     on_done(done);
                 });
             }
             if handed > 0 {
-                if let Some(cache) = cache {
+                if let (Some(cache), Some(timer)) = (cache, timer) {
                     cache.record_batch_poll(timer, handed);
+                }
+                continue;
+            }
+            #[cfg(feature = "std")]
+            if let Some(read_job::BlockRequest {
+                tag,
+                file,
+                offset,
+                mut buf,
+                parts,
+                ..
+            }) = sink.large.pop_front()
+            {
+                let timer = crate::cache::Cache::time_load();
+                let result = buf.read_large_from(file.as_ref(), offset, parts);
+                on_done(crate::fs::ReadDone { tag, buf, result });
+                if let Some(cache) = cache {
+                    cache.record_batch_wait(timer, 1);
                 }
                 continue;
             }
@@ -4987,7 +5036,7 @@ impl Tree {
             // Every queue still reading wakes the level, which only a queue
             // given the wake under `std` does.
             #[cfg(feature = "std")]
-            {
+            if let (Some(wake), Some(seen)) = (wake, seen) {
                 wake.sleeping
                     .store(true, core::sync::atomic::Ordering::SeqCst);
                 while wake.generation.load(core::sync::atomic::Ordering::SeqCst) == seen {
@@ -5031,12 +5080,12 @@ impl Tree {
         level_idx: usize,
         still_remaining: &mut Vec<(usize, u64)>,
         keys: Vec<K>,
-        results: &mut [Option<InternalValue>],
+        results: &mut [Option<KeyVersion>],
     ) -> crate::Result<bool> {
         /// One level's resolve, answering into the caller's `results`.
         struct OneLevel<'a, 'r, K> {
             level: level_resolve::LevelResolve<'a, K>,
-            results: &'r mut [Option<InternalValue>],
+            results: &'r mut [Option<KeyVersion>],
         }
 
         impl<'a, K: AsRef<[u8]>> read_job::ReadMachine<'a> for OneLevel<'a, '_, K> {
@@ -5079,8 +5128,18 @@ impl Tree {
         let mut one = OneLevel {
             level: level_resolve::LevelResolve::new(
                 level,
-                level_idx,
-                core::mem::take(still_remaining),
+                level_at_hand::NotTold {
+                    spans: level_at_hand::spans_of_runs(
+                        level,
+                        level_idx,
+                        still_remaining,
+                        &ctx.keys,
+                        ctx.comparator.as_ref(),
+                    ),
+                    staged: still_remaining.clone(),
+                    keys: core::mem::take(still_remaining),
+                    ..Default::default()
+                },
                 &ctx.keys,
                 ctx.comparator.as_ref(),
                 ctx.seqno,
@@ -5110,7 +5169,7 @@ impl Tree {
         let mut missed: Vec<(crate::TableId, usize, usize)> = tasks
             .iter()
             .enumerate()
-            .filter(|(_, task)| task.table.counts_filter_misses())
+            .filter(|(_, task)| !task.located && task.table.counts_filter_misses())
             .flat_map(|(at, task)| {
                 task.keys(level_keys)
                     .iter()
@@ -5128,8 +5187,7 @@ impl Tree {
 
     /// Decodes the block of task `index` from `bytes`, keeping it in the cache
     /// when it fits in `keep_room` and handing it to the reads waiting on
-    /// `lead`, and point-reads its keys, adding each hit to `hits` as
-    /// `(task index, key index, entry)`.
+    /// `lead`, and point-reads its keys, adding what it finds to `answers`.
     #[expect(
         clippy::too_many_arguments,
         reason = "a block task's read takes its level's keys beside the task"
@@ -5142,17 +5200,18 @@ impl Tree {
         keep_room: &mut u64,
         lead: Option<crate::cache::BlockLead>,
         keys: &[K],
-        hits: &mut Vec<(usize, usize, InternalValue)>,
+        answers: &mut data_stage::Answers,
     ) -> crate::Result<()> {
         let block = task
             .table
             .decode_data_block_keeping(frame, &task.handle, keep_room, lead)?;
-        Self::read_task_keys(task, level_keys, index, &block, keys, hits)
+        Self::read_task_keys(task, level_keys, index, &block, keys, answers)
     }
 
     /// Point-reads the keys of task `index`, out of its level's
-    /// `level_keys`, in its data `block`, adding each hit to `hits` as
-    /// `(task index, key index, entry)`.
+    /// `level_keys`, in its data `block`, adding what it finds to `answers`,
+    /// and the keys it does not find if the block was named ahead of the
+    /// stages.
     #[expect(
         clippy::indexing_slicing,
         reason = "the task's key indices are valid (caller's keys aligned)"
@@ -5163,7 +5222,7 @@ impl Tree {
         index: usize,
         block: &crate::table::DataBlock,
         keys: &[K],
-        hits: &mut Vec<(usize, usize, InternalValue)>,
+        answers: &mut data_stage::Answers,
     ) -> crate::Result<()> {
         let task_keys = task.keys(level_keys);
         // A block enters the plan with the first key read in it.
@@ -5178,7 +5237,9 @@ impl Tree {
                 key_hash,
                 task.table_seqno,
             ) {
-                hits.push((index, kidx, item));
+                answers.hits.push((index, kidx, item));
+            } else if task.located {
+                answers.missed.push((index, (kidx, key_hash)));
             }
         }
         Ok(())
@@ -5191,9 +5252,9 @@ impl Tree {
         clippy::indexing_slicing,
         reason = "idx is a valid key index aligned with results"
     )]
-    fn keep_highest(results: &mut [Option<InternalValue>], idx: usize, item: InternalValue) {
+    fn keep_highest(results: &mut [Option<KeyVersion>], idx: usize, item: KeyVersion) {
         match &results[idx] {
-            Some(current) if current.key.seqno >= item.key.seqno => {}
+            Some(current) if current.seqno >= item.seqno => {}
             _ => results[idx] = Some(item),
         }
     }
@@ -5236,7 +5297,10 @@ impl Tree {
                                 // so the highest visible seqno is read_seqno - 1.
                                 // If matched, no other L0 run can have a higher one.
                                 if item.entry_seqno().checked_add(1) == Some(seqno) {
-                                    return Ok(item.filter_tombstone());
+                                    if item.is_tombstone() {
+                                        return Ok(None);
+                                    }
+                                    return Ok(Some(item));
                                 }
                                 best = Some(item);
                             }
@@ -5244,17 +5308,26 @@ impl Tree {
                     }
                 }
 
-                if let Some(entry) = best {
-                    return Ok(entry.filter_tombstone());
+                if let Some(entry) = &best {
+                    if entry.is_tombstone() {
+                        return Ok(None);
+                    }
+                    return Ok(best);
                 }
             } else if let Some(table) = level
                 .iter()
                 .next()
                 .and_then(|run| run.get_for_key_cmp(key, comparator))
-                && let Some(item) = T::lookup(table, key, seqno, key_hash)?
             {
                 // One run: the table covering the key answers for the level.
-                return Ok(item.filter_tombstone());
+                // Its answer is returned as it came: unwrapped and wrapped
+                // again, the entry is copied through memory each time.
+                let found = T::lookup(table, key, seqno, key_hash);
+                match &found {
+                    Ok(None) => {}
+                    Ok(Some(item)) if item.is_tombstone() => return Ok(None),
+                    Ok(Some(_)) | Err(_) => return found,
+                }
             }
         }
 

@@ -59,7 +59,11 @@
 //!   coexist with no migration step.
 
 use crate::table::zone_map::ColumnStats;
-use crate::{Error, Result, SeqNo, Slice, ValueType, key::InternalKey, value::InternalValue};
+use crate::{
+    Error, Result, SeqNo, Slice, ValueType,
+    key::InternalKey,
+    value::{InternalValue, KeyVersion},
+};
 use alloc::vec::Vec;
 
 pub(crate) use super::column_type::comparable_bytes;
@@ -2278,18 +2282,6 @@ pub(crate) struct RowPageColumns<'a> {
     pub(crate) rows: u32,
     /// Its columns, in write order.
     pub(crate) columns: crate::table::row_group::PageColumns<PageColumn<'a>>,
-}
-
-/// One version of a key as a point read of a columnar group finds it: the
-/// key is the one that was asked for.
-#[derive(Debug)]
-pub(crate) struct KeyVersion {
-    /// The version's seqno, as its table stores it.
-    pub(crate) seqno: SeqNo,
-    /// What the version is.
-    pub(crate) value_type: ValueType,
-    /// Its value: a view of the page where one column stores it whole.
-    pub(crate) value: Slice,
 }
 
 /// One row page prepared for point reads: every column but the key's, ready

@@ -427,7 +427,7 @@ pub(crate) fn assemble_stored(
         }
         return Ok(area.clone());
     }
-    let mut value = crate::slice::UnfilledSlice::new(len);
+    let mut value = crate::slice::UnfilledSlice::decoded_from(area, len);
     let mut target = value.target();
     let mut from = 0;
     for spec in &specs {
@@ -576,7 +576,7 @@ pub(crate) fn assemble<C: core::borrow::Borrow<DecodedFrame>>(
     }
     // Gathered straight into the value's own allocation: a buffer of its own
     // would be copied into a slice once more.
-    let mut out = crate::slice::UnfilledSlice::new(len);
+    let mut out = crate::slice::UnfilledSlice::for_value(len);
     let mut target = out.target();
     for (at, chunk) in covered.clone().zip(chunks) {
         let chunk = chunk.borrow();

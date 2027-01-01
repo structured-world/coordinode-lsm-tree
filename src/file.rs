@@ -10,6 +10,7 @@ use crate::{
     fs::{Fs, FsFile, ReadBuf, SyncMode},
     slice::UnfilledSlice,
 };
+use alloc::sync::Arc;
 #[cfg(feature = "std")]
 use std::io::Write;
 
@@ -532,14 +533,23 @@ pub fn read_exact(file: &dyn FsFile, offset: u64, size: usize) -> crate::io::Res
     read_exact_paced(file, offset, size, None)
 }
 
+/// [`read_exact`] of a separated value, into memory made for one
+/// ([`UnfilledSlice::for_value`]).
+pub(crate) fn read_exact_value(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+) -> crate::io::Result<Slice> {
+    read_exact_into(UnfilledSlice::for_value(size), file, offset, size, None)
+}
+
 /// The fewest bytes a cold read is issued in parts for: below it the threads
 /// cost what the parts save.
 #[cfg(feature = "std")]
 pub(crate) const SPLIT_MIN: usize = 1 << 20;
 
-/// The parts a split read is issued as.
-#[cfg(feature = "std")]
-const SPLIT_PARTS: usize = 4;
+/// The most parts a cold read is issued in: the count its gain was measured at.
+pub(crate) const SPLIT_PARTS_MAX: usize = 4;
 
 /// Whether the page cache holds nothing of `file` at `offset`, where the
 /// backend can tell: a read of it waits for the device.
@@ -585,25 +595,12 @@ pub(crate) fn read_exact_or(
     size: usize,
     waits: impl FnOnce(bool),
 ) -> crate::io::Result<Slice> {
-    let mut slice = UnfilledSlice::new(size);
+    let mut slice = UnfilledSlice::for_value(size);
     let mut target = slice.target();
-    #[cfg(all(feature = "std", target_os = "linux"))]
-    let refused = file
-        .backing_fd()
-        .is_some_and(|fd| crate::fs::read_cached(fd, &mut target, offset));
-    #[cfg(not(all(feature = "std", target_os = "linux")))]
-    let refused = false;
-    let held = target.filled();
-    if held != size {
-        waits(refused);
-        let mut rest = target.portion(held, size - held);
-        // No overflow: bytes were read up to there.
-        file.read_at_buf(&mut rest, offset + held as u64)?;
-        let got = rest.filled();
-        target.extend_from_portion(got);
-        if held + got != size {
-            return Err(short_read(file, offset, size, held + got));
-        }
+    fill_or(file, offset, &mut target, waits)?;
+    let filled = target.filled();
+    if filled != size {
+        return Err(short_read(file, offset, size, filled));
     }
 
     // SAFETY: `ReadBuf` counts every byte filled, which safe code can only
@@ -612,25 +609,218 @@ pub(crate) fn read_exact_or(
     Ok(unsafe { slice.assume_filled() })
 }
 
-/// [`read_exact`], issued as [`SPLIT_PARTS`] requests at once, each but the
-/// first on a thread started for it. Under a scheduler that serves each
-/// thread's queue in turn, on a device that does not seek, the requests of
-/// threads just started overlap, and a cold read of a megabyte or more takes
-/// about two thirds of one request's time; threads kept across reads do not
-/// overlap there. Under other schedulers and on rotating disks the parts
-/// measured slower than one request, so the caller issues them only where
-/// the tree's I/O strategy says to.
+/// Whether the page cache is known not to hold `size` bytes of the file of
+/// `fd` at `offset`, asked only of a read larger than the device takes at once.
+///
+/// Told not to wait, the kernel still asks the device for what it lacks, and
+/// for a read of several requests it waits for all but the last of them: on
+/// Linux 7.3 with Btrfs a cold 512 KiB came back refused after 0.7 ms, 1 MiB
+/// after 3 ms, and of 2 MiB the first half was read, for 9 ms. Asking takes
+/// 1.5 us, where reading that much out of the page cache takes 74 or more.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn would_wait(fd: i32, offset: u64, size: usize) -> bool {
+    let size = size as u64;
+    // Told by the middle byte, as `holds` tells.
+    size > ASK_PIECE && crate::fs::is_cached(fd, offset + size / 2) == Some(false)
+}
+
+/// The `size` bytes of `file` at `offset` if the page cache holds every one of
+/// them and the backend can tell; `None` otherwise, having waited for nothing.
+/// Of a range it lacks, one the device takes at once is asked of it. `memory`
+/// makes the slice read into.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) fn read_if_held(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    memory: impl FnOnce(usize) -> UnfilledSlice,
+) -> Option<Slice> {
+    let fd = file.backing_fd()?;
+    if would_wait(fd, offset, size) {
+        return None;
+    }
+    let mut slice = memory(size);
+    let mut target = slice.target();
+    crate::fs::read_cached(fd, &mut target, offset);
+    if target.filled() != size {
+        return None;
+    }
+    // SAFETY: as in `read_exact_or`.
+    #[expect(unsafe_code, reason = "see safety")]
+    Some(unsafe { slice.assume_filled() })
+}
+
+/// Elsewhere nothing tells.
+#[cfg(not(all(feature = "std", target_os = "linux")))]
+pub(crate) fn read_if_held(
+    _file: &dyn FsFile,
+    _offset: u64,
+    _size: usize,
+    _memory: fn(usize) -> UnfilledSlice,
+) -> Option<Slice> {
+    None
+}
+
+/// The `size` bytes of `file` at `offset`, waiting for the device if need be;
+/// `None` if the read fails or the file ends first. `memory` makes the slice
+/// read into.
+pub(crate) fn read_whole(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    memory: fn(usize) -> UnfilledSlice,
+) -> Option<Slice> {
+    let mut slice = memory(size);
+    let mut target = slice.target();
+    file.read_at_buf(&mut target, offset).ok()?;
+    if target.filled() != size {
+        return None;
+    }
+    // SAFETY: as in `read_exact_or`.
+    #[expect(unsafe_code, reason = "see safety")]
+    Some(unsafe { slice.assume_filled() })
+}
+
+/// Reads into `target`, nothing of it filled yet, from `file` at `offset`, and
+/// calls `waits` as [`read_exact_or`] does. A file that ends first leaves
+/// `target` short.
 ///
 /// # Errors
 ///
-/// A part's I/O error; a short part is
-/// [`crate::io::ErrorKind::UnexpectedEof`].
+/// The read's error.
+pub(crate) fn fill_or(
+    file: &dyn FsFile,
+    offset: u64,
+    target: &mut ReadBuf<'_>,
+    waits: impl FnOnce(bool),
+) -> crate::io::Result<()> {
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    let refused = file.backing_fd().is_some_and(|fd| {
+        !would_wait(fd, offset, target.capacity()) && crate::fs::read_cached(fd, target, offset)
+    });
+    #[cfg(not(all(feature = "std", target_os = "linux")))]
+    let refused = false;
+    let (held, size) = (target.filled(), target.capacity());
+    if held != size {
+        waits(refused);
+        let mut rest = target.portion(held, size - held);
+        // No overflow: bytes were read up to there.
+        file.read_at_buf(&mut rest, offset + held as u64)?;
+        let got = rest.filled();
+        target.extend_from_portion(got);
+    }
+    Ok(())
+}
+
+/// The most bytes asked of the device in one piece: the kernel reads no more
+/// of one request ahead than the device takes at once, and drops the rest.
+pub(crate) const ASK_PIECE: u64 = 512 << 10;
+
+/// Asks the device for the `size` bytes of `file` at `offset`, which a read
+/// will want. Best effort: that read waits for what was not asked for.
+pub(crate) fn ask_ahead(file: &dyn FsFile, offset: u64, size: u64) {
+    let mut done = 0;
+    while done < size {
+        let piece = (size - done).min(ASK_PIECE);
+        let asked = match offset.checked_add(done) {
+            Some(at) => file.prefetch(at, piece),
+            // Past every file: the read itself says so.
+            None => return,
+        };
+        if let Err(e) = asked {
+            log::debug!("read not asked for ahead: {e}");
+            return;
+        }
+        done += piece;
+    }
+}
+
+/// Asks the device for `reads`, each a file, an offset and a size, as
+/// [`ask_ahead`] does, those that lie one after another as one: a device
+/// charges a request far more than its bytes. `waiting` is the read about to
+/// wait, asked for only with the one right behind it.
+pub(crate) fn ask_ahead_of<'f>(
+    waiting: (&'f Arc<dyn FsFile>, u64, u64),
+    reads: impl Iterator<Item = (&'f Arc<dyn FsFile>, u64, u64)>,
+) {
+    let (mut file, mut offset, mut size) = waiting;
+    let mut alone = true;
+    for next in reads {
+        if Arc::ptr_eq(file, next.0) && offset.checked_add(size) == Some(next.1) {
+            size += next.2;
+        } else {
+            if !alone {
+                ask_ahead(file.as_ref(), offset, size);
+            }
+            (file, offset, size) = next;
+        }
+        alone = false;
+    }
+    if !alone {
+        ask_ahead(file.as_ref(), offset, size);
+    }
+}
+
+/// Whether a read of `size` bytes is issued in parts when it is cold, as
+/// `cold` says of the device under the file.
+#[cfg(feature = "std")]
+pub(crate) const fn may_split(size: usize, cold: crate::table::util::ColdReads) -> bool {
+    cold.parts > 1 && size >= SPLIT_MIN
+}
+
+/// The parts a read of `size` bytes is issued in when it is cold: one where it
+/// is not to be split (see [`may_split`]).
+pub(crate) const fn parts_of(size: usize, cold: crate::table::util::ColdReads) -> u8 {
+    if may_split(size, cold) { cold.parts } else { 1 }
+}
+
+/// Without `std` no read is issued in parts.
+#[cfg(not(feature = "std"))]
+pub(crate) const fn may_split(_size: usize, _cold: crate::table::util::ColdReads) -> bool {
+    false
+}
+
+/// [`read_exact`], issued in `parts` parts (see [`fill_split`]).
+///
+/// # Errors
+///
+/// As [`fill_split`].
 #[cfg(feature = "std")]
 pub(crate) fn read_exact_split(
     file: &dyn FsFile,
     offset: u64,
     size: usize,
+    parts: u8,
 ) -> crate::io::Result<Slice> {
+    let mut slice = UnfilledSlice::for_value(size);
+    fill_split(file, offset, slice.uninit_mut(), parts)?;
+    // SAFETY: the read filled the memory whole.
+    #[expect(unsafe_code, reason = "see safety")]
+    Ok(unsafe { slice.assume_filled() })
+}
+
+/// Fills `memory` whole from `file` at `offset`, as `parts` requests at once
+/// (no more than [`SPLIT_PARTS_MAX`]), each but the first on a thread started
+/// for it. Under a scheduler
+/// that serves each thread's queue in turn, on a device that does not seek,
+/// the requests of threads just started overlap, and a cold read of a megabyte
+/// or more takes about two thirds of one request's time; threads kept across
+/// reads do not overlap there. Under other schedulers and on rotating disks
+/// the parts measured slower than one request, so the caller issues them only
+/// where the tree's I/O strategy says to.
+///
+/// # Errors
+///
+/// A part's I/O error; a short part is
+/// [`crate::io::ErrorKind::UnexpectedEof`]. What `memory` holds then is
+/// unspecified.
+#[cfg(feature = "std")]
+pub(crate) fn fill_split(
+    file: &dyn FsFile,
+    offset: u64,
+    memory: &mut [core::mem::MaybeUninit<u8>],
+    parts: u8,
+) -> crate::io::Result<()> {
     fn read_part(
         file: &dyn FsFile,
         memory: &mut [core::mem::MaybeUninit<u8>],
@@ -654,15 +844,15 @@ pub(crate) fn read_exact_split(
         Ok(())
     }
 
-    let mut slice = UnfilledSlice::new(size);
-    let part_len = size.div_ceil(SPLIT_PARTS).max(1);
-    let read = std::thread::scope(|scope| {
-        let mut parts = slice.uninit_mut().chunks_mut(part_len).enumerate();
+    let parts = usize::from(parts).clamp(1, SPLIT_PARTS_MAX);
+    let part_len = memory.len().div_ceil(parts).max(1);
+    std::thread::scope(|scope| {
+        let mut parts = memory.chunks_mut(part_len).enumerate();
         let first = parts.next();
-        // At most `SPLIT_PARTS - 1` parts on threads of their own, so their
-        // handles fit on the stack.
+        // At most `SPLIT_PARTS_MAX - 1` parts on threads of their own, so
+        // their handles fit on the stack.
         let mut started: [Option<std::thread::ScopedJoinHandle<'_, crate::io::Result<()>>>;
-            SPLIT_PARTS - 1] = [const { None }; SPLIT_PARTS - 1];
+            SPLIT_PARTS_MAX - 1] = [const { None }; SPLIT_PARTS_MAX - 1];
         let mut read = Ok(());
         for ((i, memory), slot) in parts.zip(started.iter_mut()) {
             let at = offset.checked_add((i * part_len) as u64);
@@ -690,12 +880,7 @@ pub(crate) fn read_exact_split(
             }
         }
         read
-    });
-    read?;
-    // SAFETY: every part filled its memory whole, as checked, and the parts
-    // cover the slice.
-    #[expect(unsafe_code, reason = "see safety")]
-    Ok(unsafe { slice.assume_filled() })
+    })
 }
 
 /// [`read_exact`], a portion at a time under `pace` (see [`read_at_paced`]).
@@ -705,7 +890,17 @@ pub(crate) fn read_exact_paced(
     size: usize,
     pace: Option<&dyn crate::table::util::ReadPacer>,
 ) -> crate::io::Result<Slice> {
-    let mut slice = UnfilledSlice::new(size);
+    read_exact_into(UnfilledSlice::new(size), file, offset, size, pace)
+}
+
+/// [`read_exact_paced`] into `slice`, of `size` bytes.
+fn read_exact_into(
+    mut slice: UnfilledSlice,
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    pace: Option<&dyn crate::table::util::ReadPacer>,
+) -> crate::io::Result<Slice> {
     let mut target = slice.target();
     read_at_paced(file, &mut target, offset, pace)?;
     let bytes_read = target.filled();

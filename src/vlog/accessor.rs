@@ -213,10 +213,10 @@ pub(crate) struct Accessor<'a> {
     /// their files: read with the kernel's readahead, whatever a lookup of
     /// the same file is advised.
     scan: bool,
-    /// Whether a cold read of a large value with frames of its own is issued
-    /// in parts, as the device under the tree rewards
-    /// ([`crate::io_policy::IoStrategy::splits_cold_reads`]).
-    split: bool,
+    /// How a cold read of a large value with frames of its own is issued, as
+    /// the device under the tree rewards
+    /// ([`crate::io_policy::IoStrategy::cold_reads`]).
+    cold: crate::table::util::ColdReads,
     /// Where this accessor's reads are counted. A blob read is a read of the
     /// filesystem like any other, so it lands in the same `bytes_read` /
     /// `bytes_decoded` pair the block path reports through. `None` for a
@@ -289,7 +289,7 @@ impl<'a> Accessor<'a> {
             blob_files,
             fill,
             scan: false,
-            split: false,
+            cold: crate::table::util::ColdReads::default(),
             #[cfg(feature = "metrics")]
             metrics,
         }
@@ -299,16 +299,15 @@ impl<'a> Accessor<'a> {
     #[must_use]
     pub(crate) const fn reading(self, read: ValueRead) -> Self {
         match read {
-            ValueRead::Lookup { cold } => self.splitting(cold.splits),
+            ValueRead::Lookup { cold } => self.splitting(cold),
             ValueRead::Scan => self.scanning(true),
         }
     }
 
-    /// This accessor issuing a cold read of a large value in parts when
-    /// `split` is set (see [`Self::split`]).
+    /// This accessor issuing a cold read of a large value as `cold` says.
     #[must_use]
-    pub(crate) const fn splitting(mut self, split: bool) -> Self {
-        self.split = split;
+    pub(crate) const fn splitting(mut self, cold: crate::table::util::ColdReads) -> Self {
+        self.cold = cold;
         self
     }
 
@@ -329,20 +328,44 @@ impl<'a> Accessor<'a> {
             if let Some(ahead) = ahead {
                 Self::ask_ahead(blob_file, file, &ahead);
             }
-            return crate::file::read_exact_split(file, offset, size);
+            return crate::file::read_exact_split(file, offset, size, self.cold.parts);
         }
         match ahead {
-            None => crate::file::read_exact(file, offset, size),
+            None => crate::file::read_exact_value(file, offset, size),
             Some(ahead) => crate::file::read_exact_or(file, offset, size, |refused| {
                 Self::ask_waiting(blob_file, file, &ahead, refused);
             }),
         }
     }
 
+    /// Fills `target` out of `file` from `offset` on, issued as
+    /// [`Self::read_value`] issues a read of as many bytes. A file that ends
+    /// before that leaves `target` short where one request reads it.
+    fn fill_value(
+        &self,
+        file: &dyn crate::fs::FsFile,
+        offset: u64,
+        target: &mut crate::fs::ReadBuf<'_>,
+    ) -> crate::io::Result<()> {
+        #[cfg(feature = "std")]
+        if self.may_split(target.capacity()) && crate::file::is_cold(file, offset) {
+            // SAFETY: the parts cover the memory, and all of them came back
+            // full where no error is returned.
+            #[expect(unsafe_code, reason = "see safety")]
+            return unsafe {
+                target.fill_with(|memory| {
+                    crate::file::fill_split(file, offset, memory, self.cold.parts)?;
+                    Ok(memory.len())
+                })
+            };
+        }
+        file.read_at_buf(target, offset)
+    }
+
     /// Whether a read of `size` bytes is issued in parts at once when cold.
     #[cfg(feature = "std")]
     const fn may_split(&self, size: usize) -> bool {
-        self.split && size >= crate::file::SPLIT_MIN
+        crate::file::may_split(size, self.cold)
     }
 
     /// Whether the `size` bytes of `file` at `offset`, chunks that are
@@ -882,7 +905,7 @@ impl<'a> Accessor<'a> {
         let (start, len) = Reader::frame_span(blob_file, frame)?;
         self.count_request(len);
         let bytes = match ahead {
-            None => crate::file::read_exact(file.as_ref(), start, len)?,
+            None => crate::file::read_exact_value(file.as_ref(), start, len)?,
             Some(ahead) => crate::file::read_exact_or(file.as_ref(), start, len, |refused| {
                 Self::ask_waiting(blob_file, file.as_ref(), &ahead, refused);
             })?,
@@ -1887,8 +1910,8 @@ impl<'a> Accessor<'a> {
     }
 
     /// The chunked value `head`, frame `head_frame` of `blob_file`, read whole
-    /// into one allocation: a run of chunks stored as they are is read in one
-    /// request straight into the place it takes in the value, and a
+    /// into one allocation: a run of chunks stored as they are is read at once
+    /// straight into the place it takes in the value, and a
     /// compressed chunk is read and decompressed into its place. No chunk is
     /// held decoded on its own, so the value costs what a value of a frame of
     /// its own does: one copy of its bytes out of the file. A chunk `held`
@@ -1940,7 +1963,7 @@ impl<'a> Accessor<'a> {
             placed.push((spec, start));
         }
 
-        let mut value = crate::slice::UnfilledSlice::new(len);
+        let mut value = crate::slice::UnfilledSlice::for_value(len);
         let mut target = value.target();
         let mut at = 0;
         let mut gathered = 0;
@@ -1977,7 +2000,7 @@ impl<'a> Accessor<'a> {
                     .map_or(start, |(spec, from)| from + u64::from(spec.stored_len));
                 let stored_len = usize::try_from(end - start).map_err(|_| malformed())?;
                 self.count_request(stored_len);
-                let bytes = crate::file::read_exact(file.as_ref(), start, stored_len)?;
+                let bytes = self.read_value(blob_file, file.as_ref(), start, stored_len, None)?;
                 let mut from = 0;
                 for (spec, _) in run {
                     let to = from + spec.stored_len as usize;
@@ -2005,7 +2028,7 @@ impl<'a> Accessor<'a> {
             let run_len: usize = run.iter().map(|(spec, _)| spec.raw_len as usize).sum();
             self.count_request(run_len);
             let mut part = target.portion(target.filled(), run_len);
-            file.read_at_buf(&mut part, start)?;
+            self.fill_value(file.as_ref(), start, &mut part)?;
             if part.filled() != run_len {
                 return Err(malformed());
             }

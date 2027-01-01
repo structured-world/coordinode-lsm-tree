@@ -219,10 +219,9 @@ pub(crate) struct LookupFd {
     held: Option<HeldFd>,
     /// The data block this read last took, for the row gate's simulation.
     data_block: core::cell::Cell<Option<crate::row_gate::BlockSeen>>,
-    /// Whether a block of [`crate::file::SPLIT_MIN`] or more this read takes
-    /// from the file is read in parts when cold.
+    /// How a cold block this read takes from the file is read.
     #[cfg(feature = "std")]
-    splits: bool,
+    cold: ColdReads,
     /// Whether the read is a scan's, which takes the table's scan descriptor
     /// ([`FileAccessor::get_or_open_table_for`]).
     scan: bool,
@@ -543,11 +542,11 @@ struct HeldFd {
 
 impl LookupFd {
     /// A read that takes a cold block of [`crate::file::SPLIT_MIN`] or more
-    /// in parts as `cold.splits` says.
+    /// in parts as `cold` says.
     #[cfg(feature = "std")]
     pub(crate) fn splitting(cold: ColdReads) -> Self {
         Self {
-            splits: cold.splits,
+            cold,
             ..Self::default()
         }
     }
@@ -691,7 +690,7 @@ impl ScanFd {
             data_block: core::cell::Cell::new(None),
             // Measured the same in parts: a scan reads its blocks in order.
             #[cfg(feature = "std")]
-            splits: false,
+            cold: ColdReads::default(),
             scan: true,
         }
     }
@@ -805,6 +804,26 @@ impl BlockRef<'_> {
                 held.layout::<Item, Parsed>()?,
             )),
             Self::Read(block) => crate::table::block::Decoder::try_new(block),
+        }
+    }
+
+    /// The layout [`Self::decoder`] decodes by.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decoder`].
+    #[inline]
+    pub(crate) fn layout<
+        Item: crate::table::block::Decodable<Parsed>,
+        Parsed: crate::table::block::ParsedItem<Item>,
+    >(
+        &self,
+    ) -> crate::Result<crate::table::block::DecoderMeta> {
+        match self {
+            Self::Held(held) => held.layout::<Item, Parsed>(),
+            Self::Read(block) => {
+                Ok(crate::table::block::Decoder::<Item, Parsed>::try_new(block)?.meta())
+            }
         }
     }
 }
@@ -1045,24 +1064,46 @@ pub(crate) fn cached_held_block<'a>(
     }
 
     if let Some(block) = cache.held_block(table_id, handle.offset(), charge.touches_cache()) {
-        // Per-KV checking is a header flag, not a block type, so a data
-        // block is always BlockType::Data on disk — an exact role match is
-        // the right swap-defence check here.
-        if block.header.block_type != block_type {
-            return Err(crate::Error::InvalidTag((
-                "BlockType",
-                block.header.block_type.into(),
-            )));
-        }
-
-        #[cfg(feature = "metrics")]
-        if charge.is_counted() {
-            record_block_load_cached(metrics, block_type);
-        }
-
+        admit_cached_block(
+            &block,
+            block_type,
+            #[cfg(feature = "metrics")]
+            metrics,
+            charge,
+        )?;
         return Ok(Some(block));
     }
     Ok(None)
+}
+
+/// Refuses a `block` of the cache that is not one of `block_type`, and counts
+/// one that is as a load of it.
+#[inline]
+#[cfg_attr(
+    not(feature = "metrics"),
+    expect(unused_variables, reason = "the charge says whether the metrics count")
+)]
+pub(crate) fn admit_cached_block(
+    block: &Block,
+    block_type: BlockType,
+    #[cfg(feature = "metrics")] metrics: &Metrics,
+    charge: ReadCharge,
+) -> crate::Result<()> {
+    // Per-KV checking is a header flag, not a block type, so a data block is
+    // always BlockType::Data on disk: an exact role match is the right
+    // swap-defence check here.
+    if block.header.block_type != block_type {
+        return Err(crate::Error::InvalidTag((
+            "BlockType",
+            block.header.block_type.into(),
+        )));
+    }
+
+    #[cfg(feature = "metrics")]
+    if charge.is_counted() {
+        record_block_load_cached(metrics, block_type);
+    }
+    Ok(())
 }
 
 /// The second half of a block's load, for a block [`cached_block`] did not
@@ -1117,24 +1158,37 @@ pub(crate) fn load_block_missed(
 }
 
 /// How a read takes a cold large block or value, as the I/O strategy of the
-/// device under its tree says.
+/// device under its tree and the threads the tree gives a read say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ColdReads {
-    /// In parts at once (`crate::file::read_exact_split`).
-    pub(crate) splits: bool,
+    /// The parts it is issued in at once (`crate::file::read_exact_split`);
+    /// below two it is one request.
+    pub(crate) parts: u8,
+    /// Whether the device is known not to rotate: no read of it waits for a
+    /// seek.
+    pub(crate) solid: bool,
 }
 
 impl ColdReads {
-    /// The answer in one byte, for a word a lookup loads alone.
-    pub(crate) const fn to_bits(self) -> u8 {
-        self.splits as u8
+    /// The bit of [`Self::to_byte`] that is `solid`, above any count of parts.
+    const SOLID: u8 = 1 << 7;
+
+    /// Both in one byte, for a lookup to load at once.
+    pub(crate) const fn to_byte(self) -> u8 {
+        debug_assert!(self.parts < Self::SOLID, "at most `SPLIT_PARTS_MAX`");
+        if self.solid {
+            self.parts | Self::SOLID
+        } else {
+            self.parts
+        }
     }
 
-    /// The answer [`Self::to_bits`] packed.
+    /// What [`Self::to_byte`] made `byte` of.
     #[cfg(feature = "std")]
-    pub(crate) const fn from_bits(bits: u8) -> Self {
+    pub(crate) const fn from_byte(byte: u8) -> Self {
         Self {
-            splits: bits & 1 != 0,
+            parts: byte & !Self::SOLID,
+            solid: byte & Self::SOLID != 0,
         }
     }
 }
@@ -1232,12 +1286,11 @@ fn missed_block(
     // decode, for the estimate that decides whether misses share loads.
     let timer = crate::cache::Cache::time_load();
     #[cfg(feature = "std")]
-    let frame_read =
-        if pace.is_none() && fd.splits && handle.size() as usize >= crate::file::SPLIT_MIN {
-            crate::table::block::FrameRead::PartsIfCold
-        } else {
-            crate::table::block::FrameRead::paced(pace)
-        };
+    let frame_read = if pace.is_none() && crate::file::may_split(handle.size() as usize, fd.cold) {
+        crate::table::block::FrameRead::PartsIfCold(fd.cold.parts)
+    } else {
+        crate::table::block::FrameRead::paced(pace)
+    };
     #[cfg(not(feature = "std"))]
     let frame_read = crate::table::block::FrameRead::paced(pace);
     let fd = fd.resolve(

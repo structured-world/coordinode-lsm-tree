@@ -1869,7 +1869,7 @@ impl FaultReadQueue<'_> {
             return;
         }
         let mut sent = 0usize;
-        for read in core::mem::take(&mut self.submitted) {
+        for mut read in core::mem::take(&mut self.submitted) {
             let len = read.buf.capacity();
             let (error, spent) = self
                 .injector
@@ -1902,7 +1902,7 @@ impl FaultReadQueue<'_> {
         // A read the inner queue kept rather than issued (a ring with no room
         // at a wait for none) was not read: what screening spent on it is
         // given back, and the wait that issues it screens it then.
-        for read in self.inner.take_kept() {
+        for mut read in self.inner.take_kept() {
             let key = read.buf.addr();
             if let Some(at) = self.screened.iter().position(|(held, _)| *held == key) {
                 let (_, spent) = self.screened.swap_remove(at);

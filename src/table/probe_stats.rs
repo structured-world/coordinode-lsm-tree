@@ -102,6 +102,16 @@ pub(crate) struct PlanCounts {
     pub point_reads: usize,
 }
 
+impl core::ops::AddAssign for PlanCounts {
+    fn add_assign(&mut self, other: Self) {
+        // One read's lookups, far below 2^64.
+        self.probes += other.probes;
+        self.filter_queries += other.filter_queries;
+        self.filter_skips += other.filter_skips;
+        self.point_reads += other.point_reads;
+    }
+}
+
 /// The counts a table covering `first..=last` inherits from `inputs`, the
 /// tables a compaction rewrote into it.
 ///

@@ -2,7 +2,12 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use crate::table::{Block, filter::ribbon::burr::contains_hash_from_bytes};
+use crate::table::Block;
+use crate::table::filter::ribbon::burr::contains_hash_from_bytes;
+use crate::table::filter::ribbon::burr::wire::{BURR_FILTER_TYPE_BYTE, WireProbes};
+
+/// A filter block parsed once for the probes of many hashes.
+pub(crate) type FilterProbes<'a> = WireProbes<'a, BURR_FILTER_TYPE_BYTE>;
 
 #[derive(Clone)]
 #[repr(transparent)]
@@ -45,6 +50,16 @@ impl FilterBlock {
         // the table read hot path (`Table::check_bloom` calls this per
         // candidate table) so amortising that allocation matters.
         contains_hash_from_bytes(&self.0.data, hash)
+    }
+
+    /// The filter parsed once for the probes of many hashes; `None` where no
+    /// filter is installed, which lets every hash through, as
+    /// [`Self::maybe_contains_hash`] does.
+    pub(crate) fn probes(&self) -> crate::Result<Option<FilterProbes<'_>>> {
+        if self.0.data.is_empty() {
+            return Ok(None);
+        }
+        FilterProbes::parse(&self.0.data).map(Some)
     }
 
     /// Returns the block size in bytes.

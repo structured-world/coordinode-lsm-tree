@@ -772,6 +772,10 @@ fn ensure_parent_dir(path: &Path, state: &State) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 
 impl Fs for MemFs {
+    fn read_queue(&self) -> Box<dyn super::ReadQueue + '_> {
+        Box::new(super::ReadsInTurn::default())
+    }
+
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
         ensure_non_empty_path(path)?;
         let mut state = write_state(&self.state)?;

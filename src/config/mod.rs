@@ -1789,6 +1789,9 @@ impl Config {
         #[cfg(feature = "std")] lock: DirectoryLock,
         names: crate::tree::NewFolderNames,
     ) -> crate::Result<(AnyTree, Option<crate::tree::Creation>)> {
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        crate::byteview::detect_huge_pages();
+
         // The dictionary registry is loaded and the compression policy validated
         // inside `Tree::open`, under the directory lock — NOT here. Both read the
         // tree's `dicts/` folder, and the load SWEEPS unpublished temps; doing
@@ -2748,6 +2751,40 @@ impl Config {
         self
     }
 
+    /// Sets the most threads one read of this tree runs on, the caller's own
+    /// among them: 1 for reads that start none. 4 unless set.
+    ///
+    /// The initial value of
+    /// [`RuntimeConfig::read_threads`](crate::runtime_config::RuntimeConfig::read_threads),
+    /// which says which reads start threads and when to change it, and which a
+    /// live tree changes with [`crate::Tree::update_runtime_config`]. The
+    /// threads of compactions are [`Self::compaction_threads`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AnyTree, Config, SequenceNumberCounter};
+    ///
+    /// # let folder = tempfile::tempdir()?;
+    /// // Few callers read large batches, and the machine has processors to spare.
+    /// let tree = Config::new(&folder, SequenceNumberCounter::default(), SequenceNumberCounter::default())
+    ///     .read_threads(8)
+    ///     .open()?;
+    /// let AnyTree::Standard(tree) = tree else {
+    ///     unreachable!("a tree with no key-value separation");
+    /// };
+    ///
+    /// // Another service needs them from here on: reads start no threads.
+    /// tree.update_runtime_config(|runtime| runtime.read_threads = 1)?;
+    /// assert_eq!(tree.runtime_config().read_threads, 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn read_threads(mut self, threads: usize) -> Self {
+        self.initial_runtime_config.read_threads = threads;
+        self
+    }
+
     // TODO: level count is fixed to 7 right now
     // /// Sets the number of levels of the LSM tree (depth of tree).
     // ///
@@ -3584,6 +3621,56 @@ impl Config {
     #[must_use]
     pub fn write_rate_limiter(mut self, limiter: Arc<crate::rate_limiter::RateLimiter>) -> Self {
         self.write_rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Sets the most memory, in bytes, that writes not flushed yet are to take:
+    /// the active and the sealed memtables together. No limit unless set.
+    ///
+    /// At this many bytes the tree tells its writer to stop
+    /// ([`Backpressure::Stop`](crate::Backpressure::Stop), from
+    /// [`AbstractTree::write_backpressure`](crate::AbstractTree::write_backpressure))
+    /// until a flush has written some of them out. The tree flushes when its
+    /// caller has it to and never holds a write back by itself, so a caller
+    /// that does not ask is not limited. No write is lost either way.
+    ///
+    /// A larger buffer takes a burst of writes further before they wait, and
+    /// has flushes write fewer and larger tables, for more memory and a longer
+    /// recovery of whatever log the caller keeps. Raise it for bursts and heavy
+    /// writes, and lower it where memory is short or many trees share it;
+    /// trees joined by [`Self::write_buffer_budget`] are held to it by what they
+    /// hold together. Leave room for the memtable being flushed beside the one
+    /// being written: at least twice the size the caller flushes at.
+    ///
+    /// The initial value of
+    /// [`BackpressureThresholds::memtable_stop`](crate::BackpressureThresholds::memtable_stop),
+    /// which a live tree changes with [`crate::Tree::update_runtime_config`];
+    /// [`memtable_slowdown`](crate::BackpressureThresholds::memtable_slowdown)
+    /// beside it slows writes down before they stop.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_tree::{AbstractTree, Backpressure, Config, SequenceNumberCounter};
+    /// use lsm_tree::compaction::Leveled;
+    ///
+    /// # let folder = tempfile::tempdir()?;
+    /// let tree = Config::new(&folder, SequenceNumberCounter::default(), SequenceNumberCounter::default())
+    ///     .write_buffer_size(1_024 * 1_024)
+    ///     .open()?;
+    /// let strategy = Leveled::default();
+    /// assert_eq!(tree.write_backpressure(&strategy), Backpressure::None);
+    ///
+    /// tree.insert("k", vec![0; 1_024 * 1_024], 0);
+    /// assert_eq!(tree.write_backpressure(&strategy), Backpressure::Stop);
+    ///
+    /// tree.flush_active_memtable(0)?;
+    /// assert_eq!(tree.write_backpressure(&strategy), Backpressure::None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn write_buffer_size(mut self, bytes: u64) -> Self {
+        self.initial_runtime_config.backpressure.memtable_stop = Some(bytes);
         self
     }
 

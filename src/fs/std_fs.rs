@@ -432,6 +432,10 @@ fn set_write_lifetime_fd(fd: i32, lifetime: super::WriteLifetime) -> io::Result<
 // ---------------------------------------------------------------------------
 
 impl Fs for StdFs {
+    fn read_queue(&self) -> Box<dyn super::ReadQueue + '_> {
+        Box::new(super::ReadsInTurn::default())
+    }
+
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
         let mut builder = OpenOptions::new();
         builder
@@ -983,37 +987,59 @@ pub(crate) fn read_cached(fd: i32, buf: &mut super::ReadBuf<'_>, offset: u64) ->
     #[expect(unsafe_code, reason = "see safety")]
     let read = unsafe {
         buf.fill_with(|memory| {
-            let got = read_nowait(fd, memory.as_mut_ptr().cast(), memory.len(), offset);
-            Ok(got.unwrap_or_else(|error| {
-                refused = matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS));
-                0
-            }))
+            let to = libc::iovec {
+                iov_base: memory.as_mut_ptr().cast(),
+                iov_len: memory.len(),
+            };
+            let got;
+            (got, refused) = read_cached_into(fd, &[to], offset);
+            Ok(got)
         })
     };
     debug_assert!(read.is_ok(), "the closure returns no error");
     refused
 }
 
-/// `preadv2(2)` with `RWF_NOWAIT`: reads up to `len` bytes of `fd` at
-/// `offset` that need no wait for the device, and returns how many from the
-/// start of `dst` it wrote.
+/// [`read_cached`] into the memory of `spans`, one after another: how many
+/// bytes it wrote, counted from the start of the first, and whether such reads
+/// are refused. What it misses of them all is asked of the device as one.
+///
+/// # Safety
+///
+/// As [`read_nowait`].
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "see safety")]
+pub(crate) unsafe fn read_cached_into(
+    fd: i32,
+    spans: &[libc::iovec],
+    offset: u64,
+) -> (usize, bool) {
+    // SAFETY: the caller promises what the call asks for.
+    match unsafe { read_nowait(fd, spans, offset) } {
+        Ok(got) => (got, false),
+        Err(error) => (
+            0,
+            matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)),
+        ),
+    }
+}
+
+/// `preadv2(2)` with `RWF_NOWAIT`: reads into `to`, one span after another,
+/// the bytes of `fd` from `offset` on that need no wait for the device, and
+/// returns how many it wrote.
 ///
 /// The system call, not glibc's wrapper, which only exists from glibc 2.26.
 ///
 /// # Safety
 ///
-/// `dst` names `len` writable bytes, alive for the call.
+/// Each of `to`, at most `UIO_MAXIOV` of them, names writable bytes, alive for
+/// the call and none of them another's.
 #[cfg(target_os = "linux")]
-pub(super) unsafe fn read_nowait(
-    fd: i32,
-    dst: *mut u8,
-    len: usize,
-    offset: u64,
-) -> std::io::Result<usize> {
-    let to = libc::iovec {
-        iov_base: dst.cast(),
-        iov_len: len,
-    };
+unsafe fn read_nowait(fd: i32, to: &[libc::iovec], offset: u64) -> std::io::Result<usize> {
+    // No truncation: the count is within `UIO_MAXIOV`, 1024.
+    #[expect(clippy::cast_possible_wrap, reason = "at most `UIO_MAXIOV` spans")]
+    let count = to.len() as libc::c_long;
+    let to = to.as_ptr();
     // The x32 entry takes the offset whole, in one argument
     // (`compat_sys_preadv64v2`, fs/read_write.c), where a `long` is half of it.
     //
@@ -1024,8 +1050,8 @@ pub(super) unsafe fn read_nowait(
         libc::syscall(
             libc::SYS_preadv2,
             libc::c_long::from(fd),
-            &raw const to,
-            libc::c_long::from(1u8),
+            to,
+            count,
             offset,
             libc::c_long::from(libc::RWF_NOWAIT),
         )
@@ -1049,8 +1075,8 @@ pub(super) unsafe fn read_nowait(
         libc::syscall(
             libc::SYS_preadv2,
             libc::c_long::from(fd),
-            &raw const to,
-            libc::c_long::from(1u8),
+            to,
+            count,
             low,
             high,
             libc::c_long::from(libc::RWF_NOWAIT),

@@ -6,8 +6,8 @@ use lsm_tree::{
     AbstractTree, AnyTree, Cache, Config, SeqNo, SequenceNumberCounter, Slice,
     config::{BlockSizePolicy, CompressionPolicy, LocatorPolicy, PinningPolicy},
     fs::{
-        BlockRead, Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, QueuedRead, ReadDone,
-        ReadQueue, ReadWake, StdFs,
+        BlockRead, FaultFs, Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, QueuedRead,
+        ReadDone, ReadQueue, ReadWake, StdFs,
     },
     io,
     runtime_config::RuntimeConfig,
@@ -48,6 +48,13 @@ impl Record {
     }
 }
 
+/// Opens a [`StdFs`] file that lends no descriptor: bytes the page cache holds
+/// are otherwise read through it, past the batches and queues these backends
+/// watch.
+fn open_lending_no_descriptor(path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
+    FaultFs::new(StdFs).open(path, opts)
+}
+
 /// A backend recording every batched read, delegating to [`StdFs`].
 struct StageFs(Record);
 
@@ -71,7 +78,7 @@ impl Fs for StageFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -275,6 +282,43 @@ fn a_cold_level_is_read_in_as_many_batches_whatever_its_table_count() -> lsm_tre
                 "{what}: the present keys resolve, the absent ones do not"
             );
         }
+    }
+    Ok(())
+}
+
+/// A cold batch reads no more of the file than the single reads of its keys:
+/// where a table has a locator, no index block, among several runs and in one.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_cold_batch_reads_no_index_block_where_a_locator_names_the_data() -> lsm_tree::Result<()> {
+    for tables in [1, 4] {
+        let dir = tempfile::tempdir()?;
+        let record = Record::default();
+        let (tree, keys) = tree(dir.path(), Shape::Whole, tables, 0, &record)?;
+        // The absent keys may pass a filter, and are then looked for through
+        // the index by either read.
+        let keys: Vec<String> = keys.into_iter().filter(|key| !key.ends_with('x')).collect();
+        let read = || {
+            let metrics = tree.metrics();
+            (
+                metrics.filter_block_io(),
+                metrics.index_block_io(),
+                metrics.data_block_io(),
+            )
+        };
+        let start = read();
+        let values = tree.multi_get(&keys, SeqNo::MAX)?;
+        let of_batch = read();
+        assert_eq!(values, one_by_one(&tree, &keys)?);
+        let of_gets = read();
+        assert!(values.iter().all(Option::is_some));
+        assert_eq!(of_batch.1 - start.1, 0, "{tables} tables: index bytes");
+        assert!(of_batch.2 > start.2, "{tables} tables: data read");
+        assert!(
+            of_batch.0 - start.0 <= of_gets.0 - of_batch.0
+                && of_batch.2 - start.2 <= of_gets.2 - of_batch.2,
+            "{tables} tables: the batch read {start:?}..{of_batch:?}, the gets up to {of_gets:?}"
+        );
     }
     Ok(())
 }
@@ -817,7 +861,7 @@ impl Fs for SlowFirstFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -861,8 +905,11 @@ fn a_table_moves_on_while_a_slower_file_of_its_stage_is_read() -> lsm_tree::Resu
     let dir = tempfile::tempdir()?;
     let seen = Arc::new(Mutex::new(SlowFirst::default()));
     let fs: Arc<dyn Fs> = Arc::new(SlowFirstFs(Arc::clone(&seen)));
-    // No cache, so every table's index is read in a stage after its filter.
-    let (tree, keys) = tree_on(dir.path(), Shape::Whole, 4, 0, &fs)?;
+    // No cache and no locator, so every table's index is read in a stage after
+    // its filter.
+    let (tree, keys) = tree_tuned(dir.path(), Shape::Whole, 4, 0, &fs, &|config| {
+        config.locator_policy(LocatorPolicy::disabled())
+    })?;
     *seen.lock().unwrap_or_else(PoisonError::into_inner) = SlowFirst::default();
 
     let values = tree.multi_get(&keys, SeqNo::MAX)?;
@@ -1072,7 +1119,7 @@ impl Fs for HoldingFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -1145,7 +1192,7 @@ impl Fs for WakeFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -1944,9 +1991,10 @@ fn two_backend_tree(
             SequenceNumberCounter::default(),
         )
         .with_shared_fs(Arc::clone(primary))
-        // No cache, so every table's index is read in a stage after its
-        // filter.
+        // No cache and no locator, so every table's index is read in a stage
+        // after its filter.
         .use_cache(Arc::new(Cache::with_capacity_bytes(0)))
+        .locator_policy(LocatorPolicy::disabled())
         .filter_block_pinning_policy(PinningPolicy::all(false))
         .index_block_pinning_policy(PinningPolicy::all(false));
         if route {

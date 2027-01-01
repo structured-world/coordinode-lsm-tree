@@ -9,7 +9,7 @@
 
 use super::read_job::{BlockRequest, Job, ReadSink};
 use super::{BlockTask, TaskBlock, Tree};
-use crate::{InternalValue, TableId, fs::FsFile};
+use crate::{TableId, fs::FsFile, value::KeyVersion};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -25,6 +25,68 @@ struct Fill {
     buf: crate::fs::QueuedBuf,
 }
 
+/// A key a task read and did not find: the task's index, and the key's index
+/// with its filter hash.
+pub(super) type MissedKey = (usize, (usize, u64));
+
+/// What the blocks of a chunk told of its keys.
+#[derive(Default)]
+pub(super) struct Answers {
+    /// `(task index, key index, entry)` for every key found so far.
+    pub(super) hits: Vec<(usize, usize, KeyVersion)>,
+    /// The keys the blocks named for them ahead of the stages do not hold.
+    pub(super) missed: Vec<MissedKey>,
+}
+
+/// The bytes each Page-ECC or columnar block of `chunk` is read as, where its
+/// table can rebuild it from them; `out` is asked to load the others in jobs,
+/// whose number comes with them. Out of line of the chunks without such
+/// blocks.
+#[inline(never)]
+#[cfg_attr(
+    not(feature = "columnar"),
+    expect(
+        unused_variables,
+        clippy::needless_pass_by_ref_mut,
+        reason = "only a columnar block is loaded in a job"
+    )
+)]
+fn ask_loads<'s>(
+    chunk: &[BlockTask<'_>],
+    task_keys: &[(usize, u64)],
+    cached: &[TaskBlock],
+    out: &mut impl ReadSink<'s>,
+) -> (Vec<Option<(u64, usize)>>, usize) {
+    let special: Vec<Option<(u64, usize)>> = chunk
+        .iter()
+        .zip(cached)
+        .map(|(task, block)| match block {
+            TaskBlock::Load => task.table.batched_special_read(&task.handle),
+            TaskBlock::Held(_) | TaskBlock::Read => None,
+        })
+        .collect();
+    #[cfg(not(feature = "columnar"))]
+    let jobs = 0;
+    #[cfg(feature = "columnar")]
+    let mut jobs = 0;
+    // A columnar group read in a job is not rebuilt for the batch's keys: the
+    // job reads them through the group's pages.
+    #[cfg(feature = "columnar")]
+    for (index, ((task, block), read)) in chunk.iter().zip(cached).zip(&special).enumerate() {
+        if matches!(block, TaskBlock::Load) && read.is_none() {
+            out.job(Job::Load {
+                index,
+                table: task.at,
+                handle: task.handle,
+                seqno: task.table_seqno,
+                keys: task.keys(task_keys).iter().map(|&(idx, _)| idx).collect(),
+            });
+            jobs += 1;
+        }
+    }
+    (special, jobs)
+}
+
 /// The read of one chunk of block tasks for `keys`. The chunk's tasks are
 /// not held: every call takes them again, and the indices it takes and hands
 /// out are positions in them.
@@ -35,11 +97,12 @@ pub(super) struct ChunkRead<'k, K> {
     /// The files those reads go through, once per table (a table's tasks are
     /// consecutive), `None` while a file is being opened.
     files: Vec<(TableId, Option<Arc<dyn FsFile>>)>,
-    /// `(task index, key index, entry)` for every key found so far.
-    hits: Vec<(usize, usize, InternalValue)>,
-    /// The loads this chunk leads, by task index: published as each block is
-    /// decoded, given up if the chunk ends before that.
-    leads: Vec<(usize, crate::cache::BlockLead<'k>)>,
+    answers: Answers,
+    /// The loads this chunk leads, in the order of their task indices:
+    /// published as each block is decoded, `None` from then on, and given up
+    /// if the chunk ends before that. None is taken out of the list, so a
+    /// block back is found by search, however many are out.
+    leads: Vec<(usize, Option<crate::cache::BlockLead<'k>>)>,
     /// The lowest task whose block failed to decode, and why: held rather than
     /// returned, so reads still in flight are not abandoned, and the lowest
     /// wins as a decode in task order would.
@@ -74,7 +137,11 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
             keys,
             fills: Vec::new(),
             files: Vec::new(),
-            hits: Vec::new(),
+            answers: Answers {
+                // Past the filters most keys are found.
+                hits: Vec::with_capacity(chunk.iter().map(|task| task.keys.len()).sum()),
+                missed: Vec::new(),
+            },
             leads: Vec::new(),
             decode_failure: None,
         };
@@ -85,7 +152,8 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         for (index, (task, block)) in chunk.iter().zip(cached).enumerate() {
             match block {
                 TaskBlock::Held(block) => {
-                    Tree::read_task_keys(task, task_keys, index, block, keys, &mut read.hits)?;
+                    let answers = &mut read.answers;
+                    Tree::read_task_keys(task, task_keys, index, block, keys, answers)?;
                 }
                 TaskBlock::Read => {
                     task.table.check_block_size(&task.handle)?;
@@ -94,7 +162,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                         crate::table::block::BlockType::Data,
                         lead,
                     ) {
-                        read.leads.push((index, lead));
+                        read.leads.push((index, Some(lead)));
                     }
                 }
                 TaskBlock::Load => task.table.check_block_size(&task.handle)?,
@@ -103,37 +171,20 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         // A Page-ECC or columnar block is read as bytes with the others where
         // its table can rebuild it from them, and loaded in a job where not.
         // A chunk with no such block, the common one, allocates nothing here.
-        let special: Vec<Option<(u64, usize)>> =
-            if cached.iter().any(|block| matches!(block, TaskBlock::Load)) {
-                chunk
-                    .iter()
-                    .zip(cached)
-                    .map(|(task, block)| match block {
-                        TaskBlock::Load => task.table.batched_special_read(&task.handle),
-                        TaskBlock::Held(_) | TaskBlock::Read => None,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let (special, mut jobs) = if cached.iter().any(|block| matches!(block, TaskBlock::Load)) {
+            ask_loads(chunk, task_keys, cached, out)
+        } else {
+            (Vec::new(), 0)
+        };
         let special_of = |index: usize| special.get(index).copied().flatten();
-        let mut jobs = 0usize;
-        // A columnar group read in a job is not rebuilt for the batch's keys:
-        // the job reads them through the group's pages.
-        #[cfg(feature = "columnar")]
-        for (index, (task, block)) in chunk.iter().zip(cached).enumerate() {
-            if matches!(block, TaskBlock::Load) && special_of(index).is_none() {
-                out.job(Job::Load {
-                    index,
-                    table: task.at,
-                    handle: task.handle,
-                    seqno: task.table_seqno,
-                    keys: task.keys(task_keys).iter().map(|&(idx, _)| idx).collect(),
-                });
-                jobs += 1;
-            }
-        }
         let mut carry = carried.take();
+        if cached
+            .iter()
+            .any(|block| !matches!(block, TaskBlock::Held(_)))
+        {
+            read.fills.reserve(chunk.len());
+            read.files.reserve(chunk.len());
+        }
         for (index, (task, block)) in chunk.iter().zip(cached).enumerate() {
             let (offset, len) = match (block, special_of(index)) {
                 // Its size is checked above.
@@ -151,12 +202,15 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                     // match.
                     other => {
                         drop(other);
-                        out.job(Job::Open {
-                            tag: read.files.len(),
-                            table: task.at,
-                        });
-                        jobs += 1;
-                        None
+                        if task.file.is_none() {
+                            out.expect_jobs(chunk.len() - index);
+                            out.job(Job::Open {
+                                tag: read.files.len(),
+                                table: task.at,
+                            });
+                            jobs += 1;
+                        }
+                        task.file.clone()
                     }
                 };
                 read.files.push((id, file));
@@ -204,6 +258,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
             )));
         }
         let count = self.fills.len();
+        out.expect_reads(count);
         for Fill {
             index,
             slot,
@@ -230,6 +285,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                 cache: &task.table.cache,
                 file: Arc::clone(file),
                 offset,
+                parts: task.table.read_parts(buf.capacity()),
                 buf,
             });
         }
@@ -243,8 +299,9 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     /// Takes back the load of task `index`: the versions the job found of its
     /// keys, by key index.
     #[cfg(feature = "columnar")]
-    pub(super) fn loaded(&mut self, index: usize, entries: Vec<(usize, InternalValue)>) {
-        self.hits
+    pub(super) fn loaded(&mut self, index: usize, entries: Vec<(usize, KeyVersion)>) {
+        self.answers
+            .hits
             .extend(entries.into_iter().map(|(key, item)| (index, key, item)));
     }
 
@@ -268,9 +325,9 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         } else {
             let lead = self
                 .leads
-                .iter()
-                .position(|(at, _)| *at == index)
-                .map(|at| self.leads.swap_remove(at).1);
+                .binary_search_by_key(&index, |&(at, _)| at)
+                .ok()
+                .and_then(|at| self.leads.get_mut(at)?.1.take());
             Tree::resolve_block_task(
                 task,
                 task_keys,
@@ -279,7 +336,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
                 keep_room,
                 lead,
                 self.keys,
-                &mut self.hits,
+                &mut self.answers,
             )
         };
         if let Err(e) = resolved
@@ -306,7 +363,7 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     ) -> crate::Result<()> {
         #[cfg(feature = "columnar")]
         if task.table.reads_keys_through_pages() {
-            let (keys, hits) = (self.keys, &mut self.hits);
+            let (keys, hits) = (self.keys, &mut self.answers.hits);
             let own = task.keys(task_keys);
             return task.table.columnar_frame_entries(
                 &task.handle,
@@ -324,12 +381,18 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         let block = task
             .table
             .decode_special_block(&task.handle, frame, keep_room)?;
-        Tree::read_task_keys(task, task_keys, index, &block, self.keys, &mut self.hits)
+        Tree::read_task_keys(task, task_keys, index, &block, self.keys, &mut self.answers)
+    }
+
+    /// Whether some block told so far holds a key it was read for.
+    pub(super) fn found_any(&self) -> bool {
+        !self.answers.hits.is_empty()
     }
 
     /// Applies what `chunk` found once every block is back, keeping the
     /// highest-seqno hit per key in `results`, and adds the `(table, key)`
-    /// pairs a read found to `found` when it is kept.
+    /// pairs a read found to `found` when it is kept. Returns the keys the
+    /// blocks named for them ahead of the stages do not hold.
     ///
     /// Hits are applied in task order: tasks follow the level's runs newest
     /// first, and at an equal seqno the first task's entry is the one a
@@ -341,11 +404,11 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
     pub(super) fn finish(
         self,
         chunk: &[BlockTask<'_>],
-        results: &mut [Option<InternalValue>],
+        results: &mut [Option<KeyVersion>],
         found: Option<&mut Vec<(crate::TableId, usize)>>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<Vec<MissedKey>> {
         let Self {
-            mut hits,
+            answers: Answers { mut hits, missed },
             decode_failure,
             ..
         } = self;
@@ -363,6 +426,6 @@ impl<'k, K: AsRef<[u8]>> ChunkRead<'k, K> {
         for (_, kidx, item) in hits {
             Tree::keep_highest(results, kidx, item);
         }
-        Ok(())
+        Ok(missed)
     }
 }

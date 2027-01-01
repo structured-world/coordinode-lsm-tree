@@ -2,6 +2,7 @@
 // Copyright (c) 2025-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
+pub(crate) mod at_hand;
 pub mod block;
 pub(crate) mod block_index;
 pub(crate) mod block_layout;
@@ -407,8 +408,9 @@ pub(crate) enum FilterSource<'a> {
     None,
     /// The table's whole filter, pinned in memory.
     Pinned(&'a FilterBlock),
-    /// The filter block, or the filter partition holding the key, to read.
-    Block(BlockHandle),
+    /// The filter block, or the filter partition holding the key, to read. Lent
+    /// unread, so a reader of many keys can ask for the handles of them all.
+    Block(&'a BlockHandle),
     /// The key sorts past the last filter partition.
     PastPartitions,
 }
@@ -1332,26 +1334,23 @@ impl Table {
         )
     }
 
-    /// [`Self::load_block`] for a block the read only looks into, held in
-    /// place in the cache when it is there (see
-    /// [`crate::table::util::load_block_held`]). Not for data blocks, whose
-    /// reads note the block on `fd`.
-    fn load_block_held(
+    /// The filter block at `handle`, which the caller did not find in the
+    /// cache, read from the file through `fd`. A function of its own, so a
+    /// filter answered from the cache has none of it around.
+    #[inline(never)]
+    fn load_missed_filter_block(
         &self,
         handle: &BlockHandle,
-        block_type: BlockType,
-        compression: CompressionType,
         fd: &LookupFd,
-    ) -> crate::Result<crate::table::util::BlockRef<'_>> {
-        debug_assert_ne!(block_type, BlockType::Data);
-        crate::table::util::load_block_held(
+    ) -> crate::Result<Block> {
+        crate::table::util::load_block_missed(
             self.global_id(),
             &self.path,
             &self.file_accessor,
             &self.cache,
             handle,
-            block_type,
-            compression,
+            BlockType::Filter,
+            CompressionType::None,
             self.encryption.as_deref(),
             self.metadata.ecc_params,
             #[cfg(zstd_any)]
@@ -1362,6 +1361,7 @@ impl Table {
             ReadCharge::Foreground,
             None,
             fd,
+            None,
         )
     }
 
@@ -2481,7 +2481,7 @@ impl Table {
         needle: &[u8],
         seqno: SeqNo,
         fd: &LookupFd,
-    ) -> crate::Result<Option<crate::table::columnar::KeyVersion>> {
+    ) -> crate::Result<Option<crate::value::KeyVersion>> {
         let mut version = None;
         self.columnar_point_versions(
             handle,
@@ -2524,7 +2524,7 @@ impl Table {
         key_at: impl Fn(usize) -> &'k [u8],
         seqno: SeqNo,
         fd: &LookupFd,
-        mut found: impl FnMut(usize, crate::table::columnar::KeyVersion),
+        mut found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         let mut built = 0usize;
         let read = self.read_columnar_points(
@@ -2557,7 +2557,7 @@ impl Table {
         key_at: &impl Fn(usize) -> &'k [u8],
         seqno: SeqNo,
         fd: &LookupFd,
-        found: &mut impl FnMut(usize, crate::table::columnar::KeyVersion),
+        found: &mut impl FnMut(usize, crate::value::KeyVersion),
         built: &mut usize,
     ) -> crate::Result<()> {
         use crate::table::columnar::{
@@ -2780,9 +2780,9 @@ impl Table {
         Ok(())
     }
 
-    /// [`Self::columnar_point_versions`] as entries, each with its seqno
-    /// translated as [`Self::point_read_translated`] translates it: the same
-    /// answers as that read of the loaded group gives, with no block built.
+    /// [`Self::columnar_point_versions`], each with its seqno translated as
+    /// [`Self::point_read_translated`] translates it: the same answers as that
+    /// read of the loaded group gives, with no block built.
     ///
     /// # Errors
     ///
@@ -2795,7 +2795,7 @@ impl Table {
         key_at: impl Fn(usize) -> &'k [u8],
         table_seqno: SeqNo,
         fd: &LookupFd,
-        found: impl FnMut(usize, InternalValue),
+        found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         self.columnar_entries(handle, None, count, key_at, table_seqno, fd, found)
     }
@@ -2816,7 +2816,7 @@ impl Table {
         count: usize,
         key_at: impl Fn(usize) -> &'k [u8],
         table_seqno: SeqNo,
-        found: impl FnMut(usize, InternalValue),
+        found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         let fd = LookupFd::default();
         let whole = self
@@ -2848,28 +2848,19 @@ impl Table {
         key_at: impl Fn(usize) -> &'k [u8],
         table_seqno: SeqNo,
         fd: &LookupFd,
-        mut found: impl FnMut(usize, InternalValue),
+        mut found: impl FnMut(usize, crate::value::KeyVersion),
     ) -> crate::Result<()> {
         let global_seqno = self.global_seqno();
         self.columnar_point_versions(
             handle,
             whole,
             count,
-            &key_at,
+            key_at,
             table_seqno,
             fd,
-            |at, version| {
-                found(
-                    at,
-                    InternalValue {
-                        key: crate::key::InternalKey {
-                            user_key: crate::Slice::from(key_at(at)),
-                            seqno: apply_global_seqno(version.seqno, global_seqno),
-                            value_type: version.value_type,
-                        },
-                        value: version.value,
-                    },
-                );
+            |at, mut version| {
+                version.seqno = apply_global_seqno(version.seqno, global_seqno);
+                found(at, version);
             },
         )
     }
@@ -2897,7 +2888,7 @@ impl Table {
     }
 
     /// What a point read of `key` at `seqno` finds in the data block at
-    /// `handle`, as `(value type, seqno, value)`, or `Ok(None)` when the block
+    /// `handle`, or `Ok(None)` when the block
     /// holds no version the read sees, so the caller moves on. A row block is
     /// searched as stored, from `hint` when the locator gave one; a columnar
     /// group is read through its pages for the one version, with no block
@@ -2910,14 +2901,12 @@ impl Table {
         seqno: SeqNo,
         hint: Option<(u64, bool)>,
         fd: &LookupFd,
-    ) -> crate::Result<Option<(crate::ValueType, SeqNo, crate::Slice)>> {
+    ) -> crate::Result<Option<crate::value::KeyVersion>> {
         #[cfg(feature = "columnar")]
         if self.metadata.columnar {
             // A columnar group is narrowed to this key's rows by the key
             // search, so the full-block slot hint does not apply.
-            return Ok(self
-                .columnar_point_version(handle, key, seqno, fd)?
-                .map(|version| (version.value_type, version.seqno, version.value)));
+            return self.columnar_point_version(handle, key, seqno, fd);
         }
         self.row_block_point_read(
             handle,
@@ -7745,8 +7734,21 @@ impl Table {
                 // Probed where the cache holds it: every reader of the level
                 // probes this block, so a clone's count change would be a
                 // write to one line many cores read.
-                let block =
-                    self.load_block_held(&handle, BlockType::Filter, CompressionType::None, fd)?;
+                // One held and one read are answered apart: a value that is
+                // either has room for a whole block, moved on every read, and
+                // is told apart once more when it is let go of.
+                if let Some(block) = crate::table::util::cached_held_block(
+                    self.global_id(),
+                    &self.cache,
+                    handle,
+                    BlockType::Filter,
+                    #[cfg(feature = "metrics")]
+                    &self.metrics,
+                    ReadCharge::Foreground,
+                )? {
+                    return Self::answer_bloom(Some(FilterBlock::view(&block)), key_hash);
+                }
+                let block = self.load_missed_filter_block(handle, fd)?;
                 Self::answer_bloom(Some(FilterBlock::view(&block)), key_hash)
             }
             FilterSource::PastPartitions => Ok(BloomResult::PastPartitions),
@@ -7794,7 +7796,7 @@ impl Table {
             // out.
             FilterSource::None
         } else if let Some(handle) = &self.regions.filter {
-            FilterSource::Block(*handle)
+            FilterSource::Block(handle)
         } else {
             FilterSource::None
         }
@@ -7884,20 +7886,26 @@ impl Table {
         // found, so the gate's simulation learns which block the key lives
         // in and whether the cache held its row.
         let (rows, sampled, gate) = self.row_read(key_hash, seqno);
-        let held = if rows && let Some(mut iv) = self.cache.get_row(self.global_id(), key_hash, key)
-        {
-            // Snapshot reads are exclusive: a version is visible iff its seqno is
-            // strictly less than the query seqno. Only serve the cached newest
-            // version when it is visible; otherwise fall through (an older
-            // version may apply at this snapshot).
-            if !sampled && iv.key.seqno < seqno {
-                iv.key.seqno = apply_global_seqno(iv.key.seqno, global_seqno);
-                return Ok(Some(iv));
+        // Whether the cache held the row, and where to put it if it did not.
+        let mut held = false;
+        let mut missing = None;
+        if rows {
+            match self
+                .cache
+                .get_row(self.global_id(), key_hash, key, InternalValue::clone)
+            {
+                // Snapshot reads are exclusive: a version is visible iff its seqno is
+                // strictly less than the query seqno. Only serve the cached newest
+                // version when it is visible; otherwise fall through (an older
+                // version may apply at this snapshot).
+                Ok(mut iv) if !sampled && iv.key.seqno < seqno => {
+                    iv.key.seqno = apply_global_seqno(iv.key.seqno, global_seqno);
+                    return Ok(Some(iv));
+                }
+                Ok(_) => held = true,
+                Err(place) => missing = Some(place),
             }
-            true
-        } else {
-            false
-        };
+        }
 
         let item = self.point_read(key, seqno, key_hash, &fd)?;
 
@@ -7909,10 +7917,9 @@ impl Table {
         if seqno > self.metadata.seqnos.1
             && let Some(iv) = &item
         {
-            if rows && !held {
+            if let Some(place) = missing {
                 let detached = self.cache.insert_row(
-                    self.global_id(),
-                    key_hash,
+                    place,
                     &iv.key.user_key,
                     iv.key.seqno,
                     iv.key.value_type,
@@ -7955,7 +7962,7 @@ impl Table {
         Ok(item)
     }
 
-    /// Value-only point read: `(value_type, seqno, value)` without
+    /// Value-only point read: the version found, without
     /// reconstructing the entry key. Used by the value-returning `get` path,
     /// which never reads the matched key (the caller has the needle), so the
     /// delta-key fusion in [`DataBlock::point_read`] is skipped. The value is a
@@ -7965,7 +7972,7 @@ impl Table {
         key: &[u8],
         seqno: SeqNo,
         key_hash: u64,
-    ) -> crate::Result<Option<(crate::ValueType, SeqNo, crate::Slice)>> {
+    ) -> crate::Result<Option<crate::value::KeyVersion>> {
         // Tight-space restriction (mirrors `Table::get`): a key below the bound
         // misses so the read falls through to the superseding output.
         if self.is_below_restriction(key) {
@@ -7996,50 +8003,66 @@ impl Table {
         // Access accounting after the seqno-range + bloom gates (mirrors `Table::get`).
         self.record_access();
 
-        // Row-cache fast path (mirrors `Table::get`): serve the value tuple from
+        // Row-cache fast path (mirrors `Table::get`): serve the version from
         // a prior cached point-read result, skipping the index walk + block
         // decode, when the cached newest version is visible at this snapshot.
+        // The row's key is the one asked for, and stays in the cache.
         // Inside the row gate only, and a sampled read goes on to its block,
         // as there.
         let (rows, sampled, gate) = self.row_read(key_hash, seqno);
-        let held = if rows && let Some(iv) = self.cache.get_row(self.global_id(), key_hash, key) {
-            // Exclusive snapshot visibility (see `Table::get`): serve only when
-            // the cached newest version is strictly older than the query seqno.
-            if !sampled && iv.key.seqno < seqno {
-                let s = apply_global_seqno(iv.key.seqno, global_seqno);
-                return Ok(Some((iv.key.value_type, s, iv.value)));
+        let mut held = false;
+        let mut missing = None;
+        if rows {
+            match self.cache.get_row(
+                self.global_id(),
+                key_hash,
+                key,
+                crate::value::KeyVersion::of,
+            ) {
+                // Exclusive snapshot visibility (see `Table::get`): serve only when
+                // the cached newest version is strictly older than the query seqno.
+                Ok(mut version) if !sampled && version.seqno < seqno => {
+                    version.seqno = apply_global_seqno(version.seqno, global_seqno);
+                    return Ok(Some(version));
+                }
+                Ok(_) => held = true,
+                Err(place) => missing = Some(place),
             }
-            true
-        } else {
-            false
-        };
+        }
 
-        let item = self.point_read_value(key, seqno, key_hash, &fd)?;
+        let mut item = self.point_read_value(key, seqno, key_hash, &fd)?;
 
         // Populate only when this read could see the SST's newest version
         // (`seqno > max`, exclusive), mirroring `Table::get`. The value path does
         // not reconstruct the matched key, so the row is keyed by the query key
-        // (the needle) + the resolved `(value_type, seqno, value)`.
+        // (the needle) + the version found.
         if seqno > self.metadata.seqnos.1
-            && let Some((vt, s, v)) = &item
+            && let Some(version) = &item
         {
-            if rows && !held {
-                let detached = self
-                    .cache
-                    .insert_row(self.global_id(), key_hash, key, *s, *vt, v);
+            if let Some(place) = missing {
+                let detached = self.cache.insert_row(
+                    place,
+                    key,
+                    version.seqno,
+                    version.value_type,
+                    &version.value,
+                );
                 #[cfg(feature = "metrics")]
                 self.metrics.record_gather(detached);
                 #[cfg(not(feature = "metrics"))]
                 let _ = detached;
             }
             if sampled {
-                self.play_row_read(gate, key_hash, (key.len(), v.len()), &fd, held);
+                let lens = (key.len(), version.value.len());
+                self.play_row_read(gate, key_hash, lens, &fd, held);
             }
         }
 
         // Translate table-local seqno back to the global coordinate, mirroring
         // `Table::get`.
-        let item = item.map(|(vt, s, v)| (vt, apply_global_seqno(s, global_seqno), v));
+        if let Some(version) = &mut item {
+            version.seqno = apply_global_seqno(version.seqno, global_seqno);
+        }
 
         #[cfg(feature = "metrics")]
         {
@@ -8064,7 +8087,7 @@ impl Table {
         seqno: SeqNo,
         key_hash: u64,
         fd: &LookupFd,
-    ) -> crate::Result<Option<(crate::ValueType, SeqNo, crate::Slice)>> {
+    ) -> crate::Result<Option<crate::value::KeyVersion>> {
         // Fast path: retrieval-ribbon locator (see `point_read_inner` for the
         // MVCC-correctness argument). A located-block miss falls through to the
         // index walk below.
@@ -8515,7 +8538,10 @@ impl Table {
                     |n| sorted_keys[here[n]].0,
                     table_seqno,
                     &fd,
-                    |n, item| results[here[n]] = Some(item),
+                    |n, version| {
+                        let at = here[n];
+                        results[at] = Some(version.into_entry(sorted_keys[at].0));
+                    },
                 )?;
                 // A key equal to the block's end key that this block holds
                 // no visible version of may continue in the next: it stays
@@ -9218,7 +9244,7 @@ impl Table {
         key: &[u8],
         key_hash: u64,
         table_seqno: SeqNo,
-    ) -> Option<InternalValue> {
+    ) -> Option<crate::value::KeyVersion> {
         let global_seqno = self.global_seqno();
         block
             .point_read_in_layout(
@@ -9228,11 +9254,11 @@ impl Table {
                 table_seqno,
                 &self.comparator,
                 None,
-                crate::table::data_block::DataBlockParsedItem::materialize,
+                crate::table::data_block::value_of,
             )
-            .map(|mut item| {
-                item.key.seqno = apply_global_seqno(item.key.seqno, global_seqno);
-                item
+            .map(|mut version| {
+                version.seqno = apply_global_seqno(version.seqno, global_seqno);
+                version
             })
     }
 
@@ -12460,6 +12486,29 @@ impl Table {
         util::ColdReads::default()
     }
 
+    /// Whether the device under its tree is known not to rotate.
+    fn on_solid_device(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            self.0
+                .runtime_config
+                .get()
+                .is_some_and(|runtime| runtime.cold_reads().solid)
+        }
+        #[cfg(not(feature = "std"))]
+        false
+    }
+
+    /// The parts a lookup reads a data block of `size` bytes in when it is
+    /// cold.
+    pub(crate) fn read_parts(&self, size: usize) -> u8 {
+        #[cfg(feature = "std")]
+        if size < crate::file::SPLIT_MIN {
+            return 1;
+        }
+        crate::file::parts_of(size, self.cold_reads())
+    }
+
     /// The most a scan of this table opened now reads ahead in one request:
     /// its tree's limit as it stands, or the default for a table no tree
     /// owns.
@@ -12947,7 +12996,7 @@ impl Table {
                 partitions.handle(partitions.seek(key, self.comparator.as_ref()))
             {
                 let block = self.load_block(
-                    &filter_block_handle,
+                    filter_block_handle,
                     BlockType::Filter,
                     CompressionType::None,
                     #[cfg(zstd_any)]

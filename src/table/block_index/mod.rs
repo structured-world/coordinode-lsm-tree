@@ -11,8 +11,10 @@ pub(crate) use full::FullBlockIndex;
 pub(crate) use two_level::TwoLevelBlockIndex;
 pub(crate) use volatile::VolatileBlockIndex;
 
+use self::full::Walk;
 use super::KeyedBlockHandle;
 use crate::SeqNo;
+use crate::table::util::{BlockRef, ReadCharge, cached_held_block};
 
 pub(crate) trait BlockIndex {
     fn forward_reader(&self, needle: &[u8], seqno: SeqNo) -> Option<BlockIndexIterImpl>;
@@ -203,16 +205,46 @@ impl BlockIndexImpl {
         needle: &[u8],
         seqno: SeqNo,
         fd: &crate::table::util::LookupFd,
-        mut visit: impl FnMut(&super::BlockHandle) -> crate::Result<Option<T>>,
+        visit: impl FnMut(&super::BlockHandle) -> crate::Result<Option<T>>,
     ) -> crate::Result<Option<T>> {
-        use self::full::{Walk, seek_index_block, walk_index_block};
+        Ok(self.walk(needle, seqno, &Loaded(fd), visit)?.found())
+    }
+
+    /// [`Self::point_read_walk`] over the index blocks the cache holds:
+    /// `cold` when the walk needs one it does not.
+    pub(crate) fn cached_walk<T>(
+        &self,
+        needle: &[u8],
+        seqno: SeqNo,
+        cold: T,
+        visit: impl FnMut(&super::BlockHandle) -> crate::Result<Option<T>>,
+    ) -> crate::Result<Option<T>> {
+        Ok(match self.walk(needle, seqno, &Cached, visit)? {
+            Walk::Lacks => Some(cold),
+            walk => walk.found(),
+        })
+    }
+
+    /// The walk of a point read, its unpinned index blocks taken from
+    /// `blocks`.
+    #[inline]
+    fn walk<T>(
+        &self,
+        needle: &[u8],
+        seqno: SeqNo,
+        blocks: &impl IndexBlocks,
+        mut visit: impl FnMut(&super::BlockHandle) -> crate::Result<Option<T>>,
+    ) -> crate::Result<Walk<T>> {
+        use self::full::{seek_index_block, walk_index_block};
         use crate::table::block::Decoder;
         use crate::table::index_block::IndexBlockParsedItem;
 
-        let walk = match self {
+        Ok(match self {
             Self::Full(index) => index.point_read_walk(needle, seqno, &mut visit)?,
             Self::VolatileFull(index) => {
-                let block = index.point_read_block(fd)?;
+                let Some(block) = blocks.whole(index)? else {
+                    return Ok(Walk::Lacks);
+                };
                 walk_index_block(
                     block.decoder()?,
                     &block.data,
@@ -240,10 +272,12 @@ impl BlockIndexImpl {
                 // The walk ends in it, found or past, and no later partition
                 // can hold what this one did not.
                 let Some(item) = partitions.next() else {
-                    return Ok(None);
+                    return Ok(Walk::Exhausted);
                 };
                 let handle = super::BlockHandle::new(item.offset, item.size);
-                let block = index.point_read_partition(&handle, fd)?;
+                let Some(block) = blocks.partition(index, &handle)? else {
+                    return Ok(Walk::Lacks);
+                };
                 let walk = walk_index_block(
                     block.decoder()?,
                     &block.data,
@@ -259,8 +293,74 @@ impl BlockIndexImpl {
                 walk
             }
             Self::Closed => Walk::Exhausted,
-        };
-        Ok(walk.found())
+        })
+    }
+}
+
+/// Where a point read's walk takes the index blocks a table does not pin.
+trait IndexBlocks {
+    /// The one block of an unpartitioned index; `None` when it is not at hand.
+    fn whole<'i>(&self, index: &'i VolatileBlockIndex) -> crate::Result<Option<BlockRef<'i>>>;
+
+    /// The partition of `index` at `handle`; `None` when it is not at hand.
+    fn partition<'i>(
+        &self,
+        index: &'i TwoLevelBlockIndex,
+        handle: &super::BlockHandle,
+    ) -> crate::Result<Option<BlockRef<'i>>>;
+}
+
+/// From the cache, or else read from the file through this descriptor.
+struct Loaded<'f>(&'f crate::table::util::LookupFd);
+
+impl IndexBlocks for Loaded<'_> {
+    #[inline]
+    fn whole<'i>(&self, index: &'i VolatileBlockIndex) -> crate::Result<Option<BlockRef<'i>>> {
+        index.point_read_block(self.0).map(Some)
+    }
+
+    #[inline]
+    fn partition<'i>(
+        &self,
+        index: &'i TwoLevelBlockIndex,
+        handle: &super::BlockHandle,
+    ) -> crate::Result<Option<BlockRef<'i>>> {
+        index.point_read_partition(handle, self.0).map(Some)
+    }
+}
+
+/// From the cache alone.
+struct Cached;
+
+impl IndexBlocks for Cached {
+    fn whole<'i>(&self, index: &'i VolatileBlockIndex) -> crate::Result<Option<BlockRef<'i>>> {
+        let held = cached_held_block(
+            index.table_id,
+            &index.cache,
+            &index.handle,
+            super::BlockType::Index,
+            #[cfg(feature = "metrics")]
+            &index.metrics,
+            ReadCharge::Foreground,
+        )?;
+        Ok(held.map(BlockRef::Held))
+    }
+
+    fn partition<'i>(
+        &self,
+        index: &'i TwoLevelBlockIndex,
+        handle: &super::BlockHandle,
+    ) -> crate::Result<Option<BlockRef<'i>>> {
+        let held = cached_held_block(
+            index.table_id,
+            &index.cache,
+            handle,
+            super::BlockType::Index,
+            #[cfg(feature = "metrics")]
+            &index.metrics,
+            ReadCharge::Foreground,
+        )?;
+        Ok(held.map(BlockRef::Held))
     }
 }
 

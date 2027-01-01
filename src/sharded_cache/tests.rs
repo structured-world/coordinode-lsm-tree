@@ -100,6 +100,22 @@ fn a_cache_is_cut_into_shards_of_a_megabyte_or_more() {
     assert_eq!(shards_for(1 << 30, 16), 16);
 }
 
+/// The share a shard lends is the large entries' weight over the shards,
+/// rounded up, for every shard count there is and up to the largest weight.
+#[test]
+fn a_shards_share_of_the_large_entries_is_rounded_up() {
+    for shards in (0..=8).map(|log| 1usize << log) {
+        let n = shards as u64;
+        for large in [0, 1, n - 1, n, n + 1, 1_000_003, u64::MAX - 1, u64::MAX] {
+            assert_eq!(
+                share_of(large, shards),
+                large.div_ceil(n),
+                "{large} bytes over {shards} shards"
+            );
+        }
+    }
+}
+
 /// One shard of 1000 bytes filled with ten entries of 100 bytes, so the next
 /// insert of 100 bytes has to evict.
 fn full_shard(ghost: usize) -> ShardedCache<u64, alloc::vec::Vec<u8>, LenWeighter, FxBuildHasher> {
@@ -227,6 +243,45 @@ fn probation_entries_admitted_on_a_repeat_leave_main_resident() {
         0,
         "a ghost hit at normal priority enters main and evicts there"
     );
+}
+
+/// Hashes as [`FxBuildHasher`] does, counting how often it is asked to.
+#[derive(Default)]
+struct CountingHasher(core::cell::Cell<usize>);
+
+impl BuildHasher for CountingHasher {
+    type Hasher = <FxBuildHasher as BuildHasher>::Hasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.set(self.0.get() + 1);
+        FxBuildHasher.build_hasher()
+    }
+}
+
+/// A key placed once is looked up, asked about and inserted without being
+/// hashed again, and what goes in at its place is what a lookup by the key
+/// finds: an ordinary entry and a large one alike.
+#[test]
+fn a_placed_key_is_looked_up_admitted_and_inserted_on_one_hash() {
+    let c = ShardedCache::with_weighter(800, 8, 1024, LenWeighter, CountingHasher::default());
+    for (key, len) in [(1u64, 50usize), (2, 240)] {
+        let before = c.hasher.0.get();
+        let place = c.place(key);
+        assert!(place.get_held().is_none());
+        assert!(c.admit_at(&place, len as u64), "the cache has room");
+        c.insert_at(place, vec![7u8; len], Priority::Normal);
+        assert_eq!(c.hasher.0.get() - before, 1, "an entry of {len} bytes");
+        assert_eq!(c.get(&key), Some(vec![7u8; len]));
+    }
+}
+
+/// A miss asked about at the key's place is remembered as one asked about by
+/// the key is: the repeat is admitted, whichever way it comes.
+#[test]
+fn a_miss_at_a_placed_key_is_admitted_on_its_repeat_by_key() {
+    let c = full_shard(1024);
+    assert!(!c.admit_at(&c.place(5), 100), "a first miss");
+    assert!(c.admit(&5, 100), "the miss repeated");
 }
 
 /// On probation an entry still earns main by being read again while in the
@@ -705,6 +760,7 @@ fn a_large_entry_whose_shard_is_taken_while_others_give_room_is_dropped_for_the_
             c.release(shard, held.unwrap(), Evicted::new());
         });
         let taken = c.insert_large(
+            c.hasher.hash_one(large),
             large,
             Gated::plain(400),
             400,

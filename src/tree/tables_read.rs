@@ -13,12 +13,13 @@
 
 use super::level_resolve::{LevelResolve, LevelStep};
 use super::read_job::{Job, JobDone, ReadCtx, ReadSink};
-use crate::InternalValue;
+use crate::table::at_hand::MemoryReads;
+use crate::value::KeyVersion;
 use alloc::vec::Vec;
 
 /// What resolving a level key by key gives: the versions found, by key
 /// index, and the keys left for the levels below, still sorted.
-pub(super) type SerialLevel = (Vec<(usize, InternalValue)>, Vec<(usize, u64)>);
+pub(super) type SerialLevel = (Vec<(usize, KeyVersion)>, Vec<(usize, u64)>);
 
 enum State {
     /// No level is being read: the next one starts on the next pump.
@@ -38,9 +39,12 @@ pub(super) struct TablesRead<'a, K> {
     ctx: &'a ReadCtx<K>,
     /// The next level to read.
     next: usize,
-    /// `(key index, filter hash)` of the keys no level above answered, sorted
-    /// under the read's comparator; held by the level being read while it is.
+    /// `(key index, filter hash)` of the keys no level above answered, in key
+    /// order and each once; held by the level being read while it is.
     remaining: Vec<(usize, u64)>,
+    /// Every key the level being read was asked for, when the cache told some
+    /// of them: only the others are in `remaining` until the level is over.
+    level_keys: Option<Vec<(usize, u64)>>,
     state: State,
     /// The level resolved from its staged plan, while one is.
     staged: Option<LevelResolve<'a, K>>,
@@ -48,12 +52,13 @@ pub(super) struct TablesRead<'a, K> {
 
 impl<'a, K: AsRef<[u8]>> TablesRead<'a, K> {
     /// The read of the keys of `remaining` (indices into the read's keys with
-    /// their filter hashes, sorted under its comparator).
+    /// their filter hashes), in key order and each once.
     pub(super) const fn new(ctx: &'a ReadCtx<K>, remaining: Vec<(usize, u64)>) -> Self {
         Self {
             ctx,
             next: 0,
             remaining,
+            level_keys: None,
             state: State::Between,
             staged: None,
         }
@@ -67,14 +72,28 @@ impl<'a, K: AsRef<[u8]>> TablesRead<'a, K> {
     /// rather than reporting them).
     pub(super) fn pump(
         &mut self,
-        results: &mut [Option<InternalValue>],
+        results: &mut [Option<KeyVersion>],
         out: &mut impl ReadSink<'a>,
     ) -> Option<crate::Result<()>> {
         loop {
             match &mut self.state {
                 State::Between => {
+                    // The keys the level above was not staged for go on with
+                    // those it did not answer, in key order.
+                    if let Some(mut keys) = self.level_keys.take() {
+                        keys.retain(|&(idx, _)| results.get(idx).is_some_and(Option::is_none));
+                        self.remaining = keys;
+                    }
                     let level = match self.ctx.version().level(self.next) {
-                        Some(level) if !self.remaining.is_empty() => level,
+                        Some(level) if !self.remaining.is_empty() => {
+                            // Most levels of a tree may hold nothing: one
+                            // costs no look at the keys.
+                            if level.is_empty() {
+                                self.next += 1;
+                                continue;
+                            }
+                            level
+                        }
                         _ => {
                             self.state = State::Over;
                             return Some(Ok(()));
@@ -87,10 +106,33 @@ impl<'a, K: AsRef<[u8]>> TablesRead<'a, K> {
                             .iter()
                             .all(|&(idx, _)| results.get(idx).is_some_and(Option::is_none))
                     );
-                    self.staged = Some(LevelResolve::new(
+                    let not_told = super::level_at_hand::resolve_at_hand(
                         level,
                         self.next,
-                        core::mem::take(&mut self.remaining),
+                        &self.remaining,
+                        &super::level_at_hand::Lookup {
+                            keys: &self.ctx.keys,
+                            comparator: self.ctx.comparator.as_ref(),
+                            seqno: self.ctx.seqno,
+                        },
+                        results,
+                        &mut MemoryReads::of_level(out.reads_in_memory(), self.remaining.len()),
+                    );
+                    let asked = core::mem::take(&mut self.remaining);
+                    if not_told.answered == asked.len() {
+                        self.state = State::Over;
+                        return Some(Ok(()));
+                    }
+                    if not_told.keys.len() < asked.len() {
+                        self.level_keys = Some(asked);
+                        if not_told.keys.is_empty() {
+                            self.next += 1;
+                            continue;
+                        }
+                    }
+                    self.staged = Some(LevelResolve::new(
+                        level,
+                        not_told,
                         &self.ctx.keys,
                         self.ctx.comparator.as_ref(),
                         self.ctx.seqno,
@@ -131,28 +173,32 @@ impl<'a, K: AsRef<[u8]>> TablesRead<'a, K> {
                 }
                 State::Serial(None) => return None,
                 State::Serial(Some(_)) => {
-                    let State::Serial(Some(result)) =
-                        core::mem::replace(&mut self.state, State::Between)
-                    else {
-                        unreachable!("matched above");
-                    };
-                    let (found, remaining) = match result {
-                        Ok(level) => level,
-                        Err(error) => {
-                            self.state = State::Over;
-                            return Some(Err(error));
-                        }
-                    };
-                    for (idx, item) in found {
-                        if let Some(slot) = results.get_mut(idx) {
-                            *slot = Some(item);
-                        }
+                    if let Err(error) = self.take_serial(results) {
+                        return Some(Err(error));
                     }
-                    self.remaining = remaining;
                 }
                 State::Over => return Some(Ok(())),
             }
         }
+    }
+
+    /// Takes what a level resolved key by key gave, and leaves the read
+    /// between levels, or over if that failed.
+    #[cold]
+    #[inline(never)]
+    fn take_serial(&mut self, results: &mut [Option<KeyVersion>]) -> crate::Result<()> {
+        let State::Serial(Some(result)) = core::mem::replace(&mut self.state, State::Over) else {
+            unreachable!("called with a level back");
+        };
+        let (found, remaining) = result?;
+        for (idx, item) in found {
+            if let Some(slot) = results.get_mut(idx) {
+                *slot = Some(item);
+            }
+        }
+        self.remaining = remaining;
+        self.state = State::Between;
+        Ok(())
     }
 
     /// Takes back a finished job, asking `out` for the work it unblocks.

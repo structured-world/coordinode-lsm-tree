@@ -4,12 +4,13 @@
 //! Point reads over the key ranges tables list as lost to damage: whether what
 //! a read of a key would answer with is newer than every version lost of it.
 
-use super::{TableEntry, TableEntryWithBlock, TablePointLookup, TableValue, Tree};
+use super::{TableEntry, TableEntryWithBlock, TablePointLookup, Tree};
 use crate::{
     DamagedRange, InternalValue, PinnableSlice, SeqNo, Table, UserKey,
     comparator::UserComparator,
     memtable::Memtable,
     range::MergeWalk,
+    value::KeyVersion,
     version::{SuperVersion, Version},
 };
 use alloc::sync::Arc;
@@ -34,8 +35,9 @@ impl<T: TablePointLookup> TablePointLookup for WithTombstones<T> {
         self.0.entry_seqno()
     }
 
-    fn filter_tombstone(self) -> Option<Self> {
-        Some(self)
+    fn is_tombstone(&self) -> bool {
+        // It is judged by its seqno like any other version.
+        false
     }
 }
 
@@ -126,26 +128,21 @@ impl Tree {
         seqno: SeqNo,
         comparator: &dyn UserComparator,
         lost: LostVersion<'_>,
-    ) -> crate::Result<Option<TableValue>> {
-        let newest = match Self::newest_version_above::<TableValue>(
-            super_version,
-            key,
-            seqno,
-            comparator,
-            lost,
-        )? {
-            NewestVersion::InMemory(entry) => (entry.key.value_type, entry.key.seqno, entry.value),
-            NewestVersion::InTable(found) => found,
-        };
-        Ok(newest.filter_tombstone().filter(|(_, entry_seqno, _)| {
-            !Self::is_suppressed_by_range_tombstones(
+    ) -> crate::Result<Option<KeyVersion>> {
+        let newest: KeyVersion =
+            match Self::newest_version_above(super_version, key, seqno, comparator, lost)? {
+                NewestVersion::InMemory(entry) => entry.into(),
+                NewestVersion::InTable(found) => found,
+            };
+        let hidden = newest.is_tombstone()
+            || Self::is_suppressed_by_range_tombstones(
                 super_version,
                 key,
-                *entry_seqno,
+                newest.seqno,
                 seqno,
                 comparator,
-            )
-        }))
+            );
+        Ok((!hidden).then_some(newest))
     }
 
     /// [`Self::get_internal_entry_from_version`] of a key with a `lost` version.
@@ -164,15 +161,15 @@ impl Tree {
     ) -> crate::Result<Option<InternalValue>> {
         let (NewestVersion::InMemory(entry) | NewestVersion::InTable(entry)) =
             Self::newest_version_above::<TableEntry>(super_version, key, seqno, comparator, lost)?;
-        Ok(entry.filter_tombstone().filter(|entry| {
-            !Self::is_suppressed_by_range_tombstones(
+        let hidden = entry.is_tombstone()
+            || Self::is_suppressed_by_range_tombstones(
                 super_version,
                 key,
                 entry.key.seqno,
                 seqno,
                 comparator,
-            )
-        }))
+            );
+        Ok((!hidden).then_some(entry))
     }
 
     /// [`Self::resolve_or_passthrough_pinned`] of a key with a `lost` version.
@@ -343,7 +340,7 @@ impl Tree {
         match depth {
             ReadDepth::NewestVersion => {
                 Ok(
-                    Self::newest_version::<TableValue>(super_version, key, seqno, comparator)?
+                    Self::newest_version::<KeyVersion>(super_version, key, seqno, comparator)?
                         .is_some_and(|newest| newest.seqno() > lost),
                 )
             }

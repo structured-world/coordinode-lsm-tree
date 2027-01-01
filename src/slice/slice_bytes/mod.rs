@@ -22,6 +22,21 @@ impl UnfilledSlice {
         }
     }
 
+    /// [`Self::new`]: `Bytes` frees its memory itself, so none is kept.
+    pub(crate) fn recycled(len: usize) -> Self {
+        Self::new(len)
+    }
+
+    /// [`Self::new`] for a value read alone.
+    pub(crate) fn for_value(len: usize) -> Self {
+        Self::new(len)
+    }
+
+    /// Memory for what the bytes of `_source` decode to.
+    pub(crate) fn decoded_from(_source: &Slice, len: usize) -> Self {
+        Self::new(len)
+    }
+
     /// The whole allocation as a read target.
     pub(crate) fn target(&mut self) -> crate::fs::ReadBuf<'_> {
         crate::fs::ReadBuf::uninit(self.uninit_mut())
@@ -69,6 +84,22 @@ impl UnfilledSlice {
     }
 }
 
+/// The length of an [`UnfilledSlice`] of a batch: `Bytes` frees its memory
+/// itself, so each is allocated on its own.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) struct ReservedSlice(usize);
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+impl ReservedSlice {
+    pub(crate) fn for_batch(lens: impl Iterator<Item = usize>, _together: bool) -> Vec<Self> {
+        lens.map(Self).collect()
+    }
+
+    pub(crate) fn open(self) -> UnfilledSlice {
+        UnfilledSlice::new(self.0)
+    }
+}
+
 /// An immutable byte slice that can be cloned without additional heap allocation
 ///
 /// There is no guarantee of any sort of alignment for zero-copy (de)serialization.
@@ -103,6 +134,20 @@ impl Slice {
         }
 
         builder
+    }
+
+    /// [`Self::builder_unzeroed`] for what this slice's bytes decode to.
+    #[cfg(any(feature = "lz4", zstd_any))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the other slice backend recycles memory"
+    )]
+    pub(crate) unsafe fn builder_for_decoded(&self, len: usize) -> Builder {
+        // SAFETY: the caller promises the same.
+        #[expect(unsafe_code, reason = "see safety")]
+        unsafe {
+            Self::builder_unzeroed(len)
+        }
     }
 
     #[doc(hidden)]

@@ -107,6 +107,63 @@ impl InternalValue {
     }
 }
 
+/// One version of a key as a point read finds it, without the key: it is the
+/// one that was asked for.
+///
+/// The value lies first and the type last, so a move of either is a move of
+/// whole words. With the type's one byte ahead of the value, the value is moved
+/// together with the padding between them, by two loads that overlap: neither
+/// can take what was just stored by the move before, and each waits for it to
+/// reach the cache, on every read.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+#[repr(C)]
+pub(crate) struct KeyVersion {
+    /// Its value: a view of the block or page that stores it whole, if one
+    /// does.
+    pub(crate) value: UserValue,
+    /// The version's seqno: as its table stores it where the table's blocks
+    /// are read, the tree's own in what the table answers.
+    pub(crate) seqno: SeqNo,
+    /// What the version is.
+    pub(crate) value_type: ValueType,
+}
+
+impl KeyVersion {
+    /// The version `entry` holds.
+    #[inline]
+    pub(crate) fn of(entry: &InternalValue) -> Self {
+        Self {
+            value: entry.value.clone(),
+            seqno: entry.key.seqno,
+            value_type: entry.key.value_type,
+        }
+    }
+
+    /// This version as the entry of `key`, which is copied.
+    pub(crate) fn into_entry(self, key: &[u8]) -> InternalValue {
+        InternalValue {
+            key: InternalKey {
+                user_key: key.into(),
+                seqno: self.seqno,
+                value_type: self.value_type,
+            },
+            value: self.value,
+        }
+    }
+}
+
+impl From<InternalValue> for KeyVersion {
+    #[inline]
+    fn from(entry: InternalValue) -> Self {
+        Self {
+            value: entry.value,
+            seqno: entry.key.seqno,
+            value_type: entry.key.value_type,
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 impl PartialEq for InternalValue {

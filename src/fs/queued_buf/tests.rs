@@ -138,11 +138,35 @@ fn advance_stops_at_the_bytes_known_written() {
 /// submitted.
 #[test]
 fn a_short_buffer_keeps_its_bytes_in_place_when_moved() {
-    let buf = QueuedBuf::new(4);
+    let mut buf = QueuedBuf::new(4);
     let at = buf.addr();
     let mut held = vec![buf];
-    let moved = held.pop().expect("held");
+    let mut moved = held.pop().expect("held");
     assert_eq!(moved.addr(), at);
+}
+
+/// A buffer waiting for its read holds no memory: the reads of a batch a queue
+/// carries out one after the other then take, each, the memory the one before
+/// gave back, and not a buffer apiece from the start.
+#[test]
+fn a_buffer_no_read_has_reached_holds_no_memory() {
+    let mut buf = QueuedBuf::new(4096);
+    assert_eq!(buf.capacity(), 4096);
+    assert_eq!(buf.filled_bytes(), b"");
+    assert!(!buf.is_full());
+    assert!(buf.storage.is_none());
+    buf.fill_with(|block| block.append(b"abc"));
+    assert!(buf.storage.is_some());
+    assert_eq!(buf.filled_bytes(), b"abc");
+}
+
+/// An empty read is filled from the start, and is an empty block without a
+/// read ever reaching it.
+#[test]
+fn an_empty_buffer_is_an_empty_block_without_a_read() {
+    let buf = QueuedBuf::new(0);
+    assert!(buf.is_full());
+    assert_eq!(buf.into_slice().as_deref(), Some(&b""[..]));
 }
 
 /// The block shares the read's allocation: turning the buffer into the

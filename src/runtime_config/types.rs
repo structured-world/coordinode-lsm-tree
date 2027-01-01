@@ -924,6 +924,31 @@ pub struct RuntimeConfig {
     /// [`Self::DEFAULT_SCAN_READ_AHEAD`].
     pub scan_read_ahead: u32,
 
+    /// The most threads one read runs on, the caller's own among them; one, or
+    /// zero, for reads that start none.
+    ///
+    /// Two reads start threads, for as long as they last:
+    ///
+    /// - A cold read of a value or block of 1 MiB or more is issued as several
+    ///   requests at once, up to four, on a device found to reward it.
+    /// - A batch (`multi_get`) of values of 64 KiB and more, kept in blob files
+    ///   and held by the system's page cache, is copied out of it and checked
+    ///   by several threads: one more for each 2 MiB, and only while the system
+    ///   has idle processors for them (Linux).
+    ///
+    /// More threads shorten such reads and cost processor time that other work
+    /// of the machine would have had; the bytes read and the values returned
+    /// are the same. Lower it where the processors are shared with other
+    /// services or a tree should not take more than its callers' own threads.
+    /// Raise it where batches of large values are read by few callers on a
+    /// machine with many processors. Each read has the threads for itself: with
+    /// many callers at once there may be as many times more, but for the
+    /// copying, which looks for idle processors first.
+    ///
+    /// Takes effect on the next read. Unused without the `std` feature.
+    /// Default: [`Self::DEFAULT_READ_THREADS`].
+    pub read_threads: usize,
+
     /// Index-size threshold (bytes) at or below which an SST's block index
     /// is written single-level; above it the index spills to a two-level
     /// (partitioned) layout. A single-level index is one block reached by a
@@ -1074,6 +1099,7 @@ impl Default for RuntimeConfig {
             blob_compression: crate::CompressionType::None,
             blob_cache_fill: crate::config::BlobCacheFill::Never,
             scan_read_ahead: Self::DEFAULT_SCAN_READ_AHEAD,
+            read_threads: Self::DEFAULT_READ_THREADS,
             index_partition_spill_threshold: crate::table::writer::DEFAULT_SPILL_THRESHOLD,
             disable_cow_on_sst_files: true,
             use_reflink_for_checkpoint: true,
@@ -1090,6 +1116,15 @@ impl RuntimeConfig {
     /// The most a scan of a row table reads ahead in one request unless
     /// [`Self::scan_read_ahead`] says otherwise.
     pub const DEFAULT_SCAN_READ_AHEAD: u32 = 256 * 1_024;
+
+    /// The most threads one read runs on unless [`Self::read_threads`] says
+    /// otherwise.
+    pub const DEFAULT_READ_THREADS: usize = 4;
+
+    /// How a lookup takes a cold large block or value.
+    pub(crate) const fn cold_reads(&self) -> crate::table::util::ColdReads {
+        self.io.cold_reads(self.read_threads)
+    }
 
     /// Effective Page ECC setting for data Blocks: the per-scope
     /// override when set, else the global [`Self::page_ecc`] default.

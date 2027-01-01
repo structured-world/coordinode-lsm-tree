@@ -176,11 +176,12 @@ fn a_scan_of_large_values_reads_through_a_descriptor_of_its_own() -> crate::Resu
 fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()> {
     use crate::{AbstractTree, fs::FsFile as _};
 
-    for compression in [
+    let compressions = [
         crate::CompressionType::None,
         #[cfg(feature = "lz4")]
         crate::CompressionType::Lz4,
-    ] {
+    ];
+    for compression in compressions {
         let folder = crate::get_tmp_folder();
         let crate::AnyTree::Blob(tree) = crate::Config::new(
             folder.path(),
@@ -213,11 +214,23 @@ fn a_cold_large_value_read_in_parts_comes_back_as_written() -> crate::Result<()>
             crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)),
         );
 
-        for blob_file in tree.current_version().blob_files.iter() {
-            let file = std::fs::File::open(&blob_file.0.path)?;
-            file.sync_all()?;
-            file.hint(crate::fs::FileHint::WriteOnce)?;
-        }
+        let drop_pages = || -> crate::Result<()> {
+            for blob_file in tree.current_version().blob_files.iter() {
+                let file = std::fs::File::open(&blob_file.0.path)?;
+                file.sync_all()?;
+                file.hint(crate::fs::FileHint::WriteOnce)?;
+            }
+            Ok(())
+        };
+        drop_pages()?;
+        let batch = tree.multi_get(["odd", "none", "even"], crate::SeqNo::MAX)?;
+        let batch: Vec<Option<&[u8]>> = batch.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            batch,
+            [Some(&odd[..]), None, Some(&even[..])],
+            "{compression:?}"
+        );
+        drop_pages()?;
         assert_eq!(
             tree.get("even", crate::SeqNo::MAX)?.as_deref(),
             Some(&even[..]),
@@ -899,7 +912,8 @@ fn a_dangling_indirection_resolves_to_an_error() -> crate::Result<()> {
     );
     // A batched read leaves it to the value's own path, which reports it.
     assert!(matches!(
-        tree.blob_source().plan_value(&version, &item_of(&dangling)),
+        tree.blob_source()
+            .plan_value(&version, b"k", &item_of(&dangling).into()),
         ValuePlan::Alone
     ));
     Ok(())
@@ -1092,7 +1106,8 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
         ..indirection
     };
     let source = tree.blob_source();
-    let ValuePlan::Read(read) = source.plan_value(&version, &item_of(&head_only)) else {
+    let ValuePlan::Read(read) = source.plan_value(&version, b"k", &item_of(&head_only).into())
+    else {
         panic!("an uncached value is read");
     };
     let file = std::fs::read(&read.blob_file.0.path)?;
@@ -1123,12 +1138,13 @@ fn a_batched_read_of_a_chunked_value_falls_back_to_its_own_path() -> crate::Resu
     let version = tree.current_version();
     let source = tree.blob_source();
     assert!(matches!(
-        source.plan_value(&version, &item_of(&indirection)),
+        source.plan_value(&version, b"k", &item_of(&indirection).into()),
         ValuePlan::Alone
     ));
     // Read whole, it is cached whole, and a batched read takes it from there.
     let whole = tree.get("k", crate::SeqNo::MAX)?.expect("the value");
-    let ValuePlan::Ready(ready) = source.plan_value(&version, &item_of(&indirection)) else {
+    let ValuePlan::Ready(ready) = source.plan_value(&version, b"k", &item_of(&indirection).into())
+    else {
         panic!("a value cached whole needs no read");
     };
     assert_eq!(ready.as_ptr(), whole.as_ptr());

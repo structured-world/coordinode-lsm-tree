@@ -116,7 +116,12 @@ pub struct Memtable {
     /// starvation is not a concern here: range deletes are rare, the write-side
     /// critical section is O(log n) with n typically small, and the memtable
     /// rotates (becoming read-only) well before contention could accumulate.
+    ///
+    /// Read through [`Self::range_tombstones_if_any`].
     pub(crate) range_tombstones: RwLock<interval_tree::IntervalTree>,
+
+    /// Whether a range tombstone was ever inserted; none is ever removed.
+    has_range_tombstones: AtomicBool,
 
     /// Approximate active memtable size.
     ///
@@ -187,6 +192,7 @@ impl Memtable {
             range_tombstones: RwLock::new(interval_tree::IntervalTree::new_with_comparator(
                 comparator.clone(),
             )),
+            has_range_tombstones: AtomicBool::default(),
             approximate_size: OwnLine(AtomicU64::default()),
             highest_seqno: OwnLine(AtomicU64::default()),
             requested_rotation: AtomicBool::default(),
@@ -576,6 +582,10 @@ impl Memtable {
         self.range_tombstones
             .write()
             .insert(RangeTombstone::new(start, end, seqno));
+        // A read that is to see the tombstone begins after this insert
+        // returned, by the seqno published then, and so sees the flag.
+        self.has_range_tombstones
+            .store(true, core::sync::atomic::Ordering::Release);
 
         self.approximate_size
             .fetch_add(size, core::sync::atomic::Ordering::AcqRel);
@@ -586,17 +596,29 @@ impl Memtable {
         size
     }
 
+    /// The range tombstones, locked for reading, or `None` while there are
+    /// none: every read of the tree asks, and the lock is a write to one line
+    /// that many cores would take from each other.
+    #[inline]
+    fn range_tombstones_if_any(
+        &self,
+    ) -> Option<impl core::ops::Deref<Target = interval_tree::IntervalTree> + '_> {
+        self.has_range_tombstones
+            .load(core::sync::atomic::Ordering::Acquire)
+            .then(|| self.range_tombstones.read())
+    }
+
     /// Returns `true` if the key at `key_seqno` is suppressed by a range tombstone
     /// visible at `read_seqno`.
+    #[inline]
     pub(crate) fn is_key_suppressed_by_range_tombstone(
         &self,
         key: &[u8],
         key_seqno: SeqNo,
         read_seqno: SeqNo,
     ) -> bool {
-        self.range_tombstones
-            .read()
-            .query_suppression(key, key_seqno, read_seqno)
+        self.range_tombstones_if_any()
+            .is_some_and(|tombstones| tombstones.query_suppression(key, key_seqno, read_seqno))
     }
 
     /// Hands `visit` the range tombstones holding `key`.
@@ -605,12 +627,15 @@ impl Memtable {
         key: &[u8],
         visit: impl FnMut(&RangeTombstone),
     ) {
-        self.range_tombstones.read().for_each_containing(key, visit);
+        if let Some(tombstones) = self.range_tombstones_if_any() {
+            tombstones.for_each_containing(key, visit);
+        }
     }
 
     /// Returns all range tombstones in sorted order (for flush).
     pub(crate) fn range_tombstones_sorted(&self) -> Vec<RangeTombstone> {
-        self.range_tombstones.read().iter_sorted()
+        self.range_tombstones_if_any()
+            .map_or_else(Vec::new, |tombstones| tombstones.iter_sorted())
     }
 
     /// The first range tombstone after `after` in the tree's order, or the
@@ -623,13 +648,14 @@ impl Memtable {
         after: Option<&RangeTombstone>,
         window: &crate::changed_in_range::Window<'_>,
     ) -> Option<RangeTombstone> {
-        self.range_tombstones.read().next_in(after, window)
+        self.range_tombstones_if_any()?.next_in(after, window)
     }
 
     /// Returns the number of range tombstones.
     #[must_use]
     pub fn range_tombstone_count(&self) -> usize {
-        self.range_tombstones.read().len()
+        self.range_tombstones_if_any()
+            .map_or(0, |tombstones| tombstones.len())
     }
 
     /// Returns the highest sequence number in the memtable.

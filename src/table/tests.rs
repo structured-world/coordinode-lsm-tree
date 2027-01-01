@@ -12094,10 +12094,16 @@ fn a_lookup_splits_only_a_table_of_large_blocks_under_its_strategy() -> crate::R
         assert_eq!(*read_ahead, crate::file_accessor::ReadAhead::Off, "advice");
         tree.0.runtime_config.set_io_strategy(in_parts);
         let cold = table.cold_reads();
-        assert_eq!(cold.splits, large_blocks, "in parts under BFQ");
+        assert_eq!(cold.parts > 1, large_blocks, "in parts under BFQ");
+        // In as many as a read may run threads.
+        for (threads, parts) in [(3, 3), (1, 1), (0, 1), (64, 4)] {
+            tree.update_runtime_config(|runtime| runtime.read_threads = threads)?;
+            let expected = if large_blocks { parts } else { 1 };
+            assert_eq!(table.read_parts(crate::file::SPLIT_MIN), expected);
+        }
         for strategy in [not_idling, whole, unknown] {
             tree.0.runtime_config.set_io_strategy(strategy);
-            assert!(!table.cold_reads().splits, "whole");
+            assert!(table.cold_reads().parts <= 1, "whole");
         }
     }
     Ok(())
@@ -12186,12 +12192,22 @@ fn a_cold_large_block_read_in_parts_comes_back_as_written() -> crate::Result<()>
     tree.0
         .runtime_config
         .set_io_strategy(crate::io_policy::IoStrategy::for_scheduler(true).on_device(Some(false)));
-    for table in tree.current_version().iter_tables() {
-        assert!(table.cold_reads().splits, "the lookups read in parts");
-        let file = std::fs::File::open(&*table.path)?;
-        file.sync_all()?;
-        file.hint(crate::fs::FileHint::WriteOnce)?;
-    }
+    let drop_pages = || -> crate::Result<()> {
+        for table in tree.current_version().iter_tables() {
+            assert_eq!(table.read_parts(crate::file::SPLIT_MIN - 1), 1);
+            assert_eq!(table.read_parts(crate::file::SPLIT_MIN), 4);
+            let file = std::fs::File::open(&*table.path)?;
+            file.sync_all()?;
+            file.hint(crate::fs::FileHint::WriteOnce)?;
+        }
+        Ok(())
+    };
+    drop_pages()?;
+    let keys = [0u64, 1, 2].map(u64::to_be_bytes);
+    let batch = tree.multi_get(keys, crate::SeqNo::MAX)?;
+    let batch: Vec<Option<&[u8]>> = batch.iter().map(Option::as_deref).collect();
+    assert_eq!(batch, [Some(&values[0][..]), Some(&values[1][..]), None]);
+    drop_pages()?;
     for (key, value) in (0u64..).zip(&values) {
         assert_eq!(
             tree.get(key.to_be_bytes(), crate::SeqNo::MAX)?.as_deref(),

@@ -64,6 +64,18 @@ pub(crate) struct IoStrategy {
     /// 1.8 times one request, and under BFQ on rotating disks 1.4 to 1.7
     /// times. So does a device nothing is known about read in one request.
     cold_read: ColdRead,
+    /// What a read of the device may wait for.
+    device: Device,
+}
+
+/// What a read of a device may wait for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Device {
+    /// A seek: it rotates, or does not say.
+    #[default]
+    MaySeek,
+    /// No seek: it says it does not rotate.
+    Solid,
 }
 
 /// How a cold read of a large value with frames of its own is issued.
@@ -95,6 +107,7 @@ impl IoStrategy {
         refill_after_install: false,
         batch_syncs: false,
         cold_read: ColdRead::Whole,
+        device: Device::MaySeek,
     };
 
     /// The strategy for a device whose I/O scheduler idles between queues
@@ -105,6 +118,7 @@ impl IoStrategy {
             refill_after_install: idles,
             batch_syncs: idles,
             cold_read: ColdRead::Whole,
+            device: Device::MaySeek,
         }
     }
 
@@ -115,6 +129,11 @@ impl IoStrategy {
     #[must_use]
     pub(crate) const fn on_device(mut self, rotates: Option<bool>) -> Self {
         let solid = matches!(rotates, Some(false));
+        self.device = if solid {
+            Device::Solid
+        } else {
+            Device::MaySeek
+        };
         self.cold_read = if self.batch_syncs && solid {
             ColdRead::InParts
         } else {
@@ -134,10 +153,20 @@ impl IoStrategy {
         matches!(self.cold_read, ColdRead::InParts)
     }
 
-    /// How a lookup takes a cold large block or value under this strategy.
-    pub(crate) const fn cold_reads(self) -> crate::table::util::ColdReads {
+    /// How a lookup that may use `threads` threads takes a cold large block or
+    /// value under this strategy.
+    pub(crate) const fn cold_reads(self, threads: usize) -> crate::table::util::ColdReads {
+        let parts = if !self.splits_cold_reads() {
+            1
+        } else if threads < crate::file::SPLIT_PARTS_MAX {
+            threads
+        } else {
+            crate::file::SPLIT_PARTS_MAX
+        };
         crate::table::util::ColdReads {
-            splits: self.splits_cold_reads(),
+            #[expect(clippy::cast_possible_truncation, reason = "at most `SPLIT_PARTS_MAX`")]
+            parts: parts as u8,
+            solid: matches!(self.device, Device::Solid),
         }
     }
 

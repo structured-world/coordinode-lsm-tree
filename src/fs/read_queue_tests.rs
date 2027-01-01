@@ -1,4 +1,4 @@
-#![expect(clippy::expect_used, reason = "test code")]
+#![expect(clippy::expect_used, clippy::indexing_slicing, reason = "test code")]
 
 use super::{
     BlockRead, Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, MemFs, QueuedBuf, QueuedRead,
@@ -213,6 +213,304 @@ fn a_wait_for_no_read_reads_nothing() {
     queue.wait(1, &mut |_| handed += 1);
     assert_eq!(handed, 1);
     assert_eq!(queue.outstanding(), 0);
+}
+
+/// A backend with no batched read of its own reads only as many as a wait
+/// asks for, each handed over before the next is read, in the order they were
+/// submitted; one that fails takes no other with it.
+#[test]
+fn a_backend_without_a_batched_read_hands_over_one_read_at_a_time() {
+    let (Scripted { inner, .. }, file) = backend(Answer::Serve);
+    let mut queue = inner.read_queue();
+    // The file holds 100 bytes.
+    for (tag, offset) in [(5, 0), (6, 98), (7, 20), (8, u64::MAX)] {
+        queue.submit(QueuedRead {
+            tag,
+            file: Arc::clone(&file),
+            offset,
+            buf: QueuedBuf::new(4),
+        });
+    }
+    let mut done = alloc::vec::Vec::new();
+    queue.wait(0, &mut |read| done.push(read));
+    assert!(done.is_empty(), "nothing is read ahead of a wait for it");
+    queue.wait(1, &mut |read| done.push(read));
+    assert_eq!((done.len(), queue.outstanding()), (1, 3));
+    assert_eq!(queue.held(), 3, "none finishes on its own");
+    queue.wait(9, &mut |read| done.push(read));
+    assert_eq!(queue.outstanding(), 0);
+
+    let tags: alloc::vec::Vec<usize> = done.iter().map(|read| read.tag).collect();
+    assert_eq!(tags, [5, 6, 7, 8]);
+    let kinds: alloc::vec::Vec<Option<io::ErrorKind>> = done
+        .iter()
+        .map(|read| read.result.as_ref().err().map(io::Error::kind))
+        .collect();
+    assert_eq!(kinds.first(), Some(&None));
+    assert_eq!(kinds.get(1), Some(&Some(io::ErrorKind::UnexpectedEof)));
+    assert_eq!(kinds.get(2), Some(&None), "read after one that failed");
+    assert!(matches!(kinds.get(3), Some(Some(_))), "past every file");
+    let bytes = |at: usize| done.get(at).map(|read| read.buf.filled_bytes());
+    assert_eq!(bytes(0), Some(&[0, 1, 2, 3][..]));
+    assert_eq!(bytes(2), Some(&[20, 21, 22, 23][..]));
+}
+
+/// Submits a read of `len` bytes at each of `offsets`.
+fn submit_at(
+    queue: &mut dyn super::ReadQueue,
+    file: &Arc<dyn FsFile>,
+    offsets: &[u64],
+    len: usize,
+) {
+    for &offset in offsets {
+        queue.submit(QueuedRead {
+            tag: usize::try_from(offset).expect("a small offset"),
+            file: Arc::clone(file),
+            offset,
+            buf: QueuedBuf::new(len),
+        });
+    }
+}
+
+/// A read that may wait for the device asks it once for every read behind it,
+/// so they overlap; those submitted later are asked for by the first read
+/// after the ones already asked for. A backend refusing the advice still
+/// reads.
+#[test]
+fn a_read_that_waits_asks_once_for_the_reads_behind_it() {
+    use super::{Fault, FaultFs, FaultOp, FaultRule};
+
+    for refuses in [false, true] {
+        let (Scripted { inner, .. }, _) = backend(Answer::Serve);
+        let fs = FaultFs::new(inner);
+        let injector = fs.injector();
+        let file: Arc<dyn FsFile> = Arc::from(
+            fs.open(Path::new("/d/f"), &FsOpenOptions::new().read(true))
+                .expect("open"),
+        );
+        if refuses {
+            injector.arm(FaultRule::new(
+                FaultOp::Prefetch,
+                Fault::Error(io::ErrorKind::PermissionDenied),
+            ));
+        }
+        let mut read = alloc::vec::Vec::new();
+        let mut on_done = |done: ReadDone| {
+            done.result.expect("read");
+            assert_eq!(usize::from(done.buf.filled_bytes()[0]), done.tag);
+            read.push(done.tag);
+        };
+        let mut queue = fs.read_queue();
+        submit_at(queue.as_mut(), &file, &[0, 30, 10], 4);
+        queue.wait(1, &mut on_done);
+        assert_eq!(injector.prefetches_for("f"), [(30, 4), (10, 4)]);
+        submit_at(queue.as_mut(), &file, &[50, 40], 4);
+        queue.wait(2, &mut on_done);
+        assert_eq!(injector.prefetches_for("f").len(), 2, "asked for already");
+        queue.wait(1, &mut on_done);
+        assert_eq!(
+            injector.prefetches_for("f"),
+            [(30, 4), (10, 4), (40, 4)],
+            "the later ones, less the one being read"
+        );
+        queue.wait(1, &mut on_done);
+        assert_eq!(injector.prefetches_for("f").len(), 3);
+        assert_eq!(read, [0, 30, 10, 50, 40]);
+    }
+}
+
+/// Reads that lie one after another are asked for as one, the one that waits
+/// among them; a gap, a read further back or another file ends the stretch.
+#[test]
+fn reads_one_after_another_are_asked_for_as_one() {
+    use super::FaultFs;
+
+    let (Scripted { inner, .. }, _) = backend(Answer::Serve);
+    let bytes: alloc::vec::Vec<u8> = (0u8..100).collect();
+    inner
+        .open(
+            Path::new("/d/g"),
+            &FsOpenOptions::new().write(true).create(true),
+        )
+        .expect("create")
+        .write_all(&bytes)
+        .expect("write");
+    let fs = FaultFs::new(inner);
+    let injector = fs.injector();
+    let open = |name: &str| -> Arc<dyn FsFile> {
+        Arc::from(
+            fs.open(Path::new(name), &FsOpenOptions::new().read(true))
+                .expect("open"),
+        )
+    };
+    let (file, other) = (open("/d/f"), open("/d/g"));
+    let mut queue = fs.read_queue();
+    submit_at(queue.as_mut(), &file, &[0, 4, 8, 20, 24, 16], 4);
+    submit_at(queue.as_mut(), &other, &[20, 24], 4);
+    let mut read = 0;
+    queue.wait(8, &mut |done| {
+        done.result.expect("read");
+        assert_eq!(usize::from(done.buf.filled_bytes()[0]), done.tag);
+        read += 1;
+    });
+    assert_eq!(read, 8);
+    assert_eq!(injector.prefetches_for("/d/f"), [(0, 12), (20, 8), (16, 4)]);
+    assert_eq!(injector.prefetches_for("/d/g"), [(20, 8)]);
+}
+
+/// Reads the page cache holds ask the device for nothing; one it does not
+/// hold asks for those behind it, each in pieces the kernel takes whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn reads_the_page_cache_holds_ask_for_nothing() -> crate::Result<()> {
+    use super::{FaultFs, FileHint, StdFs};
+
+    const LEN: usize = 600 << 10;
+    let folder = crate::table::tests::build_disk_folder()?;
+    let path = folder.path().join("f");
+    let bytes: alloc::vec::Vec<u8> = (0u8..251)
+        .flat_map(|page| [page; 4_096])
+        .cycle()
+        .take(3 * LEN)
+        .collect();
+    std::fs::write(&path, &bytes)?;
+    let plain = std::fs::File::open(&path)?;
+    plain.sync_all()?;
+    plain.hint(FileHint::Random)?;
+
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let file: Arc<dyn FsFile> = Arc::from(fs.open(&path, &FsOpenOptions::new().read(true))?);
+    file.hint(FileHint::Random)?;
+    let len = LEN as u64;
+    let read_all = || {
+        let mut queue = fs.read_queue();
+        submit_at(queue.as_mut(), &file, &[len, 0, 2 * len], LEN);
+        injector.lending_descriptors(|| {
+            queue.wait(3, &mut |done| {
+                done.result.expect("read");
+                assert!(done.buf.filled_bytes() == &bytes[done.tag..done.tag + LEN]);
+            });
+        });
+        injector.prefetches_for("f")
+    };
+    std::fs::read(&path)?;
+    assert_eq!(read_all(), [], "all of it is in the page cache");
+    if crate::table::tests::evicts(&plain)? {
+        let piece = 512 << 10;
+        assert_eq!(
+            read_all(),
+            [
+                (0, piece),
+                (piece, len - piece),
+                (2 * len, piece),
+                (2 * len + piece, len - piece)
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// Reads right behind one another come back whole and in order, whether the page
+/// cache holds all of them, none, or the first part of the run only, which ends
+/// inside one of them; more of them than one run takes, and the last past the
+/// end of the file.
+#[cfg(target_os = "linux")]
+#[test]
+fn reads_in_a_run_come_back_whole_however_much_of_it_is_held() -> crate::Result<()> {
+    use super::{FileHint, StdFs};
+
+    const LEN: usize = 3_000;
+    const READS: usize = 100;
+    let folder = crate::table::tests::build_disk_folder()?;
+    let path = folder.path().join("f");
+    let bytes: alloc::vec::Vec<u8> = (0u8..251).cycle().take(READS * LEN).collect();
+    std::fs::write(&path, &bytes)?;
+    let plain = std::fs::File::open(&path)?;
+    plain.sync_all()?;
+    plain.hint(FileHint::Random)?;
+    let file: Arc<dyn FsFile> = Arc::from(StdFs.open(&path, &FsOpenOptions::new().read(true))?);
+    file.hint(FileHint::Random)?;
+    // One more than the file holds.
+    let offsets: alloc::vec::Vec<u64> = (0..=READS as u64).map(|at| at * LEN as u64).collect();
+    let read_all = || {
+        let mut queue = StdFs.read_queue();
+        submit_at(queue.as_mut(), &file, &offsets, LEN);
+        let mut tags = alloc::vec::Vec::new();
+        queue.wait(offsets.len(), &mut |done| {
+            tags.push(done.tag as u64);
+            if done.tag == bytes.len() {
+                let error = done.result.expect_err("past the end");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                return;
+            }
+            done.result.expect("read");
+            assert!(done.buf.filled_bytes() == &bytes[done.tag..done.tag + LEN]);
+        });
+        assert_eq!(tags, offsets, "in the order they were submitted");
+    };
+
+    std::fs::read(&path)?;
+    read_all();
+    if crate::table::tests::evicts(&plain)? {
+        read_all();
+    }
+    if crate::table::tests::evicts(&plain)? {
+        // Two pages: the run breaks off inside its third read.
+        crate::file::read_exact(&plain, 0, 8 << 10)?;
+        read_all();
+    }
+    Ok(())
+}
+
+/// Of two reads one right behind the other the device is asked for both by the
+/// call that finds neither held: the later one is on its way before anything
+/// else asks for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_the_page_cache_lacks_is_asked_for_whole() -> crate::Result<()> {
+    use super::{FileHint, StdFs};
+
+    const LEN: usize = 16 << 10;
+    let folder = crate::table::tests::build_disk_folder()?;
+    let path = folder.path().join("f");
+    std::fs::write(&path, alloc::vec![7u8; 4 * LEN])?;
+    let file: Arc<dyn FsFile> = Arc::from(StdFs.open(&path, &FsOpenOptions::new().read(true))?);
+    let plain = std::fs::File::open(&path)?;
+    plain.sync_all()?;
+    plain.hint(FileHint::Random)?;
+    file.hint(FileHint::Random)?;
+    if !crate::table::tests::evicts(&plain)? {
+        return Ok(());
+    }
+    let mut reads = [0, LEN as u64].map(|offset| QueuedRead {
+        tag: 0,
+        file: Arc::clone(&file),
+        offset,
+        buf: QueuedBuf::new(LEN),
+    });
+    let [first, second] = &mut reads;
+    let mut behind = alloc::collections::VecDeque::new();
+    behind.push_back(core::mem::replace(
+        second,
+        QueuedRead {
+            tag: 0,
+            file: Arc::clone(&file),
+            offset: 0,
+            buf: QueuedBuf::new(0),
+        },
+    ));
+    let Some(refused) = super::read_held_run(first, &mut behind) else {
+        panic!("one lies right behind the other");
+    };
+    if !refused {
+        assert_eq!(
+            crate::file::is_warm(file.as_ref(), 2 * LEN as u64 - 1),
+            Some(true),
+            "asked for to the last page"
+        );
+    }
+    Ok(())
 }
 
 /// Waiting on a queue that holds nothing hands nothing over and does not ask

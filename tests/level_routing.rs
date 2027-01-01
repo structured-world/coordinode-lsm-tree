@@ -1367,7 +1367,9 @@ impl lsm_tree::fs::Fs for CountingFs {
         path: &std::path::Path,
         opts: &lsm_tree::fs::FsOpenOptions,
     ) -> lsm_tree::io::Result<Box<dyn lsm_tree::fs::FsFile>> {
-        self.inner.open(path, opts)
+        // Lends no descriptor, or bytes the page cache holds would be read
+        // through it, past the count.
+        lsm_tree::fs::FaultFs::new(self.inner).open(path, opts)
     }
 
     fn create_dir_all(&self, path: &std::path::Path) -> lsm_tree::io::Result<()> {

@@ -586,7 +586,7 @@ fn only_a_frame_of_one_value_is_relisted() {
 fn decompressing_under_no_codec_is_refused() {
     assert!(matches!(
         decompress(
-            b"abc",
+            &Slice::from(b"abc"),
             3,
             CompressionType::None,
             #[cfg(zstd_any)]
@@ -607,7 +607,13 @@ fn a_payload_that_decodes_to_the_wrong_length_is_refused() {
 
     let payload = vec![b'z'; 4096];
     let decode_as = |stored: &[u8], raw_len: usize, compression, dictionary| {
-        decompress(stored, raw_len, compression, dictionary, &mut 0)
+        decompress(
+            &Slice::from(stored),
+            raw_len,
+            compression,
+            dictionary,
+            &mut 0,
+        )
     };
 
     let mut out = Vec::new();

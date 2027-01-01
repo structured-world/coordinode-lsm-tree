@@ -26,297 +26,241 @@ fn try_io_uring() -> Option<IoUringFs> {
     Some(IoUringFs::new().expect("io_uring available but IoUringFs::new() failed"))
 }
 
-/// A read queue on `fs` that sends every read to the ring, so a test of the
-/// ring's own handling is not answered from the page cache.
+/// A read queue on `fs` that reads through the ring thread, as one given a
+/// wake does.
 fn ring_queue(fs: &IoUringFs) -> Box<dyn ReadQueue + '_> {
-    Box::new(UringReadQueue::with_cached_min(&fs.inner, usize::MAX))
+    Box::new(UringReadQueue::through_thread(&fs.inner))
 }
 
-/// Reads of at least [`CACHED_MIN`] bytes the page cache holds are read on
-/// the calling thread, handed back by a wait for none with no wake from the
-/// ring; a smaller read still goes to the ring, which batches those.
-#[test]
-fn a_read_queue_reads_large_cached_reads_without_the_ring() -> io::Result<()> {
-    use core::sync::atomic::Ordering::SeqCst;
+/// `(idle, opened)` of the rings `fs` lends to read queues.
+fn lent_rings(fs: &IoUringFs) -> (usize, usize) {
+    let state = fs.inner.lent.state();
+    (state.idle.len(), state.opened)
+}
 
-    let Some(fs) = try_io_uring() else {
-        return Ok(());
-    };
-    let dir = tempfile::tempdir()?;
-    // Just written, so in the page cache.
-    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 4 * CACHED_MIN)?
-        .into_iter()
-        .map(Arc::from)
-        .collect();
-    let wake = Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
-    let mut queue = fs.read_queue();
-    assert!(queue.set_wake(Arc::clone(&wake) as Arc<dyn crate::fs::ReadWake>));
-    // (tag, file, offset, len): four large reads and one small one.
-    let reads: Vec<(usize, usize, usize, usize)> = (0..4usize)
-        .map(|tag| (tag, tag % 2, tag * CACHED_MIN, CACHED_MIN))
-        .chain([(4, 1, 100, 64)])
-        .collect();
-    for &(tag, file, offset, len) in &reads {
+/// Submissions `fs` has sent, or tried to send, to its ring thread.
+fn sent_to_thread(fs: &IoUringFs) -> usize {
+    fs.inner
+        .counts
+        .locks
+        .load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Reads `count` 64-byte blocks of `files` in turn through `queue` and checks
+/// every one holds its span of its file.
+fn read_blocks_through(queue: &mut dyn ReadQueue, files: &[Arc<dyn FsFile>], count: usize) {
+    for tag in 0..count {
         queue.submit(QueuedRead {
             tag,
-            file: Arc::clone(&files[file]),
-            offset: offset as u64,
-            buf: QueuedBuf::new(len),
+            file: Arc::clone(&files[tag % 2]),
+            offset: (tag * 64) as u64,
+            buf: QueuedBuf::new(64),
         });
     }
     let mut got = Vec::new();
-    queue.wait(0, &mut |done| {
-        assert!(done.result.is_ok(), "read {} failed", done.tag);
-        got.push((done.tag, done.buf.filled_bytes().to_vec()));
-    });
-    // A file system refusing reads that must not wait sends every read to
-    // the ring: what comes back is still checked, but not how.
-    let in_place = !fs.inner.nowait_refused.load(SeqCst);
-    // The small read, on the ring, may be back by then too.
-    let first: Vec<usize> = got.iter().map(|(tag, _)| *tag).collect();
-    if in_place {
-        assert!(
-            (0..4).all(|tag| first.contains(&tag)),
-            "a wait for none hands back every large cached read at once: {first:?}"
-        );
-    }
     while queue.outstanding() > 0 {
         queue.wait(1, &mut |done| {
             assert!(done.result.is_ok(), "read {} failed", done.tag);
             got.push((done.tag, done.buf.filled_bytes().to_vec()));
         });
     }
-    for (tag, bytes) in got {
-        let (_, file, offset, len) = reads[tag];
-        let expected: Vec<u8> = (offset..offset + len)
-            .map(|i| u8::try_from((i + file) % 251).expect("below 251"))
-            .collect();
-        assert!(bytes == expected, "read {tag} holds its span of its file");
-    }
-    let wakes = wake.0.load(SeqCst);
-    if in_place {
-        assert_eq!(wakes, 1, "only the small read went to the ring");
-    } else {
-        assert_eq!(wakes, 5, "every read went to the ring");
-    }
-    Ok(())
-}
-
-/// A cached read taken up again with part of its buffer filled reads on from
-/// where that part ends, not from the read's start again: a read handed back
-/// to wait its turn keeps what the page cache already gave it.
-#[test]
-fn a_cached_read_resumed_reads_past_its_filled_part() -> io::Result<()> {
-    let Some(fs) = try_io_uring() else {
-        return Ok(());
-    };
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("grow.bin");
-    let opts = FsOpenOptions::new().write(true).create(true).read(true);
-    let mut file = fs.open(&path, &opts)?;
-    let bytes: Vec<u8> = (0..128usize)
-        .map(|i| u8::try_from(i).expect("below 128"))
+    got.sort_unstable_by_key(|(tag, _)| *tag);
+    let expected: Vec<(usize, Vec<u8>)> = (0..count)
+        .map(|tag| (tag, expected_bytes(tag % 2, tag * 64, 64)))
         .collect();
-    file.write_all(&bytes[..100])?;
-    let file: Arc<dyn FsFile> = Arc::from(file);
-    let Some(fd) = file.backing_fd() else {
-        panic!("an io_uring file has a descriptor");
-    };
-    let mut read = QueuedRead {
-        tag: 0,
-        file: Arc::clone(&file),
-        offset: 64,
-        buf: QueuedBuf::new(64),
-    };
-    // The file ends 36 bytes into the read: those are taken, the rest waits.
-    let refused = &fs.inner.nowait_refused;
-    assert!(
-        !read_cached(fd, &mut read, refused),
-        "the read is not over yet"
-    );
-    if read.buf.filled() == 0 {
-        // This file system refuses reads that must not wait.
+    assert_eq!(got, expected);
+}
+
+/// A queue without a wake submits its reads itself: the ring thread is sent
+/// nothing, and the ring it was lent goes back for the next queue. Two queues
+/// open at once each have one of their own.
+#[test]
+fn a_read_queue_without_a_wake_reads_through_a_ring_lent_to_it() -> io::Result<()> {
+    let Some(fs) = try_io_uring() else {
         return Ok(());
+    };
+    // One ring per core: room for the two below on any host.
+    let fs = {
+        let mut inner = Arc::into_inner(fs.inner).expect("one handle");
+        inner.lent.limit = 2;
+        IoUringFs {
+            inner: Arc::new(inner),
+        }
+    };
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 32 * 64)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let sent = sent_to_thread(&fs);
+    for _ in 0..3 {
+        let mut queue = fs.read_queue();
+        read_blocks_through(&mut *queue, &files, 32);
+        assert_eq!(lent_rings(&fs), (0, 1), "the queue holds the one ring");
+        drop(queue);
+        assert_eq!(lent_rings(&fs), (1, 1), "which is lent again");
     }
-    assert_eq!(read.buf.filled(), 36);
-    let mut appended = fs.open(&path, &FsOpenOptions::new().append(true))?;
-    appended.write_all(&bytes[100..])?;
+    let mut one = fs.read_queue();
+    let mut other = fs.read_queue();
+    read_blocks_through(&mut *one, &files, 32);
+    read_blocks_through(&mut *other, &files, 32);
+    assert_eq!(lent_rings(&fs), (0, 2));
+    assert_eq!(
+        sent_to_thread(&fs),
+        sent,
+        "the ring thread was sent nothing"
+    );
 
-    assert!(
-        read_cached(fd, &mut read, refused),
-        "the rest is in the cache now"
-    );
-    assert!(read.buf.is_full());
-    assert!(
-        read.buf.filled_bytes() == &bytes[64..128],
-        "the second part continues where the first ended"
-    );
+    // With every ring lent, a queue reads through the ring thread.
+    let mut third = fs.read_queue();
+    read_blocks_through(&mut *third, &files, 32);
+    assert_eq!(lent_rings(&fs), (0, 2), "no ring past the bound");
+    assert!(sent_to_thread(&fs) > sent);
     Ok(())
 }
 
-/// A read of `len` bytes at `offset` of a fresh 64-byte file, which the page
-/// cache holds whole, and the file's descriptor.
-fn cached_read(
-    fs: &IoUringFs,
-    dir: &Path,
-    offset: u64,
-    len: usize,
-) -> io::Result<(QueuedRead, i32)> {
-    let path = dir.join("cached.bin");
-    let opts = FsOpenOptions::new().write(true).create(true).read(true);
-    let mut file = fs.open(&path, &opts)?;
-    file.write_all(&[7u8; 64])?;
-    let file: Arc<dyn FsFile> = Arc::from(file);
-    let Some(fd) = file.backing_fd() else {
-        panic!("an io_uring file has a descriptor");
-    };
-    let read = QueuedRead {
-        tag: 0,
-        file,
-        offset,
-        buf: QueuedBuf::new(len),
-    };
-    Ok((read, fd))
-}
-
-/// A descriptor whose flags cannot be read leaves the read to the ring,
-/// which reports the failure as it would for any read.
+/// A queue given a wake after reading through a lent ring hands the ring back
+/// and reads through the ring thread, which is what rings the wake.
 #[test]
-fn a_cached_read_of_a_descriptor_without_flags_goes_to_the_ring() -> io::Result<()> {
-    use core::sync::atomic::Ordering::SeqCst;
-
+fn a_wake_given_between_reads_moves_the_queue_to_the_ring_thread() -> io::Result<()> {
     let Some(fs) = try_io_uring() else {
         return Ok(());
     };
     let dir = tempfile::tempdir()?;
-    let (mut read, _) = cached_read(&fs, dir.path(), 0, 16)?;
-    let refused = &fs.inner.nowait_refused;
-    assert!(
-        !read_cached(-1, &mut read, refused),
-        "no flags, no read in place"
-    );
-    assert_eq!(read.buf.filled(), 0);
-    assert!(!refused.load(SeqCst), "a bad descriptor is no refusal");
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 16 * 64)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let wake = Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
+    let mut queue = fs.read_queue();
+    read_blocks_through(&mut *queue, &files, 16);
+    assert!(queue.set_wake(Arc::clone(&wake) as Arc<dyn crate::fs::ReadWake>));
+    assert_eq!(lent_rings(&fs), (1, 1), "the ring is back");
+    read_blocks_through(&mut *queue, &files, 16);
+    assert_eq!(wake.0.load(core::sync::atomic::Ordering::SeqCst), 16);
     Ok(())
 }
 
-/// A read the kernel fails for its own reasons (here a descriptor open only
-/// for writing) goes to the ring unread, and does not count as the kernel
-/// refusing reads that must not wait.
+/// A batch wider than the lent ring's submission queue is submitted in parts,
+/// none lost.
 #[test]
-fn a_cached_read_the_kernel_fails_goes_to_the_ring() -> io::Result<()> {
-    use core::sync::atomic::Ordering::SeqCst;
+fn a_batch_wider_than_a_lent_ring_is_read_whole() -> io::Result<()> {
+    let Some(_) = try_io_uring() else {
+        return Ok(());
+    };
+    let fs = IoUringFs::with_ring_size(2)?;
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 200 * 64)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let mut queue = fs.read_queue();
+    read_blocks_through(&mut *queue, &files, 200);
+    assert_eq!(lent_rings(&fs), (0, 1), "through the lent ring");
+    Ok(())
+}
 
+/// Reads with nothing to read yet stay in flight on the lent ring while a
+/// wait for none returns, and come back once there is, more of them at once
+/// than the ring's completion queue holds. A wake is declined meanwhile, and
+/// a queue dropped with such reads in flight waits them out.
+#[test]
+fn reads_in_flight_on_a_lent_ring_come_back_once_ready() -> io::Result<()> {
+    // Two submission entries, so four completion entries.
+    const READS: usize = 16;
+    let Some(_) = try_io_uring() else {
+        return Ok(());
+    };
+    let fs = IoUringFs::with_ring_size(2)?;
+    let dir = tempfile::tempdir()?;
+    let fifo = dir.path().join("fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(made.success(), "mkfifo");
+    // Read and write, so the open does not wait for a writer.
+    let pipe: Arc<dyn FsFile> =
+        Arc::from(fs.open(&fifo, &FsOpenOptions::new().read(true).write(true))?);
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+    let submit = |queue: &mut dyn ReadQueue| {
+        for tag in 0..READS {
+            queue.submit(QueuedRead {
+                tag,
+                file: Arc::clone(&pipe),
+                offset: 0,
+                buf: QueuedBuf::new(1),
+            });
+        }
+    };
+
+    let mut queue = fs.read_queue();
+    submit(&mut *queue);
+    queue.wait(0, &mut |done| {
+        panic!("read {} of an empty pipe is back", done.tag)
+    });
+    assert_eq!((queue.outstanding(), queue.held()), (READS, 0));
+    let wake = Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
+    assert!(!queue.set_wake(wake), "reads are in flight");
+    writer.write_all(&[7; READS])?;
+    let mut tags = Vec::new();
+    queue.wait(READS, &mut |done| {
+        assert!(done.result.is_ok(), "read {} failed", done.tag);
+        assert_eq!(done.buf.filled_bytes(), [7]);
+        tags.push(done.tag);
+    });
+    tags.sort_unstable();
+    assert_eq!(tags, (0..READS).collect::<Vec<_>>());
+
+    submit(&mut *queue);
+    queue.wait(0, &mut |done| {
+        panic!("read {} of an empty pipe is back", done.tag)
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            writer.write_all(&[7; READS]).expect("write to the fifo");
+        });
+        drop(queue);
+    });
+    assert_eq!(lent_rings(&fs), (1, 1), "the ring is back, nothing on it");
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 8 * 64)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    read_blocks_through(&mut *fs.read_queue(), &files, 8);
+    Ok(())
+}
+
+/// A read past the last offset a file can have fails as invalid input on a
+/// lent ring, which would take offset `-1` for the descriptor's own position.
+#[test]
+fn a_lent_ring_refuses_an_offset_no_file_has() -> io::Result<()> {
     let Some(fs) = try_io_uring() else {
         return Ok(());
     };
     let dir = tempfile::tempdir()?;
-    let (mut read, _) = cached_read(&fs, dir.path(), 0, 16)?;
-    let write_only = std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.path().join("cached.bin"))?;
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&write_only);
-    let refused = &fs.inner.nowait_refused;
-    assert!(
-        !read_cached(fd, &mut read, refused),
-        "EBADF leaves the read to the ring"
-    );
-    assert_eq!(read.buf.filled(), 0);
-    assert!(!refused.load(SeqCst), "EBADF is no refusal");
-    Ok(())
-}
-
-/// A read resumed past the largest offset the system call takes goes to the
-/// ring, which reports it, instead of passing a wrapped offset to the kernel.
-#[test]
-fn a_cached_read_past_the_largest_offset_goes_to_the_ring() -> io::Result<()> {
-    let Some(fs) = try_io_uring() else {
-        return Ok(());
-    };
-    let dir = tempfile::tempdir()?;
-    let (mut read, fd) = cached_read(&fs, dir.path(), u64::MAX - 8, 16)?;
-    assert!(!read_cached(fd, &mut read, &fs.inner.nowait_refused));
-    assert_eq!(read.buf.filled(), 0);
-    Ok(())
-}
-
-/// A read that starts below the largest offset but ends past it goes to the
-/// ring without asking the kernel, which would answer `EINVAL`: that answer
-/// is no refusal of reads that must not wait, and must not turn the fast
-/// path off for the backend's other reads.
-#[test]
-fn a_cached_read_ending_past_the_largest_offset_is_no_refusal() -> io::Result<()> {
-    use core::sync::atomic::Ordering::SeqCst;
-
-    let Some(fs) = try_io_uring() else {
-        return Ok(());
-    };
-    let dir = tempfile::tempdir()?;
-    let start = u64::try_from(i64::MAX).expect("positive") - 8;
-    let (mut read, fd) = cached_read(&fs, dir.path(), start, 16)?;
-    let refused = &fs.inner.nowait_refused;
-    assert!(!read_cached(fd, &mut read, refused));
-    assert_eq!(read.buf.filled(), 0);
-    assert!(
-        !refused.load(SeqCst),
-        "an overflowing span keeps the fast path on"
-    );
-    Ok(())
-}
-
-/// Once the kernel refuses a read that must not wait (a `/proc` file has no
-/// such reads), every later read of that backend goes to the ring, a cached
-/// one too; another backend still reads in place.
-#[test]
-fn a_kernel_refusing_reads_that_must_not_wait_sends_every_read_to_the_ring() -> io::Result<()> {
-    use core::sync::atomic::Ordering::SeqCst;
-
-    let Some(fs) = try_io_uring() else {
-        return Ok(());
-    };
-    let dir = tempfile::tempdir()?;
-    let (mut cached, fd) = cached_read(&fs, dir.path(), 0, 16)?;
-    let proc_file = std::fs::File::open("/proc/self/stat")?;
-    let (mut proc_read, _) = cached_read(&fs, dir.path(), 0, 16)?;
-    let proc_fd = std::os::fd::AsRawFd::as_raw_fd(&proc_file);
-
-    let refused = &fs.inner.nowait_refused;
-    assert!(
-        !read_cached(proc_fd, &mut proc_read, refused),
-        "procfs refuses"
-    );
-    assert!(refused.load(SeqCst), "the refusal is remembered");
-    assert!(
-        !read_cached(fd, &mut cached, refused),
-        "a cached read goes to the ring now"
-    );
-    assert_eq!(cached.buf.filled(), 0);
-
-    let Some(other) = try_io_uring() else {
-        return Ok(());
-    };
-    assert!(
-        !other.inner.nowait_refused.load(SeqCst),
-        "another backend keeps its fast path"
-    );
-    // Its read is in place, unless the test directory's own file system
-    // refuses reads that must not wait: then this backend records its own
-    // refusal, which is not the first backend's.
-    if read_cached(fd, &mut cached, &other.inner.nowait_refused) {
-        assert!(cached.buf.is_full(), "the cached bytes are read in place");
-    } else {
-        assert!(
-            other.inner.nowait_refused.load(SeqCst),
-            "only its own file system's refusal leaves the read to the ring"
-        );
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 64)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let mut queue = fs.read_queue();
+    for (tag, offset) in [(0usize, u64::MAX), (1, 0)] {
+        queue.submit(QueuedRead {
+            tag,
+            file: Arc::clone(&files[0]),
+            offset,
+            buf: QueuedBuf::new(16),
+        });
     }
+    assert_eq!(
+        drain_results(&mut *queue),
+        [(0, Err(crate::io::ErrorKind::InvalidInput)), (1, Ok(()))]
+    );
     Ok(())
 }
 
-/// A cached read that runs past the end of its file fails as short, as the
-/// ring reports it, instead of handing back a part of the block.
+/// A read that runs past the end of its file fails as short on a lent ring,
+/// instead of handing back a part of the block.
 #[test]
-fn a_cached_read_past_the_end_fails_as_short() -> io::Result<()> {
+fn a_lent_ring_fails_a_read_past_the_end_as_short() -> io::Result<()> {
     let Some(fs) = try_io_uring() else {
         return Ok(());
     };
@@ -325,8 +269,7 @@ fn a_cached_read_past_the_end_fails_as_short() -> io::Result<()> {
         .into_iter()
         .map(Arc::from)
         .collect();
-    // Every read on the calling thread, so these small ones are too.
-    let mut queue = UringReadQueue::with_cached_min(&fs.inner, 0);
+    let mut queue = fs.read_queue();
     for (tag, offset) in [(0usize, 64u64), (1, 100)] {
         queue.submit(QueuedRead {
             tag,
@@ -1391,7 +1334,7 @@ fn a_wait_for_none_does_not_wait_for_room_on_the_ring() -> io::Result<()> {
 
     // The queue itself, which a thread can take, rather than the trait
     // object `read_queue` hands out.
-    let mut late = UringReadQueue::with_cached_min(&fs.inner, usize::MAX);
+    let mut late = UringReadQueue::through_thread(&fs.inner);
     late.submit(read_of(&files[1], 64));
     std::thread::scope(|scope| {
         let (returned, polled) = std::sync::mpsc::channel();
@@ -1448,7 +1391,7 @@ fn a_wait_for_none_does_not_wait_for_the_submission_lock() -> io::Result<()> {
         .into_iter()
         .map(Arc::from)
         .collect();
-    let mut queue = UringReadQueue::with_cached_min(&fs.inner, usize::MAX);
+    let mut queue = UringReadQueue::through_thread(&fs.inner);
     queue.submit(QueuedRead {
         tag: 0,
         file: Arc::clone(&files[0]),
@@ -1498,7 +1441,7 @@ fn a_wake_asked_for_with_reads_in_flight_is_declined() -> io::Result<()> {
         .map(Arc::from)
         .collect();
     let wake = Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
-    let mut queue = UringReadQueue::with_cached_min(&fs.inner, usize::MAX);
+    let mut queue = UringReadQueue::through_thread(&fs.inner);
     queue.submit(QueuedRead {
         tag: 0,
         file: Arc::clone(&files[0]),
@@ -1529,7 +1472,7 @@ fn a_reused_read_queue_keeps_no_slot_for_a_read_handed_back() -> io::Result<()> 
         .into_iter()
         .map(Arc::from)
         .collect();
-    let mut queue = UringReadQueue::with_cached_min(&fs.inner, usize::MAX);
+    let mut queue = UringReadQueue::through_thread(&fs.inner);
     for round in 0..100usize {
         for i in 0..8usize {
             queue.submit(QueuedRead {
@@ -1739,6 +1682,70 @@ fn a_poisoned_submission_lock_still_sends() -> io::Result<()> {
     Ok(())
 }
 
+/// Reads a wait for none could not send are kept in the order they were given,
+/// whether they shared a request, went alone, or have no descriptor for a
+/// ring, and each is read by a later wait.
+#[test]
+fn reads_that_could_not_be_sent_are_kept_in_their_order() -> io::Result<()> {
+    let Some(fs) = try_io_uring() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 256)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let mem = crate::fs::MemFs::new();
+    let path = Path::new("/m");
+    mem.open(path, &FsOpenOptions::new().write(true).create(true))?
+        .write_all(&expected_bytes(0, 0, 256))?;
+    let plain: Arc<dyn FsFile> = Arc::from(mem.open(path, &FsOpenOptions::new().read(true))?);
+
+    let mut queue = UringReadQueue::through_thread(&fs.inner);
+    // Those of `plain` have no descriptor: 1 and 3 share a request around one
+    // of them.
+    let reads = [
+        (&plain, 0),
+        (&files[0], 0),
+        (&plain, 64),
+        (&files[0], 64),
+        (&files[0], 192),
+        (&plain, 128),
+    ];
+    for (tag, (file, offset)) in reads.into_iter().enumerate() {
+        queue.submit(QueuedRead {
+            tag,
+            file: Arc::clone(file),
+            offset,
+            buf: QueuedBuf::new(64),
+        });
+    }
+    let lock = fs
+        .inner
+        .tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    queue.wait(0, &mut |_| panic!("nothing could be sent"));
+    drop(lock);
+    let kept = queue.take_kept();
+    let tags: Vec<usize> = kept.iter().map(|read| read.tag).collect();
+    assert_eq!(tags, [0, 1, 2, 3, 4, 5]);
+    for read in kept {
+        queue.submit(read);
+    }
+    let mut back = 0;
+    while queue.outstanding() > 0 {
+        queue.wait(1, &mut |done| {
+            assert!(done.result.is_ok(), "read {} failed", done.tag);
+            let offset = usize::try_from(reads[done.tag].1).expect("small");
+            assert_eq!(done.buf.filled_bytes(), expected_bytes(0, offset, 64));
+            back += 1;
+        });
+    }
+    assert_eq!(back, reads.len());
+    Ok(())
+}
+
 /// The ring's result for a read is handed back as the read's verdict: a
 /// negative result is the read's `errno`. Completions may arrive in any order:
 /// the slots of handed-back reads are dropped from either end, and a
@@ -1753,14 +1760,18 @@ fn a_read_queue_hands_back_completions_in_any_order() -> io::Result<()> {
         .into_iter()
         .map(Arc::from)
         .collect();
-    let mut queue = UringReadQueue::with_cached_min(&fs.inner, usize::MAX);
+    let mut queue = UringReadQueue::through_thread(&fs.inner);
     // Two reads as if on the ring, at positions 0 and 1.
     for tag in 0..2usize {
-        queue.sent.push_back(Some(QueuedRead {
-            tag,
-            file: Arc::clone(&files[0]),
-            offset: 0,
-            buf: QueuedBuf::new(64),
+        queue.sent.push_back(Some(SentReads {
+            first: QueuedRead {
+                tag,
+                file: Arc::clone(&files[0]),
+                offset: 0,
+                buf: QueuedBuf::new(64),
+            },
+            behind: Vec::new(),
+            spans: Vec::new(),
         }));
     }
     queue.on_ring = 2;
@@ -1769,10 +1780,15 @@ fn a_read_queue_hands_back_completions_in_any_order() -> io::Result<()> {
     const EACCES: i32 = 13;
     // Every completion is taken before any assertion, so a failing one leaves
     // nothing for the queue's drop to wait for.
-    let last = queue.complete(1, -EACCES);
-    let slots_after_last = queue.sent.len();
-    let again = queue.complete(1, 64);
-    let first = queue.complete(0, 64);
+    let mut complete = |position, result| {
+        let mut done = None;
+        let handed = queue.complete(position, result, &mut |read| done = Some(read));
+        assert_eq!(handed, usize::from(done.is_some()));
+        (done, queue.sent.len())
+    };
+    let (last, slots_after_last) = complete(1, -EACCES);
+    let (again, _) = complete(1, 64);
+    let (first, _) = complete(0, 64);
 
     let last = last.expect("the read at 1");
     assert_eq!(
@@ -1791,6 +1807,157 @@ fn a_read_queue_hands_back_completions_in_any_order() -> io::Result<()> {
     assert!(first.expect("the read at 0").result.is_ok());
     assert!(queue.sent.is_empty(), "no slot outlives its read");
     assert_eq!(queue.on_ring, 0);
+    Ok(())
+}
+
+/// Reads that lie one after another in a file share a request, up to the piece
+/// a device takes at once; a gap, another file or a read further back starts
+/// another. Each comes back under its tag with its own bytes, through a lent
+/// ring and through the ring thread.
+#[test]
+fn neighbouring_reads_share_a_request_and_come_back_each_with_its_bytes() -> io::Result<()> {
+    let Some(fs) = try_io_uring() else {
+        return Ok(());
+    };
+    const PIECE: usize = 512 << 10;
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 2 * PIECE)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let made = || {
+        fs.inner
+            .counts
+            .requests
+            .load(core::sync::atomic::Ordering::Relaxed)
+    };
+    // `(file, offset, size)` of the reads, and the requests they take.
+    type Reads = Vec<(usize, usize, usize)>;
+    let cases: [(Reads, usize); 4] = [
+        // Of different sizes.
+        (vec![(0, 0, 64), (0, 64, 100), (0, 164, 1)], 1),
+        // A gap, the other file, and one further back.
+        (vec![(0, 0, 64), (0, 65, 64), (1, 129, 64), (0, 0, 32)], 4),
+        // A stretch longer than a piece.
+        ((0..5).map(|i| (1, i * PIECE / 4, PIECE / 4)).collect(), 2),
+        // More than the kernel takes buffers in one request.
+        ((0..1025).map(|i| (0, i, 1)).collect(), 2),
+    ];
+    for through_thread in [false, true] {
+        for (reads, requests) in &cases {
+            let mut queue = if through_thread {
+                ring_queue(&fs)
+            } else {
+                fs.read_queue()
+            };
+            for (tag, &(file, offset, size)) in reads.iter().enumerate() {
+                queue.submit(QueuedRead {
+                    tag,
+                    file: Arc::clone(&files[file]),
+                    offset: offset as u64,
+                    buf: QueuedBuf::new(size),
+                });
+            }
+            let before = made();
+            let mut back = 0;
+            while queue.outstanding() > 0 {
+                queue.wait(1, &mut |done| {
+                    let (file, offset, size) = reads[done.tag];
+                    assert!(done.result.is_ok(), "read {} failed", done.tag);
+                    assert!(done.buf.filled_bytes() == expected_bytes(file, offset, size));
+                    back += 1;
+                });
+            }
+            assert_eq!(back, reads.len());
+            assert_eq!(
+                made() - before,
+                *requests,
+                "through thread {through_thread}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A shared request that ends before all of its reads, as at the end of the
+/// file, fails only the reads that fail on their own: those it brought come
+/// back read, and the rest are read each alone, by a wait for some.
+#[test]
+fn a_shared_request_cut_short_fails_only_the_reads_past_the_end() -> io::Result<()> {
+    let Some(fs) = try_io_uring() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 192)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let mut queue = fs.read_queue();
+    // The file holds three blocks: the last read has none.
+    for (tag, size) in [(0usize, 64usize), (1, 64), (2, 64), (3, 64)] {
+        queue.submit(QueuedRead {
+            tag,
+            file: Arc::clone(&files[0]),
+            offset: (tag * 64) as u64,
+            buf: QueuedBuf::new(size),
+        });
+    }
+    assert_eq!(
+        drain_results(&mut *queue),
+        [
+            (0, Ok(())),
+            (1, Ok(())),
+            (2, Ok(())),
+            (3, Err(crate::io::ErrorKind::UnexpectedEof)),
+        ]
+    );
+    Ok(())
+}
+
+/// A failed shared request says nothing of which read failed it: each is read
+/// again alone, held for a wait that may block, and none is lost.
+#[test]
+fn a_failed_shared_request_reads_each_of_its_reads_alone() -> io::Result<()> {
+    let Some(fs) = try_io_uring() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let files: Vec<Arc<dyn FsFile>> = two_files(&fs, dir.path(), 256)?
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let mut queue = UringReadQueue::through_thread(&fs.inner);
+    let read = |tag: usize| QueuedRead {
+        tag,
+        file: Arc::clone(&files[0]),
+        offset: (tag * 64) as u64,
+        buf: QueuedBuf::new(64),
+    };
+    // Three reads as if on the ring in one request.
+    queue.sent.push_back(Some(SentReads {
+        first: read(0),
+        behind: vec![read(1), read(2)],
+        spans: Vec::new(),
+    }));
+    queue.on_ring = 3;
+
+    /// `EIO` on Linux.
+    const EIO: i32 = 5;
+    let handed = queue.complete(0, -EIO, &mut |_| panic!("nothing was brought"));
+    assert_eq!(handed, 0);
+    assert_eq!((queue.outstanding(), queue.held()), (3, 3));
+    queue.wait(0, &mut |_| panic!("a wait for none reads nothing serially"));
+    let mut got = Vec::new();
+    queue.wait(1, &mut |done| {
+        assert!(done.result.is_ok());
+        assert_eq!(
+            done.buf.filled_bytes(),
+            expected_bytes(0, done.tag * 64, 64)
+        );
+        got.push(done.tag);
+    });
+    assert_eq!(got, [0, 1, 2]);
+    assert_eq!(queue.outstanding(), 0);
     Ok(())
 }
 

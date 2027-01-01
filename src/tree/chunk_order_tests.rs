@@ -4,7 +4,7 @@
 use super::data_stage::ChunkRead;
 use super::read_job::{Job, JobDone, ReadCtx, ReadWork, TableAt, Values};
 use super::{BlockTask, TaskBlock};
-use crate::{AbstractTree, Config, SeqNo, SequenceNumberCounter, Tree, value::InternalValue};
+use crate::{AbstractTree, Config, SeqNo, SequenceNumberCounter, Tree, value::KeyVersion};
 
 /// The context of a read of `keys` in `tree`'s current version.
 pub(super) fn ctx_for<K>(tree: &Tree, keys: Vec<K>) -> crate::Result<ReadCtx<K>> {
@@ -50,7 +50,9 @@ pub(super) fn tasks_for<'a>(
                     handle,
                     table_seqno,
                     special: table.is_chunk_special(),
+                    located: false,
                     keys: start..task_keys.len(),
+                    file: None,
                 });
             }
         }
@@ -118,7 +120,7 @@ fn a_chunked_resolve_breaks_an_equal_seqno_tie_by_plan_order() -> crate::Result<
         };
         chunk.read(&tasks, &task_keys, read.tag, frame, &mut keep_room);
     }
-    let mut results: Vec<Option<InternalValue>> = alloc::vec![None];
+    let mut results: Vec<Option<KeyVersion>> = alloc::vec![None];
     chunk.finish(&tasks, &mut results, None)?;
 
     let Some(single) = tree.get("key", SeqNo::MAX)? else {

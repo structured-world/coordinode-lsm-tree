@@ -37,33 +37,64 @@ fn tree_of_chunks_in(
     compression: CompressionType,
     cache: &Arc<Cache>,
 ) -> crate::Result<(BlobTree, Vec<u8>, Arc<FaultInjector>)> {
-    let config = || {
-        Config::new(
-            folder,
-            SequenceNumberCounter::default(),
-            SequenceNumberCounter::default(),
-        )
-        .blob_compression(compression)
+    tree_of_chunks_on(FaultFs::new(StdFs), folder, fill, compression, cache)
+}
+
+/// [`tree_of_chunks_in`] read through `fs`.
+fn tree_of_chunks_on(
+    fs: FaultFs<impl crate::fs::Fs + 'static>,
+    folder: &std::path::Path,
+    fill: BlobCacheFill,
+    compression: CompressionType,
+    cache: &Arc<Cache>,
+) -> crate::Result<(BlobTree, Vec<u8>, Arc<FaultInjector>)> {
+    let value = write_chunks(folder, compression)?;
+    let (tree, injector) = open_chunks(fs, folder, fill, compression, cache)?;
+    Ok((tree, value, injector))
+}
+
+fn config_of_chunks(folder: &std::path::Path, compression: CompressionType) -> Config {
+    Config::new(
+        folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .blob_compression(compression)
+    .with_kv_separation(Some(KvSeparationOptions::default().chunk_size(
+        core::num::NonZeroU32::new(u32::try_from(CHUNK).expect("fits")).expect("not zero"),
+    )))
+}
+
+/// Writes the tree [`open_chunks`] opens, and returns its value.
+fn write_chunks(folder: &std::path::Path, compression: CompressionType) -> crate::Result<Vec<u8>> {
+    let value: Vec<u8> = (0..LEN).map(|i| (i / 7 % 251) as u8).collect();
+    let tree = config_of_chunks(folder, compression).open()?;
+    tree.insert("k", &value, 0);
+    tree.flush_active_memtable(0)?;
+    Ok(value)
+}
+
+/// The tree [`write_chunks`] wrote, read through `fs`, the value's head read
+/// before.
+fn open_chunks(
+    fs: FaultFs<impl crate::fs::Fs + 'static>,
+    folder: &std::path::Path,
+    fill: BlobCacheFill,
+    compression: CompressionType,
+    cache: &Arc<Cache>,
+) -> crate::Result<(BlobTree, Arc<FaultInjector>)> {
+    let injector = fs.injector();
+    let AnyTree::Blob(tree) = config_of_chunks(folder, compression)
         .blob_cache_fill(fill)
         .use_cache(Arc::clone(cache))
-        .with_kv_separation(Some(KvSeparationOptions::default().chunk_size(
-            core::num::NonZeroU32::new(u32::try_from(CHUNK).expect("fits")).expect("not zero"),
-        )))
-    };
-    let value: Vec<u8> = (0..LEN).map(|i| (i / 7 % 251) as u8).collect();
-    {
-        let tree = config().open()?;
-        tree.insert("k", &value, 0);
-        tree.flush_active_memtable(0)?;
-    }
-    let fs = FaultFs::new(StdFs);
-    let injector = fs.injector();
-    let AnyTree::Blob(tree) = config().with_shared_fs(Arc::new(fs)).open()? else {
+        .with_shared_fs(Arc::new(fs))
+        .open()?
+    else {
         panic!("a tree with kv separation opens as a blob tree");
     };
     tree.get_range("k", 0..0, SeqNo::MAX)?.expect("present");
     injector.clear();
-    Ok((tree, value, injector))
+    Ok((tree, injector))
 }
 
 fn part(tree: &BlobTree, from: usize, to: usize) -> crate::Result<crate::UserValue> {
@@ -99,6 +130,132 @@ fn a_range_across_chunks_reads_each_once() -> crate::Result<()> {
             assert_eq!(injector.read_count(), requests, "{fill:?} {compression:?}");
         }
     }
+    Ok(())
+}
+
+/// A batch asks the file for a large value as a single read does: cold in four
+/// parts where the strategy splits, otherwise, and held by the page cache, in
+/// one request.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_batch_reads_a_large_value_in_as_many_requests_as_a_get() -> crate::Result<()> {
+    batch_requests_of_a_large_value(|| StdFs)
+}
+
+/// As above through a ring, which would take the cold value in one request.
+#[cfg(io_uring_fs)]
+#[test]
+fn a_batch_on_a_ring_reads_a_large_value_in_as_many_requests_as_a_get() -> crate::Result<()> {
+    if !crate::fs::is_io_uring_available() {
+        eprintln!("no io_uring here: nothing to test");
+        return Ok(());
+    }
+    batch_requests_of_a_large_value(|| crate::fs::IoUringFs::new().expect("io_uring is available"))
+}
+
+/// A batch reads what the page cache holds as it plans the value, by the file's
+/// descriptor, so that no read is asked of the file.
+#[cfg(target_os = "linux")]
+fn batch_requests_of_a_large_value<F: crate::fs::Fs + 'static>(
+    fs: impl Fn() -> F,
+) -> crate::Result<()> {
+    use crate::fs::FsFile as _;
+    use crate::io_policy::IoStrategy;
+
+    // Written once: each case reads it through a tree and a cache of its own.
+    let folder = crate::table::tests::build_disk_folder()?;
+    let value = write_chunks(folder.path(), CompressionType::None)?;
+    for fill in FILLS {
+        for splits in [true, false] {
+            let read = |cold: bool, batched: bool| -> crate::Result<Option<usize>> {
+                let (tree, injector) = open_chunks(
+                    FaultFs::new(fs()),
+                    folder.path(),
+                    fill,
+                    CompressionType::None,
+                    &Arc::new(Cache::with_capacity_bytes(16 << 20)),
+                )?;
+                tree.index
+                    .runtime_config
+                    .set_io_strategy(IoStrategy::for_scheduler(splits).on_device(Some(false)));
+                let version = tree.current_version();
+                let blob_file = version.blob_files.iter().next().expect("one blob file");
+                let file = std::fs::File::open(&blob_file.0.path)?;
+                file.sync_all()?;
+                if !crate::table::tests::evicts(&file)? {
+                    return Ok(None);
+                }
+                if !cold {
+                    std::fs::read(&blob_file.0.path)?;
+                }
+                file.hint(crate::fs::FileHint::Random)?;
+                // The table's blocks are cached first: only the value is read.
+                tree.index.get("k", SeqNo::MAX)?.expect("present");
+                injector.clear();
+                let got = injector.lending_descriptors(|| {
+                    if batched {
+                        // Three keys: fewer are read by single reads.
+                        let mut got = tree.multi_get(["k", "none", "nor"], SeqNo::MAX)?;
+                        assert_eq!(got.split_off(1), [None, None]);
+                        Ok(got.pop().flatten())
+                    } else {
+                        tree.get("k", SeqNo::MAX)
+                    }
+                })?;
+                assert_eq!(got.as_deref(), Some(&value[..]));
+                Ok(Some(injector.read_count()))
+            };
+            for (cold, requests) in [(true, if splits { 4 } else { 1 }), (false, 1)] {
+                let (Some(of_get), Some(of_batch)) = (read(cold, false)?, read(cold, true)?) else {
+                    return Ok(());
+                };
+                assert_eq!(of_get, requests, "{fill:?}, cold {cold}, splits {splits}");
+                let of_file = if cold { of_get } else { 0 };
+                assert_eq!(of_batch, of_file, "{fill:?}, cold {cold}, splits {splits}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Values that lie next to each other in their file are asked of the device as
+/// one, in whatever order a batch asks for their keys, and each key still gets
+/// its own.
+#[test]
+fn neighbouring_values_are_asked_for_as_one_in_whatever_order_they_are_asked() -> crate::Result<()>
+{
+    const VALUES: u8 = 8;
+    let folder = tempfile::tempdir()?;
+    let config = || {
+        Config::new(
+            folder.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .blob_compression(CompressionType::None)
+        .with_kv_separation(Some(KvSeparationOptions::default()))
+    };
+    {
+        let tree = config().open()?;
+        for i in 0..VALUES {
+            tree.insert([i], vec![i; 16_384], 0);
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let tree = config().with_shared_fs(Arc::new(fs)).open()?;
+    injector.clear();
+    // Coprime to the count, so each key once.
+    let keys: Vec<[u8; 1]> = (0..VALUES).map(|i| [i * 5 % VALUES]).collect();
+    for ([key], got) in keys.iter().zip(tree.multi_get(&keys, SeqNo::MAX)?) {
+        assert_eq!(got.as_deref(), Some(&vec![*key; 16_384][..]));
+    }
+    let asked = injector.prefetches_for("blobs");
+    let [(_, size)] = asked[..] else {
+        panic!("one stretch: {asked:?}");
+    };
+    assert!(size >= u64::from(VALUES) * 16_384, "all of them: {asked:?}");
     Ok(())
 }
 
@@ -669,7 +826,10 @@ fn a_long_run_of_a_file_that_stops_telling_asks_for_what_follows_it() -> crate::
         eprintln!("the page cache does not tell of what was just written: none to test");
         return Ok(());
     }
-    let splitting = accessor(&version, fill).splitting(true);
+    let splitting = accessor(&version, fill).splitting(crate::table::util::ColdReads {
+        parts: 4,
+        solid: true,
+    });
     let head = splitting.frame(id, blob_file, 0, None)?;
     let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
         let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);
@@ -813,7 +973,10 @@ fn a_cold_read_in_order_asks_only_for_what_is_not_held() -> crate::Result<()> {
         let id = tree.index.id();
         let streams = &tree.index.config.cache;
         let cache = fill.fills().then_some(&**streams);
-        let splitting = accessor(&version, fill).splitting(true);
+        let splitting = accessor(&version, fill).splitting(crate::table::util::ColdReads {
+            parts: 4,
+            solid: true,
+        });
         let head = splitting.frame(id, blob_file, 0, None)?;
         let read = |chunks: core::ops::Range<usize>| -> crate::Result<()> {
             let (from, to) = (chunks.start * CHUNK, chunks.end * CHUNK);

@@ -8,6 +8,7 @@ use core::{mem::ManuallyDrop, ops::Deref, sync::atomic::Ordering};
 use portable_atomic::AtomicU64;
 
 pub use super::builder::Builder;
+use super::recycle;
 
 #[cfg(target_pointer_width = "64")]
 pub(crate) const INLINE_SIZE: usize = 20;
@@ -17,8 +18,19 @@ pub(crate) const INLINE_SIZE: usize = 16;
 
 const PREFIX_SIZE: usize = 4;
 
+/// Set in a reference count whose memory came from [`recycle::take`]: it goes
+/// back there with the last reference, to the shard named from
+/// [`HOME_SHIFT`] up. No count reaches either.
+const RECYCLED: u64 = 1 << 63;
+
+/// Where a recycled allocation's count names its [`recycle::Home`].
+const HOME_SHIFT: u32 = 56;
+
+/// The references themselves.
+const COUNT: u64 = (1 << HOME_SHIFT) - 1;
+
 #[repr(C)]
-struct HeapAllocationHeader {
+pub(super) struct HeapAllocationHeader {
     ref_count: AtomicU64,
 }
 
@@ -110,7 +122,12 @@ impl Drop for ByteView {
 
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::add(&crate::diagnostics::REFS_DOWN, 1);
-        if heap_region.ref_count.fetch_sub(1, Ordering::AcqRel) != 1 {
+        let before = heap_region.ref_count.fetch_sub(1, Ordering::AcqRel);
+        if before & RECYCLED != 0 {
+            self.let_go_recycled(before);
+            return;
+        }
+        if before != 1 {
             return;
         }
 
@@ -118,9 +135,8 @@ impl Drop for ByteView {
             let header_size = core::mem::size_of::<HeapAllocationHeader>();
             let alignment = core::mem::align_of::<HeapAllocationHeader>();
             let total_size = header_size + self.trailer.long.original_len as usize;
-            let layout = alloc::alloc::Layout::from_size_align(total_size, alignment).unwrap();
-
             let ptr = self.trailer.long.heap.cast_mut();
+            let layout = alloc::alloc::Layout::from_size_align(total_size, alignment).unwrap();
             alloc::alloc::dealloc(ptr, layout);
         }
     }
@@ -222,6 +238,34 @@ impl Drop for Mutator<'_> {
     }
 }
 
+/// Memory set aside for a view by [`ByteView::reserve`], and not touched yet:
+/// the thread that makes the view takes its page faults.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) struct ReservedView {
+    len: u32,
+    /// `None` for a view that holds its bytes inline.
+    memory: Option<recycle::Reserved>,
+}
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+impl ReservedView {
+    /// The view, its bytes uninitialized.
+    ///
+    /// # Safety
+    ///
+    /// As [`ByteView::with_size_unzeroed`].
+    pub(crate) unsafe fn open(self) -> ByteView {
+        // SAFETY: the memory was set aside for a header and these bytes, and
+        // the caller's promise is the same.
+        unsafe {
+            match self.memory {
+                Some(memory) => ByteView::in_recycled(memory.open(), self.len),
+                None => ByteView::with_size_unzeroed(self.len as usize),
+            }
+        }
+    }
+}
+
 impl ByteView {
     #[doc(hidden)]
     #[must_use]
@@ -265,15 +309,59 @@ impl ByteView {
         }
         // SAFETY: the view is not inline, so its heap variant is active.
         let long = unsafe { &*self.trailer.long };
-        Some((
-            long.heap.addr(),
-            core::mem::size_of::<HeapAllocationHeader>() + long.original_len as usize,
-        ))
+        let size = core::mem::size_of::<HeapAllocationHeader>() + long.original_len as usize;
+        // Relaxed: all but the count is set before the view exists.
+        let count = self.get_heap_region().ref_count.load(Ordering::Relaxed);
+        let size = if count & RECYCLED != 0 {
+            recycle::held(size, Self::home_of(count))
+        } else {
+            size
+        };
+        Some((long.heap.addr(), size))
+    }
+
+    /// Ends the drop of a view in recycled memory whose count was `before`:
+    /// the last one gives the memory back.
+    ///
+    /// Out of line, for the drop to stay small enough to be inlined: every
+    /// single read drops a few views, and none of its own is recycled.
+    #[cold]
+    #[inline(never)]
+    fn let_go_recycled(&self, before: u64) {
+        if before & COUNT != 1 {
+            return;
+        }
+        // SAFETY: a recycled view is on the heap, this was its last reference,
+        // and `with_size_recycled` took the memory for this very size and
+        // wrote where from.
+        unsafe {
+            let size = core::mem::size_of::<HeapAllocationHeader>()
+                + self.trailer.long.original_len as usize;
+            recycle::give(
+                self.trailer.long.heap.cast_mut(),
+                size,
+                Self::home_of(before),
+            );
+        }
+    }
+
+    /// Where the memory of a recycled view of this reference `count` goes back
+    /// to.
+    fn home_of(count: u64) -> recycle::Home {
+        ((count & !RECYCLED) >> HOME_SHIFT) as recycle::Home
+    }
+
+    /// Whether the view's memory goes to the next batched read once freed
+    /// (see [`Self::with_size_recycled`]).
+    pub(crate) fn is_recycled(&self) -> bool {
+        // Relaxed: set before the view exists and never changed.
+        !self.is_inline()
+            && self.get_heap_region().ref_count.load(Ordering::Relaxed) & RECYCLED != 0
     }
 
     /// Whether no other view shares its bytes: an inline view owns its own.
     pub(crate) fn is_unique(&self) -> bool {
-        self.is_inline() || self.get_heap_region().ref_count.load(Ordering::Acquire) == 1
+        self.ref_count() == 1
     }
 
     pub(crate) fn update_prefix(&mut self) {
@@ -509,6 +597,81 @@ impl ByteView {
         debug_assert_eq!(1, view.ref_count());
 
         view
+    }
+
+    /// [`Self::with_size_unzeroed`] in memory a view made here before gave
+    /// back, if there is some, which goes back there when the last view of it
+    /// does: for the values of a batched read, freed together.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::with_size_unzeroed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the length does not fit in a u32 (4 GiB).
+    pub(crate) unsafe fn with_size_recycled(slice_len: usize) -> Self {
+        if slice_len <= INLINE_SIZE {
+            // SAFETY: the caller's promise is the same.
+            return unsafe { Self::with_size_unzeroed(slice_len) };
+        }
+        let Ok(len) = u32::try_from(slice_len) else {
+            panic!("byte slice too long");
+        };
+        let memory = recycle::take(core::mem::size_of::<HeapAllocationHeader>() + slice_len);
+        // SAFETY: the memory was taken for a header and these bytes.
+        unsafe { Self::in_recycled(memory, len) }
+    }
+
+    /// Sets memory aside for views of `lens` bytes, the values of one batched
+    /// read, in the order asked; `together` as [`recycle::reserve`] has it.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pub(crate) fn reserve(lens: impl Iterator<Item = usize>, together: bool) -> Vec<ReservedView> {
+        let lens: Vec<_> = lens
+            .map(|len| u32::try_from(len).expect("byte slice too long"))
+            .collect();
+        let on_heap = |len: &u32| *len as usize > INLINE_SIZE;
+        let sizes = lens
+            .iter()
+            .filter(|len| on_heap(len))
+            .map(|&len| core::mem::size_of::<HeapAllocationHeader>() + len as usize);
+        let mut reserved = recycle::reserve(sizes, together).into_iter();
+        lens.iter()
+            .map(|len| ReservedView {
+                len: *len,
+                memory: on_heap(len).then(|| reserved.next()).flatten(),
+            })
+            .collect()
+    }
+
+    /// A view of `len` bytes in `heap`, uninitialized, which goes back to
+    /// `home` with the last view of it.
+    ///
+    /// # Safety
+    ///
+    /// The memory came from [`recycle`] for a header and `len` bytes, more than
+    /// a view holds inline, and nothing else uses it. The bytes are as those of
+    /// [`Self::with_size_unzeroed`].
+    unsafe fn in_recycled((heap, home): (*mut u8, recycle::Home), len: u32) -> Self {
+        // SAFETY: the memory has room for the header and is aligned for it,
+        // and nothing else uses it.
+        unsafe {
+            heap.cast::<HeapAllocationHeader>()
+                .write(HeapAllocationHeader {
+                    ref_count: AtomicU64::new(RECYCLED | u64::from(home) << HOME_SHIFT | 1),
+                });
+        }
+        Self {
+            trailer: Trailer {
+                long: ManuallyDrop::new(LongRepr {
+                    len,
+                    prefix: [0; PREFIX_SIZE],
+                    heap,
+                    original_len: len,
+                    offset: 0,
+                }),
+            },
+        }
     }
 
     /// Creates a new byteview from an existing byte slice.
@@ -806,7 +969,7 @@ impl ByteView {
         if self.is_inline() {
             1
         } else {
-            self.get_heap_region().ref_count.load(Ordering::Acquire)
+            self.get_heap_region().ref_count.load(Ordering::Acquire) & COUNT
         }
     }
 

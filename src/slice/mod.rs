@@ -25,6 +25,11 @@ pub(crate) use slice_default::UnfilledSlice;
 #[cfg(not(feature = "bytes_1"))]
 pub use slice_default::{Builder, Slice};
 
+#[cfg(all(not(feature = "bytes_1"), feature = "std", target_os = "linux"))]
+pub(crate) use slice_default::ReservedSlice;
+
+#[cfg(all(feature = "bytes_1", feature = "std", target_os = "linux"))]
+pub(crate) use slice_bytes::ReservedSlice;
 #[cfg(feature = "bytes_1")]
 pub(crate) use slice_bytes::UnfilledSlice;
 #[cfg(feature = "bytes_1")]

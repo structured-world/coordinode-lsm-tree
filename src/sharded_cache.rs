@@ -622,7 +622,7 @@ impl<K: Eq, V> Shard<K, V> {
     /// date first.
     fn write(&self, large: &AtomicU64, shards: usize) -> Write<'_, K, V, Policy> {
         let mut write = self.table.lock();
-        write.policy_mut().lent = large.load(Ordering::Relaxed).div_ceil(shards as u64);
+        write.policy_mut().lent = share_of(large.load(Ordering::Relaxed), shards);
         write
     }
 
@@ -633,7 +633,7 @@ impl<K: Eq, V> Shard<K, V> {
     /// shards and the large entries together weighed more than the cache.
     fn try_write(&self, large: &AtomicU64, shards: usize) -> Option<Write<'_, K, V, Policy>> {
         let mut write = self.table.try_lock()?;
-        write.policy_mut().lent = large.load(Ordering::Relaxed).div_ceil(shards as u64);
+        write.policy_mut().lent = share_of(large.load(Ordering::Relaxed), shards);
         Some(write)
     }
 
@@ -682,7 +682,7 @@ impl<K: Eq, V> Shard<K, V> {
         // shards give up the share it is about to take, ahead of the tally
         // read here, and a release that took the tally's share back would
         // publish the room the entry was just given.
-        let lent = large.load(Ordering::Relaxed).div_ceil(shards as u64);
+        let lent = share_of(large.load(Ordering::Relaxed), shards);
         if lent > write.policy().lent {
             write.policy_mut().lent = lent;
             write.evict_to_capacity(&mut evicted);
@@ -705,7 +705,7 @@ impl<K: Eq, V> Shard<K, V> {
         // `insert_large_held`: either this read sees that entry, or its
         // insert sees what is published here and finds the lock free.
         fence(Ordering::SeqCst);
-        let over = large.load(Ordering::Relaxed).div_ceil(shards as u64) > free;
+        let over = share_of(large.load(Ordering::Relaxed), shards) > free;
         drop(evicted);
         (over, node)
     }
@@ -835,6 +835,17 @@ fn shard_capacity(capacity: u64, shards: usize, index: usize) -> u64 {
     capacity / shards + u64::from((index as u64) < capacity % shards)
 }
 
+/// What each of `shards` lends to large entries of `large` bytes together,
+/// rounded up. Every writer of a shard works it out, so it is shifted, not
+/// divided: the shards are a power of two. The remainder is looked at apart,
+/// for a sum with it could overflow.
+#[inline]
+const fn share_of(large: u64, shards: usize) -> u64 {
+    debug_assert!(shards.is_power_of_two());
+    let rest = large & (shards as u64 - 1);
+    (large >> shards.trailing_zeros()) + (rest != 0) as u64
+}
+
 /// The least any shard of `capacity` spread over `shards` holds: the
 /// heaviest entry every shard can take.
 fn least_shard_capacity(capacity: u64, shards: usize) -> u64 {
@@ -960,6 +971,29 @@ pub(crate) struct ShardedCache<K, V, W, S, C = ()> {
 /// it, until this is dropped. A hit that hands one out costs the exchange on
 /// the entry's word a clone already costs, and no clone of the value.
 pub(crate) struct Held<'a, K, V>(table::Pinned<'a, K, V, Policy>);
+
+/// A key hashed and its shard found (see [`ShardedCache::place`]): what looks
+/// it up, asks whether it is to be admitted and inserts it, hashing it once.
+pub(crate) struct Aimed<'a, K, V> {
+    shard: &'a Shard<K, V>,
+    hash: u64,
+    key: K,
+}
+
+impl<'a, K: Eq, V> Aimed<'a, K, V> {
+    /// Asks for the memory of the key's entry.
+    #[inline]
+    pub(crate) fn ask(&self) {
+        self.shard.table.ask_slot(self.hash);
+    }
+
+    /// Holds the key's value in place, counting the access as a hit: for a
+    /// reader that only looks at it, which then costs no clone.
+    #[inline]
+    pub(crate) fn get_held(&self) -> Option<Held<'a, K, V>> {
+        self.shard.table.pin(self.hash, &self.key, true).map(Held)
+    }
+}
 
 impl<K, V> core::ops::Deref for Held<'_, K, V> {
     type Target = V;
@@ -1286,7 +1320,10 @@ where
     /// What each shard lends to the large entries held now and `coming` bytes
     /// more.
     fn lent_with(&self, coming: u64) -> u64 {
-        (self.large_resident.load(Ordering::Relaxed) + coming).div_ceil(self.shards.len() as u64)
+        share_of(
+            self.large_resident.load(Ordering::Relaxed) + coming,
+            self.shards.len(),
+        )
     }
 
     /// Has every shard holding more than its capacity less its share of the
@@ -1450,8 +1487,13 @@ where
         clippy::indexing_slicing,
         reason = "the shard number came from `index_of`"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one insert's inputs, each used once"
+    )]
     fn insert_large(
         &self,
+        h: u64,
         key: K,
         value: V,
         weight: u64,
@@ -1462,7 +1504,8 @@ where
         let Some(mut large) = self.large.try_lock() else {
             return Admission::Refused;
         };
-        let taken = self.insert_large_held(&mut large, key, value, weight, priority, wait, stays);
+        let taken =
+            self.insert_large_held(&mut large, h, key, value, weight, priority, wait, stays);
         drop(large);
         // A shard released while the lock was held here left its take-back
         // to this writer, and that may take the entry just taken in.
@@ -1492,6 +1535,7 @@ where
     fn insert_large_held(
         &self,
         large: &mut Large,
+        h: u64,
         key: K,
         value: V,
         weight: u64,
@@ -1499,7 +1543,6 @@ where
         wait: bool,
         stays: impl Fn(&V) -> bool,
     ) -> Result<(usize, Node), Admission> {
-        let h = self.hasher.hash_one(&key);
         let at = self.index_of(h);
         let shard = &self.shards[at];
         {
@@ -1727,6 +1770,24 @@ where
         (h, &self.shards[idx].0)
     }
 
+    /// Hashes `key` and finds its shard, for a reader that looks it up and
+    /// inserts it where it is missing.
+    #[inline]
+    pub(crate) fn place(&self, key: K) -> Aimed<'_, K, V> {
+        let (hash, shard) = self.locate(&key);
+        Aimed { shard, hash, key }
+    }
+
+    /// [`Self::place`], asking for the memory a lookup starts at. A reader of
+    /// many keys aims at all of them, then has each [`Aimed::ask`] for its
+    /// entry, and looks them up last, so their cache misses overlap.
+    #[inline]
+    pub(crate) fn aim(&self, key: K) -> Aimed<'_, K, V> {
+        let aimed = self.place(key);
+        aimed.shard.table.ask_head(aimed.hash);
+        aimed
+    }
+
     /// Returns the value for `key`, counting the access as a hit (promotes).
     pub(crate) fn get(&self, key: &K) -> Option<V> {
         let (h, shard) = self.locate(key);
@@ -1772,7 +1833,12 @@ where
     /// never comes back costs a fingerprint, not an entry built, inserted and
     /// evicted unread.
     pub(crate) fn admit(&self, key: &K, weight: u64) -> bool {
-        self.admit_where(key, weight, false)
+        self.admit_where(self.locate(key), weight, false)
+    }
+
+    /// [`Self::admit`] of a key whose place is known.
+    pub(crate) fn admit_at(&self, at: &Aimed<'_, K, V>, weight: u64) -> bool {
+        self.admit_where((at.hash, at.shard), weight, false)
     }
 
     /// [`Self::admit`], and never into a shard that has not yet had to evict
@@ -1780,12 +1846,11 @@ where
     /// memory, where one into a shard that has filled takes the place of
     /// what it evicts. One look at the shard answers both.
     pub(crate) fn admit_once_filled(&self, key: &K, weight: u64) -> bool {
-        self.admit_where(key, weight, true)
+        self.admit_where(self.locate(key), weight, true)
     }
 
     #[inline]
-    fn admit_where(&self, key: &K, weight: u64, filled_only: bool) -> bool {
-        let (h, shard) = self.locate(key);
+    fn admit_where(&self, (h, shard): (u64, &Shard<K, V>), weight: u64, filled_only: bool) -> bool {
         if filled_only && !shard.filled.load(Ordering::Relaxed) {
             return false;
         }
@@ -1820,7 +1885,7 @@ where
         fence(Ordering::SeqCst);
         let large = self.large_resident.load(Ordering::Relaxed);
         if large > 0 {
-            let lent = large.div_ceil(self.shards.len() as u64);
+            let lent = share_of(large, self.shards.len());
             if shard.resident.load(Ordering::Relaxed) > self.shard_capacity().saturating_sub(lent) {
                 self.take_back();
             }
@@ -1849,6 +1914,16 @@ where
     /// answer, false for an entry the cache refused: too heavy for it, or a
     /// large entry it had no room for.
     pub(crate) fn insert_with_priority(&self, key: K, value: V, priority: Priority) -> C::Answer {
+        self.insert_at(self.place(key), value, priority)
+    }
+
+    /// [`Self::insert_with_priority`] of a key whose place is known.
+    pub(crate) fn insert_at(&self, at: Aimed<'_, K, V>, value: V, priority: Priority) -> C::Answer {
+        let Aimed {
+            shard,
+            hash: h,
+            key,
+        } = at;
         let weight = self.weighter.weight(&key, &value);
         // Refused before the lock, so a cache too small for the entry (or one
         // of capacity zero) costs its writers no lock; the shard checks again
@@ -1857,9 +1932,8 @@ where
             false
         } else if self.is_large(weight) {
             // A writer that waits takes every shard lock it needs.
-            self.insert_large(key, value, weight, priority, true, |_| false) == Admission::Kept
+            self.insert_large(h, key, value, weight, priority, true, |_| false) == Admission::Kept
         } else {
-            let (h, shard) = self.locate(&key);
             let mut evicted = Evicted::new();
             let mut write = self.lock(shard);
             let node = write.insert_entry::<C>(h, key, value, weight, priority, &mut evicted);
@@ -1882,14 +1956,14 @@ where
             self.count(weight, false);
             return;
         }
+        let (h, shard) = self.locate(&key);
         if self.is_large(weight) {
-            let taken = self.insert_large(key, value, weight, Priority::Normal, true, stays);
+            let taken = self.insert_large(h, key, value, weight, Priority::Normal, true, stays);
             if taken != Admission::Stays {
                 self.count(weight, taken == Admission::Kept);
             }
             return;
         }
-        let (h, shard) = self.locate(&key);
         let mut evicted = Evicted::new();
         let mut write = self.lock(shard);
         if write.find(h, &key).is_some_and(|at| stays(write.value(at))) {
@@ -1915,16 +1989,16 @@ where
         priority: Priority,
     ) -> C::Answer {
         let weight = self.weighter.weight(&key, &value);
+        let (h, shard) = self.locate(&key);
         let kept = if weight > self.max_entry_weight() {
             false
         } else if self.is_large(weight) {
-            match self.insert_large(key, value, weight, priority, false, |_| false) {
+            match self.insert_large(h, key, value, weight, priority, false, |_| false) {
                 Admission::Kept => true,
                 Admission::Refused => false,
                 Admission::LockTaken | Admission::Stays => return C::answer(false),
             }
         } else {
-            let (h, shard) = self.locate(&key);
             let Some(mut write) = self.try_lock(shard) else {
                 return C::answer(false);
             };

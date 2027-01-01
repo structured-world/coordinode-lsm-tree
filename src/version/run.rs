@@ -239,6 +239,17 @@ impl<T: Ranged> Run<T> {
         key: &[u8],
         cmp: &C,
     ) -> Option<usize> {
+        // Asked once for the search, in place of a call for every comparison.
+        if cmp.is_lexicographic() {
+            self.search_for_key(key, &crate::comparator::DefaultUserComparator)
+        } else {
+            self.search_for_key(key, cmp)
+        }
+    }
+
+    /// The search of [`Self::index_for_key_cmp`].
+    #[inline]
+    fn search_for_key<C: UserComparator + ?Sized>(&self, key: &[u8], cmp: &C) -> Option<usize> {
         let idx = self.partition_point(|x| {
             cmp.compare(x.key_range().max(), key) == core::cmp::Ordering::Less
         });
@@ -247,6 +258,60 @@ impl<T: Ranged> Run<T> {
             .get(idx)
             .filter(|x| cmp.compare(x.key_range().min(), key) != core::cmp::Ordering::Greater)
             .map(|_| idx)
+    }
+
+    /// The position of the first table that does not end before `key`, the
+    /// run's length if every one does. No table before `from` may reach `key`.
+    ///
+    /// For keys that come in order, each looked up from where the one before
+    /// it was found, `stride` being the tables there are for each key. The
+    /// tables passed over in steps add up to no more than the run, so `m` keys
+    /// among `n` tables take about `m * log2(n / m)` comparisons and a few a
+    /// key however the keys lie, where separate searches take `m * log2(n)`.
+    pub(crate) fn seek_from<C: UserComparator + ?Sized>(
+        &self,
+        key: &[u8],
+        from: usize,
+        stride: usize,
+        cmp: &C,
+    ) -> usize {
+        if cmp.is_lexicographic() {
+            self.search_from(key, from, stride, &crate::comparator::DefaultUserComparator)
+        } else {
+            self.search_from(key, from, stride, cmp)
+        }
+    }
+
+    /// The search of [`Self::seek_from`].
+    #[inline]
+    fn search_from<C: UserComparator + ?Sized>(
+        &self,
+        key: &[u8],
+        from: usize,
+        stride: usize,
+        cmp: &C,
+    ) -> usize {
+        let ends_before =
+            |x: &T| cmp.compare(x.key_range().max(), key) == core::cmp::Ordering::Less;
+        let mut low = from;
+        let mut step = stride.max(1);
+        // Steps over whole strides until one holds the table: `low` is past
+        // tables that end before the key, `high` is at one that does not.
+        let high = loop {
+            let probe = low + step - 1;
+            match self.items.get(probe) {
+                Some(x) if ends_before(x) => {
+                    low = probe + 1;
+                    step *= 2;
+                }
+                Some(_) => break probe,
+                None => break self.items.len(),
+            }
+        };
+        low + self
+            .items
+            .get(low..high)
+            .map_or(0, |span| span.partition_point(ends_before))
     }
 
     /// Returns the run's key range.
