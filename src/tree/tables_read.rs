@@ -171,9 +171,9 @@ impl<'a, K: AsRef<[u8]>> TablesRead<'a, K> {
                         return None;
                     }
                 }
-                State::Serial(None) => return None,
-                State::Serial(Some(_)) => {
-                    if let Err(error) = self.take_serial(results) {
+                State::Serial(back) => {
+                    let level = back.take()?;
+                    if let Err(error) = self.take_serial(level, results) {
                         return Some(Err(error));
                     }
                 }
@@ -182,19 +182,23 @@ impl<'a, K: AsRef<[u8]>> TablesRead<'a, K> {
         }
     }
 
-    /// Takes what a level resolved key by key gave, and leaves the read
+    /// Takes what `level`, resolved key by key, gave, and leaves the read
     /// between levels, or over if that failed.
     #[cold]
     #[inline(never)]
-    fn take_serial(&mut self, results: &mut [Option<KeyVersion>]) -> crate::Result<()> {
-        let State::Serial(Some(result)) = core::mem::replace(&mut self.state, State::Over) else {
-            unreachable!("called with a level back");
-        };
-        let (found, remaining) = result?;
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a version found is of a key the level was asked for"
+    )]
+    fn take_serial(
+        &mut self,
+        level: crate::Result<SerialLevel>,
+        results: &mut [Option<KeyVersion>],
+    ) -> crate::Result<()> {
+        self.state = State::Over;
+        let (found, remaining) = level?;
         for (idx, item) in found {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(item);
-            }
+            results[idx] = Some(item);
         }
         self.remaining = remaining;
         self.state = State::Between;

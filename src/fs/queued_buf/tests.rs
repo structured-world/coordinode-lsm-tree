@@ -45,6 +45,32 @@ fn read_from_a_file_shorter_than_the_block_fails_as_eof() {
     assert!(buf.into_slice().is_none());
 }
 
+/// So does a read that tells before it waits.
+#[test]
+fn read_from_or_of_a_file_shorter_than_the_block_fails_as_eof() {
+    let file = file_of(b"abc");
+    let mut buf = QueuedBuf::new(8);
+    let err = buf
+        .read_from_or(file.as_ref(), 0, |_| {})
+        .expect_err("the file ends at 3 bytes");
+    assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof);
+    assert_eq!(buf.filled_bytes(), b"abc");
+}
+
+/// What a destination was filled with is not counted by a buffer that has no
+/// memory yet: the bytes were written elsewhere.
+#[test]
+fn a_buffer_without_memory_counts_no_progress_of_another() {
+    let mut other = QueuedBuf::new(4);
+    let mut block = other.block_buf();
+    block.append(b"abcd");
+    let progress = block.progress();
+    let mut buf = QueuedBuf::new(4);
+    buf.settle(&progress);
+    assert_eq!(buf.filled(), 0);
+    assert!(buf.storage.is_none());
+}
+
 /// A read resumed past the bytes already filled reads on from there.
 #[test]
 fn read_from_resumes_past_the_filled_part() {

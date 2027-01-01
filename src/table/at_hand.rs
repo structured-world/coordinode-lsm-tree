@@ -571,13 +571,13 @@ fn filter_group<'a>(
         let part = &mut parts[key.part];
         let answer = match key.filter {
             Filter::None => Ok(true),
-            Filter::Pinned => part
+            // Every named block was looked up: the key is read if one was not,
+            // as a table whose filter is in blocks has none pinned.
+            Filter::Pinned | Filter::Named(_) => part
                 .filter
                 .as_ref()
                 .map_or(Err(()), |filter| lets_through(filter, key.aimed.as_ref())),
             Filter::Block(block) => lets_through(&filters[block], key.aimed.as_ref()),
-            // Every named block was looked up: the key is read if one was not.
-            Filter::Named(_) => Err(()),
         };
         match answer {
             Ok(true) => {}

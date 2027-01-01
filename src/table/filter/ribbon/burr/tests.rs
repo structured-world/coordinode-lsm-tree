@@ -851,6 +851,12 @@ fn burr_wire_rejects_corrupted_m_below_w() {
         matches!(err, crate::Error::InvalidHeader("BurrFilter layer params")),
         "expected InvalidHeader(\"BurrFilter layer params\"), got: {err:?}",
     );
+    // The single probe takes the layer apart in place, by the same rules.
+    let err = super::contains_hash_from_bytes(&bytes, 0).expect_err("m < w must reject");
+    assert!(
+        matches!(err, crate::Error::InvalidHeader("BurrFilter layer params")),
+        "expected InvalidHeader(\"BurrFilter layer params\"), got: {err:?}",
+    );
 }
 
 #[test]

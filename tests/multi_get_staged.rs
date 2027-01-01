@@ -574,6 +574,79 @@ fn a_read_failing_at_any_stage_under_fault_injection_still_answers() -> lsm_tree
     Ok(())
 }
 
+/// A level left to the serial path answers what the batched read would have:
+/// the newest of the versions two level-0 runs hold of a key, and the keys a
+/// deeper level of one run holds, whichever read of the batch fails.
+#[test]
+fn levels_read_serially_after_a_failure_answer_the_newest_versions() -> lsm_tree::Result<()> {
+    use lsm_tree::fs::{Fault, FaultFs, FaultOp, FaultRule};
+
+    let dir = tempfile::tempdir()?;
+    let config = |fs: Arc<dyn Fs>| {
+        Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(fs)
+        .use_cache(Arc::new(Cache::with_capacity_bytes(0)))
+        .filter_block_pinning_policy(PinningPolicy::all(false))
+        .index_block_pinning_policy(PinningPolicy::all(false))
+    };
+    let written = [
+        [("a", "bottom"), ("c", "bottom"), ("e", "bottom")],
+        [("a", "older"), ("b", "older"), ("d", "older")],
+        [("a", "newer"), ("b", "newer"), ("d", "newer")],
+    ];
+    {
+        let tree = config(Arc::new(StdFs)).open()?;
+        for (seqno, rows) in (1..).zip(written) {
+            for (key, value) in rows {
+                tree.insert(key, value, seqno);
+            }
+            tree.flush_active_memtable(0)?;
+            if seqno == 1 {
+                tree.major_compact(u64::MAX, 0)?;
+            }
+        }
+    }
+    let faulty = FaultFs::new(StdFs);
+    let injector = faulty.injector();
+    let tree = config(Arc::new(faulty)).open()?;
+    assert_eq!(tree.l0_run_count(), 2, "the case under test");
+
+    let keys = ["a", "b", "bb", "c", "d", "e", "f"];
+    let expected = [
+        Some("newer"),
+        Some("newer"),
+        None,
+        Some("bottom"),
+        Some("newer"),
+        Some("bottom"),
+        None,
+    ];
+    let before = injector.read_count();
+    tree.multi_get(keys, SeqNo::MAX)?;
+    let count = (injector.read_count() - before) as u64;
+    assert!(count > 2, "a cold read reads every level, got {count}");
+    for skip in 0..count {
+        injector.arm(
+            FaultRule::new(
+                FaultOp::ReadAt,
+                Fault::Error(io::ErrorKind::PermissionDenied),
+            )
+            .skip(skip)
+            .once(),
+        );
+        let values = tree.multi_get(keys, SeqNo::MAX)?;
+        injector.clear();
+        let values: Vec<_> = values.iter().map(Option::as_deref).collect();
+        let expected: Vec<_> = expected.iter().map(|v| v.map(str::as_bytes)).collect();
+        assert_eq!(values, expected, "read {skip} of {count} failed");
+    }
+    Ok(())
+}
+
 /// A key whose newest version an earlier level-0 run holds at the read's
 /// ceiling needs nothing from the later runs, so a later table that cannot be
 /// read does not fail the batch: a key-by-key read never touches it either.

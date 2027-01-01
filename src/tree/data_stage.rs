@@ -46,6 +46,7 @@ pub(super) struct Answers {
 #[cfg_attr(
     not(feature = "columnar"),
     expect(
+        unused_mut,
         unused_variables,
         clippy::needless_pass_by_ref_mut,
         reason = "only a columnar block is loaded in a job"
@@ -65,9 +66,6 @@ fn ask_loads<'s>(
             TaskBlock::Held(_) | TaskBlock::Read => None,
         })
         .collect();
-    #[cfg(not(feature = "columnar"))]
-    let jobs = 0;
-    #[cfg(feature = "columnar")]
     let mut jobs = 0;
     // A columnar group read in a job is not rebuilt for the batch's keys: the
     // job reads them through the group's pages.

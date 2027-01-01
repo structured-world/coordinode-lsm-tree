@@ -267,6 +267,48 @@ fn a_large_cold_read_that_is_not_to_wait_leaves_the_device_alone() -> crate::Res
     Ok(())
 }
 
+/// Reads that lie one after another are asked for as one, in pieces the device
+/// takes at once; the read about to wait is not asked for alone, and nothing
+/// past the largest file position is.
+#[test]
+fn reads_ahead_are_asked_for_by_stretch_and_in_pieces() -> crate::Result<()> {
+    use crate::fs::{FaultFs, Fs, FsOpenOptions};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ahead.bin");
+    std::fs::write(&path, [1; 4_096])?;
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let file: Arc<dyn FsFile> = Arc::from(fs.open(&path, &FsOpenOptions::new().read(true))?);
+    let asked = |waiting: (u64, u64), reads: &[(u64, u64)]| {
+        injector.clear();
+        ask_ahead_of(
+            (&file, waiting.0, waiting.1),
+            reads.iter().map(|&(offset, size)| (&file, offset, size)),
+        );
+        injector.prefetches_for("ahead.bin")
+    };
+    assert_eq!(asked((0, 100), &[]), [], "it is read at once");
+    assert_eq!(asked((0, 100), &[(100, 50)]), [(0, 150)]);
+    assert_eq!(
+        asked((0, 100), &[(200, 50), (250, 50), (400, 9)]),
+        [(200, 100), (400, 9)]
+    );
+
+    injector.clear();
+    ask_ahead(&*file, 10, ASK_PIECE + 5);
+    ask_ahead(&*file, u64::MAX - ASK_PIECE + 1, ASK_PIECE + 5);
+    assert_eq!(
+        injector.prefetches_for("ahead.bin"),
+        [
+            (10, ASK_PIECE),
+            (10 + ASK_PIECE, 5),
+            (u64::MAX - ASK_PIECE + 1, ASK_PIECE)
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn atomic_rewrite() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;

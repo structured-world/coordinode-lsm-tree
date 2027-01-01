@@ -519,16 +519,13 @@ impl ProbeHeader {
             return Err(crate::Error::InvalidHeader("BurrFilter params"));
         }
         let seed_off = MAGIC_BYTES.len() + 6;
-        let root_seed = u64::from_le_bytes(
-            bytes[seed_off..seed_off + 8]
-                .try_into()
-                .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?,
-        );
+        let mut root_seed = [0; 8];
+        root_seed.copy_from_slice(&bytes[seed_off..seed_off + 8]);
         Ok(Self {
             r,
             b,
             num_layers,
-            root_seed,
+            root_seed: u64::from_le_bytes(root_seed),
         })
     }
 }
@@ -571,18 +568,14 @@ impl<'a> ProbeLayer<'a> {
         else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer header"));
         };
-        let m_bytes: [u8; 4] = bytes[pos..pos + 4]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
-        let num_blocks_bytes: [u8; 4] = bytes[pos + 4..pos + 8]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
-        let z_byte_len_bytes: [u8; 4] = bytes[pos + 8..pos + 12]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
-        let m = u32::from_le_bytes(m_bytes) as usize;
-        let num_blocks = u32::from_le_bytes(num_blocks_bytes) as usize;
-        let z_byte_len = u32::from_le_bytes(z_byte_len_bytes) as usize;
+        let word = |at: usize| {
+            let mut word = [0; 4];
+            word.copy_from_slice(&bytes[at..at + 4]);
+            u32::from_le_bytes(word) as usize
+        };
+        let m = word(pos);
+        let num_blocks = word(pos + 4);
+        let z_byte_len = word(pos + 8);
 
         if m == 0 {
             return Err(crate::Error::InvalidHeader("BurrFilter layer m"));

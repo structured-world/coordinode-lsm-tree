@@ -93,12 +93,9 @@ fn sort_by_heads<'k>(
     past: Option<usize>,
     depth: u32,
 ) {
-    let [first, rest @ ..] = &*items else {
-        return;
-    };
-    let first = key(first.key.0);
+    let first = items.first().map_or(&[][..], |item| key(item.key.0));
     let mut shared = first.len();
-    for item in rest {
+    for item in items.iter().skip(1) {
         // Only what is still shared is looked at, so an early difference
         // makes the rest of the pass cheap.
         let head = first.get(..shared).unwrap_or(first);

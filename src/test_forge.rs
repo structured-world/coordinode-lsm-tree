@@ -857,6 +857,17 @@ pub(crate) fn forge_fill_section_payload(
     section: &[u8],
     byte: u8,
 ) -> crate::Result<()> {
+    forge_edit_section_payload(path, section, |payload| payload.fill(byte))
+}
+
+/// Applies `edit` to the PAYLOAD of a named section's first block, its length
+/// kept, and re-stamps the block checksum, so the block reads clean. The SST
+/// must be parity-less.
+pub(crate) fn forge_edit_section_payload(
+    path: &std::path::Path,
+    section: &[u8],
+    edit: impl FnOnce(&mut [u8]),
+) -> crate::Result<()> {
     use crate::coding::Decode;
     use crate::table::block::Header;
 
@@ -870,7 +881,12 @@ pub(crate) fn forge_fill_section_payload(
     };
     let mut cursor = bytes.get(pos..).expect("section block within the file");
     let header = Header::decode_from(&mut cursor)?;
-    let payload = alloc::vec![byte; header.data_length as usize];
+    let at = pos + Header::header_len(header.block_type);
+    let mut payload = bytes
+        .get(at..at + header.data_length as usize)
+        .expect("section payload within the file")
+        .to_vec();
+    edit(&mut payload);
     forge_replace_section_payload(path, section, &payload, None)
 }
 

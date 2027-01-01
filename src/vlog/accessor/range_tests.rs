@@ -286,6 +286,29 @@ fn a_range_reads_only_the_chunks_the_cache_lacks() -> crate::Result<()> {
     Ok(())
 }
 
+/// A batch takes a value all of whose chunks ranges of it left cached from
+/// them, without a read, as a single read does.
+#[test]
+fn a_batch_takes_a_value_of_cached_chunks_without_a_read() -> crate::Result<()> {
+    for compression in compressions() {
+        let folder = tempfile::tempdir()?;
+        let (tree, value, injector) =
+            tree_of_chunks(folder.path(), BlobCacheFill::Always, compression)?;
+        for chunk in 0..LEN / CHUNK {
+            part(&tree, chunk * CHUNK, chunk * CHUNK + 1)?;
+        }
+        // The table's blocks are cached first: only the value could be read.
+        tree.index.get("k", SeqNo::MAX)?.expect("present");
+        injector.clear();
+        // Three keys: fewer are read by single reads.
+        let got = tree.multi_get(["k", "none", "nor"], SeqNo::MAX)?;
+        assert_eq!(got.first().and_then(Option::as_deref), Some(&value[..]));
+        assert_eq!(got.get(1..), Some(&[None, None][..]));
+        assert_eq!(injector.read_count(), 0, "{compression:?}");
+    }
+    Ok(())
+}
+
 /// A value read whole after a range of it was cached asks once for each run
 /// of chunks it lacks, compressed ones too.
 #[test]

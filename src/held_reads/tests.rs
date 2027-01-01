@@ -42,6 +42,16 @@ fn reads_are_plain_but_for_one_in_eight_after_a_long_streak() {
     }
 }
 
+/// The bound grows with what a wait costs: telling that many reads at 0.2 us
+/// each costs what one read in eight waiting would.
+#[test]
+fn the_streak_wanted_is_what_eight_waits_cost_in_told_reads() {
+    for wait_ns in [0, 200, 100_000, 10_000_000] {
+        let reads = unlikely_after(core::hint::black_box(wait_ns));
+        assert_eq!(reads * 200, PROBE_EVERY * wait_ns);
+    }
+}
+
 /// A streak long enough for a device that does not seek is not for one that
 /// may: a wait there costs ten times as much.
 #[test]
