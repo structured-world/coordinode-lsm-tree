@@ -26,7 +26,7 @@ impl UserComparator for Backwards {
 
 /// Sorts `keys` as a batch and checks it against a sort of the keys
 /// themselves: each key once, with its own hash, and every place left out
-/// paired with one that is read and holds the same key.
+/// paired with one that is read and holds the same key, the first that does.
 fn check(keys: &[Vec<u8>], comparator: &dyn UserComparator) {
     let hash = |idx: usize| idx as u64 ^ 0xA5A5;
     let mut batch: Vec<(usize, u64)> = (0..keys.len()).map(|idx| (idx, hash(idx))).collect();
@@ -43,6 +43,7 @@ fn check(keys: &[Vec<u8>], comparator: &dyn UserComparator) {
     for twin in &twins {
         assert_eq!(keys[twin.idx], keys[twin.read_as]);
         assert!(read.contains(&twin.read_as), "{twin:?} is read");
+        assert!(twin.read_as < twin.idx, "{twin:?} is read for the first");
     }
     let places: BTreeSet<usize> = read
         .iter()
@@ -71,6 +72,14 @@ fn keys_in_any_order_come_out_sorted_and_once() {
     check_both(&sorted);
     sorted.reverse();
     check_both(&sorted);
+}
+
+/// Two keys asked in turn, more often than a small sort keeps in order: each
+/// is read for the first of its places, whose failure the batch reports.
+#[test]
+fn a_key_asked_again_is_read_for_its_first_place() {
+    let keys: Vec<Vec<u8>> = (0..64).map(|i| vec![b'a' + i % 2]).collect();
+    check_both(&keys);
 }
 
 /// A key that is a prefix of another, or differs from it by zero bytes at its

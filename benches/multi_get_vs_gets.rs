@@ -11,7 +11,9 @@
 //! - `rows`: the row cache holds every row (256 B only);
 //! - `blocks`: the block cache holds every block a read needs of the tables,
 //!   and the page cache the values kept in blob files;
-//! - `pages`: the page cache holds the files, the block cache other blocks;
+//! - `pages`: the page cache holds the files, the block cache other blocks. The
+//!   tables of the trees with values of 128 KiB and more fit even this small
+//!   cache, as a tree at work has them: there only the values are read;
 //! - `disk`: neither holds anything (Linux only, where the page cache can be
 //!   told to let a file go).
 //!
@@ -19,8 +21,11 @@
 //! first, and what each finds is prepared before it alike, so neither is
 //! warmed by the other. Where a batch takes microseconds, the last reads before
 //! it are the timed side's own: made by `get` for both, they left the code of
-//! `get` in the processor's caches and that of `multi_get` out of them. Printed per case: the median time of either side, the
-//! median of the pairs' ratios, and how many pairs the batch won.
+//! `get` in the processor's caches and that of `multi_get` out of them.
+//!
+//! Printed per case: the median time of either side, the median of the pairs'
+//! ratios, how many pairs the batch won, and the slow end of either side: the
+//! highest percentile the pairs are enough for.
 //!
 //! Environment: `BENCH_DIR` a directory to keep the trees in, which a later
 //! run reads without writing them again; `BENCH_VALUES` the value sizes to
@@ -106,7 +111,10 @@ fn open(dir: &Path, fs: &Arc<dyn Fs>, place: Place, value_len: usize) -> lsm_tre
         SequenceNumberCounter::default(),
     )
     .use_cache(Arc::new(
-        Cache::with_capacity_bytes(cache).with_row_cache(place == Place::Rows),
+        Cache::with_capacity_bytes(cache)
+            .with_row_cache(place == Place::Rows)
+            // Adapting, it sends some reads of a cached row to its block.
+            .with_adaptive_row_cache(false),
     ))
     .with_kv_separation((value_len > 256).then(KvSeparationOptions::default))
     .with_shared_fs(Arc::clone(fs))
@@ -165,6 +173,17 @@ fn evict(_: &Path) -> std::io::Result<()> {
 fn median(samples: &mut [f64]) -> f64 {
     samples.sort_unstable_by(f64::total_cmp);
     samples.get(samples.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+/// The slow end of `sorted` samples: the highest percentile there are enough of
+/// them for, by its name, or else the slowest.
+fn tail(sorted: &[f64]) -> (&'static str, f64) {
+    let (name, at) = match sorted.len() {
+        1_000.. => ("p99.9", sorted.len() * 999 / 1_000),
+        100.. => ("p99", sorted.len() * 99 / 100),
+        len => ("max", len.saturating_sub(1)),
+    };
+    (name, sorted.get(at).copied().unwrap_or(f64::NAN))
 }
 
 /// Reads `keys` as the side being timed does.
@@ -236,6 +255,7 @@ fn run(
             let start = Instant::now();
             let found = read(&tree, &keys, batched)?;
             let took = start.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(found.len(), keys.len(), "an answer for every key");
             assert!(
                 found
                     .iter()
@@ -250,13 +270,15 @@ fn run(
         ratios.push(batched / singles);
     }
     let won = ratios.iter().filter(|ratio| **ratio < 1.0).count();
+    let medians = (median(&mut gets), median(&mut batches), median(&mut ratios));
+    let ((slow, of_gets), (_, of_batches)) = (tail(&gets), tail(&batches));
     println!(
-        "{value_len} B, {}, {place_name}, {}, batch {batch}: gets {:.1} us, multi_get {:.1} us, ratio {:.3}, won {won}/{pairs}",
+        "{value_len} B, {}, {place_name}, {}, batch {batch}: gets {:.1} us, multi_get {:.1} us, ratio {:.3}, won {won}/{pairs}, {slow} {of_gets:.1} us and {of_batches:.1} us",
         if uring { "io_uring" } else { "std" },
         if in_row { "in a row" } else { "random" },
-        median(&mut gets),
-        median(&mut batches),
-        median(&mut ratios),
+        medians.0,
+        medians.1,
+        medians.2,
     );
     Ok(())
 }

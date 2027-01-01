@@ -137,7 +137,7 @@ fn a_wake_given_between_reads_moves_the_queue_to_the_ring_thread() -> io::Result
     assert!(queue.set_wake(Arc::clone(&wake) as Arc<dyn crate::fs::ReadWake>));
     assert_eq!(lent_rings(&fs), (1, 1), "the ring is back");
     read_blocks_through(&mut *queue, &files, 16);
-    assert_eq!(wake.0.load(core::sync::atomic::Ordering::SeqCst), 16);
+    assert_eq!(wake.rung(16), 16);
     Ok(())
 }
 
@@ -1103,6 +1103,21 @@ fn a_wait_for_none_keeps_a_read_without_a_descriptor_for_take_kept() -> io::Resu
 /// Counts the wakes a queue gives it.
 struct CountWake(core::sync::atomic::AtomicUsize);
 
+impl CountWake {
+    /// The wakes so far, once there are `expected` or none has come for long:
+    /// a read is handed over before its wake is rung.
+    fn rung(&self, expected: usize) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            let rung = self.0.load(core::sync::atomic::Ordering::SeqCst);
+            if rung >= expected || start.elapsed().as_secs() >= 10 {
+                return rung;
+            }
+            std::thread::yield_now();
+        }
+    }
+}
+
 impl crate::fs::ReadWake for CountWake {
     fn wake(&self) {
         self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -1149,11 +1164,7 @@ fn a_read_queue_wakes_once_a_read_is_ready_to_hand_over() -> io::Result<()> {
         std::thread::yield_now();
     }
     assert_eq!(handed, 32);
-    assert_eq!(
-        wake.0.load(SeqCst),
-        32,
-        "one wake per read the ring finished"
-    );
+    assert_eq!(wake.rung(32), 32, "one wake per read the ring finished");
     Ok(())
 }
 

@@ -174,6 +174,10 @@ pub(super) fn map(sizes: &[usize]) -> Option<Vec<Place>> {
     // memory.
     let pages = total.div_ceil(huge);
     let len = (pages + 1).checked_mul(huge)?;
+    // No pointer may be moved further than this within one mapping.
+    if len > isize::MAX as usize {
+        return None;
+    }
     if MAPPED.fetch_add(1, Ordering::Relaxed) >= MOST.load(Ordering::Relaxed) {
         MAPPED.fetch_sub(1, Ordering::Relaxed);
         return None;

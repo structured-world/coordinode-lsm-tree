@@ -463,6 +463,39 @@ fn reads_in_a_run_come_back_whole_however_much_of_it_is_held() -> crate::Result<
     Ok(())
 }
 
+/// A wait for one hands over every read it brought along with it: one left
+/// behind would be ready and yet counted as still to be read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wait_for_one_hands_over_the_reads_brought_with_it() -> crate::Result<()> {
+    use super::StdFs;
+
+    const LEN: usize = 3_000;
+    let folder = crate::table::tests::build_disk_folder()?;
+    let path = folder.path().join("f");
+    let bytes: alloc::vec::Vec<u8> = (0u8..251).cycle().take(8 * LEN).collect();
+    std::fs::write(&path, &bytes)?;
+    std::fs::read(&path)?;
+    let tells = !crate::table::tests::refuses_nowait(&std::fs::File::open(&path)?)?;
+    let file: Arc<dyn FsFile> = Arc::from(StdFs.open(&path, &FsOpenOptions::new().read(true))?);
+
+    let mut queue = StdFs.read_queue();
+    // Three in a row, and one after a gap.
+    let offsets = [0, 1, 2, 5].map(|at| at * LEN as u64);
+    submit_at(queue.as_mut(), &file, &offsets, LEN);
+    let mut read = alloc::vec::Vec::new();
+    queue.wait(1, &mut |done| {
+        done.result.expect("read");
+        assert!(done.buf.filled_bytes() == &bytes[done.tag..done.tag + LEN]);
+        read.push(done.tag as u64);
+    });
+    let brought = if tells { 3 } else { 1 };
+    assert_eq!(read, &offsets[..brought]);
+    assert_eq!(queue.outstanding(), offsets.len() - brought);
+    queue.wait(0, &mut |_| panic!("nothing else is ready"));
+    Ok(())
+}
+
 /// Of two reads one right behind the other the device is asked for both by the
 /// call that finds neither held: the later one is on its way before anything
 /// else asks for it.

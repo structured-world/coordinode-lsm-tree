@@ -17,8 +17,8 @@ use alloc::sync::Arc;
 const LEN: usize = 1 << 20;
 const KEYS: u8 = 20;
 const _: () = assert!(
-    (KEYS as usize - 1) * LEN
-        >= crate::runtime_config::RuntimeConfig::DEFAULT_READ_THREADS * MIN_SHARE
+    (KEYS as u64 - 1) * LEN as u64
+        >= crate::runtime_config::RuntimeConfig::DEFAULT_READ_THREADS as u64 * MIN_SHARE
         && LEN >= MIN_LEN
 );
 
@@ -128,6 +128,7 @@ fn a_batch_wants_threads_for_its_work_within_the_limit() {
     let asked = |values, shares, most| wanted(values, shares * MIN_SHARE, most);
     assert_eq!(asked(100, 50, 4), 3);
     assert_eq!(asked(100, 50, 16), 15, "the limit");
+    assert_eq!(asked(600, 1 << 12, 4), 3, "8 GiB");
     assert_eq!(asked(100, 3, 16), 2, "a share each");
     assert_eq!(asked(2, 50, 16), 1, "a value each");
     for (values, bytes, most) in [
@@ -240,7 +241,7 @@ fn the_work_of_a_compressed_value_is_its_read_and_its_decompressing() -> crate::
                 assert!(large.read.len > 0);
                 assert_eq!(
                     large.work(),
-                    large.read.len + decompressed,
+                    (large.read.len + decompressed) as u64,
                     "{compression:?}"
                 );
             }

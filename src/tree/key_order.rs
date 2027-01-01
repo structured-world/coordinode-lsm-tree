@@ -14,7 +14,8 @@ use crate::table::util::longest_shared_prefix_length;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-/// A key a batch asks again: it is read once, for one of its places.
+/// A key a batch asks again: it is read once, for the first of its places, so
+/// of several keys that fail the batch reports the one it asked first.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Twin {
     /// The place in the batch that is not read.
@@ -44,7 +45,11 @@ pub(super) fn sort_unique<K: AsRef<[u8]>>(
     }
     let mut twins = Vec::new();
     if !comparator.is_lexicographic() {
-        batch.sort_unstable_by(|a, b| comparator.compare(key(a.0), key(b.0)));
+        batch.sort_unstable_by(|a, b| {
+            comparator
+                .compare(key(a.0), key(b.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         batch.dedup_by(|again, kept| {
             let equal = key(again.0) == key(kept.0);
             if equal {
@@ -104,7 +109,12 @@ fn sort_by_heads<'k>(
     // No byte gained: the keys differ in their length alone, which the zeros
     // a short key's head is filled with do not tell.
     if past == Some(shared) || depth == 0 {
-        items.sort_unstable_by(|a, b| key(a.key.0).cmp(key(b.key.0)));
+        // Every key with an equal one ends up here, as no head tells them.
+        items.sort_unstable_by(|a, b| {
+            key(a.key.0)
+                .cmp(key(b.key.0))
+                .then_with(|| a.key.0.cmp(&b.key.0))
+        });
         return;
     }
     for item in &mut *items {

@@ -24,7 +24,7 @@ pub(super) const MIN_LEN: usize = 64 << 10;
 /// to work, and the copy 167 us a MiB into memory at hand and more into fresh
 /// memory (measured on Linux 7.3): a second pays from 2.8 MiB of both on, and
 /// each further one from less than its share.
-const MIN_SHARE: usize = 2 << 20;
+const MIN_SHARE: u64 = 2 << 20;
 
 /// A value to read: its key and that one's index, its entry and where it lies.
 pub(super) struct LargeRead<'a> {
@@ -49,13 +49,14 @@ impl LargeRead<'_> {
 
     /// The bytes written to have the value: those read, and those they are
     /// decompressed to. Decompressing a MiB takes no less than the copy of one.
-    fn work(&self) -> usize {
+    /// A batch's may add up to more than an address space of 32 bits.
+    fn work(&self) -> u64 {
         let decompressed = if self.is_compressed() {
             self.value_len()
         } else {
             0
         };
-        self.read.len + decompressed
+        self.read.len as u64 + decompressed as u64
     }
 }
 
@@ -140,8 +141,9 @@ pub(super) fn values_in_memory(
 
 /// The threads there is work for beside the caller's, with `values` values of
 /// `bytes` bytes in all, where a read runs on at most `most`.
-fn wanted(values: usize, bytes: usize, most: usize) -> usize {
-    values.min(bytes / MIN_SHARE).min(most).max(1) - 1
+fn wanted(values: usize, bytes: u64, most: usize) -> usize {
+    let shares = usize::try_from(bytes / MIN_SHARE).unwrap_or(usize::MAX);
+    values.min(shares).min(most).max(1) - 1
 }
 
 /// Of `idle` processors, what one of `sharing` batches read at once takes:
@@ -197,7 +199,7 @@ fn values_with(
         file: None,
     };
     let mut here = reader();
-    let bytes: usize = rest.iter().map(LargeRead::work).sum();
+    let bytes: u64 = rest.iter().map(LargeRead::work).sum();
     let wanted = wanted(rest.len(), bytes, source.read_threads);
     // Counted from its first value on: another batch that asks meanwhile leaves
     // this one its share.

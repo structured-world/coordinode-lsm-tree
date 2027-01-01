@@ -1812,7 +1812,7 @@ pub trait ReadWake: Send + Sync {
 /// The [`ReadQueue`] of a backend that has no batched read of its own: a wait
 /// reads as many as it was asked for, one after another in the order they were
 /// submitted, and hands each over before it reads the next, while the
-/// processor still caches its bytes.
+/// processor still caches its bytes, with those one call brought along.
 ///
 /// The first read the page cache does not hold asks the device for all those
 /// behind it before it waits, so their requests overlap its own; reads the
@@ -1924,14 +1924,25 @@ impl ReadQueue for ReadsInTurn {
     }
 
     fn wait(&mut self, min: usize, on_done: &mut dyn FnMut(ReadDone)) {
-        for _ in 0..min {
-            let Some(mut read) = self.submitted.pop_front() else {
-                return;
-            };
+        let mut handed = 0;
+        while let Some(mut read) = self
+            .submitted
+            .pop_front_if(|read| handed < min || read.buf.is_full())
+        {
+            handed += 1;
             let Self { submitted, asked } = self;
             // Whether those behind it are still to be asked for.
             let first_to_wait = *asked == 0 && !submitted.is_empty();
             *asked = asked.checked_sub(1).unwrap_or_default();
+            if read.buf.is_full() {
+                // Brought with one before it, or wanting no byte.
+                on_done(ReadDone {
+                    tag: read.tag,
+                    buf: read.buf,
+                    result: Ok(()),
+                });
+                continue;
+            }
             let told = if !first_to_wait {
                 None
             } else if read.buf.filled() == 0 {
@@ -1961,7 +1972,7 @@ impl ReadQueue for ReadsInTurn {
                 }
             };
             let result = if buf.is_full() {
-                // Brought with one before it, or wanting no byte.
+                // Brought just now, with those right behind it.
                 Ok(())
             } else if let Some(refused) = told {
                 ask(refused);

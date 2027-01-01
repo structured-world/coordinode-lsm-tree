@@ -60,6 +60,7 @@ fn a_region_not_to_be_had_is_refused() {
     assert!(map(&[HUGE / 4; 3]).is_none());
     assert!(map(&[usize::MAX / 4; 5]).is_none());
     assert!(map(&[usize::MAX - HUGE]).is_none(), "once rounded up");
+    assert!(map(&[isize::MAX as usize / 4; 5]).is_none());
     let places = map(&[HUGE]).unwrap();
     assert!(map(&[HUGE]).is_none(), "one is mapped");
     assert_eq!(1, MAPPED.load(Ordering::Relaxed));

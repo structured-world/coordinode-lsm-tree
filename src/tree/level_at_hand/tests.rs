@@ -292,6 +292,8 @@ fn a_large_batch_of_blocks_in_the_page_cache_is_left_to_the_ring() -> crate::Res
     }
     // Not a file system of memory, which may refuse to tell.
     let folder = crate::table::tests::build_disk_folder()?;
+    // One that does not tell leaves all to the stages.
+    let mut tells = true;
     {
         let tree = open(folder.path(), cache())?;
         for i in 0..KEYS {
@@ -300,6 +302,8 @@ fn a_large_batch_of_blocks_in_the_page_cache_is_left_to_the_ring() -> crate::Res
         tree.flush_active_memtable(0)?;
         for table in tables(&tree) {
             std::fs::read(&*table.path)?;
+            let file = std::fs::File::open(&*table.path)?;
+            tells &= !crate::table::tests::refuses_nowait(&file)?;
         }
     }
     for (ring, asked, read) in [
@@ -344,7 +348,7 @@ fn a_large_batch_of_blocks_in_the_page_cache_is_left_to_the_ring() -> crate::Res
             &mut results,
             &mut MemoryReads::of_level(true, keys.len()),
         );
-        let expected = if read { asked } else { 0 };
+        let expected = if read && tells { asked } else { 0 };
         assert_eq!(not_told.answered, expected, "ring {ring}, {asked} keys");
         for (key, found) in keys.iter().zip(tree.multi_get(&keys, SeqNo::MAX)?) {
             assert_eq!(found.as_deref(), Some(key.as_bytes()));
