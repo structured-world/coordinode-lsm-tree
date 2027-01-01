@@ -725,19 +725,29 @@ jobs:
         # The emulator keeps memory a test is done with until its process ends,
         # and cargo runs all tests of the library in one. The ones that open
         # trees by the thousand filled the 16 GB of the runner that way, so each
-        # of them gets a process of its own.
+        # of them gets a process of its own. So do the ones of the memory kept
+        # between reads: it is the process's, and the tests count it.
         env:
           TARGET: ${{ matrix.target }}
-          OWN_PROCESS: "repair::cut_short_tests::"
+          OWN_PROCESS: >-
+            repair::cut_short_tests::
+            byteview::recycle::
         run: |
           cross_test=(cross test -r --features lz4 --target "$TARGET")
-          "${cross_test[@]}" -- --skip "$OWN_PROCESS"
-          "${cross_test[@]}" --lib -- --list --format terse "$OWN_PROCESS" > own-process.txt
+          read -ra groups <<< "$OWN_PROCESS"
+          skips=()
+          for group in "${groups[@]}"; do
+            skips+=(--skip "$group")
+          done
+          "${cross_test[@]}" -- "${skips[@]}"
+          "${cross_test[@]}" --lib -- --list --format terse "${groups[@]}" > own-process.txt
+          for group in "${groups[@]}"; do
+            if ! grep -q "^$group" own-process.txt; then
+              echo "::error::no test matches $group"
+              exit 1
+            fi
+          done
           mapfile -t tests < <(sed -n 's/: test\r*$//p' own-process.txt)
-          if [ "${#tests[@]}" -eq 0 ]; then
-            echo "::error::no test matches $OWN_PROCESS"
-            exit 1
-          fi
           for test in "${tests[@]}"; do
             "${cross_test[@]}" --lib -- --exact "$test"
           done
