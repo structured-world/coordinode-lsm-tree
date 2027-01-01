@@ -2,6 +2,7 @@
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
 use super::super::ByteView;
+use super::super::byteview::INLINE_SIZE;
 use super::kept::{CLASSES, GRAIN, Pool, class_bytes};
 use super::*;
 use std::vec::Vec;
@@ -315,6 +316,31 @@ fn the_read_buffer_keeps_what_it_is_set_to_keep() {
     assert_eq!(4 << 20, within(4 << 20));
 }
 
+/// A value larger than the whole read buffer is not kept, and once it is let go
+/// of, on whichever thread, the memory of later values is again: it counted
+/// into its batch for good, and its shard kept nothing any more.
+#[test]
+fn values_are_kept_again_after_one_larger_than_the_read_buffer() {
+    const LEN: usize = 16 << 10;
+    let read = |len: usize| unsafe { ByteView::with_size_recycled(len) };
+    set_read_buffer_size(64 << 10);
+
+    drop(read(128 << 10));
+    assert_eq!(0, kept::sums().0, "larger than all that may be kept");
+    drop(read(LEN));
+    assert_eq!(LEN, kept::sums().0);
+
+    // While it is held, what is read after it lies above it in the heap.
+    set_read_buffer_size(0);
+    set_read_buffer_size(64 << 10);
+    let large = read(128 << 10);
+    drop(read(LEN));
+    assert_eq!(0, kept::sums().0, "past the start of what is held");
+    std::thread::spawn(move || drop(large)).join().unwrap();
+    drop(read(LEN));
+    assert_eq!(LEN, kept::sums().0);
+}
+
 /// Sizes set while threads read leave the sums right: what is kept stays within
 /// the last of them, and none of it is lost to later batches.
 #[test]
@@ -412,11 +438,11 @@ fn a_recycled_view_gives_its_memory_back_with_its_last_reference() {
 /// Views too small or too large to keep, and inline ones, work as others do.
 #[test]
 fn a_view_outside_the_sizes_kept_is_freed() {
-    for len in [0, 20, 21, 1_000, LARGEST + 1] {
+    for len in [0, INLINE_SIZE, INLINE_SIZE + 1, 1_000, LARGEST + 1] {
         let mut view = unsafe { ByteView::with_size_recycled(len) };
         view.get_mut().unwrap().fill(3);
         assert_eq!(len, view.len());
-        assert_eq!(len > 20, view.is_recycled());
+        assert_eq!(len > INLINE_SIZE, view.is_recycled());
         assert!(view.clone().iter().all(|&byte| byte == 3));
         assert!(view.is_unique());
     }

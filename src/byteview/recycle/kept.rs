@@ -42,8 +42,8 @@ pub(super) struct Pool {
     /// The bytes kept that were given back before that: what earlier batches
     /// left, the oldest in the pool.
     earlier: usize,
-    /// The bytes asked for since memory was last given back, up to the
-    /// [`limit`]: what the batch being read has of what may be kept.
+    /// The bytes asked for since memory was last kept, without those let go of
+    /// since: what the batch being read has.
     asked: usize,
 }
 
@@ -75,11 +75,20 @@ impl Pool {
     /// the end would hold all that lies free below it, many times the room and
     /// in no sum of what is kept, and which values are given back first is the
     /// caller's to choose.
+    ///
+    /// A value larger than `most` counts as any other: what is read after it
+    /// lies above it, until [`Self::let_go`] is told that it is gone.
     pub(super) fn ask(&mut self, class: usize, most: usize) -> bool {
-        // A limit is at most `isize::MAX`, a class far smaller.
-        let asked = self.asked + class_bytes(class);
-        self.asked = asked.min(most);
-        asked <= most
+        // All of it is memory in use, so the sum fits the address space.
+        self.asked += class_bytes(class);
+        self.asked <= most
+    }
+
+    /// Counts an allocation of `class` that [`Self::ask`] refused out of the
+    /// batch being read: its caller is done with it.
+    pub(super) fn let_go(&mut self, class: usize) {
+        // It may be of a batch before, of which nothing counts any more.
+        self.asked -= class_bytes(class).min(self.asked);
     }
 
     /// Takes `kept` out.
@@ -268,6 +277,13 @@ pub(super) fn take_from(shard: usize, class: usize) -> (Option<*mut u8>, bool) {
     let mut pool = POOLS[shard].lock();
     let start = pool.ask(class, limit());
     (pool.take(class), start)
+}
+
+/// Tells `shard` that memory of `class` asked of it, which is not kept, is no
+/// longer used (see [`Pool::let_go`]).
+#[expect(clippy::indexing_slicing, reason = "a shard is below SHARDS")]
+pub(super) fn let_go_of(shard: usize, class: usize) {
+    POOLS[shard].lock().let_go(class);
 }
 
 /// Keeps `memory`, of `class`, in `shard`, and hands back what no longer has

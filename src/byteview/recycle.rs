@@ -18,7 +18,7 @@
 
 use alloc::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 #[cfg(feature = "std")]
-use kept::{SHARDS, free_all, give_to, take_from};
+use kept::{SHARDS, free_all, give_to, let_go_of, take_from};
 
 /// The smallest value whose memory is kept, one page: smaller ones share their
 /// pages.
@@ -77,12 +77,13 @@ pub fn read_buffer_size() -> usize {
 /// than the value, so buffers of nearly one size serve each other.
 const STEPS: usize = 16;
 
-/// Where an allocation goes back to: the shard it was taken from, or
-/// [`PAST_ROOM`]. Seven bits: that is what a reference count leaves it.
+/// Where an allocation goes back to: the shard it was asked of, with
+/// [`PAST_ROOM`] if that does not keep it. Seven bits: that is what a reference
+/// count leaves it.
 pub(super) type Home = u8;
 
-/// The [`Home`] of memory asked for past the start of its batch, which goes
-/// back to the allocator, never to a shard.
+/// Set in the [`Home`] of memory asked for past the start of its batch, which
+/// goes back to the allocator: its shard is only told.
 #[cfg(feature = "std")]
 const PAST_ROOM: Home = 1 << 6;
 
@@ -134,7 +135,7 @@ pub(super) fn take(size: usize) -> (*mut u8, Home) {
         if let Some((class, _)) = class_of(size) {
             let (kept, start) = take_from(shard, class);
             if !start {
-                home = PAST_ROOM;
+                home |= PAST_ROOM;
             }
             if let Some(memory) = kept {
                 return (memory, home);
@@ -166,13 +167,14 @@ pub(super) unsafe fn give(memory: *mut u8, size: usize, home: Home) {
     #[cfg(not(feature = "std"))]
     let _: Home = home;
     #[cfg(feature = "std")]
-    if home & PAST_ROOM == 0
-        && let Some((class, _)) = class_of(size)
-    {
-        // SAFETY: `take` allocated the class's bytes, and the caller is done
-        // with them; what comes back is out of every shard.
-        unsafe { free_all(give_to(usize::from(home), memory, class)) };
-        return;
+    if let Some((class, _)) = class_of(size) {
+        if home & PAST_ROOM == 0 {
+            // SAFETY: `take` allocated the class's bytes, and the caller is
+            // done with them; what comes back is out of every shard.
+            unsafe { free_all(give_to(usize::from(home), memory, class)) };
+            return;
+        }
+        let_go_of(usize::from(home & !PAST_ROOM), class);
     }
     // SAFETY: allocated with this layout, and the caller is done with it.
     unsafe { dealloc(memory, layout(capacity(size))) };
