@@ -3351,7 +3351,8 @@ fn recover_blob_files(
     // A duplicate contributes nothing to the rebuild, but the report's two
     // channels make different claims about it, and health inferred from the
     // RETAINED copy would file a rotting duplicate as healthy. A FULLY PUNCHED
-    // file is not damaged — its relocation completed — so it counts as clean.
+    // file is not damaged — its relocation completed — so it counts as clean,
+    // and answers `false`: it holds nothing to choose it for.
     // The live-data frontier of one file: the manifest's COMMITTED value when
     // it survived — exact, free, and independent of whether the backend can
     // attribute zeros to a hole — else derived from the punch geometry. Single
@@ -3363,11 +3364,11 @@ fn recover_blob_files(
         }
     };
 
-    let opens_cleanly = |blob_id, blob_path: &std::path::Path| -> crate::Result<()> {
+    let opens_cleanly = |blob_id, blob_path: &std::path::Path| -> crate::Result<bool> {
         let frontier = match resolve_frontier(blob_id, blob_path)? {
             BlobFrontier::Whole => 0,
             BlobFrontier::Punched(f) => f,
-            BlobFrontier::FullyConsumed => return Ok(()),
+            BlobFrontier::FullyConsumed => return Ok(false),
         };
         // The digest is recomputed from THESE bytes, so it can only prove the
         // file is self-consistent — never that it is undamaged. Recovery then
@@ -3412,7 +3413,7 @@ fn recover_blob_files(
             #[cfg(zstd_any)]
             dict.as_ref(),
         )? {
-            Some(_) => Ok(()),
+            Some(_) => Ok(true),
             None => Err(crate::Error::InvalidHeader(
                 "blob frame validation failed on this copy",
             )),
@@ -3509,11 +3510,13 @@ fn recover_blob_files(
                     }
                     if whole.is_none() {
                         match opens_cleanly(blob_id, &candidate.1) {
-                            Ok(()) => whole = Some(k),
+                            Ok(true) => whole = Some(k),
                             // Not evidence about these bytes, and the choice it
                             // would steer decides which copy survives.
                             Err(e) if is_environmental(&e) => return Err(e),
-                            Err(_) => {}
+                            // Damaged, or punched out whole: another copy may
+                            // still hold what this one does not.
+                            Ok(false) | Err(_) => {}
                         }
                     }
                 }
@@ -3544,7 +3547,7 @@ fn recover_blob_files(
             // exclusion claims the file opened and verified, and calling an
             // unchecked duplicate healthy hides the corruption signal.
             match opens_cleanly(blob_id, &blob_path) {
-                Ok(()) => {
+                Ok(_) => {
                     let reason = format!("duplicate of blob file id {blob_id}");
                     discard.push((blob_path.clone(), reason.clone()));
                     excluded.push((blob_path, reason));
@@ -4004,6 +4007,10 @@ fn recover_blob_files(
                         )
                         .with_block_bytes(meta.block_entry_bytes - live.block_entry_bytes),
                     );
+                } else {
+                    // A copy tried before this one may have held nothing: what
+                    // it left to drop is here.
+                    rewrites.remove(&blob_id);
                 }
                 kept_paths.insert(blob_id, blob_path);
                 blob_files.push(bf);

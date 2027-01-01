@@ -445,7 +445,6 @@ fn splice_overrides(chunk_start: u64, chunk: &mut [u8], overrides: &[(u64, alloc
 /// # Errors
 ///
 /// Propagates the open / read failures of `path`.
-#[cfg(feature = "std")]
 pub(crate) fn checksum_from_with_zeroed(
     fs: &dyn Fs,
     path: &Path,

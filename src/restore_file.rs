@@ -633,14 +633,17 @@ impl FilesById {
 
 /// The first of `places`, those of one id, with what keeps an open from
 /// reading it; `None` when the open reads one of them. `read` gives what the
-/// open reads of a file, and where the part `expected` covers starts in it.
+/// open reads of a file, and where the part `expected` covers starts in it;
+/// `once_punched` the digest the file has with its damage punched out.
 ///
 /// Of several files of one id an open takes the one with the recorded digest,
-/// so one that reads and has another is not what it needs.
+/// as it is or once punched, so one that reads and has another is not what it
+/// needs.
 fn first_unreadable(
     places: Vec<Place>,
     expected: Checksum,
     read: impl Fn(&Path, &Arc<dyn Fs>) -> crate::Result<u64>,
+    once_punched: impl Fn(&Path, &Arc<dyn Fs>) -> crate::Result<Option<Checksum>>,
 ) -> crate::Result<Option<(Place, Error)>> {
     let several = places.len() > 1;
     let mut first = None;
@@ -650,7 +653,7 @@ fn first_unreadable(
                 let file = fs.open(&path, &FsOpenOptions::new().read(true))?;
                 let buf = &mut alloc::vec![0; DIGEST_CHUNK];
                 let got = digest_from(&*file, start, buf, |_| Ok(()))?;
-                if got != expected {
+                if got != expected && once_punched(&path, &fs)? != Some(expected) {
                     return Err(Error::ChecksumMismatch { got, expected });
                 }
             }
@@ -819,7 +822,7 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
         let several = places.len() > 1;
         // What an open reads of a table: its end, with the filter and index
         // it pins at this level, and of a cut one the index up to the cut.
-        let failure = first_unreadable(places, table.checksum, |path, fs| {
+        let read = |path: &Path, fs: &Arc<dyn Fs>| {
             let mut params = table_params(config, fs, path, table.id);
             params.pin_filter = config.filter_block_pinning_policy.get(level.into());
             params.pin_index = config.index_block_pinning_policy.get(level.into());
@@ -831,7 +834,14 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
                 Err(e) if !several && !e.is_environmental() => Ok(0),
                 start => start,
             }
-        })?;
+        };
+        let once_punched = |path: &Path, fs: &Arc<dyn Fs>| {
+            let Some(bound) = bound else {
+                return Ok(None);
+            };
+            Table::recover(table_params(config, fs, path, table.id))?.checksum_once_punched(bound)
+        };
+        let failure = first_unreadable(places, table.checksum, read, once_punched)?;
         if let Some(((path, fs), cause)) = failure {
             unreadable.push(UnreadableFile {
                 file: TreeFile::Table(table.id),
@@ -848,7 +858,8 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
     let dictionaries = config.current_zstd_dictionaries();
     for &(id, expected) in &recovery.blob_file_ids {
         let places = blob_files.take(id, &folder, &config.fs);
-        let failure = first_unreadable(places, expected, |path, fs| {
+        let start = recovery.blob_restrictions.get(&id).copied().unwrap_or(0);
+        let read = |path: &Path, fs: &Arc<dyn Fs>| {
             let file = fs.open(path, &FsOpenOptions::new().read(true))?;
             #[cfg_attr(
                 not(zstd_any),
@@ -861,8 +872,22 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
             if own_dictionary.is_none() {
                 dictionaries.for_compression(meta.compression)?;
             }
-            Ok(recovery.blob_restrictions.get(&id).copied().unwrap_or(0))
-        })?;
+            Ok(start)
+        };
+        let once_punched = |path: &Path, fs: &Arc<dyn Fs>| {
+            crate::vlog::recover_blob_file_from(
+                path,
+                id,
+                expected,
+                0,
+                fs,
+                start,
+                #[cfg(zstd_any)]
+                &dictionaries,
+            )?
+            .checksum_once_punched()
+        };
+        let failure = first_unreadable(places, expected, read, once_punched)?;
         if let Some(((path, _), cause)) = failure {
             unreadable.push(UnreadableFile {
                 file: TreeFile::BlobFile(id),

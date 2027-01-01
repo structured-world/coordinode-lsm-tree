@@ -738,6 +738,214 @@ fn repair_over_a_blob_file_punched_whole_keeps_the_rows_beside_its_values() -> c
     Ok(())
 }
 
+/// An intact copy of a blob file under another name keeps every row of a repair
+/// without the manifest, though the copy under the file's own name was punched
+/// out whole, and whatever a third copy lost.
+#[test]
+fn repair_over_a_blob_file_punched_whole_takes_an_intact_copy_of_it() -> crate::Result<()> {
+    for damaged_copy_too in [false, true] {
+        let mut scene = Scene::new(|fs| config(fs, Target::BlobFile))?;
+        for i in 0..KEYS {
+            scene.put(i, VALUE_LEN);
+        }
+        scene.flush()?;
+        let (file, _) = frame_of(scene.tree(), 0).unwrap();
+        let (path, data) = {
+            let version = scene.tree().current_version();
+            let blob = version.blob_files.get(file).unwrap();
+            let frames = u32::try_from(blob.frame_count()).unwrap();
+            let (start, _) = blob.frame_span(0).unwrap();
+            let (_, end) = blob.frame_span(frames - 1).unwrap();
+            (blob.path().to_path_buf(), (start, end - start))
+        };
+        scene.close();
+        other_paths::remove_manifest(&scene)?;
+
+        let intact = read_file(&*scene.fs, &path);
+        write_file(
+            &*scene.fs,
+            &path.with_file_name(format!("00{file}")),
+            &intact,
+        );
+        if damaged_copy_too {
+            // Ahead of the intact one in the order of names.
+            let copy = path.with_file_name(format!("0{file}"));
+            write_file(&*scene.fs, &copy, &intact);
+            damage_at(&*scene.fs, &copy, data.0 + data.1 / 2);
+        }
+        scene.fs.punch_hole(&path, data.0, data.1)?;
+
+        let report = (scene.config)(&scene.fs).repair_with_salvage(true)?;
+        scene.reopen()?;
+        for i in 0..KEYS {
+            assert_eq!(
+                scene.tree().get(key(i), SeqNo::MAX)?.as_deref(),
+                scene.truth(i, SeqNo::MAX).map(Vec::as_slice),
+                "a damaged copy too: {damaged_copy_too}, key {i}, {report:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A slice cut a file past its damage and recorded it without the damage, and
+/// the crash came before the damage was punched out. Returns the closed scene,
+/// the keys whose latest value is lost, the file, and its bytes from before the
+/// damage.
+fn crashed_before_the_punch(
+    target: Target,
+) -> crate::Result<(Scene, BTreeSet<u32>, crate::path::PathBuf, Vec<u8>)> {
+    let (mut scene, lost, file) = on_faulty_memory(target)?;
+    let (path, damaged_at) = {
+        let version = scene.tree().current_version();
+        match file {
+            TreeFile::Table(id) => {
+                let table = version.get_table(id).unwrap();
+                let block = table.punch_offset_for(&key(KEYS - 20))?;
+                ((*table.path).clone(), block + 100)
+            }
+            TreeFile::BlobFile(id) => {
+                let (_, frame) = frame_of(scene.tree(), KEYS - 21).unwrap();
+                let blob = version.blob_files.get(id).unwrap();
+                let (start, end) = blob.frame_span(frame).unwrap();
+                (blob.path().to_path_buf(), start + (end - start) / 2 - 20)
+            }
+        }
+    };
+    // Damaged once more the same way, the bytes are what they were.
+    let scratch = std::path::absolute("/undamaged").unwrap();
+    write_file(&*scene.fs, &scratch, &read_file(&*scene.fs, &path));
+    damage_at(&*scene.fs, &scratch, damaged_at);
+    let intact = read_file(&*scene.fs, &scratch);
+
+    scene
+        .tree()
+        .tree_config()
+        .fail_tight_after_first_slice
+        .store(true, core::sync::atomic::Ordering::SeqCst);
+    let unpunched = FaultRule::new(FaultOp::PunchHole, Fault::Error(ErrorKind::Other));
+    scene.injector.arm(unpunched);
+    let damaged = read_file(&*scene.fs, &path);
+    assert!(scene.compact_all().is_err(), "the pass stops");
+    scene.close();
+    scene.injector.clear();
+    assert!(
+        read_file(&*scene.fs, &path) == damaged,
+        "self-check: {target:?} is not punched"
+    );
+    Ok((scene, lost, path, intact))
+}
+
+/// Gives the closed tree a second copy of the file at `path`, holding `bytes`:
+/// a table in the folder of another route, a blob file under another spelling
+/// of its id.
+fn add_copy(
+    scene: &mut Scene,
+    target: Target,
+    path: &crate::path::Path,
+    bytes: &[u8],
+) -> crate::Result<()> {
+    match target {
+        Target::Table => {
+            let other = std::path::absolute("/other").unwrap();
+            let tables = other.join(crate::file::TABLES_FOLDER);
+            scene.fs.create_dir_all(&tables)?;
+            write_file(&*scene.fs, &tables.join(path.file_name().unwrap()), bytes);
+            scene.config = Box::new(move |fs| {
+                config(fs, target).level_routes(vec![crate::config::LevelRoute {
+                    levels: 3..4,
+                    path: other.clone(),
+                    fs: Arc::clone(fs),
+                }])
+            });
+        }
+        Target::BlobFile => {
+            let id = path.file_name().unwrap().to_str().unwrap();
+            write_file(&*scene.fs, &path.with_file_name(format!("0{id}")), bytes);
+        }
+    }
+    Ok(())
+}
+
+/// A tree that holds a second copy of the cut file opens after such a crash:
+/// the cut file is told by what it holds besides the damage, and the intact
+/// copy, which is not what was recorded, does not stand in the way.
+#[test]
+fn crash_before_the_damage_is_punched_opens_beside_an_intact_copy() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, lost, path, intact) = crashed_before_the_punch(target)?;
+        add_copy(&mut scene, target, &path, &intact)?;
+        let unreadable = (scene.config)(&scene.fs).unreadable_files()?;
+        assert!(unreadable.is_empty(), "{target:?}: {unreadable:?}");
+        for _ in 0..2 {
+            scene.reopen()?;
+            assert_lost_alone_fails(&scene, &lost, target, "crashed");
+        }
+        scene.compact_all()?;
+        scene.check(SeqNo::MAX, &lost)?;
+    }
+    Ok(())
+}
+
+/// A repair after such a crash takes the intact copy over the damaged one and
+/// loses nothing.
+#[test]
+fn repair_before_the_damage_is_punched_takes_an_intact_copy() -> crate::Result<()> {
+    for target in TARGETS {
+        let (mut scene, _, path, intact) = crashed_before_the_punch(target)?;
+        add_copy(&mut scene, target, &path, &intact)?;
+        (scene.config)(&scene.fs).repair_with_salvage(true)?;
+        scene.reopen()?;
+        scene.check(SeqNo::MAX, &BTreeSet::new())?;
+    }
+    Ok(())
+}
+
+/// The unfinished replacement of an interrupted repair does not keep the next
+/// repair after such a crash from running.
+#[test]
+fn repair_before_the_damage_is_punched_drops_an_abandoned_replacement() -> crate::Result<()> {
+    let (mut scene, _, path, intact) = crashed_before_the_punch(Target::Table)?;
+    let id = path.file_name().unwrap().to_str().unwrap();
+    let suffix = crate::file::REPAIR_TMP_SUFFIX;
+    let abandoned = path.with_file_name(format!("{id}{suffix}"));
+    write_file(&*scene.fs, &abandoned, &intact[..intact.len() / 2]);
+    (scene.config)(&scene.fs).repair_with_salvage(true)?;
+    scene.reopen()?;
+    assert!(!scene.fs.exists(&abandoned)?);
+    assert_eq!(
+        scene.tree().get(key(KEYS - 1), SeqNo::MAX)?.as_deref(),
+        scene.truth(KEYS - 1, SeqNo::MAX).map(Vec::as_slice),
+    );
+    Ok(())
+}
+
+/// A copy of the cut file damaged elsewhere too is not the recorded one: the
+/// tree is refused rather than opened on it.
+#[test]
+fn crash_before_the_damage_is_punched_refuses_copies_damaged_past_it() -> crate::Result<()> {
+    let (mut scene, _, path, intact) = crashed_before_the_punch(Target::BlobFile)?;
+    add_copy(&mut scene, Target::BlobFile, &path, &intact)?;
+    let id = path.file_name().unwrap().to_str().unwrap();
+    let (_, last) = {
+        let blob = crate::vlog::recover_blob_file(
+            &path,
+            id.parse().unwrap(),
+            crate::Checksum::from_raw(0),
+            0,
+            &scene.fs,
+            #[cfg(zstd_any)]
+            &crate::compression::ZstdDictionaries::new(),
+        )?;
+        let frames = u32::try_from(blob.frame_count()).unwrap();
+        blob.frame_span(frames - 1).unwrap()
+    };
+    damage_at(&*scene.fs, &path, last - 60);
+    let refused = scene.reopen();
+    assert!(matches!(refused, Err(Error::Unrecoverable)), "{refused:?}");
+    Ok(())
+}
+
 /// A checkpoint between the slices reads as the tree, and the pass finishes
 /// on it as on the tree.
 #[test]

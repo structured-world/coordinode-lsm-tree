@@ -44,10 +44,31 @@ impl BlobFile {
     /// heads, an offset and a length each, ascending.
     #[cfg(feature = "std")]
     pub(crate) fn lost_extents_from(&self, from: u64) -> alloc::vec::Vec<(u64, u64)> {
-        let frames = &self.0.frames;
-        let Some(lost) = self.lost_frames() else {
-            return alloc::vec::Vec::new();
+        self.lost_frames()
+            .map_or_else(Vec::new, |lost| self.extents_of(&lost, from))
+    }
+
+    /// The digest of the live rest with its frames that cannot be read back
+    /// punched out, `None` when there is none. They are not kept as lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read.
+    pub(crate) fn checksum_once_punched(&self) -> crate::Result<Option<crate::Checksum>> {
+        let Some(lost) = self.search_lost_frames(&|_| {})? else {
+            return Ok(None);
         };
+        let from = self.live_data_start();
+        let excised = self.extents_of(&lost, from);
+        // Frames carry no parity: one is intact or lost.
+        crate::file::checksum_from_with_zeroed(&*self.0.fs, &self.0.path, from, &[], &excised)
+            .map(|digest| Some(crate::Checksum::from_raw(digest)))
+    }
+
+    /// Where the frames of `lost` from byte `from` on lie, as
+    /// [`Self::lost_extents_from`] tells them.
+    fn extents_of(&self, lost: &LostFrames, from: u64) -> Vec<(u64, u64)> {
+        let frames = &self.0.frames;
         let extent = |&frame: &u32| {
             let (start, _) = self.frame_span(frame)?;
             let mut last = frame;

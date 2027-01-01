@@ -128,8 +128,8 @@ impl Table {
         self.find_lost_blocks_paced(None, &|_| Ok(true))
     }
 
-    /// The blocks that cannot be read back now.
-    fn search_lost_blocks(
+    /// The blocks that cannot be read back now, not kept.
+    pub(super) fn search_lost_blocks(
         &self,
         pace: Option<&Pacer>,
         link_adds_up: LinkAddsUp<'_>,

@@ -328,7 +328,9 @@ completed and only the file's removal lagged the crash, or a pass under
 `Config::salvage_on_compaction` relocated the prefix and punched out the rest,
 all of it damaged. The file does not tell which. In the second case tables still
 reference the lost values, so each table that lists the file is rewritten without
-the entries that point into it (below), keeping its other rows.
+the entries that point into it (below), keeping its other rows. Another copy of
+the same file that still holds its values is taken instead, and nothing is
+dropped.
 Recovery completes the drop instead of publishing an empty-suffix handle —
 whole-file metadata over zero live frames would leave a file blob GC's
 stale-byte arithmetic can never retire. No live data is discarded: the walk

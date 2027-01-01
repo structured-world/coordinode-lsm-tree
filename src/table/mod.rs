@@ -11733,6 +11733,20 @@ impl Table {
         if lost.links_fall_short() {
             return Ok(None);
         }
+        let recovered = self.frames_recovered_beside(cut, &lost)?;
+        Ok(recovered.map(|recovered| (lost, recovered)))
+    }
+
+    /// The frames from byte `cut` on that are damaged and recovered by their
+    /// parity, by offset, as they were written. `None` when a section besides
+    /// the data blocks is damaged past that.
+    #[cfg(feature = "std")]
+    #[expect(clippy::type_complexity, reason = "the overrides of a digest")]
+    fn frames_recovered_beside(
+        &self,
+        cut: u64,
+        lost: &lost_blocks::LostBlocks,
+    ) -> crate::Result<Option<Vec<(u64, Vec<u8>)>>> {
         // Starting the data walk past every block leaves the other sections.
         let mut recovered = match crate::verify::check_rest(self, self.data_section_len())? {
             crate::verify::RestBlocks::Readable(recovered) => recovered,
@@ -11755,7 +11769,7 @@ impl Table {
                 }
             }
         }
-        Ok(Some((lost, recovered)))
+        Ok(Some(recovered))
     }
 
     /// The view [`Self::reopen_restricted_with`] opens, whose rest from `lower`
@@ -12124,6 +12138,57 @@ impl Table {
         };
         crate::file::checksum_from_with_overrides(&*self.fs, &self.path, start, &[])
             .map(Checksum::from_raw)
+    }
+
+    /// [`Self::suffix_checksum_for`], to be told from `recorded`, the digest
+    /// the manifest holds for the table.
+    ///
+    /// A cut past damage is recorded with the digest the file has once the
+    /// damage is punched out ([`Self::cut_to`]), and a crash can come before
+    /// the punch. Where the bytes do not have the recorded digest, and have it
+    /// with the blocks that cannot be read back taken as punched, it is the one
+    /// returned. Every other byte then is a recorded one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::suffix_checksum_for`], and a failed search for the
+    /// blocks.
+    pub(crate) fn suffix_checksum_against(
+        &self,
+        bound: Option<&UserKey>,
+        recorded: Checksum,
+    ) -> crate::Result<Checksum> {
+        let on_disk = self.suffix_checksum_for(bound)?;
+        // no-std: a walk of the sections over `Fs`, as the blob files have.
+        #[cfg(feature = "std")]
+        if on_disk != recorded
+            && let Some(bound) = bound
+            && self.checksum_once_punched(bound)? == Some(recorded)
+        {
+            return Ok(recorded);
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = recorded;
+        Ok(on_disk)
+    }
+
+    /// The digest of the rest from `bound` on with its data blocks that cannot
+    /// be read back punched out. `None` when there is none, or other parts are
+    /// damaged too.
+    #[cfg(feature = "std")]
+    pub(crate) fn checksum_once_punched(&self, bound: &UserKey) -> crate::Result<Option<Checksum>> {
+        let rest = self.with_restriction(bound.clone());
+        // Searched without keeping what is found: this only compares.
+        let Some(lost) = rest.search_lost_blocks(None, &|_| Ok(true))? else {
+            return Ok(None);
+        };
+        let cut = rest.punch_offset()?;
+        let Some(recovered) = rest.frames_recovered_beside(cut, &lost)? else {
+            return Ok(None);
+        };
+        let excised = lost.extents_from(cut);
+        crate::file::checksum_from_with_zeroed(&*self.fs, &self.path, cut, &recovered, excised)
+            .map(|digest| Some(Checksum::from_raw(digest)))
     }
 
     /// Installs the tree-wide deletion pause used by checkpoints.

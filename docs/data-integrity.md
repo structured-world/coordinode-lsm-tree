@@ -305,7 +305,9 @@ blocks all stay.
   metadata, or in a filter or index the open pins. Each comes with its path, the
   digest a copy has to have, and what the open fails with. The call reads no file
   whole, except where several files bear one id, or an interrupted repair left a
-  replacement beside a table: an open tells those apart by their digests too. A table
+  replacement beside a table: an open tells those apart by their digests too. A file
+  a tight-space pass recorded without its damage, and a crash left with it, is told
+  by the digest it has with the damage punched out. A table
   whose replacement the open puts in its place is not listed. A dictionary the tree no
   longer holds is an error of the call, since no copy of a listed file would help.
   `Config::restore_file(file, copy)` puts each back.
