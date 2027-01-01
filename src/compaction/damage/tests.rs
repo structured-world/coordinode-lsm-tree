@@ -355,6 +355,66 @@ impl Scene {
     }
 }
 
+/// Copies the folder `path` of `from`, with all in it, to `to_path` of `to`.
+fn copy_folder(from: &dyn Fs, path: &Path, to: &dyn Fs, to_path: &Path) -> crate::Result<()> {
+    to.create_dir_all(to_path)?;
+    for entry in from.read_dir(path)? {
+        let to_path = to_path.join(&entry.file_name);
+        if entry.is_dir {
+            copy_folder(from, &entry.path, to, &to_path)?;
+        } else {
+            write_file(to, &to_path, &read_file(from, &entry.path));
+        }
+    }
+    Ok(())
+}
+
+/// A tree written once and closed, for cases that each change it: a case gets
+/// a copy of its own, and none sees what another did.
+struct Base {
+    fs: Arc<dyn Fs>,
+    written: BTreeMap<u32, Versions>,
+    seqno: SeqNo,
+}
+
+impl Base {
+    fn of(mut scene: Scene) -> Self {
+        scene.close();
+        Self {
+            fs: scene.fs,
+            written: scene.written,
+            seqno: scene.seqno,
+        }
+    }
+
+    /// A disk of its own with a copy of the tree.
+    fn disk(&self) -> crate::Result<MemFs> {
+        let disk = MemFs::new();
+        let folder = std::path::absolute("/db").unwrap();
+        copy_folder(&*self.fs, &folder, &disk, &folder)?;
+        Ok(disk)
+    }
+
+    fn scene(&self, config: impl Fn(&Arc<dyn Fs>) -> Config + 'static) -> crate::Result<Scene> {
+        let fault = FaultFs::new(self.disk()?);
+        let injector = fault.injector();
+        self.scene_on(Arc::new(fault), injector, config)
+    }
+
+    /// Opens the copy on `fs`, which is over a [`disk`](Self::disk).
+    fn scene_on(
+        &self,
+        fs: Arc<dyn Fs>,
+        injector: Arc<FaultInjector>,
+        config: impl Fn(&Arc<dyn Fs>) -> Config + 'static,
+    ) -> crate::Result<Scene> {
+        let mut scene = Scene::on(fs, injector, config)?;
+        scene.written = self.written.clone();
+        scene.seqno = self.seqno;
+        Ok(scene)
+    }
+}
+
 fn assert_damaged_at<T: core::fmt::Debug>(i: u32, read: &crate::Result<T>) {
     let Err(Error::Damaged(range)) = read else {
         panic!("key {i} is lost and reads as {read:?}");
@@ -775,11 +835,12 @@ fn block_read_back_the_second_time_is_not_marked() -> crate::Result<()> {
 /// whichever read it is, the ones that look for the damage included.
 #[test]
 fn refused_read_fails_the_compaction_and_marks_nothing() -> crate::Result<()> {
+    let base = Base::of(two_levels(Layout::Row)?);
     for damaged in [false, true] {
         for op in [FaultOp::Read, FaultOp::ReadAt] {
             let mut refused = 0;
             for skip in 0.. {
-                let scene = two_levels(Layout::Row)?;
+                let scene = base.scene(|fs| config_on(fs, Layout::Row))?;
                 let lost = if damaged {
                     scene.damage_block(&scene.table_in(0), 100)?
                 } else {
@@ -819,15 +880,17 @@ fn refused_read_fails_the_compaction_and_marks_nothing() -> crate::Result<()> {
 /// refusal, and does not go on with that part.
 #[test]
 fn search_refused_a_read_after_it_found_damage_fails_the_compaction() -> crate::Result<()> {
+    let mut scene = Scene::new(|fs| config_on(fs, Layout::Row))?;
+    for from in [0, 1] {
+        for i in (from..KEYS).step_by(2) {
+            scene.put(i, 150);
+        }
+        scene.flush()?;
+    }
+    let base = Base::of(scene);
     for damaged_first in [true, false] {
         for skip in 0.. {
-            let mut scene = Scene::new(|fs| config_on(fs, Layout::Row))?;
-            for from in [0, 1] {
-                for i in (from..KEYS).step_by(2) {
-                    scene.put(i, 150);
-                }
-                scene.flush()?;
-            }
+            let scene = base.scene(|fs| config_on(fs, Layout::Row))?;
             let version = scene.tree().current_version();
             let mut tables: Vec<_> = version.iter_tables().cloned().collect();
             drop(version);
@@ -989,28 +1052,17 @@ fn verify_integrity_passes_over_a_tree_with_marks() -> crate::Result<()> {
 /// Verifies the scene's files, copied to a real folder: the check reads them
 /// by path.
 fn assert_verified(scene: &mut Scene) -> crate::Result<()> {
-    fn copy(fs: &dyn Fs, from: &Path, to: &Path) -> crate::Result<()> {
-        std::fs::create_dir_all(to)?;
-        for entry in fs.read_dir(from)? {
-            let to = to.join(&entry.file_name);
-            if entry.is_dir {
-                copy(fs, &entry.path, &to)?;
-            } else {
-                std::fs::write(&to, read_file(fs, &entry.path))?;
-            }
-        }
-        Ok(())
-    }
     let folder = crate::get_tmp_folder();
+    let fs: Arc<dyn Fs> = Arc::new(crate::fs::StdFs);
     // Closed, so nothing removes a file from under the copy.
     scene.close();
-    copy(
+    copy_folder(
         &*scene.fs,
         &std::path::absolute("/db").unwrap(),
+        &*fs,
         folder.path(),
     )?;
     scene.reopen()?;
-    let fs: Arc<dyn Fs> = Arc::new(crate::fs::StdFs);
     let mut config = (scene.config)(&fs);
     config.path = folder.path().to_path_buf();
     let tree = config.open()?;

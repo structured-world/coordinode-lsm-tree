@@ -323,9 +323,13 @@ compaction can observe the consumed frames, so without the seed the file's
 charged objects could never reach its item count and blob GC could never
 retire it.
 
-Zeros through the *whole* data section mean the punch consumed every frame:
-the relocation completed and only the file's removal lagged the crash.
-Recovery completes that drop instead of publishing an empty-suffix handle —
+Zeros through the *whole* data section mean every frame is gone: the relocation
+completed and only the file's removal lagged the crash, or a pass under
+`Config::salvage_on_compaction` relocated the prefix and punched out the rest,
+all of it damaged. The file does not tell which. In the second case tables still
+reference the lost values, so each table that lists the file is rewritten without
+the entries that point into it (below), keeping its other rows.
+Recovery completes the drop instead of publishing an empty-suffix handle —
 whole-file metadata over zero live frames would leave a file blob GC's
 stale-byte arithmetic can never retire. No live data is discarded: the walk
 proved nothing live remains. If the removal fails, the repair fails with
@@ -587,8 +591,11 @@ pre-relocation SST left behind by a crash). A *restricted* survivor is
 rewritten like any other, with its bound re-imposed on the copy through the
 single path every salvage output funnels through — the rewrite re-emits the
 straddling block, so an unrestricted copy would resurrect the rows the
-restriction hides. One shape still sets a table aside, deterministically and
-with the original preserved: a table whose reference list cannot be read.
+restriction hides. A blob file with no record left to recover, its frames all
+damaged or all punched, costs the entries that reference it and nothing else of
+their tables. A table is still set aside, deterministically and with the original
+preserved, when its reference list cannot be read, or when it lists a blob file
+that is missing or cannot be opened.
 
 The blob publish and the table rewrites are separate steps, and the relocation
 is made **crash-consistent** by carrying nothing between runs. Each rewritten

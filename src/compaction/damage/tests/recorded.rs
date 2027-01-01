@@ -71,6 +71,50 @@ fn work_of_a_compaction_run_again_past_damage_holds_every_attempt() -> crate::Re
     Ok(())
 }
 
+/// The search for the damage adds up the blob links of every table of the tree.
+/// Those it reads from a file, of a table the compaction does not take in, are
+/// its work, and those kept from before are not.
+#[test]
+fn work_of_a_search_for_damage_holds_the_blob_links_it_reads() -> crate::Result<()> {
+    let compact = |links_kept: bool| {
+        let mut scene = Scene::new(|fs| Frames::Single.config(fs, Layout::Row))?;
+        for _ in 0..3 {
+            for i in 0..KEYS {
+                scene.put(i, 200);
+            }
+            scene.flush()?;
+            if scene.tree().table_count() == 1 {
+                scene.pull_down(0, 3)?;
+            }
+        }
+        scene.reopen()?;
+        let beside = scene.table_in(3);
+        let version = scene.tree().current_version();
+        let inputs: Vec<_> = version
+            .level(0)
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.iter())
+            .collect();
+        assert_eq!(inputs.len(), 2, "self-check: a merge of two tables");
+        for table in &inputs {
+            table.blob_links()?;
+        }
+        scene.damage_block(inputs[0], 100)?;
+        if links_kept {
+            assert_eq!(beside.blob_links()?.len(), 1, "self-check");
+        }
+        let size = beside.regions.linked_blob_files.unwrap().size();
+        drop(version);
+        let result = scene.pull_down(0, 2)?;
+        assert_eq!(result.damage_recorded, 1);
+        crate::Result::Ok((result.work.measured.read, u64::from(size)))
+    };
+    let ((kept, size), (read, _)) = (compact(true)?, compact(false)?);
+    assert_eq!(read - kept, size, "{read} read, {kept} with the links kept");
+    Ok(())
+}
+
 /// The attempt that failed reads its inputs back to find what is lost, and that
 /// is work too. Told by its size: beside the attempt that installed, the run
 /// read more than the inputs hold, which one attempt alone cannot.

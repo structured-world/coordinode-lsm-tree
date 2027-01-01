@@ -2540,8 +2540,10 @@ enum BlobFrontier {
     /// Live data begins at this byte offset; the `[data_start, offset)` prefix
     /// is punched.
     Punched(u64),
-    /// The punch consumed EVERY frame: the relocation completed and only the
-    /// file's removal lagged the crash. No live data remains.
+    /// EVERY frame is punched: relocated, or given up as damaged by a pass that
+    /// cut the file (`Config::salvage_on_compaction`), which nothing in the
+    /// file tells apart. No live data remains, but tables may still reference
+    /// the values given up.
     FullyConsumed,
 }
 
@@ -2572,7 +2574,8 @@ enum BlobFrontier {
 /// unpunched prefix is superseded by relocated copies and reclaimed later, the
 /// same safe fallback the SST path takes for a committed-but-unpunched slice.
 /// Zeros through the whole data section are [`BlobFrontier::FullyConsumed`]:
-/// a completed relocation whose file removal lagged the crash.
+/// a completed relocation whose file removal lagged the crash, or one whose
+/// remaining frames were all damaged and punched out with the prefix.
 ///
 /// # Errors
 ///
@@ -3644,9 +3647,11 @@ fn recover_blob_files(
             Ok(BlobFrontier::Whole) => 0,
             Ok(BlobFrontier::Punched(f)) => f,
             Ok(BlobFrontier::FullyConsumed) => {
-                // Every frame is punched away: the relocation that consumed
-                // this file completed, only its removal lagged the crash.
-                // QUEUE that lagged drop for after the commit instead of
+                // Every frame is punched away: relocated, with only the file's
+                // removal lagging the crash, or given up as damaged while a
+                // table still references it. That table loses those rows
+                // alone, not the ones beside them.
+                // QUEUE the lagged drop for after the commit instead of
                 // finishing it here: the pre-commit scan is read-only on
                 // purpose — an abort before the commit (a cancellation, a
                 // transient failure on a later file) must leave the directory
@@ -3661,13 +3666,14 @@ fn recover_blob_files(
                 // post-commit removal failing fails the repair, exactly as
                 // the immediate removal used to.
                 log::info!(
-                    "blob file {blob_id} at {}: its punch consumed every frame — \
-                     queueing the relocation's lagged file drop for after the commit",
+                    "blob file {blob_id} at {}: every frame of it is punched, \
+                     queueing its drop for after the commit",
                     blob_path.display(),
                 );
+                rewrites.insert(blob_id, crate::salvage::BlobFileRewrite::KEEPS_NONE);
                 discard.push((
                     blob_path,
-                    "fully punched blob file: a completed relocation's lagged drop".to_string(),
+                    "fully punched blob file: no live data is left in it".to_string(),
                 ));
                 continue;
             }
@@ -3831,10 +3837,12 @@ fn recover_blob_files(
             })();
             let (bf, report) = match salvage {
                 Ok(Some(pair)) => pair,
-                // Nothing recoverable, or a persistent failure: report it and
-                // queue its removal — exactly like any other unreadable blob.
+                // Nothing recoverable: report it and queue its removal, as for
+                // any other unreadable blob. The walk read it to its end, so
+                // the rows referencing it are lost, and only they.
                 Ok(None) => {
                     remove_temp(config, &temp)?;
+                    rewrites.insert(blob_id, crate::salvage::BlobFileRewrite::KEEPS_NONE);
                     let e = crate::Error::InvalidHeader(
                         "blob value frames failed validation and no record was recoverable",
                     );
@@ -3962,6 +3970,7 @@ fn recover_blob_files(
                         if !bf.is_frame_boundary(frontier) {
                             return Err(crate::Error::InvalidHeader("BlobFile"));
                         }
+                        rewrites.insert(blob_id, crate::salvage::BlobFileRewrite::KEEPS_NONE);
                         discard.push((
                             blob_path,
                             "blob file consumed to its data end: a completed relocation's \
@@ -5354,8 +5363,8 @@ fn open_whole(
 }
 
 /// Whether every blob file `table` refers to yields something, so that the
-/// blob stage of the repair will not leave the table out for one of them. A
-/// list of them that does not read answers no.
+/// blob stage of the repair will not leave out the table, or every row of it
+/// that refers to one of them. A list of them that does not read answers no.
 ///
 /// # Errors
 ///
@@ -8239,9 +8248,10 @@ fn rebuild_from_scan(
                 }
             };
             // A referenced id is unrecoverable only when the scan neither kept
-            // it NOR salvaged it into a replacement: a `Remap` entry means the
-            // records live on under a fresh id, and the rewrite below
-            // retargets this table's handles at it.
+            // it NOR says how to rewrite the handles into it: a `Remap` entry
+            // means the records live on under a fresh id, which the rewrite
+            // below retargets this table's handles at, and a file without a
+            // live record left takes only the rows that reference it.
             if let Some(l) = links.as_ref().and_then(|links| {
                 links.iter().find(|l| {
                     !blob_file_list.contains_key(l.blob_file_id)
@@ -8257,18 +8267,18 @@ fn rebuild_from_scan(
                 continue;
             }
             // Whether this table's handles must be rewritten: any reference to
-            // a SALVAGED blob file (its records moved to a fresh id), or a
-            // handle that actually lies below a punched blob's frontier (a
-            // pre-relocation SST file left behind by a crash — the id-presence
-            // check cannot see it).
+            // a blob file the rebuilt tree does not have (its records moved to
+            // a fresh id, or none is left), or a handle that actually lies
+            // below a punched blob's frontier (a pre-relocation SST file left
+            // behind by a crash — the id-presence check cannot see it). In the
+            // first case the list of references alone is reason enough: a cut
+            // table may list a file only its hidden rows point into.
             let mut needs_rewrite = false;
             if let Some(links) = &links {
-                if links.iter().any(|l| {
-                    matches!(
-                        blob_rewrites.get(&l.blob_file_id),
-                        Some(crate::salvage::BlobFileRewrite::Remap { .. })
-                    )
-                }) {
+                if links
+                    .iter()
+                    .any(|l| !blob_file_list.contains_key(l.blob_file_id))
+                {
                     needs_rewrite = true;
                 } else if !punched_frontiers.is_empty()
                     && links

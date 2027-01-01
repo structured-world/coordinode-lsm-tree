@@ -997,6 +997,7 @@ impl Version {
     ///
     /// `false` also where that cannot be told: the links of a table a
     /// tight-space pass cut count the values its outputs took over too.
+    /// `pace` is told of the links this reads.
     ///
     /// # Errors
     ///
@@ -1006,6 +1007,7 @@ impl Version {
         &self,
         id: TableId,
         link: &crate::table::writer::LinkedFile,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
     ) -> crate::Result<bool> {
         let Some(file) = self.blob_files.get(link.blob_file_id) else {
             return Ok(false);
@@ -1049,7 +1051,7 @@ impl Version {
             return Ok(false);
         }
         for table in self.iter_tables().filter(|table| table.id() != id) {
-            let links = match table.blob_links() {
+            let links = match table.blob_links_paced(pace) {
                 Ok(links) => links,
                 Err(e) if e.is_block_damage() => return Ok(false),
                 Err(e) => return Err(e),

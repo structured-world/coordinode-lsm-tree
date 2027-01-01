@@ -165,6 +165,10 @@ pub enum BlobFileRewrite {
 }
 
 impl BlobFileRewrite {
+    /// The rewrite for a blob file with no live record left: every handle into
+    /// it goes. Frames are counted from 0 in a `u32`, so none has this number.
+    pub(crate) const KEEPS_NONE: Self = Self::DropBelow(u32::MAX);
+
     /// Whether the record `vhandle` names still exists under this rewrite.
     pub(crate) fn keeps(&self, vhandle: &crate::vlog::ValueHandle) -> bool {
         match self {

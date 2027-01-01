@@ -370,8 +370,9 @@ fn find_damage(opts: &Options, payload: &CompactionPayload) -> crate::Result<()>
     let mut found = false;
     for &id in &payload.table_ids {
         if let Some(table) = version.get_table(id)
-            && let Some(lost) =
-                table.find_lost_blocks_paced(Some(&pace), &|link| version.accounts_for(id, link))?
+            && let Some(lost) = table.find_lost_blocks_paced(Some(&pace), &|link| {
+                version.accounts_for(id, link, Some(&*pace))
+            })?
             && !passed_over
                 .blocks_of(table)
                 .is_some_and(|known| known.include(&lost))
@@ -3645,7 +3646,7 @@ fn run_tight_space_compaction(
                         }
                         _ => boundary.clone(),
                     };
-                    let link_adds_up = |link: &_| before_slice.accounts_for(view.id(), link);
+                    let link_adds_up = |link: &_| before_slice.accounts_for(view.id(), link, None);
                     let (restricted, excised) =
                         view.cut_to(bound, salvage.then_some(&link_adds_up))?;
                     if !excised.is_empty() {

@@ -846,6 +846,14 @@ impl Table {
     /// When the section cannot be read or parsed; nothing is kept then, so a
     /// later call reads it again.
     pub fn blob_links(&self) -> crate::Result<&[LinkedFile]> {
+        self.blob_links_paced(None)
+    }
+
+    /// [`Self::blob_links`], `pace` told of the read when they are not kept yet.
+    pub(crate) fn blob_links_paced(
+        &self,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
+    ) -> crate::Result<&[LinkedFile]> {
         self.0
             .blob_links
             .get_or_try_init(|| {
@@ -853,7 +861,7 @@ impl Table {
                 // this once only: it is taken without promoting or caching it,
                 // which keeps a statistics call over every table from churning
                 // the descriptors the workload is using.
-                let links = self.untraced_blob_file_references(None)?;
+                let links = self.untraced_blob_file_references(pace)?;
                 Ok(links.unwrap_or_default().into_boxed_slice().into())
             })
             .map(|links| &**links)

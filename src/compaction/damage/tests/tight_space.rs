@@ -31,10 +31,15 @@ fn config(fs: &Arc<dyn Fs>, target: Target) -> Config {
 }
 
 pub(super) fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
+    leave_room(tree, 4)
+}
+
+/// Leaves room for one part in `parts` of what the tree takes.
+fn leave_room(tree: &AnyTree, parts: u64) -> crate::Result<()> {
     let used = tree.storage_stats()?.used_bytes;
     let limit = |c: &mut crate::runtime_config::RuntimeConfig| {
         c.storage_admission_check = true;
-        c.storage_limit_bytes = Some(used + used / 4);
+        c.storage_limit_bytes = Some(used + used / parts);
         c.tight_space_compaction = true;
     };
     match tree {
@@ -43,15 +48,13 @@ pub(super) fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
     }
 }
 
-/// A tree whose next major compaction runs in slices, over damage near the
-/// end of its keys. Returns the keys whose latest value is lost, and the
-/// damaged file.
-fn damaged_and_short_of_space(
-    fs: Arc<dyn Fs>,
-    injector: Arc<FaultInjector>,
-    target: Target,
-) -> crate::Result<(Scene, BTreeSet<u32>, TreeFile)> {
-    let mut scene = Scene::on(fs, injector, move |fs| config(fs, target))?;
+/// The tree [`damaged_and_short_of_space`] damages, as a power loss after its
+/// close leaves it.
+fn overlapping_versions(target: Target) -> crate::Result<Base> {
+    let crash = CrashFs::new(MemFs::new());
+    let fault = FaultFs::new(crash.clone());
+    let injector = fault.injector();
+    let mut scene = Scene::on(Arc::new(fault), injector, move |fs| config(fs, target))?;
     for i in 0..KEYS {
         scene.put(i, VALUE_LEN);
     }
@@ -63,10 +66,23 @@ fn damaged_and_short_of_space(
     if target == Target::BlobFile {
         scene.compact_all()?;
     }
-
     // The close names the flushed tables in the manifest: one it does not name
     // is taken back after a crash only while it reads whole.
-    scene.reopen()?;
+    let base = Base::of(scene);
+    crash.crash();
+    Ok(base)
+}
+
+/// The copy of `base` on `fs`, whose next major compaction runs in slices, over damage
+/// near the end of its keys. Returns the keys whose latest value is lost, and
+/// the damaged file.
+fn damaged_and_short_of_space(
+    base: &Base,
+    fs: Arc<dyn Fs>,
+    injector: Arc<FaultInjector>,
+    target: Target,
+) -> crate::Result<(Scene, BTreeSet<u32>, TreeFile)> {
+    let scene = base.scene_on(fs, injector, move |fs| config(fs, target))?;
     make_space_tight(scene.tree())?;
 
     let (lost, file) = match target {
@@ -92,9 +108,10 @@ fn damaged_and_short_of_space(
 }
 
 fn on_faulty_memory(target: Target) -> crate::Result<(Scene, BTreeSet<u32>, TreeFile)> {
-    let fault = FaultFs::new(MemFs::new());
+    let base = overlapping_versions(target)?;
+    let fault = FaultFs::new(base.disk()?);
     let injector = fault.injector();
-    damaged_and_short_of_space(Arc::new(fault), injector, target)
+    damaged_and_short_of_space(&base, Arc::new(fault), injector, target)
 }
 
 /// Whether the version of `i` a read is to return is known to be lost: a block
@@ -650,6 +667,77 @@ fn salvaging_repair_between_slices_keeps_every_other_key() -> crate::Result<()> 
     Ok(())
 }
 
+/// A slice that punches out all a blob file still held leaves a table whose
+/// other rows are whole: a repair, with the manifest or without one, loses the
+/// rows of the lost values alone, not the inline rows beside them nor those of
+/// other blob files.
+#[test]
+fn repair_over_a_blob_file_punched_whole_keeps_the_rows_beside_its_values() -> crate::Result<()> {
+    let is_inline = |i: u32| i % 4 == 3;
+    for manifest_lost in [true, false] {
+        let fault = FaultFs::new(MemFs::new());
+        let injector = fault.injector();
+        let mut scene = Scene::on(Arc::new(fault), injector, |fs| config(fs, Target::BlobFile))?;
+        for i in 0..KEYS {
+            scene.put(i, if is_inline(i) { 20 } else { VALUE_LEN });
+        }
+        scene.flush()?;
+        for i in (0..KEYS).step_by(2) {
+            scene.put(i, VALUE_LEN);
+        }
+        scene.flush()?;
+        scene.compact_all()?;
+        scene.reopen()?;
+        leave_room(scene.tree(), 10)?;
+
+        // All the first file holds but the values of the first keys.
+        let (file, _) = frame_of(scene.tree(), 1).unwrap();
+        let path = {
+            let version = scene.tree().current_version();
+            version.blob_files.get(file).unwrap().path().to_path_buf()
+        };
+        let mut lost = BTreeSet::new();
+        for i in (21..KEYS).step_by(4) {
+            if !lost.contains(&i) {
+                lost.extend(damage_frame(&scene, i));
+            }
+        }
+
+        scene
+            .tree()
+            .tree_config()
+            .fail_tight_after_first_slice
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(scene.compact_all().is_err(), "the pass stops");
+        let referenced = lost
+            .iter()
+            .filter(|&&i| frame_of(scene.tree(), i).is_some_and(|(of, _)| of == file))
+            .count();
+        assert!(referenced > 0, "self-check: lost values past the cut");
+        assert!(scene.fs.exists(&path)?, "self-check: the file is there");
+        scene.tree = None;
+        if manifest_lost {
+            other_paths::remove_manifest(&scene)?;
+        }
+
+        let report = (scene.config)(&scene.fs).repair_with_salvage(true)?;
+        scene.reopen()?;
+        for i in 0..KEYS {
+            let read = scene.tree().get(key(i), SeqNo::MAX);
+            if lost.contains(&i) {
+                assert!(!matches!(read, Ok(Some(_))), "lost key {i} reads {read:?}");
+                continue;
+            }
+            assert_eq!(
+                read?.as_deref(),
+                scene.truth(i, SeqNo::MAX).map(Vec::as_slice),
+                "manifest lost: {manifest_lost}, key {i}, {report:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A checkpoint between the slices reads as the tree, and the pass finishes
 /// on it as on the tree.
 #[test]
@@ -706,7 +794,10 @@ fn digest_of(bytes: &[u8]) -> crate::Checksum {
 #[test]
 fn power_loss_at_any_sync_of_a_pass_over_damage_leaves_a_tree_that_opens() -> crate::Result<()> {
     for target in TARGETS {
-        let (scene, ..) = on_faulty_memory(target)?;
+        let base = overlapping_versions(target)?;
+        let fault = FaultFs::new(base.disk()?);
+        let injector = fault.injector();
+        let (scene, ..) = damaged_and_short_of_space(&base, Arc::new(fault), injector, target)?;
         drop(scene.injector.take_syncs());
         scene.compact_all()?;
         let syncs = scene.injector.take_syncs().len();
@@ -714,11 +805,11 @@ fn power_loss_at_any_sync_of_a_pass_over_damage_leaves_a_tree_that_opens() -> cr
 
         for kept in 0..=syncs {
             let case = format!("{target:?}, sync {kept} of {syncs}");
-            let crash = CrashFs::new(MemFs::new());
+            let crash = CrashFs::new(base.disk()?);
             let fault = FaultFs::new(crash.clone());
             let injector = fault.injector();
             let (mut scene, lost, _) =
-                damaged_and_short_of_space(Arc::new(fault), injector, target)?;
+                damaged_and_short_of_space(&base, Arc::new(fault), injector, target)?;
             if kept < syncs {
                 scene.injector.power_off_after_syncs(kept);
             }

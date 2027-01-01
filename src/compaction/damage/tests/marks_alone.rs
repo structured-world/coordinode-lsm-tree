@@ -52,27 +52,26 @@ fn split(layout: Layout, watermark: SeqNo) -> crate::Result<(Scene, u32, BTreeSe
         };
         scene.tree().compact(Arc::new(strategy), watermark)
     };
-    let written = || -> crate::Result<Scene> {
-        let mut scene = Scene::new(move |fs| {
-            config_on(fs, layout)
-                .columnar_row_group_size_policy(BlockSizePolicy::all(1_024))
-                .compaction_threads(4)
-                .subcompaction_min_bytes(0)
-        })?;
-        // Each row fills a block, so a block ends with each table.
-        for i in 0..KEYS {
-            scene.put(i, 1_100);
-        }
-        scene.flush()?;
-        // Where the next compaction splits.
-        merge_all(&scene, 4_096)?;
-        for i in 0..KEYS {
-            scene.put(i, 1_100);
-        }
-        scene.flush()?;
-        Ok(scene)
+    let config = move |fs: &Arc<dyn Fs>| {
+        config_on(fs, layout)
+            .columnar_row_group_size_policy(BlockSizePolicy::all(1_024))
+            .compaction_threads(4)
+            .subcompaction_min_bytes(0)
     };
-    let intact = written()?;
+    let mut scene = Scene::new(config)?;
+    // Each row fills a block, so a block ends with each table.
+    for i in 0..KEYS {
+        scene.put(i, 1_100);
+    }
+    scene.flush()?;
+    // Where the next compaction splits.
+    merge_all(&scene, 4_096)?;
+    for i in 0..KEYS {
+        scene.put(i, 1_100);
+    }
+    scene.flush()?;
+    let base = Base::of(scene);
+    let intact = base.scene(config)?;
     merge_all(&intact, u64::MAX)?;
     let ends: Vec<_> = intact
         .tree()
@@ -83,7 +82,7 @@ fn split(layout: Layout, watermark: SeqNo) -> crate::Result<(Scene, u32, BTreeSe
     assert!(ends.len() > 2, "self-check: split in {ends:?}");
     let end = *ends.iter().min().unwrap();
 
-    let scene = written()?;
+    let scene = base.scene(config)?;
     let lost: BTreeSet<u32> = (end + 1..KEYS).collect();
     for table in scene.tree().current_version().iter_tables() {
         let range = &table.metadata.key_range;
