@@ -37,34 +37,73 @@ pub(crate) enum BlockIndexIterImpl {
     Full(self::full::Iter),
     Volatile(self::volatile::Iter),
     TwoLevel(self::two_level::Iter),
+    PastLost(alloc::boxed::Box<PastLost>),
+}
+
+/// A walk that leaves out the blocks known to be unreadable: a compaction's
+/// alone, which records what they held as lost.
+pub(crate) struct PastLost {
+    walk: BlockIndexIterImpl,
+    lost: alloc::sync::Arc<super::lost_blocks::LostBlocks>,
+}
+
+impl PastLost {
+    /// The next handle `pull` takes from the walk that is of no lost block.
+    fn readable(
+        &mut self,
+        mut pull: impl FnMut(&mut BlockIndexIterImpl) -> Option<crate::Result<KeyedBlockHandle>>,
+    ) -> Option<crate::Result<KeyedBlockHandle>> {
+        loop {
+            match pull(&mut self.walk)? {
+                Ok(handle) if self.lost.contains(handle.offset().0) => {}
+                other => return Some(other),
+            }
+        }
+    }
 }
 
 impl BlockIndexIterImpl {
+    /// This walk without the blocks of `lost`.
+    #[must_use]
+    pub(crate) fn past_lost(self, lost: alloc::sync::Arc<super::lost_blocks::LostBlocks>) -> Self {
+        Self::PastLost(alloc::boxed::Box::new(PastLost { walk: self, lost }))
+    }
+
     /// This walk with its block loads charged as `charge` says, for a walk
     /// that is not a caller's read: opening, verifying or reclaiming a table,
     /// compaction, a scrub, a report.
     #[must_use]
     pub(crate) fn with_charge(mut self, charge: crate::table::util::ReadCharge) -> Self {
-        match &mut self {
+        self.set_charge(charge);
+        self
+    }
+
+    fn set_charge(&mut self, charge: crate::table::util::ReadCharge) {
+        match self {
             Self::Volatile(i) => i.charge = charge,
             Self::TwoLevel(i) => i.charge = charge,
             // A pinned index loads nothing while it is walked.
             Self::Full(_) => {}
+            Self::PastLost(i) => i.walk.set_charge(charge),
         }
-        self
     }
 
     /// This walk with every block it reads from the file paced by `pace`,
     /// told the bytes just before each read is made.
     #[must_use]
     pub(crate) fn with_pace(mut self, pace: crate::table::util::Pacer) -> Self {
-        match &mut self {
+        self.set_pace(pace);
+        self
+    }
+
+    fn set_pace(&mut self, pace: crate::table::util::Pacer) {
+        match self {
             Self::Volatile(i) => i.pace = Some(pace),
             Self::TwoLevel(i) => i.pace = Some(pace),
             // A pinned index loads nothing while it is walked.
             Self::Full(_) => {}
+            Self::PastLost(i) => i.walk.set_pace(pace),
         }
-        self
     }
 
     /// [`Iterator::next`], an index block read from the file taken through
@@ -77,6 +116,7 @@ impl BlockIndexIterImpl {
             Self::Full(i) => i.next(),
             Self::Volatile(i) => i.next_with(fd),
             Self::TwoLevel(i) => i.next_with(fd),
+            Self::PastLost(i) => i.readable(|walk| walk.next_with(fd)),
         }
     }
 
@@ -90,6 +130,7 @@ impl BlockIndexIterImpl {
             Self::Full(i) => i.next_back(),
             Self::Volatile(i) => i.next_back_with(fd),
             Self::TwoLevel(i) => i.next_back_with(fd),
+            Self::PastLost(i) => i.readable(|walk| walk.next_back_with(fd)),
         }
     }
 }
@@ -100,6 +141,7 @@ impl BlockIndexIter for BlockIndexIterImpl {
             Self::Full(i) => i.rewind(),
             Self::Volatile(i) => i.rewind(),
             Self::TwoLevel(i) => i.rewind(),
+            Self::PastLost(i) => i.walk.rewind(),
         }
     }
 
@@ -108,6 +150,7 @@ impl BlockIndexIter for BlockIndexIterImpl {
             Self::Full(i) => i.seek_lower(key, seqno),
             Self::Volatile(i) => i.seek_lower(key, seqno),
             Self::TwoLevel(i) => i.seek_lower(key, seqno),
+            Self::PastLost(i) => i.walk.seek_lower(key, seqno),
         }
     }
 
@@ -116,6 +159,7 @@ impl BlockIndexIter for BlockIndexIterImpl {
             Self::Full(i) => i.seek_upper(key, seqno),
             Self::Volatile(i) => i.seek_upper(key, seqno),
             Self::TwoLevel(i) => i.seek_upper(key, seqno),
+            Self::PastLost(i) => i.walk.seek_upper(key, seqno),
         }
     }
 }
@@ -128,6 +172,7 @@ impl Iterator for BlockIndexIterImpl {
             Self::Full(i) => i.next(),
             Self::Volatile(i) => i.next(),
             Self::TwoLevel(i) => i.next(),
+            Self::PastLost(i) => i.readable(Iterator::next),
         }
     }
 }
@@ -138,6 +183,7 @@ impl DoubleEndedIterator for BlockIndexIterImpl {
             Self::Full(i) => i.next_back(),
             Self::Volatile(i) => i.next_back(),
             Self::TwoLevel(i) => i.next_back(),
+            Self::PastLost(i) => i.readable(DoubleEndedIterator::next_back),
         }
     }
 }

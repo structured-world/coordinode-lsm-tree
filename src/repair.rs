@@ -2540,8 +2540,10 @@ enum BlobFrontier {
     /// Live data begins at this byte offset; the `[data_start, offset)` prefix
     /// is punched.
     Punched(u64),
-    /// The punch consumed EVERY frame: the relocation completed and only the
-    /// file's removal lagged the crash. No live data remains.
+    /// EVERY frame is punched: relocated, or given up as damaged by a pass that
+    /// cut the file (`Config::salvage_on_compaction`), which nothing in the
+    /// file tells apart. No live data remains, but tables may still reference
+    /// the values given up.
     FullyConsumed,
 }
 
@@ -2558,13 +2560,12 @@ enum BlobFrontier {
 /// `frontier`.
 ///
 /// Anchoring is structural, never length-based: a zeroed run counts only when a
-/// frame decodes cleanly at its end, so a zero-filled value payload inside the
-/// live suffix (stepped over by frame framing) can never move the frontier. A
-/// partially completed punch (a crash mid-reclaim can leave intact-but-consumed
-/// frames between holes) is walked hole-by-hole, and the frontier is the end of
-/// the LAST zeroed run the anchored walk reaches. Non-zero bytes that fail to
-/// decode end the walk at the last anchored frontier: content corruption is not
-/// punch geometry, and it surfaces exactly as it would on an unpunched file.
+/// frame decodes cleanly at its end. The run at the data start is the only one
+/// that places the frontier: a hole further in is a damaged frame punched out of
+/// the part still live (`Config::salvage_on_compaction`), and the frames before
+/// it are read. It surfaces through validation, as any lost frame does, and so
+/// does a prefix only partly reclaimed: the consumed frames it still holds are
+/// superseded by their relocated copies, as those of an unpunched prefix are.
 ///
 /// Returns [`BlobFrontier::Whole`] when the first data byte is non-zero: the
 /// punch always starts at the data start, so an unpunched file — including one
@@ -2573,7 +2574,8 @@ enum BlobFrontier {
 /// unpunched prefix is superseded by relocated copies and reclaimed later, the
 /// same safe fallback the SST path takes for a committed-but-unpunched slice.
 /// Zeros through the whole data section are [`BlobFrontier::FullyConsumed`]:
-/// a completed relocation whose file removal lagged the crash.
+/// a completed relocation whose file removal lagged the crash, or one whose
+/// remaining frames were all damaged and punched out with the prefix.
 ///
 /// # Errors
 ///
@@ -2646,31 +2648,29 @@ fn derive_blob_frontier(
     // Whether frame `at` reads as zeros through, as a punched frame does.
     let zeroed =
         |at: usize| -> crate::Result<bool> { Ok(frame_bytes(at)?.iter().all(|b| *b == 0)) };
-    // How many frames the value at `at` takes when it checks as stored, its
-    // codec not needed for that: a head with its chunks, which follow it as
-    // frames of the index and check by its table; `None` when it does not.
-    let intact = |at: usize| -> crate::Result<Option<usize>> {
+    // Whether the value at `at` checks as stored, its codec not needed for
+    // that: a head with its chunks, which follow it as frames of the index and
+    // check by its table.
+    let intact = |at: usize| -> crate::Result<bool> {
         use crate::vlog::blob_file::frame::{FrameKind, check_chunk, head_chunks, verify_frame};
         // A chunk is its value's bytes with no header: what it checks as is
         // the writer's payload, never a frame of the file to anchor on.
         if starts.is_chunk(at) {
-            return Ok(None);
+            return Ok(false);
         }
         let bytes = frame_bytes(at)?;
         let checked = verify_frame(&bytes).and_then(|header| {
-            if header.kind != FrameKind::Head {
-                return Ok(1);
+            if header.kind == FrameKind::Head {
+                for (n, spec) in head_chunks(&bytes)?.iter().enumerate() {
+                    check_chunk(spec, &frame_bytes(at + 1 + n)?)?;
+                }
             }
-            let table = head_chunks(&bytes)?;
-            for (n, spec) in table.iter().enumerate() {
-                check_chunk(spec, &frame_bytes(at + 1 + n)?)?;
-            }
-            Ok(1 + table.len())
+            Ok(())
         });
         match checked {
-            Ok(frames) => Ok(Some(frames)),
+            Ok(()) => Ok(true),
             Err(e) if is_environmental(&e) => Err(e),
-            Err(_) => Ok(None),
+            Err(_) => Ok(false),
         }
     };
 
@@ -2695,71 +2695,25 @@ fn derive_blob_frontier(
         Ok(fs.extent_contains_hole(path, from, to - from)? == Some(true))
     };
 
-    // The last structure-anchored frontier: committed only once a frame has
-    // decoded cleanly at a zeroed run's end. Zero = no run was ever anchored,
-    // which reports the file whole (an unproven punch is content, not
-    // geometry).
-    let committed = |c: u64| {
-        if c == 0 {
-            BlobFrontier::Whole
-        } else {
-            BlobFrontier::Punched(c)
-        }
-    };
     let mut at = 0;
-    let mut anchored: u64 = 0;
-    loop {
-        let run_start = start_of(at);
-        while at < frames && zeroed(at)? {
-            at += 1;
-        }
-        let run_end = start_of(at);
-        // An UNRECLAIMED run is destroyed content, not geometry: stop at the
-        // last proven frontier and let validation surface the damage exactly as
-        // it would on an unpunched file.
-        if !is_reclaimed(run_start, run_end)? {
-            return Ok(committed(anchored));
-        }
-        if at == frames {
-            // Zeros to the section end. Only a completed relocation when
-            // NOTHING was anchored below them: reclaim punches the consumed
-            // prefix top-down from the data start, so a zeroed tail that
-            // FOLLOWS intact anchored frames cannot be punch geometry; it is
-            // destroyed data. Reporting it as consumed would drop a file whose
-            // live frames are still referenced (and every table pointing at
-            // it); keeping the anchored frontier instead lets the damaged
-            // suffix surface through validation, exactly as the same damage
-            // would on an unpunched file.
-            return Ok(if anchored == 0 {
-                BlobFrontier::FullyConsumed
-            } else {
-                committed(anchored)
-            });
-        }
-        // The zeroed run is punch geometry only when the frame at its end
-        // checks: keep the last anchored frontier otherwise.
-        let Some(taken) = intact(at)? else {
-            return Ok(committed(anchored));
-        };
-        anchored = run_end;
-        at += taken;
-        // Chain frames from the anchor until the section ends cleanly or the
-        // chain breaks: another zeroed run continues the walk, a frame that
-        // does not check is content corruption and ends it at the last
-        // anchored frontier.
-        loop {
-            if at == frames {
-                return Ok(committed(anchored));
-            }
-            if zeroed(at)? {
-                break;
-            }
-            let Some(taken) = intact(at)? else {
-                return Ok(committed(anchored));
-            };
-            at += taken;
-        }
+    while at < frames && zeroed(at)? {
+        at += 1;
     }
+    let frontier = start_of(at);
+    // An UNRECLAIMED run is destroyed content, not geometry: validation
+    // surfaces the damage exactly as it would on an unpunched file.
+    if !is_reclaimed(data_start, frontier)? {
+        return Ok(BlobFrontier::Whole);
+    }
+    if at == frames {
+        return Ok(BlobFrontier::FullyConsumed);
+    }
+    // The run is punch geometry only when the frame at its end checks.
+    Ok(if intact(at)? {
+        BlobFrontier::Punched(frontier)
+    } else {
+        BlobFrontier::Whole
+    })
 }
 
 /// Records a recovered table the blob-dependency stage cannot publish: reported
@@ -3397,7 +3351,8 @@ fn recover_blob_files(
     // A duplicate contributes nothing to the rebuild, but the report's two
     // channels make different claims about it, and health inferred from the
     // RETAINED copy would file a rotting duplicate as healthy. A FULLY PUNCHED
-    // file is not damaged — its relocation completed — so it counts as clean.
+    // file is not damaged — its relocation completed — so it counts as clean,
+    // and answers `false`: it holds nothing to choose it for.
     // The live-data frontier of one file: the manifest's COMMITTED value when
     // it survived — exact, free, and independent of whether the backend can
     // attribute zeros to a hole — else derived from the punch geometry. Single
@@ -3409,11 +3364,11 @@ fn recover_blob_files(
         }
     };
 
-    let opens_cleanly = |blob_id, blob_path: &std::path::Path| -> crate::Result<()> {
+    let opens_cleanly = |blob_id, blob_path: &std::path::Path| -> crate::Result<bool> {
         let frontier = match resolve_frontier(blob_id, blob_path)? {
             BlobFrontier::Whole => 0,
             BlobFrontier::Punched(f) => f,
-            BlobFrontier::FullyConsumed => return Ok(()),
+            BlobFrontier::FullyConsumed => return Ok(false),
         };
         // The digest is recomputed from THESE bytes, so it can only prove the
         // file is self-consistent — never that it is undamaged. Recovery then
@@ -3458,7 +3413,7 @@ fn recover_blob_files(
             #[cfg(zstd_any)]
             dict.as_ref(),
         )? {
-            Some(_) => Ok(()),
+            Some(_) => Ok(true),
             None => Err(crate::Error::InvalidHeader(
                 "blob frame validation failed on this copy",
             )),
@@ -3555,11 +3510,13 @@ fn recover_blob_files(
                     }
                     if whole.is_none() {
                         match opens_cleanly(blob_id, &candidate.1) {
-                            Ok(()) => whole = Some(k),
+                            Ok(true) => whole = Some(k),
                             // Not evidence about these bytes, and the choice it
                             // would steer decides which copy survives.
                             Err(e) if is_environmental(&e) => return Err(e),
-                            Err(_) => {}
+                            // Damaged, or punched out whole: another copy may
+                            // still hold what this one does not.
+                            Ok(false) | Err(_) => {}
                         }
                     }
                 }
@@ -3590,7 +3547,7 @@ fn recover_blob_files(
             // exclusion claims the file opened and verified, and calling an
             // unchecked duplicate healthy hides the corruption signal.
             match opens_cleanly(blob_id, &blob_path) {
-                Ok(()) => {
+                Ok(_) => {
                     let reason = format!("duplicate of blob file id {blob_id}");
                     discard.push((blob_path.clone(), reason.clone()));
                     excluded.push((blob_path, reason));
@@ -3693,9 +3650,11 @@ fn recover_blob_files(
             Ok(BlobFrontier::Whole) => 0,
             Ok(BlobFrontier::Punched(f)) => f,
             Ok(BlobFrontier::FullyConsumed) => {
-                // Every frame is punched away: the relocation that consumed
-                // this file completed, only its removal lagged the crash.
-                // QUEUE that lagged drop for after the commit instead of
+                // Every frame is punched away: relocated, with only the file's
+                // removal lagging the crash, or given up as damaged while a
+                // table still references it. That table loses those rows
+                // alone, not the ones beside them.
+                // QUEUE the lagged drop for after the commit instead of
                 // finishing it here: the pre-commit scan is read-only on
                 // purpose — an abort before the commit (a cancellation, a
                 // transient failure on a later file) must leave the directory
@@ -3710,13 +3669,14 @@ fn recover_blob_files(
                 // post-commit removal failing fails the repair, exactly as
                 // the immediate removal used to.
                 log::info!(
-                    "blob file {blob_id} at {}: its punch consumed every frame — \
-                     queueing the relocation's lagged file drop for after the commit",
+                    "blob file {blob_id} at {}: every frame of it is punched, \
+                     queueing its drop for after the commit",
                     blob_path.display(),
                 );
+                rewrites.insert(blob_id, crate::salvage::BlobFileRewrite::KEEPS_NONE);
                 discard.push((
                     blob_path,
-                    "fully punched blob file: a completed relocation's lagged drop".to_string(),
+                    "fully punched blob file: no live data is left in it".to_string(),
                 ));
                 continue;
             }
@@ -3880,10 +3840,12 @@ fn recover_blob_files(
             })();
             let (bf, report) = match salvage {
                 Ok(Some(pair)) => pair,
-                // Nothing recoverable, or a persistent failure: report it and
-                // queue its removal — exactly like any other unreadable blob.
+                // Nothing recoverable: report it and queue its removal, as for
+                // any other unreadable blob. The walk read it to its end, so
+                // the rows referencing it are lost, and only they.
                 Ok(None) => {
                     remove_temp(config, &temp)?;
+                    rewrites.insert(blob_id, crate::salvage::BlobFileRewrite::KEEPS_NONE);
                     let e = crate::Error::InvalidHeader(
                         "blob value frames failed validation and no record was recoverable",
                     );
@@ -4011,6 +3973,7 @@ fn recover_blob_files(
                         if !bf.is_frame_boundary(frontier) {
                             return Err(crate::Error::InvalidHeader("BlobFile"));
                         }
+                        rewrites.insert(blob_id, crate::salvage::BlobFileRewrite::KEEPS_NONE);
                         discard.push((
                             blob_path,
                             "blob file consumed to its data end: a completed relocation's \
@@ -4044,6 +4007,10 @@ fn recover_blob_files(
                         )
                         .with_block_bytes(meta.block_entry_bytes - live.block_entry_bytes),
                     );
+                } else {
+                    // A copy tried before this one may have held nothing: what
+                    // it left to drop is here.
+                    rewrites.remove(&blob_id);
                 }
                 kept_paths.insert(blob_id, blob_path);
                 blob_files.push(bf);
@@ -5403,8 +5370,8 @@ fn open_whole(
 }
 
 /// Whether every blob file `table` refers to yields something, so that the
-/// blob stage of the repair will not leave the table out for one of them. A
-/// list of them that does not read answers no.
+/// blob stage of the repair will not leave out the table, or every row of it
+/// that refers to one of them. A list of them that does not read answers no.
 ///
 /// # Errors
 ///
@@ -8288,9 +8255,10 @@ fn rebuild_from_scan(
                 }
             };
             // A referenced id is unrecoverable only when the scan neither kept
-            // it NOR salvaged it into a replacement: a `Remap` entry means the
-            // records live on under a fresh id, and the rewrite below
-            // retargets this table's handles at it.
+            // it NOR says how to rewrite the handles into it: a `Remap` entry
+            // means the records live on under a fresh id, which the rewrite
+            // below retargets this table's handles at, and a file without a
+            // live record left takes only the rows that reference it.
             if let Some(l) = links.as_ref().and_then(|links| {
                 links.iter().find(|l| {
                     !blob_file_list.contains_key(l.blob_file_id)
@@ -8306,18 +8274,18 @@ fn rebuild_from_scan(
                 continue;
             }
             // Whether this table's handles must be rewritten: any reference to
-            // a SALVAGED blob file (its records moved to a fresh id), or a
-            // handle that actually lies below a punched blob's frontier (a
-            // pre-relocation SST file left behind by a crash — the id-presence
-            // check cannot see it).
+            // a blob file the rebuilt tree does not have (its records moved to
+            // a fresh id, or none is left), or a handle that actually lies
+            // below a punched blob's frontier (a pre-relocation SST file left
+            // behind by a crash — the id-presence check cannot see it). In the
+            // first case the list of references alone is reason enough: a cut
+            // table may list a file only its hidden rows point into.
             let mut needs_rewrite = false;
             if let Some(links) = &links {
-                if links.iter().any(|l| {
-                    matches!(
-                        blob_rewrites.get(&l.blob_file_id),
-                        Some(crate::salvage::BlobFileRewrite::Remap { .. })
-                    )
-                }) {
+                if links
+                    .iter()
+                    .any(|l| !blob_file_list.contains_key(l.blob_file_id))
+                {
                     needs_rewrite = true;
                 } else if !punched_frontiers.is_empty()
                     && links

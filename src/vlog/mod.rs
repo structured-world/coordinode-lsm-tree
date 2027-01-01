@@ -11,6 +11,7 @@ pub use blob_file::BlobFile;
 
 pub(crate) use {
     accessor::{Accessor, PrefetchInto, Prefetched, ValueRead},
+    blob_file::lost_frames::LostFrames,
     blob_file::merge::MergeScanner as BlobFileMergeScanner,
     blob_file::multi_writer::MultiWriter as BlobFileWriter,
     blob_file::scanner::Scanner as BlobFileScanner,
@@ -32,7 +33,8 @@ use core::sync::atomic::AtomicBool;
 /// Keeps ONE recovered copy per blob id, moving the rest to `orphaned`.
 ///
 /// The manifest names exactly one file per id and records the checksum of its
-/// live suffix, so a copy that reproduces that digest IS the one it named. When
+/// live suffix, so a copy that reproduces that digest, as it is or with its
+/// unreadable frames taken as punched out, IS the one it named. When
 /// none does — both copies rotted, or the digest cannot be read — the canonical
 /// spelling (`{id}`) is kept over any alternate one, and first-seen order
 /// breaks a remaining tie. That is a deterministic answer rather than a correct
@@ -103,6 +105,13 @@ fn dedupe_blob_sightings(
         if digest.is_some_and(|d| Checksum::from_raw(d) == bf.0.checksum) {
             return Ok(0);
         }
+        // A cut past damage is recorded with the digest the file has once the
+        // damage is punched out, and a crash can come before the punch.
+        match bf.checksum_once_punched() {
+            Ok(Some(punched)) if punched == bf.0.checksum => return Ok(0),
+            Err(e) if e.is_environmental() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
         // Rebuilt rather than string-compared: `file_name` is `&OsStr` with
         // `std` and `&str` without it, and the join answers both.
         let canonical = bf.0.path.parent().is_some_and(|dir| {
@@ -113,7 +122,12 @@ fn dedupe_blob_sightings(
 
     let mut best: crate::HashMap<BlobFileId, (u8, usize)> = crate::HashMap::default();
     for (idx, bf) in blob_files.iter().enumerate() {
-        let score = rank(bf)?;
+        // The only copy of its id needs no reading.
+        let score = if duplicate_ids.contains(&bf.id()) {
+            rank(bf)?
+        } else {
+            0
+        };
         match best.get(&bf.id()) {
             Some(&(prev, _)) if prev <= score => {}
             _ => {
@@ -292,6 +306,7 @@ pub(crate) fn recover_blob_files(
                 tree_id,
                 fs: fs.clone(),
                 sync_failed: crate::table::SyncFailed::new(false),
+                lost_frames: crate::known_loss::KnownLoss::default(),
                 deletion_pause: once_cell::race::OnceBox::new(),
 
                 #[cfg(feature = "std")]
@@ -493,6 +508,7 @@ pub(crate) fn recover_blob_file_cached(
         tree_id,
         fs: fs.clone(),
         sync_failed: crate::table::SyncFailed::new(false),
+        lost_frames: crate::known_loss::KnownLoss::default(),
         deletion_pause: once_cell::race::OnceBox::new(),
 
         #[cfg(feature = "std")]

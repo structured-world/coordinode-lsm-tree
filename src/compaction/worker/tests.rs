@@ -2726,6 +2726,14 @@ fn range_tombstone_at_exact_watermark_is_not_applied_or_gced() -> crate::Result<
 
 #[test]
 fn compaction_stream_run_not_found() -> crate::Result<()> {
+    struct Unpaced;
+    impl crate::table::util::ReadPacer for Unpaced {
+        fn active(&self) -> bool {
+            false
+        }
+        fn pace(&self, _offset: u64, _len: u64) {}
+    }
+
     let folder = tempfile::tempdir()?;
 
     let crate::AnyTree::Standard(tree) = crate::Config::new(
@@ -2743,8 +2751,9 @@ fn compaction_stream_run_not_found() -> crate::Result<()> {
 
     let strategy = Arc::new(crate::compaction::Leveled::default());
     let opts = super::Options::from_tree(&tree, strategy);
+    let pace: crate::table::util::Pacer = Arc::new(Unpaced);
     assert!(
-        create_compaction_stream(&opts, &tree.current_version(), &[666], None, None)?.is_none()
+        create_compaction_stream(&opts, &tree.current_version(), &[666], &pace, None)?.is_none()
     );
 
     Ok(())
@@ -3816,7 +3825,7 @@ fn reclaimed_blob_file_verifies_against_its_live_suffix() -> crate::Result<()> {
     // punch the prefix it declares dead — the exact on-disk shape a completed
     // reclaim leaves behind.
     let frontier = blob.physical_size()? / 2;
-    let restricted = blob.reopen_restricted(frontier)?;
+    let (restricted, _) = blob.reopen_restricted(frontier, false)?;
     capfs.punch_hole(blob.path(), 0, frontier)?;
 
     let got = crate::verify::stream_checksum_from(restricted.path(), restricted.live_data_start())?;
@@ -3916,7 +3925,7 @@ fn a_reopened_blob_view_needs_binding_to_carry_the_deletion_pause() -> crate::Re
         "a flush-published blob file is bound when it is registered",
     );
 
-    let reopened = original.reopen_restricted(0)?;
+    let (reopened, _) = original.reopen_restricted(0, false)?;
     assert!(
         reopened.deletion_pause_for_test().is_none(),
         "the re-open starts from the file on disk, so it inherits nothing — \
@@ -6924,7 +6933,7 @@ pub(super) fn governed_from(
                 super::governor::Decided::Pass => {}
                 super::governor::Decided::End => break 'feed,
                 super::governor::Decided::Hold => {
-                    if !governor.hold(item, false, &dropped)? {
+                    if !governor.hold(item, false, false, &dropped)? {
                         break 'feed;
                     }
                 }
@@ -9021,11 +9030,14 @@ fn dropped_versions_held_as_runs_account_as_the_versions_do() -> crate::Result<(
 /// A key of more retained versions than a slice holds of one key is not held
 /// whole until it ends. After keys handed on, the slice ends before it. As a
 /// slice's first key it is measured without its rows, and the slice run
-/// again from it hands them on as they come, every version in order.
+/// again from it hands them on as they come, every version in order. That a
+/// version was rewritten as lost is held with it and nowhere else, so it takes
+/// no memory past the limit either, and is told of that version alone.
 #[test]
 fn a_slice_holds_a_bounded_part_of_a_key_of_many_versions() -> crate::Result<()> {
     const VERSIONS: u64 = 2_000;
     const HOLD: usize = 16 * 1024;
+    let is_lost = |seqno: u64| seqno % 3 == 0;
 
     let dir = tempfile::tempdir()?;
     let tree = open_standard(dir.path(), |c| c)?;
@@ -9081,7 +9093,11 @@ fn a_slice_holds_a_bounded_part_of_a_key_of_many_versions() -> crate::Result<()>
                        most_held: &mut usize| {
             *most_held = (*most_held).max(governor.held_events());
             while let Some(event) = governor.pop_ready() {
-                if let super::governor::Event::Kept(item, _) = event {
+                if let super::governor::Event::Kept {
+                    item, newly_lost, ..
+                } = event
+                {
+                    assert_eq!(newly_lost, is_lost(item.key.seqno));
                     handed.push((item.key.user_key.clone(), item.key.seqno));
                 }
             }
@@ -9106,7 +9122,8 @@ fn a_slice_holds_a_bounded_part_of_a_key_of_many_versions() -> crate::Result<()>
                 super::governor::Decided::Pass => handed.push(key),
                 super::governor::Decided::End => break,
                 super::governor::Decided::Hold => {
-                    let go_on = governor.hold(item, false, &dropped)?;
+                    let lost = is_lost(item.key.seqno);
+                    let go_on = governor.hold(item, false, lost, &dropped)?;
                     hand_on(&mut governor, &mut handed, &mut most_held);
                     if !go_on {
                         break;

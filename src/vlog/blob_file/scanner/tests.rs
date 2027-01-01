@@ -403,6 +403,54 @@ fn a_copying_scan_leaves_frames_of_their_own_undecoded() -> crate::Result<()> {
     Ok(())
 }
 
+/// A value of a block no handle can name ends that block's values and names the
+/// file as damaged; the values before it and the frames after it are read.
+#[test]
+fn scan_of_a_block_with_an_unnameable_value_goes_on_after_it() -> crate::Result<()> {
+    use crate::vlog::blob_file::packed::{encode_record, packed_header};
+    use alloc::sync::Arc;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("0");
+    let sizes = FrameSizes {
+        block_target: 100,
+        chunk_size: 1 << 20,
+    };
+    let mut writer = BlobFileWriter::new(&path, 0, 0, &StdFs)?.use_frame_sizes(sizes);
+    writer.write(b"a", 7, &vec![b'1'; 70_000])?;
+    writer.write(b"z", 7, &[b'2'; 120])?;
+    writer.finish()?;
+    let index = index_of(&path)?;
+    let room = index[1] - index[0] - FRAME_HEADER_LEN;
+
+    // A block as long as the first frame, its second record past any offset a
+    // handle holds.
+    let stored = (CompressionType::None, false);
+    let mut records = Vec::new();
+    let first = vec![b'v'; usize::from(u16::MAX)];
+    let around = encode_record(&mut records, b"a", 7, &first, stored, None)? - first.len();
+    let second = vec![b'w'; room - records.len() - around];
+    encode_record(&mut records, b"b", 7, &second, stored, None)?;
+    assert_eq!(records.len(), room, "self-check");
+    let header = packed_header(2, (first.len() + second.len()) as u32, &records);
+    edit(&path, |bytes| {
+        bytes[index[0]..index[1]].copy_from_slice(&[&header[..], &records].concat());
+    })?;
+
+    let ledger = Arc::new(crate::compaction::damage::DamageLedger::default());
+    let mut scanner = Scanner::new(&path, &StdFs, 0)?.passing_over(None, Arc::clone(&ledger));
+    assert_eq!(scanner.next().expect("a")?.key, Slice::from(&b"a"[..]));
+    assert_eq!(ledger.take_suspects(), [] as [u64; 0]);
+    assert!(matches!(
+        scanner.next(),
+        Some(Err(crate::Error::InvalidHeader(_)))
+    ));
+    assert_eq!(ledger.take_suspects(), [0]);
+    assert_eq!(scanner.next().expect("z")?.key, Slice::from(&b"z"[..]));
+    assert!(scanner.next().is_none());
+    Ok(())
+}
+
 /// By the index, a damaged frame costs that frame alone, wherever the damage
 /// is: the next frame is where the index puts it, and its boundary is the
 /// index's, so nothing after it is tainted.

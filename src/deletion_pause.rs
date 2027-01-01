@@ -470,6 +470,31 @@ impl DeletionPause {
         });
     }
 
+    /// Punches `extents` out of `path` now, or keeps the intent for when the
+    /// file is no longer shared: with an active pause until it releases,
+    /// otherwise for [`Self::retry_pending_reclaims`].
+    ///
+    /// Waits for a checkpoint's link window, so a `Drop` impl must not call it
+    /// (see [`Self::retain_reclaim`]).
+    #[cfg(feature = "std")]
+    pub(crate) fn punch_or_retain(
+        &self,
+        fs: &Arc<dyn Fs>,
+        path: &crate::path::Path,
+        extents: Vec<(u64, u64)>,
+    ) {
+        let item = QueuedDeletion {
+            fs: Arc::clone(fs),
+            path: path.to_path_buf(),
+            action: QueuedAction::Punch(extents),
+        };
+        if self.is_active() {
+            self.pending_reclaims.lock().push(item);
+        } else {
+            self.reclaim_or_retain(item, &self.pending_reclaims);
+        }
+    }
+
     /// Re-attempts every reclaim a drain had to retain, keeping the ones whose
     /// file is still shared.
     ///

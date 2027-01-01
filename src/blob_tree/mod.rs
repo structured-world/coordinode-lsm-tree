@@ -8,7 +8,6 @@ pub mod field_row;
 mod gc;
 pub mod handle;
 pub mod ingest;
-#[cfg(feature = "std")]
 pub(crate) mod links;
 pub(crate) mod overwritten;
 pub(crate) mod released;
@@ -946,8 +945,12 @@ impl BlobSource {
             Ok(bytes.slice(from..to))
         };
         let mut decoded = 0;
-        let parsed =
-            reader::Reader::decode(read.blob_file, &frame_bytes(start, end)?, &mut decoded);
+        let parsed = reader::Reader::decode_at(
+            read.blob_file,
+            read.vhandle.frame,
+            &frame_bytes(start, end)?,
+            &mut decoded,
+        );
         accessor.count_decoded(decoded);
         let frame = parsed?;
         let head_len = usize::try_from(end - start).map_err(|_| malformed())?;

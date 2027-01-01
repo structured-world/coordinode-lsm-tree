@@ -51,7 +51,6 @@ impl DamagedRange {
     }
 
     /// Of the first key only the versions below `seqno` are lost.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_start_below(mut self, seqno: SeqNo) -> Self {
         self.start_below = seqno;
@@ -242,6 +241,13 @@ impl DamagedRange {
         Some(part)
     }
 
+    /// Whether `part` is the range or was cut out of it.
+    pub(crate) fn has_part(&self, part: &Self, comparator: &dyn UserComparator) -> bool {
+        (self.lowest, self.highest) == (part.lowest, part.highest)
+            && comparator.compare(&self.start, &part.start) != Ordering::Greater
+            && part.cmp_end(self, comparator) != Ordering::Greater
+    }
+
     /// The range with its seqnos raised by `offset`, that of the ingested
     /// table holding it.
     #[must_use]
@@ -253,6 +259,14 @@ impl DamagedRange {
             self.start_below += offset;
         }
         self
+    }
+
+    /// Extends the range over `next`, the damaged block right after it.
+    pub(crate) fn extend_over(&mut self, next: Self) {
+        self.end = next.end;
+        self.end_included = next.end_included;
+        self.lowest = self.lowest.min(next.lowest);
+        self.highest = self.highest.max(next.highest);
     }
 
     /// The parts of the range no tombstone of `tombstones` deletes: one newer

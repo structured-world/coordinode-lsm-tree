@@ -611,13 +611,16 @@ impl Iter {
         }
     }
 
+    /// Passes over the blocks of `lost` without reading them.
+    #[must_use]
+    pub(crate) fn passing_over(mut self, lost: Arc<crate::table::lost_blocks::LostBlocks>) -> Self {
+        self.index_iter = self.index_iter.past_lost(lost);
+        self
+    }
+
     /// Tells `pace` about every block this iteration, and the index walk
     /// inside it, reads from the file.
     #[must_use]
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "its compaction consumer is std-gated")
-    )]
     pub(crate) fn with_pace(mut self, pace: crate::table::util::Pacer) -> Self {
         self.index_iter = self.index_iter.with_pace(alloc::sync::Arc::clone(&pace));
         self.pace = Some(pace);
@@ -656,10 +659,6 @@ impl Iter {
     /// as a sub-compaction's input: not a read a caller made, so it stays out
     /// of the read counters while its Page-ECC recoveries are still counted.
     #[must_use]
-    #[cfg_attr(
-        not(feature = "std"),
-        expect(dead_code, reason = "its compaction consumer is std-gated")
-    )]
     pub(crate) fn for_maintenance(self) -> Self {
         self.with_charge(ReadCharge::Maintenance)
     }

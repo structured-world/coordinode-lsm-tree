@@ -165,6 +165,10 @@ pub enum BlobFileRewrite {
 }
 
 impl BlobFileRewrite {
+    /// The rewrite for a blob file with no live record left: every handle into
+    /// it goes. Frames are counted from 0 in a `u32`, so none has this number.
+    pub(crate) const KEEPS_NONE: Self = Self::DropBelow(u32::MAX);
+
     /// Whether the record `vhandle` names still exists under this rewrite.
     pub(crate) fn keeps(&self, vhandle: &crate::vlog::ValueHandle) -> bool {
         match self {
@@ -1068,16 +1072,22 @@ fn salvage_attempt(
         )?
     };
 
-    // Fail closed on range tombstones, present OR hidden: the positional walk
-    // re-emits only point entries, so salvaging an SST that carries range
-    // tombstones would drop them and let lower-level keys they cover reappear
+    // Fail closed on range tombstones, present OR hidden, in a DAMAGED table:
+    // one lost from the copy would let lower-level keys it covers reappear
     // after repair (a merge-semantics violation). A re-stamped TOC can also
     // RENAME the range_tombstones section to a recognized name whose block
     // decodes cleanly (an empty `filter`), hiding it from `range_tombstones()`
     // without tripping the degradation flag — but the persisted
     // `range_tombstone_count` still records it, so cross-check the count too.
-    // Reject either way until the writer path can re-emit range tombstones.
-    if !table.range_tombstones().is_empty() || table.metadata.range_tombstone_count > 0 {
+    //
+    // A row rewrite is of a table the repair has taken for whole, and is made
+    // for what its blob files lost: the walk carries the tombstones over, all
+    // that the count records. Refused, the table would be left out with them.
+    let tombstones = table.range_tombstones().len() as u64;
+    let carries_tombstones = RowRewrites::of(options).is_some()
+        && tombstones > 0
+        && tombstones == table.metadata.range_tombstone_count;
+    if !carries_tombstones && (tombstones > 0 || table.metadata.range_tombstone_count > 0) {
         return Err(crate::Error::FeatureUnsupported(
             "salvage of an SST with range tombstones",
         ));
@@ -1098,8 +1108,9 @@ fn salvage_attempt(
     // STRUCTURAL (each
     // section decodes its own bytes, independent of the data blocks), so a
     // corrupt DATA block still salvages. A table that DOES carry a visible
-    // deletion (a delete bitmap; range tombstones were rejected above) is
-    // exempt: its deletions are accounted for and applied.
+    // delete bitmap is exempt: its deletions are accounted for and applied.
+    // One that carries range tombstones into a row rewrite is not: another
+    // deletion may hide beside them.
     #[cfg(feature = "columnar")]
     let has_visible_deletion = table.has_delete_bitmap_section();
     #[cfg(not(feature = "columnar"))]
@@ -1822,6 +1833,10 @@ fn salvage_blocks(
     // unframeable gap is reported dropped, never silently skipped. The index
     // handles that DID enumerate still contribute their end keys.
     let mut items: Vec<(crate::table::BlockHandle, Option<UserKey>)> = Vec::new();
+    // The last key of a lost region a trusted index names, by the offset of
+    // the block after it: a hole punched below a restriction's bound, or a
+    // block whose header does not frame.
+    let mut lost_region_ends: crate::HashMap<u64, UserKey> = crate::HashMap::default();
     let data_section = {
         let mut file = table
             .fs
@@ -2005,8 +2020,13 @@ fn salvage_blocks(
         // later offset is reachable only past unprovable bytes, so it is
         // surrendered rather than trusted.
         let mut chain_anchored = true;
+        // Where the previous handle ends, and its last key.
+        let mut before: Option<(u64, UserKey)> = None;
         for keyed in indexed {
             let off = *keyed.as_ref().offset();
+            let end = off.checked_add(u64::from(keyed.as_ref().size()));
+            let before =
+                core::mem::replace(&mut before, end.map(|end| (end, keyed.end_key().clone())));
             // A handle whose offset is at or beyond the section end points
             // outside the data region (a checksum-repatched / forged index).
             // Probing the gap up to it would scan past the section, potentially
@@ -2037,6 +2057,16 @@ fn salvage_blocks(
                     chain_anchored = false;
                     drop_unanchored_handle(off, &mut dropped);
                     continue;
+                }
+                // A trusted index names the last key of the lost bytes when
+                // the block it lists before this one ends here. Trusted is one
+                // whose blocks check: that tells damage, not a forgery, which
+                // only an encrypted file tells.
+                if !reached
+                    && let Some((end, last_key)) = before
+                    && end == off
+                {
+                    lost_region_ends.insert(off, last_key);
                 }
                 // The gap tiled cleanly, OR the trusted index proves `off` is an
                 // original boundary regardless of the intervening (now dropped)
@@ -2173,14 +2203,15 @@ fn salvage_blocks(
         dropped_seen = dropped.len();
         let offset = *block_handle.offset();
         // A resynced-past region lying before this block shadows it just as a
-        // lost block would, and its own key range is unknown by construction:
-        // the gap probe never framed it, so nothing named its keys.
+        // lost block would. The gap probe never framed it, so only a trusted
+        // index, one with no damage of its own, names its last key; without one
+        // its key range is unknown.
         let mut passed_lost_region = false;
         while lost_regions.next_if(|start| *start < offset).is_some() {
             passed_lost_region = true;
         }
         if passed_lost_region {
-            lost_boundary = Some(None);
+            lost_boundary = Some(lost_region_ends.remove(&offset));
         }
         // For the NEXT iteration: this block's own separator, or `None` when the
         // walk framed it without one.
@@ -2976,7 +3007,15 @@ fn salvage_blocks(
         lists_damage = true;
     }
 
-    let wrote = blocks_salvaged > 0 || lists_damage;
+    // Present only in a row rewrite (see the caller). What they delete stays
+    // deleted though every row beside them lost its value.
+    let carries_tombstones = !table.range_tombstones().is_empty();
+    let wrote = blocks_salvaged > 0 || lists_damage || carries_tombstones;
+    if carries_tombstones {
+        writer
+            .take_over_range_tombstones(table, comparator.as_ref())
+            .map_err(output_failure)?;
+    }
     if wrote {
         // Blob links: EXACTLY the derived map. A dropped block's indirections
         // do not exist in the copy, so no id beyond the recovered rows can be

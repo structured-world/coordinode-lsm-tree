@@ -2,7 +2,9 @@
 // Copyright (c) 2024-present, fjall-rs
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-use super::frame::{DecodedFrame, FRAME_MAGIC, FrameKind, decode_frame, undecoded_frame};
+use super::frame::{
+    DecodedFrame, FRAME_MAGIC, FrameKind, check_chunk, decode_frame, undecoded_frame,
+};
 use crate::{BlobFile, Slice, UserValue, fs::FsFile, vlog::ValueHandle};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -69,6 +71,21 @@ impl<'a> Reader<'a> {
             blob_file.0.zstd_dictionary.as_deref(),
             decoded,
         )
+    }
+
+    /// [`Self::decode`] of `bytes`, read from where frame `frame` lies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode`], and [`crate::Error::Excised`] for a frame that was
+    /// punched out.
+    pub(crate) fn decode_at(
+        blob_file: &BlobFile,
+        frame: u32,
+        bytes: &Slice,
+        decoded: &mut usize,
+    ) -> crate::Result<DecodedFrame> {
+        Self::decode(blob_file, bytes, decoded).map_err(|e| excised_or(e, blob_file, frame, bytes))
     }
 
     /// Checks and decodes `stored`, chunk `at` of the value `head` names in
@@ -141,7 +158,10 @@ impl<'a> Reader<'a> {
     }
 
     /// What a copy of the value `vhandle` names under `key` into another file
-    /// writes, each frame read checked, and the bytes read for it.
+    /// writes, and the bytes read for it. Of frames copied as stored the
+    /// headers and entries are checked and the payloads are not: their
+    /// checksums go with them, and [`decode_copied`] and [`check_copied`]
+    /// check them as they decode.
     ///
     /// # Errors
     ///
@@ -168,7 +188,7 @@ impl<'a> Reader<'a> {
         let frame = if single {
             undecoded_frame(&first, compression)?
         } else {
-            Self::decode(self.blob_file, &first, &mut 0)?
+            Self::decode_at(self.blob_file, vhandle.frame, &first, &mut 0)?
         };
         check_key(&frame, vhandle.index, key)?;
         let value_len = frame.list.first().map_or(0, |e| e.value_len);
@@ -207,6 +227,24 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Why `bytes`, read out of frame `frame`, were refused with `error`: the
+/// frame was punched out when they are all zeros, as no frame or record that
+/// checks is.
+#[cold]
+pub(crate) fn excised_or(
+    error: crate::Error,
+    blob_file: &BlobFile,
+    frame: u32,
+    bytes: &[u8],
+) -> crate::Error {
+    match blob_file.frame_span(frame) {
+        Some((offset, _)) if error.is_block_damage() && bytes.iter().all(|&byte| byte == 0) => {
+            crate::Error::Excised { offset }
+        }
+        _ => error,
+    }
+}
+
 /// The value `frames` of `blob_file` hold, the frames of its own a copy source
 /// holds (a single frame, or a head and its chunks), decoded: for a value
 /// written anew rather than copied as stored.
@@ -236,6 +274,32 @@ pub(crate) fn decode_copied(blob_file: &BlobFile, frames: &[Slice]) -> crate::Re
         }
         _ => Err(malformed()),
     }
+}
+
+/// Checks that `frames` of `blob_file`, as [`decode_copied`] takes them, hold
+/// a value that decodes, without putting it together: for a value copied as
+/// stored by a pass that must not carry an unreadable one on. Decoding checks
+/// each payload against its checksum, so nothing checks them before.
+///
+/// # Errors
+///
+/// As [`decode_copied`].
+pub(crate) fn check_copied(blob_file: &BlobFile, frames: &[Slice]) -> crate::Result<()> {
+    let (first, chunks) = frames.split_first().ok_or_else(invalid_blob)?;
+    let mut decoded = 0;
+    let frame = Reader::decode(blob_file, first, &mut decoded)?;
+    let whole = match frame.header.kind {
+        FrameKind::Single => chunks.is_empty() && frame.value(0).is_some(),
+        FrameKind::Head => frame.chunk_table()?.1 as usize == chunks.len(),
+        FrameKind::Block | FrameKind::Chunk => false,
+    };
+    if !whole {
+        return Err(invalid_blob());
+    }
+    for (at, stored) in (0_u32..).zip(chunks) {
+        Reader::decode_chunk(blob_file, &frame, at, stored, &mut decoded)?;
+    }
+    Ok(())
 }
 
 /// What a copy of one value into another file writes.
@@ -339,7 +403,7 @@ pub(crate) fn assemble_stored(
     #[cfg(zstd_any)] dictionary: Option<&crate::compression::ZstdDictionary>,
     decoded: &mut usize,
 ) -> crate::Result<UserValue> {
-    use super::frame::{check_chunk, decode_chunk_into};
+    use super::frame::decode_chunk_into;
 
     let malformed = || crate::Error::InvalidHeader("Blob");
     let total = head.list.first().map_or(0, |e| u64::from(e.value_len));

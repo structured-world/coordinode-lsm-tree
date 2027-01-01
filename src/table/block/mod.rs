@@ -1649,7 +1649,7 @@ impl Block {
         produced: &mut usize,
     ) -> crate::Result<(Self, EccStatus, Option<EccRecoveryKind>)> {
         let (header, payload, ecc_status, recovery) =
-            Self::read_verified_payload_paced(file, handle, identity, transform, on_issue, read)?;
+            Self::read_verified_payload(file, handle, identity, transform, on_issue, read)?;
         let data = Self::decompress_payload(&header, payload, transform, produced)?;
         Ok((Self { header, data }, ecc_status, recovery))
     }
@@ -1678,26 +1678,9 @@ impl Block {
     /// plus any I/O and decrypt failure.
     ///
     /// `on_issue` runs once, immediately before the frame is read, so a handle
-    /// refused by the checks above never reaches it.
+    /// refused by the checks above never reaches it. The frame is read as
+    /// `read` says.
     pub(crate) fn read_verified_payload(
-        file: &dyn FsFile,
-        handle: BlockHandle,
-        identity: BlockIdentity,
-        transform: &BlockTransform<'_>,
-        on_issue: impl FnOnce(),
-    ) -> crate::Result<(Header, Slice, EccStatus, Option<EccRecoveryKind>)> {
-        Self::read_verified_payload_paced(
-            file,
-            handle,
-            identity,
-            transform,
-            on_issue,
-            FrameRead::Whole,
-        )
-    }
-
-    /// [`Self::read_verified_payload`], with the frame read as `read` says.
-    fn read_verified_payload_paced(
         file: &dyn FsFile,
         handle: BlockHandle,
         identity: BlockIdentity,
@@ -2367,8 +2350,14 @@ impl Block {
         transform: &BlockTransform<'_>,
         on_issue: impl FnOnce(),
     ) -> crate::Result<(Header, Slice, Option<EccRecoveryKind>)> {
-        let (header, payload, _status, recovery) =
-            Self::read_verified_payload(file, handle, identity, transform, on_issue)?;
+        let (header, payload, _status, recovery) = Self::read_verified_payload(
+            file,
+            handle,
+            identity,
+            transform,
+            on_issue,
+            FrameRead::Whole,
+        )?;
         Ok((header, payload, recovery))
     }
 }

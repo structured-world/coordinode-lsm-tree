@@ -268,8 +268,14 @@ pub(crate) fn parse_linked_blob_files(buf: &[u8]) -> crate::Result<Vec<LinkedFil
     /// A record with two empty keys: the fewest bytes one can take.
     const MIN_RECORD_LEN: usize = LINKED_BLOB_FILE_FIXED_LEN + 2 + 2;
 
+    /// A field cut off by the section's end is damage to the section, not a
+    /// failed read of it.
+    fn cut_off(_: crate::io::Error) -> crate::Error {
+        crate::Error::InvalidHeader("linked_blob_files: a record runs past the section")
+    }
+
     fn read_key(reader: &mut &[u8]) -> crate::Result<UserKey> {
-        let len = usize::from(reader.read_u16::<LE>()?);
+        let len = usize::from(reader.read_u16::<LE>().map_err(cut_off)?);
         let Some((key, rest)) = reader.split_at_checked(len) else {
             return Err(crate::Error::InvalidHeader(
                 "linked_blob_files: a key runs past the section",
@@ -280,7 +286,7 @@ pub(crate) fn parse_linked_blob_files(buf: &[u8]) -> crate::Result<Vec<LinkedFil
     }
 
     let mut reader = buf;
-    let count = reader.read_u32::<LE>()? as usize;
+    let count = reader.read_u32::<LE>().map_err(cut_off)? as usize;
     // Bound the declared count by the bytes that remain BEFORE reserving, so a
     // forged count header fails as invalid data rather than as a multi-GB
     // allocation.
@@ -291,13 +297,13 @@ pub(crate) fn parse_linked_blob_files(buf: &[u8]) -> crate::Result<Vec<LinkedFil
     }
     let mut links = Vec::with_capacity(count);
     for _ in 0..count {
-        let blob_file_id = reader.read_u64::<LE>()?;
-        let len = usize::try_from(reader.read_u64::<LE>()?).map_err(|_| {
+        let blob_file_id = reader.read_u64::<LE>().map_err(cut_off)?;
+        let len = usize::try_from(reader.read_u64::<LE>().map_err(cut_off)?).map_err(|_| {
             crate::Error::InvalidHeader("linked_blob_files: entry count exceeds usize")
         })?;
-        let bytes = reader.read_u64::<LE>()?;
-        let on_disk_bytes = reader.read_u64::<LE>()?;
-        let block_bytes = reader.read_u64::<LE>()?;
+        let bytes = reader.read_u64::<LE>().map_err(cut_off)?;
+        let on_disk_bytes = reader.read_u64::<LE>().map_err(cut_off)?;
+        let block_bytes = reader.read_u64::<LE>().map_err(cut_off)?;
         let first_key = read_key(&mut reader)?;
         let last_key = read_key(&mut reader)?;
         links.push(LinkedFile {
@@ -3071,6 +3077,37 @@ impl Writer {
     /// this writer, knowing only byte order, cannot take from them itself.
     pub(crate) fn cover_range_tombstones(&mut self, start: UserKey, end: UserKey) {
         self.range_tombstone_coverage = Some((start, end));
+    }
+
+    /// Takes over the range tombstones of `source`, a table whose rows, or what
+    /// is left of them, are all written, with the key range it records: that
+    /// one reaches down to the least start of a tombstone, which the rows
+    /// written need not. `comparator` is the tree's.
+    #[cfg(feature = "std")]
+    pub(crate) fn take_over_range_tombstones(
+        &mut self,
+        source: &crate::table::Table,
+        comparator: &dyn crate::comparator::UserComparator,
+    ) -> crate::Result<()> {
+        // A block landing later would set the key range back to its own keys.
+        self.settle_pending_blocks()?;
+        let range = &source.metadata.key_range;
+        // The end of a tombstone may lie past the recorded range, and only a
+        // table without rows has to cover it.
+        let mut end = range.max();
+        for rt in source.range_tombstones() {
+            if comparator.compare(&rt.end, end) == core::cmp::Ordering::Greater {
+                end = &rt.end;
+            }
+            self.write_range_tombstone(rt.clone());
+        }
+        if self.meta.item_count == 0 {
+            self.cover_range_tombstones(range.min().clone(), end.clone());
+        } else {
+            self.meta.first_key = Some(range.min().clone());
+            self.meta.last_key = Some(range.max().clone());
+        }
+        Ok(())
     }
 
     /// Writes an item.

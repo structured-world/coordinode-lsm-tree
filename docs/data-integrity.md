@@ -23,6 +23,7 @@ and cannot recover from.
 | Blob frame (disk) | Header CRC + frame XXH3-128 over entries and payload; a checksummed frame index | Bit-rot of a frame, its lengths or its keys; a frame read at another frame's place | n/a | always on |
 | Manifest | 5-layer hardening (XXH3-128 + ECC + AEAD + footer mirror) | Bit-rot, partial write, file substitution | partial (ECC / mirror) | mirror on, rest opt-in |
 | On open | Manifest recovery modes | Malformed manifest records | drops a torn edit-log tail (opt-in) | `AbsoluteConsistency` |
+| On compaction | Salvage (`Config::salvage_on_compaction`) | A block or blob value of an input that cannot be read back | no: keeps the rest, and reads of what was lost fail | off (opt-in) |
 | Out of band | `verify_integrity`, `patrol_scrub`, `sst-dump verify`, `Config::repair` | Latent corruption anywhere | scrub heals; repair rebuilds manifest | n/a |
 
 The rest of this document details each layer.
@@ -304,7 +305,9 @@ blocks all stay.
   metadata, or in a filter or index the open pins. Each comes with its path, the
   digest a copy has to have, and what the open fails with. The call reads no file
   whole, except where several files bear one id, or an interrupted repair left a
-  replacement beside a table: an open tells those apart by their digests too. A table
+  replacement beside a table: an open tells those apart by their digests too. A file
+  a tight-space pass recorded without its damage, and a crash left with it, is told
+  by the digest it has with the damage punched out. A table
   whose replacement the open puts in its place is not listed. A dictionary the tree no
   longer holds is an error of the call, since no copy of a listed file would help.
   `Config::restore_file(file, copy)` puts each back.
@@ -332,48 +335,90 @@ be turned away. The compaction fails with `Error::CutOverDamage`, which names th
 and the offset of the damaged table block or section or blob value, or of the rest itself
 when the damage lies outside them, as in the file's trailer. Put the file back and
 compact again. A block that Page-ECC recovers does not stop the pass, nor does one whose
-parity alone is damaged: the digest recorded is that of the intact bytes.
+parity alone is damaged: the digest recorded is that of the intact bytes. With
+`Config::salvage_on_compaction` the pass goes on instead and gives the damaged blocks
+and values up, so that file can no longer be put back; see
+[Compacting over damage](#compacting-over-damage). It still fails with
+`Error::CutOverDamage` when another part of the file is damaged as well, such as a
+table's list of the blob files it uses: that list has no checksum of its own, so it is
+held against the rows that can be read.
 
 | Error | Meaning | What to do |
 |-------|---------|------------|
 | `CopyMismatch` | The copy holds other content; the tree's file is untouched | Use another copy. A checkpoint's hard link of the damaged file shares its damage |
-| `FileNotInTree` | The version names no such file. Before an open, also a table of a flush made after the last manifest write | Check the id, or restore on the open tree |
+| `FileNotInTree` | The version names no such file. Before an open, also a table of a flush made after the last manifest write. On the open tree, also a file that a compaction under `salvage_on_compaction` replaced during the call | Check the id, or restore on the open tree. After such a compaction, fill what `damaged_ranges()` lists |
 | `DescriptorPinned` | The open tree reads the old file for good: it runs with `use_descriptor_table(None)`, or a tight-space pass cut the file since the open and its view keeps a descriptor of its own | Close the tree and use `Config::restore_file` |
 | `RestoreOutcomeUnknown` | The file is in place, its name is not known to be durable | Repeat the call |
+| `Excised` | A tight-space pass under `salvage_on_compaction` punched damaged blocks or values out of the file, and the manifest records it without them. A copy taken since is refused with it too; the file is untouched | No copy brings them back. The next compaction over the file records them as lost |
 | `Io` | Reading the copy or writing failed, or the heal attestation does not read; the tree's file is untouched | Act on the cause |
 
-Without an intact copy, see salvage below.
+Without an intact copy, let the open tree compact over the damage (next section), or
+salvage the closed one (the section after it).
 
-## Recorded losses
+## Compacting over damage
 
-A table can record what was lost to damage: a range of keys, with the lowest and
-highest seqno the lost versions can have, or an entry whose value, or a cell of it,
-is gone. Without the record an older version of a key in a lower level, or a key
-deleted since, would show again.
+A compaction that meets a data block or a blob value it cannot read fails and leaves
+its inputs in place, so the file can still be put back. Until it is, no compaction
+over that file succeeds. `Config::salvage_on_compaction(true)` lets the compaction go
+on without the lost part: it keeps every row it can read, and records what it could
+not read, so that no read mistakes the gap for an answer.
 
-A read that would have to answer with a lost version, or with something older than
-one, fails with `Error::Damaged`, which carries the range. A version newer than
-everything lost reads as usual, and so does a delete. A merge chain that reaches the
-lost part fails. A scan yields the error where the range begins. `scan_since_seqno`,
-`has_changed_in_range` and `columnar_scan` report it when the question touches the
-range. `contains_key` answers for an entry whose value alone is lost, since its key is
-there.
+Leaving a lost block out without such a record would be wrong in a way nobody sees. An
+older version of a key in a lower level, or a key deleted since, would show again.
 
-Compactions, a manifest rebuild and a salvage of the table carry the record along. A
-compaction filter is not asked about an entry whose value, or a cell of it, was lost:
-the entry is kept.
+**What counts as damage.** A data block or blob frame that fails its checksum or does
+not decode, that Page ECC does not recover, and that fails again when it is read from
+the file a second time, past the cache. An I/O error is not damage: it fails the
+compaction as before, and nothing is recorded, also when it comes while the compaction
+looks for what else is damaged. Damage to a table's block index, range
+tombstones or delete bitmap fails the compaction too, since what the table holds is
+then not known.
 
-`AbstractTree::damaged_ranges()` lists what the tree holds as lost. A range is filled
-on the open tree: `remove_range` over it, then its rows written back at newer seqnos.
-A range that ends at a key includes that key, and `remove_range` excludes its end, so give
-it an end past that key, such as the key with a zero byte appended. A point delete or a
-write of the end key makes the key readable, but only a range deletion takes it out of the
-record. The record goes once the deletion lies below a compaction's GC watermark;
-snapshots below that watermark are refused from then on, as after any collection.
+**What is recorded.**
 
-A table that records a loss is written with a table version that older releases refuse.
-A tree without recorded losses pays one check of a flag per read. In one with them a
-read looks up the ranges near its keys in an ordered list, however many the tree holds.
+- For a data block, the range of keys it may have held, from the end of the block
+  before it through its own last key, with the lowest and highest seqno its versions can
+  have. The bounds are the block's own where the table records them
+  (`RuntimeConfig::seqno_in_index`), otherwise the table's.
+- For a blob value, the entry itself. Its key and seqno are intact, so only its value is
+  lost. Small values share a block, and a damaged block costs each value in it. Until the
+  compaction, a value of such a block whose own checksum holds may still read. In a row
+  written as cells, only the cells that were lost are recorded.
+
+**What a read sees.** A read that would have to answer with a lost version, or with
+something older than one, fails with `Error::Damaged`, which carries the range. A version
+newer than everything lost reads as usual, and so does a delete. A merge chain that
+reaches the lost part fails. A scan yields the error where the range begins.
+`scan_since_seqno`, `has_changed_in_range` and `columnar_scan` report it when the
+question touches the range. `contains_key` answers for an entry whose value alone is lost,
+since its key is there. A damaged block that no compaction has met yet fails the reads
+that touch it with the error of its damage, as without the option.
+
+Later compactions carry the record along. It goes once a newer range deletion covers it
+and the deletion lies below the compaction's GC watermark; snapshots below that watermark
+are refused from then on, as after any collection. A compaction filter is not
+asked about an entry whose value, or a cell of it, was lost: the entry is kept.
+
+**Finding and filling the gaps.** `CompactionResult::damage_recorded` counts the ranges
+and values one compaction newly lost, each once. What it dropped in the same pass, as
+under a range deletion, is not counted. Each loss is logged with its file and offset.
+`AbstractTree::damaged_ranges()` lists what the tree holds as lost. A range is filled on
+the open tree, from a replica or from the source of the data: `remove_range` over it, then
+its rows written back at newer seqnos. A range that ends at a key includes that key, and
+`remove_range` excludes its end, so give it an end past that key, such as the key with a
+zero byte appended. A point delete or a write of the end key makes the key readable, but
+only a range deletion takes it out of the record. Versions of the first key that were read
+back lie under the deletion too, so write that key back with the rest.
+
+**What it costs.** The compaction removes the damaged file, as it does every input, so
+`restore_file` can no longer bring the lost rows back from an intact copy. Leave the option
+off where such a copy may exist, and turn it on where the tree has to keep going without
+one. A table that records a loss is written with a table version that releases before this
+option refuse; a tree that lost nothing writes the files it always did. The blob values a
+lost block pointed at become garbage only where the counts of every table add up with the
+blob file; otherwise they stay counted as live, and keep their space. A tree without
+recorded losses pays one check of a flag per read. In one with them a read looks up the
+ranges near its keys in an ordered list, however many the tree holds.
 
 ## Out-of-band verification & repair
 

@@ -743,6 +743,10 @@ pub enum Error {
     /// stays as it is: put it back with
     /// [`AbstractTree::restore_file`](crate::AbstractTree::restore_file) or
     /// [`Config::restore_file`](crate::Config::restore_file) and compact again.
+    ///
+    /// Under
+    /// [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction)
+    /// only damage outside the file's data blocks and frames ends here.
     #[cfg(feature = "std")]
     CutOverDamage {
         /// The damaged file.
@@ -760,9 +764,10 @@ pub enum Error {
     #[cfg(feature = "std")]
     RestoreOutcomeUnknown(alloc::boxed::Box<Self>),
 
-    /// The answer was lost: the tree records the version that would give it as
-    /// damaged, see
-    /// [`AbstractTree::damaged_ranges`](crate::AbstractTree::damaged_ranges).
+    /// The answer was lost: a compaction could not read back the block or blob
+    /// value that held it and, asked by
+    /// [`Config::salvage_on_compaction`](crate::Config::salvage_on_compaction),
+    /// recorded that instead of failing.
     ///
     /// What the read would otherwise answer with, an older version or nothing,
     /// may be wrong. The error stays until the keys are written again: a point
@@ -910,6 +915,27 @@ impl Error {
             Self::InstallOutcomeUnknown(cause) => cause.is_environmental(),
             _ => false,
         }
+    }
+
+    /// Whether reading one block or blob frame failed on its own bytes: they
+    /// do not match their checksum, do not decode, or were punched out.
+    ///
+    /// Any I/O error is outside it, whatever its kind, and so is one a
+    /// different key or dictionary would settle: the bytes may be intact.
+    #[must_use]
+    pub(crate) fn is_block_damage(&self) -> bool {
+        matches!(
+            self,
+            Self::Decompress(_)
+                | Self::Excised { .. }
+                | Self::ChecksumMismatch { .. }
+                | Self::HeaderCrcMismatch { .. }
+                | Self::InvalidTag(_)
+                | Self::InvalidTrailer
+                | Self::InvalidHeader(_)
+                | Self::DecompressedSizeTooLarge { .. }
+                | Self::PageEccUnrecoverable { .. }
+        )
     }
 
     /// Whether the error positively identifies damage on disk that a repair

@@ -84,6 +84,37 @@ impl Target<'_> {
         }
     }
 
+    /// Refuses a file at `path` that holds the recorded content when that is
+    /// what was left once a tight-space pass punched its damaged blocks or
+    /// frames out: a copy of that content does not put them back either.
+    fn refuse_excised(&self, path: &Path) -> crate::Result<()> {
+        // Only a cut leaves a file with holes in the part its digest covers.
+        let excised = match self.covered {
+            Covered::FromKey(id, Some(bound)) => {
+                let table = Table::recover(table_params(self.config, self.fs, path, id))?;
+                table.first_excised_block(table.punch_offset_for(bound)?)?
+            }
+            // A cut within the first frame starts at `0`, as a whole file does.
+            Covered::FromByte(start) => {
+                let (TreeFile::Table(id) | TreeFile::BlobFile(id)) = self.file;
+                crate::vlog::recover_blob_file_from(
+                    path,
+                    id,
+                    self.expected,
+                    crate::tree::inner::get_next_tree_id(),
+                    self.fs,
+                    start,
+                    // No frame is decoded.
+                    #[cfg(zstd_any)]
+                    &crate::compression::ZstdDictionaries::new(),
+                )?
+                .first_excised_frame()?
+            }
+            Covered::FromKey(_, None) => None,
+        };
+        excised.map_or(Ok(()), |offset| Err(Error::Excised { offset }))
+    }
+
     /// Whether the live file already holds the recorded content.
     fn is_intact(&self) -> crate::Result<bool> {
         self.holds_recorded(|start| {
@@ -113,7 +144,9 @@ impl Target<'_> {
     }
 
     /// Writes `copy` beside the live file and syncs it, once its digest is
-    /// the recorded one. Returns the path it lies at.
+    /// the recorded one and it misses nothing: a copy taken of a file after
+    /// its damaged blocks were punched out has that digest too. Returns the
+    /// path it lies at.
     fn stage(&self, copy: &Path) -> crate::Result<PathBuf> {
         let source = self
             .config
@@ -124,7 +157,7 @@ impl Target<'_> {
         let (staged, mut out) = crate::file::create_replacement(&**self.fs, self.path, id)?;
         let written = self.write_verified(&*source, start, &mut *out);
         drop(out);
-        if let Err(e) = written {
+        if let Err(e) = written.and_then(|()| self.refuse_excised(&staged)) {
             self.discard(&staged);
             return Err(e);
         }
@@ -358,7 +391,11 @@ fn restore_current_view(
                 &table.file_accessor,
                 table.deletion_pause.get().map(|pause| &**pause),
                 || table.file_accessor.remove_for_table(&table.global_id()),
-                || current().is_ok_and(|now| !now.downgrade().ptr_eq(&table.downgrade())),
+                || table.lost_blocks.forget(),
+                || {
+                    let now = current().ok();
+                    ViewNow::of(now.map(|now| now.downgrade().ptr_eq(&table.downgrade())))
+                },
             )
         }
         TreeFile::BlobFile(id) => {
@@ -380,24 +417,61 @@ fn restore_current_view(
                 &inner.file_accessor,
                 inner.deletion_pause.get().map(|pause| &**pause),
                 || inner.file_accessor.remove_for_blob_file(&inner.global_id()),
-                || current().is_some_and(|now| !now.downgrade().ptr_eq(&blob.downgrade())),
+                || inner.lost_frames.forget(),
+                || {
+                    let now = current();
+                    ViewNow::of(now.map(|now| now.downgrade().ptr_eq(&blob.downgrade())))
+                },
             )
         }
     }
 }
 
+/// How the tree holds a file a restore works on, against the view it began
+/// with.
+#[derive(Clone, Copy)]
+enum ViewNow {
+    Same,
+    Another,
+    Gone,
+}
+
+impl ViewNow {
+    /// From whether the tree's view, if it has one, is the one begun with.
+    fn of(is_same: Option<bool>) -> Self {
+        match is_same {
+            Some(true) => Self::Same,
+            Some(false) => Self::Another,
+            None => Self::Gone,
+        }
+    }
+}
+
 /// Restores a file an open tree reads through `accessor`, `evict` closing the
-/// descriptors cached for it. `None`, with nothing replaced, when the tree has
-/// `another_view` of the file by the time the live one is found intact or the
-/// copy is written.
+/// descriptors cached for it and `forget_losses` dropping what compactions
+/// know to be lost in it, returning whether anything was. `None`, with nothing
+/// replaced, when `view_now` is another one by the time the live file is found
+/// intact or the copy is written.
 fn restore_live(
     target: &Target<'_>,
     copy: &Path,
     accessor: &crate::file_accessor::FileAccessor,
     pause: Option<&crate::deletion_pause::DeletionPause>,
     evict: impl Fn(),
-    another_view: impl Fn() -> bool,
+    forget_losses: impl Fn() -> bool,
+    view_now: impl Fn() -> ViewNow,
 ) -> crate::Result<Option<bool>> {
+    // Compactions read the file again from here on. One that installed what it
+    // recorded as lost has dropped the file first: nothing was put back then.
+    // Asked in this order, as an install asks for the losses under the lock
+    // that `view_now` waits for.
+    let put_back = || {
+        evict();
+        if forget_losses() && matches!(view_now(), ViewNow::Gone) {
+            return Err(Error::FileNotInTree(target.file));
+        }
+        Ok(())
+    };
     if target.is_intact()? {
         // The path may have been repaired from outside while a descriptor of
         // the file before it stayed cached, or is pinned for good.
@@ -410,11 +484,12 @@ fn restore_live(
             // A view about to be installed may read the file from before that
             // repair through a descriptor `accessor` does not know.
             let _views = pause.map(|pause| pause.hold_file_views());
-            if another_view() {
+            if matches!(view_now(), ViewNow::Another) {
                 return Ok(None);
             }
-            evict();
+            put_back()?;
         }
+        target.refuse_excised(target.path)?;
         target.sync_folder()?;
         return Ok(Some(false));
     }
@@ -426,7 +501,7 @@ fn restore_live(
         // Not held for the copy: a slice waits for it with the compaction
         // state locked, and flushes wait for that.
         let _views = pause.map(|pause| pause.hold_file_views());
-        if another_view() {
+        if matches!(view_now(), ViewNow::Another) {
             target.discard(&staged);
             return Ok(None);
         }
@@ -434,7 +509,7 @@ fn restore_live(
         let _window = pause.map(|pause| pause.enter_mutation_window());
         target.publish(&staged)?;
         // Before the sync, whose failure must not leave reads on the old file.
-        evict();
+        put_back()?;
     }
     target.sync_folder()?;
     Ok(Some(true))
@@ -559,14 +634,17 @@ impl FilesById {
 
 /// The first of `places`, those of one id, with what keeps an open from
 /// reading it; `None` when the open reads one of them. `read` gives what the
-/// open reads of a file, and where the part `expected` covers starts in it.
+/// open reads of a file, and where the part `expected` covers starts in it;
+/// `once_punched` the digest the file has with its damage punched out.
 ///
 /// Of several files of one id an open takes the one with the recorded digest,
-/// so one that reads and has another is not what it needs.
+/// as it is or once punched, so one that reads and has another is not what it
+/// needs.
 fn first_unreadable(
     places: Vec<Place>,
     expected: Checksum,
     read: impl Fn(&Path, &Arc<dyn Fs>) -> crate::Result<u64>,
+    once_punched: impl Fn(&Path, &Arc<dyn Fs>) -> crate::Result<Option<Checksum>>,
 ) -> crate::Result<Option<(Place, Error)>> {
     let several = places.len() > 1;
     let mut first = None;
@@ -576,7 +654,7 @@ fn first_unreadable(
                 let file = fs.open(&path, &FsOpenOptions::new().read(true))?;
                 let buf = &mut alloc::vec![0; DIGEST_CHUNK];
                 let got = digest_from(&*file, start, buf, |_| Ok(()))?;
-                if got != expected {
+                if got != expected && once_punched(&path, &fs)? != Some(expected) {
                     return Err(Error::ChecksumMismatch { got, expected });
                 }
             }
@@ -711,6 +789,7 @@ pub(crate) fn restore_in_folder(
 fn restore_closed(targets: &[Target<'_>], copy: &Path) -> crate::Result<bool> {
     for target in targets {
         if target.is_intact()? {
+            target.refuse_excised(target.path)?;
             target.sync_folder()?;
             return Ok(false);
         }
@@ -744,7 +823,7 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
         let several = places.len() > 1;
         // What an open reads of a table: its end, with the filter and index
         // it pins at this level, and of a cut one the index up to the cut.
-        let failure = first_unreadable(places, table.checksum, |path, fs| {
+        let read = |path: &Path, fs: &Arc<dyn Fs>| {
             let mut params = table_params(config, fs, path, table.id);
             params.pin_filter = config.filter_block_pinning_policy.get(level.into());
             params.pin_index = config.index_block_pinning_policy.get(level.into());
@@ -756,7 +835,14 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
                 Err(e) if !several && !e.is_environmental() => Ok(0),
                 start => start,
             }
-        })?;
+        };
+        let once_punched = |path: &Path, fs: &Arc<dyn Fs>| {
+            let Some(bound) = bound else {
+                return Ok(None);
+            };
+            Table::recover(table_params(config, fs, path, table.id))?.checksum_once_punched(bound)
+        };
+        let failure = first_unreadable(places, table.checksum, read, once_punched)?;
         if let Some(((path, fs), cause)) = failure {
             unreadable.push(UnreadableFile {
                 file: TreeFile::Table(table.id),
@@ -773,7 +859,8 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
     let dictionaries = config.current_zstd_dictionaries();
     for &(id, expected) in &recovery.blob_file_ids {
         let places = blob_files.take(id, &folder, &config.fs);
-        let failure = first_unreadable(places, expected, |path, fs| {
+        let start = recovery.blob_restrictions.get(&id).copied().unwrap_or(0);
+        let read = |path: &Path, fs: &Arc<dyn Fs>| {
             let file = fs.open(path, &FsOpenOptions::new().read(true))?;
             #[cfg_attr(
                 not(zstd_any),
@@ -786,8 +873,22 @@ pub(crate) fn unreadable_files(config: &Config) -> crate::Result<Vec<UnreadableF
             if own_dictionary.is_none() {
                 dictionaries.for_compression(meta.compression)?;
             }
-            Ok(recovery.blob_restrictions.get(&id).copied().unwrap_or(0))
-        })?;
+            Ok(start)
+        };
+        let once_punched = |path: &Path, fs: &Arc<dyn Fs>| {
+            crate::vlog::recover_blob_file_from(
+                path,
+                id,
+                expected,
+                0,
+                fs,
+                start,
+                #[cfg(zstd_any)]
+                &dictionaries,
+            )?
+            .checksum_once_punched()
+        };
+        let failure = first_unreadable(places, expected, read, once_punched)?;
         if let Some(((path, _), cause)) = failure {
             unreadable.push(UnreadableFile {
                 file: TreeFile::BlobFile(id),

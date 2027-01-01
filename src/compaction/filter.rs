@@ -140,11 +140,14 @@ impl AccessorShared<'_> {
             None,
         );
 
-        accessor.get(
-            self.opts.tree_id,
-            user_key,
-            vhandle,
-            &self.opts.config.cache,
+        self.opts.damage.noting_damage_in(
+            vhandle.blob_file_id,
+            accessor.get(
+                self.opts.tree_id,
+                user_key,
+                vhandle,
+                &self.opts.config.cache,
+            ),
         )
     }
 }
@@ -156,22 +159,27 @@ impl crate::blob_tree::field_row::ObjectSource for AccessorShared<'_> {
     /// a block packing several objects the others are not decoded.
     fn object(&self, key: &[u8], indirection: &BlobIndirection) -> crate::Result<UserValue> {
         // Not counted, as every read of a compaction's input.
-        Accessor::new(
+        let accessor = Accessor::new(
             &self.version.blob_files,
             self.opts.runtime_config.load().blob_cache_fill,
             #[cfg(feature = "metrics")]
             None,
-        )
-        .get_stored(
-            self.opts.tree_id,
-            key,
-            &indirection.vhandle,
-            indirection.stored,
-            &self.opts.config.cache,
-        )?
-        .ok_or(crate::Error::InvalidHeader(
-            "field row: a reference names a blob file the version does not hold",
-        ))
+        );
+        self.opts
+            .damage
+            .noting_damage_in(
+                indirection.vhandle.blob_file_id,
+                accessor.get_stored(
+                    self.opts.tree_id,
+                    key,
+                    &indirection.vhandle,
+                    indirection.stored,
+                    &self.opts.config.cache,
+                ),
+            )?
+            .ok_or(crate::Error::InvalidHeader(
+                "field row: a reference names a blob file the version does not hold",
+            ))
     }
 }
 

@@ -166,6 +166,11 @@ where
     pub(super) fn next_starts_key(&self) -> bool {
         self.inner.next_starts_key()
     }
+
+    /// See [`super::stream::CompactionStream::emitted_newly_lost`].
+    pub(super) fn emitted_newly_lost(&self, emitted: &InternalValue) -> crate::Result<bool> {
+        self.inner.emitted_newly_lost(emitted)
+    }
 }
 
 impl<I: Iterator<Item = crate::Result<InternalValue>>> Iterator for BottommostSeqnoZeroer<I> {
