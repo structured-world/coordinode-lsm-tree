@@ -457,6 +457,11 @@ fn a_copy_takes_frames_or_the_value() -> crate::Result<()> {
     for not_whole in [&frames[..0], &frames[..3], &frames[1..]] {
         assert!(check_copied(&blob_file, not_whole).is_err());
     }
+    let block = reader.read_frame_bytes(handles[0].frame)?;
+    assert!(
+        check_copied(&blob_file, &[block]).is_err(),
+        "a block is not one value's frame"
+    );
 
     assert!(
         reader.copy_source(b"x", &handles[3]).is_err(),

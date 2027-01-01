@@ -1369,17 +1369,14 @@ fn reader_past_lost_blocks<'a>(
     known: &super::damage::KnownLosses,
     table: &Table,
     bounds: (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
-    pace: Option<&crate::table::util::Pacer>,
+    pace: &crate::table::util::Pacer,
 ) -> Option<CompactionReader<'a>> {
     let lost = Arc::clone(known.blocks_of(table)?);
     let reader = table
         .range_iter(bounds)
         .for_maintenance()
         .passing_over(lost);
-    Some(Box::new(match pace {
-        Some(pace) => reader.with_pace(Arc::clone(pace)),
-        None => reader,
-    }))
+    Some(Box::new(reader.with_pace(Arc::clone(pace))))
 }
 
 /// The ranges of keys `tables` of `version` lost within `[lower, upper)`,
@@ -1480,7 +1477,7 @@ fn create_compaction_stream<'a>(
     opts: &Options,
     version: &Version,
     to_compact: &[TableId],
-    pace: Option<&crate::table::util::Pacer>,
+    pace: &crate::table::util::Pacer,
     carry: Option<&crate::table::group_carry::CarryTarget>,
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
     use core::ops::Bound::Unbounded;
@@ -1519,7 +1516,7 @@ fn create_compaction_stream<'a>(
                     let scanner = RunScanner::culled(
                         run.clone(),
                         (Some(first), Some(end - 1)),
-                        pace.cloned(),
+                        Some(Arc::clone(pace)),
                     )?;
                     let scanner = match carry {
                         Some(target) => scanner.with_carry(target.clone()),
@@ -1543,7 +1540,7 @@ fn create_compaction_stream<'a>(
                     readers.push(reader);
                     continue;
                 }
-                let scanner = table.scan_paced(pace)?;
+                let scanner = table.scan_paced(Some(pace))?;
                 let scanner = match carry {
                     Some(target) if target.takes(table) => {
                         scanner.with_carry(target.carry_for(table))
@@ -1583,7 +1580,7 @@ fn create_bounded_compaction_stream<'a>(
     version: &'a Version,
     to_compact: &HashSet<TableId>,
     bounds: (core::ops::Bound<UserKey>, core::ops::Bound<UserKey>),
-    pace: Option<&crate::table::util::Pacer>,
+    pace: &crate::table::util::Pacer,
     carry: Option<&crate::table::group_carry::CarryTarget>,
 ) -> crate::Result<Option<CompactionStream<'a, Merger<CompactionReader<'a>>>>> {
     let known = opts.known_losses(version);
@@ -1614,7 +1611,7 @@ fn create_bounded_compaction_stream<'a>(
                         comparator: comparator.clone(),
                     },
                     Arc::clone(&target.queue),
-                    pace,
+                    Some(pace),
                 )?;
                 match scanner {
                     Some(scanner) => readers.push(Box::new(scanner)),
@@ -1625,11 +1622,7 @@ fn create_bounded_compaction_stream<'a>(
             // Compaction input is maintenance, not a read a caller made, so
             // it stays out of the read counters like the serial scanner's.
             let reader = table.range_iter(bounds.clone()).for_maintenance();
-            let reader = match pace {
-                Some(pace) => reader.with_pace(Arc::clone(pace)),
-                None => reader,
-            };
-            readers.push(Box::new(reader));
+            readers.push(Box::new(reader.with_pace(Arc::clone(pace))));
         }
     }
 
@@ -1658,7 +1651,7 @@ fn create_bounded_compaction_stream<'a>(
 fn inputs_without_written_rows(
     version: &Version,
     is_input: impl Fn(&TableId) -> bool,
-    pace: Option<&crate::table::util::Pacer>,
+    pace: &crate::table::util::Pacer,
 ) -> Vec<TableId> {
     use core::ops::Bound::Included;
 
@@ -1670,7 +1663,7 @@ fn inputs_without_written_rows(
                 return true;
             }
             // One that cannot be read is left for the merge to fail on.
-            let made_up = table.holds_no_written_entry(pace).unwrap_or(None);
+            let made_up = table.holds_no_written_entry(Some(pace)).unwrap_or(None);
             made_up.is_some_and(|(key, seqno)| {
                 let at_key: (_, _) = (Included(key.as_ref()), Included(key.as_ref()));
                 !version.iter_tables().any(|other| {
@@ -1684,7 +1677,7 @@ fn inputs_without_written_rows(
                                 seqno,
                                 seqno,
                                 at_key,
-                                pace.filter(|_| is_input(&other.id())),
+                                is_input(&other.id()).then_some(pace),
                             )
                             .unwrap_or(true)
                 })
@@ -4084,7 +4077,7 @@ fn run_subcompaction(
         version,
         &payload.table_ids,
         bounds,
-        Some(&pace),
+        &pace,
         carry.as_ref(),
     )?
     else {
@@ -4409,16 +4402,14 @@ fn run_subcompaction(
         }
 
         let newly_lost = merge_iter.emitted_newly_lost(&item)?;
-        if let Some(governor) = governor.as_deref_mut() {
+        let written = if let Some(governor) = governor.as_deref_mut() {
             // Whether the row ends its key: the next one is known to start
             // another.
             let ends_key = merge_iter.next_starts_key();
             match governor.decide(&item, ends_key, &dropped)? {
                 governor::Decided::Pass => {
                     ledger.borrow_mut().admit(item, starts_key, &mut *emit)?;
-                    if newly_lost {
-                        opts.damage.wrote_lost_row();
-                    }
+                    true
                 }
                 // Nothing was held before a row decided where it came.
                 governor::Decided::End => break,
@@ -4431,6 +4422,8 @@ fn run_subcompaction(
                     if !go_on {
                         break;
                     }
+                    // Counted once it is handed on.
+                    false
                 }
             }
         } else {
@@ -4438,9 +4431,10 @@ fn run_subcompaction(
             if let Some(e) = ledger_error.borrow_mut().take() {
                 return Err(e);
             }
-            if newly_lost {
-                opts.damage.wrote_lost_row();
-            }
+            true
+        };
+        if newly_lost && written {
+            opts.damage.wrote_lost_row();
         }
 
         if idx.is_multiple_of(1_000_000) && opts.stop_signal.is_stopped() {
@@ -5613,7 +5607,7 @@ fn merge_tables(
         opts,
         &current_super_version.version,
         &payload.table_ids.iter().copied().collect::<Vec<_>>(),
-        Some(&pace),
+        &pace,
         carry.as_ref(),
     )?
     else {

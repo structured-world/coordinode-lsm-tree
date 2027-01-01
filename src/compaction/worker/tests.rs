@@ -2726,6 +2726,14 @@ fn range_tombstone_at_exact_watermark_is_not_applied_or_gced() -> crate::Result<
 
 #[test]
 fn compaction_stream_run_not_found() -> crate::Result<()> {
+    struct Unpaced;
+    impl crate::table::util::ReadPacer for Unpaced {
+        fn active(&self) -> bool {
+            false
+        }
+        fn pace(&self, _offset: u64, _len: u64) {}
+    }
+
     let folder = tempfile::tempdir()?;
 
     let crate::AnyTree::Standard(tree) = crate::Config::new(
@@ -2743,8 +2751,9 @@ fn compaction_stream_run_not_found() -> crate::Result<()> {
 
     let strategy = Arc::new(crate::compaction::Leveled::default());
     let opts = super::Options::from_tree(&tree, strategy);
+    let pace: crate::table::util::Pacer = Arc::new(Unpaced);
     assert!(
-        create_compaction_stream(&opts, &tree.current_version(), &[666], None, None)?.is_none()
+        create_compaction_stream(&opts, &tree.current_version(), &[666], &pace, None)?.is_none()
     );
 
     Ok(())

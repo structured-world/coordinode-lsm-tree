@@ -30,7 +30,7 @@ fn config(fs: &Arc<dyn Fs>, target: Target) -> Config {
     }
 }
 
-fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
+pub(super) fn make_space_tight(tree: &AnyTree) -> crate::Result<()> {
     let used = tree.storage_stats()?.used_bytes;
     let limit = |c: &mut crate::runtime_config::RuntimeConfig| {
         c.storage_admission_check = true;
@@ -478,12 +478,19 @@ fn file_put_back_during_a_slice_that_passes_over_its_losses_keeps_its_values() -
     Ok(())
 }
 
-/// A copy taken of a file after a slice punched its damage out holds the
-/// recorded content and lacks the values too: a restore from it, on the open
-/// tree or the closed one, is refused and leaves the folder as it was.
-#[test]
-fn restore_from_a_copy_of_a_file_already_cut_is_refused_as_excised() -> crate::Result<()> {
-    for target in TARGETS {
+/// A file a slice cut past its damage, damaged again since, and a copy of it
+/// taken between the two.
+struct CutFile {
+    scene: Scene,
+    file: TreeFile,
+    path: crate::path::PathBuf,
+    copy: crate::path::PathBuf,
+    /// What the file holds now.
+    bytes: Vec<u8>,
+}
+
+impl CutFile {
+    fn new(target: Target) -> crate::Result<Self> {
         let (mut scene, _, file) = on_faulty_memory(target)?;
         scene
             .tree()
@@ -515,11 +522,84 @@ fn restore_from_a_copy_of_a_file_already_cut_is_refused_as_excised() -> crate::R
         write_file(&*scene.fs, &copy, &bytes);
         bytes[usize::try_from(start).unwrap() + 8] ^= 1;
         write_file(&*scene.fs, &path, &bytes);
+        Ok(Self {
+            scene,
+            file,
+            path,
+            copy,
+            bytes,
+        })
+    }
+}
 
-        let names = |fs: &dyn Fs| -> crate::Result<BTreeSet<String>> {
-            let entries = fs.read_dir(path.parent().unwrap())?;
-            Ok(entries.into_iter().map(|e| e.file_name).collect())
-        };
+/// The names in the folder of `path`.
+fn names_beside(fs: &dyn Fs, path: &Path) -> crate::Result<BTreeSet<String>> {
+    let entries = fs.read_dir(path.parent().unwrap())?;
+    Ok(entries.into_iter().map(|e| e.file_name).collect())
+}
+
+/// Whichever access a restore is refused, it fails with that refusal and leaves
+/// the folder as it was: it must not take what it could not look at for whole.
+#[test]
+fn restore_refused_an_access_to_a_cut_copy_leaves_the_folder() -> crate::Result<()> {
+    for target in TARGETS {
+        let CutFile {
+            scene,
+            file,
+            path,
+            copy,
+            bytes,
+        } = CutFile::new(target)?;
+        let before = names_beside(&*scene.fs, &path)?;
+        for op in [FaultOp::Open, FaultOp::ReadAt] {
+            let mut refused = 0;
+            for skip in 0.. {
+                let denied = FaultRule::new(op, Fault::Error(ErrorKind::PermissionDenied));
+                scene.injector.arm(denied.skip(skip).once());
+                let restored = scene.tree().restore_file(file, &copy);
+                let hit = scene.injector.exhausted_rules() > 0;
+                scene.injector.clear();
+                match restored {
+                    Err(Error::Excised { .. }) => {}
+                    // A heal attestation that cannot be read is reported as
+                    // `InvalidData`, whatever kept it from being read.
+                    Err(Error::Io(e))
+                        if hit
+                            && matches!(
+                                e.kind(),
+                                ErrorKind::PermissionDenied | ErrorKind::InvalidData
+                            ) =>
+                    {
+                        refused += 1;
+                    }
+                    other => panic!("{target:?}, {op:?} {skip}: {other:?}"),
+                }
+                assert_eq!(read_file(&*scene.fs, &path), bytes, "{target:?}");
+                assert_eq!(names_beside(&*scene.fs, &path)?, before, "{target:?}");
+                if !hit {
+                    break;
+                }
+            }
+            assert!(refused > 0, "{target:?}: no {op:?} was refused");
+        }
+    }
+    Ok(())
+}
+
+/// A copy taken of a file after a slice punched its damage out holds the
+/// recorded content and lacks the values too: a restore from it, on the open
+/// tree or the closed one, is refused and leaves the folder as it was.
+#[test]
+fn restore_from_a_copy_of_a_file_already_cut_is_refused_as_excised() -> crate::Result<()> {
+    for target in TARGETS {
+        let CutFile {
+            mut scene,
+            file,
+            path,
+            copy,
+            bytes,
+        } = CutFile::new(target)?;
+        let names = |fs: &dyn Fs| names_beside(fs, &path);
         let before = names(&*scene.fs)?;
         let open = scene.tree().restore_file(file, &copy);
         assert!(

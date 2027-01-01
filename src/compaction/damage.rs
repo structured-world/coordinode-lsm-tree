@@ -231,6 +231,20 @@ impl DamageLedger {
         }
     }
 
+    /// `read`, of something blob file `id` holds, noting the file when it
+    /// failed on what the file holds.
+    pub(crate) fn noting_damage_in<T>(
+        &self,
+        id: BlobFileId,
+        read: crate::Result<T>,
+    ) -> crate::Result<T> {
+        read.inspect_err(|e| {
+            if e.is_block_damage() {
+                self.suspect(id);
+            }
+        })
+    }
+
     /// The blob files a read of the run failed in, which are forgotten.
     pub(crate) fn take_suspects(&self) -> Vec<BlobFileId> {
         core::mem::take(&mut *self.suspects.lock())

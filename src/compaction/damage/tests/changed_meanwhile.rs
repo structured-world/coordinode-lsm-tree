@@ -224,6 +224,119 @@ fn damage_found_by_another_search_during_a_merge_is_passed_over() -> crate::Resu
     Ok(())
 }
 
+/// A compaction that passed over all there is to find and still failed on
+/// damage, which was gone when looked for, ends with that failure: run again
+/// it might meet the same without end.
+#[test]
+fn damage_gone_when_looked_for_ends_the_compaction() -> crate::Result<()> {
+    const FLEETING: u32 = 150;
+
+    /// What a filter damages before it reads, and puts back after.
+    type Place = (Arc<dyn Fs>, crate::path::PathBuf, u64);
+    let place = Arc::new(std::sync::Mutex::new(None::<Place>));
+    let asked = Arc::clone(&place);
+    let filter = AskFilter::new(move |item| {
+        if index_of(item.key()) != FLEETING {
+            return item.value().map(|_| Verdict::Keep);
+        }
+        let Some((fs, path, at)) = asked.lock().unwrap().take() else {
+            return Ok(Verdict::Keep);
+        };
+        damage_at(&*fs, &path, at);
+        let read = item.value().map(|_| Verdict::Keep);
+        damage_at(&*fs, &path, at);
+        read
+    });
+    let mut scene = Scene::new(move |fs| {
+        Frames::Single
+            .config(fs, Layout::Row)
+            .with_compaction_filter_factory(Some(Arc::new(filter.clone())))
+    })?;
+    for i in 0..KEYS {
+        scene.put(i, 200);
+    }
+    scene.flush()?;
+    {
+        let (file, frame) = frame_of(scene.tree(), FLEETING).unwrap();
+        let version = scene.tree().current_version();
+        let blob = version.blob_files.get(file).unwrap();
+        let (start, end) = blob.frame_span(frame).unwrap();
+        let at = start + (end - start) / 2;
+        *place.lock().unwrap() = Some((Arc::clone(&scene.fs), blob.path().to_path_buf(), at));
+    }
+    let mut lost = damage_frame(&scene, 10);
+    lost.extend(scene.damage_block(&scene.table_in(0), KEYS - 5)?);
+    assert!(!lost.contains(&FLEETING), "self-check");
+
+    let failed = scene.compact_all();
+    assert!(place.lock().unwrap().is_none(), "self-check");
+    assert!(
+        failed.as_ref().is_err_and(Error::is_block_damage),
+        "{failed:?}"
+    );
+    assert_eq!(scene.tree().damaged_ranges()?, []);
+
+    // The value and the block.
+    assert_eq!(scene.compact_all()?.damage_recorded, 2);
+    scene.check(SeqNo::MAX, &lost)
+}
+
+/// A blob file put back while a search reads it is searched again: what the
+/// search found is no longer in the file.
+#[test]
+fn search_during_which_a_blob_file_is_put_back_starts_over() -> crate::Result<()> {
+    use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    let mut scene = Scene::new(|fs| Frames::Single.config(fs, Layout::Row))?;
+    for i in 0..KEYS {
+        scene.put(i, 200);
+    }
+    scene.flush()?;
+    let (file, frame) = frame_of(scene.tree(), 102).unwrap();
+    let blob = {
+        let version = scene.tree().current_version();
+        version.blob_files.get(file).unwrap().clone()
+    };
+    let path = blob.path().to_path_buf();
+    let (start, _) = blob.frame_span(frame).unwrap();
+    let intact = read_file(&*scene.fs, &path);
+    damage_frame(&scene, 102);
+
+    let reads = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&reads);
+    let (searched, fs, to) = (blob.clone(), Arc::clone(&scene.fs), path.clone());
+    scene.injector.hook_read_at(
+        path.to_str().unwrap(),
+        start,
+        Arc::new(move || match seen.fetch_add(1, SeqCst) {
+            // The two reads of the first search see the damage, which the
+            // second one does not.
+            0 => {
+                searched.0.lost_frames.forget();
+            }
+            2 => write_file(&*fs, &to, &intact),
+            _ => {}
+        }),
+    );
+    let found = blob.find_lost_frames()?.is_some();
+    // The hook holds the file.
+    scene.injector.clear();
+    assert!(!found && blob.lost_frames().is_none());
+    assert_eq!(reads.load(SeqCst), 3);
+    Ok(())
+}
+
+/// A file that failed several reads is looked through once.
+#[test]
+fn suspect_named_twice_is_listed_once() {
+    let ledger = crate::compaction::damage::DamageLedger::default();
+    for id in [1, 2, 1] {
+        ledger.suspect(id);
+    }
+    assert_eq!(ledger.take_suspects(), [1, 2]);
+    assert_eq!(ledger.take_suspects(), [] as [u64; 0]);
+}
+
 /// Blocks another search finds lost once a compaction has read them are not
 /// lost to its output: the blob values their rows point at stay referenced.
 #[test]

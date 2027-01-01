@@ -429,11 +429,10 @@ pub(crate) fn checksum_from_with_overrides(
 /// few (one per corrupt block), so scanning them per chunk is negligible.
 fn splice_overrides(chunk_start: u64, chunk: &mut [u8], overrides: &[(u64, alloc::vec::Vec<u8>)]) {
     for (off, bytes) in overrides {
-        let len = bytes.len() as u64;
-        let Some((dst, src)) = overlap(chunk_start, chunk.len(), (*off, len)) else {
-            continue;
-        };
-        if let (Some(dst), Some(src)) = (chunk.get_mut(dst), bytes.get(src)) {
+        let extent = (*off, bytes.len() as u64);
+        if let Some((dst, src)) = overlap(chunk_start, chunk.len(), extent)
+            && let (Some(dst), Some(src)) = (chunk.get_mut(dst), bytes.get(src))
+        {
             dst.copy_from_slice(src);
         }
     }

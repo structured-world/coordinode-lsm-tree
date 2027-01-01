@@ -518,6 +518,263 @@ fn split_compaction_counts_the_values_it_marks() -> crate::Result<()> {
     Ok(())
 }
 
+/// A split compaction whose filter meets lost values marks them in each part,
+/// and moves no blob file, which is what keeps one from being split.
+#[test]
+fn split_compaction_whose_filter_reads_lost_values_counts_them() -> crate::Result<()> {
+    for &layout in LAYOUTS {
+        let mut scene = Scene::new(move |fs| {
+            read_by_a_filter(Frames::Single.config(fs, layout))
+                .compaction_threads(4)
+                .subcompaction_min_bytes(0)
+        })?;
+        for i in 0..KEYS {
+            scene.put(i, 200);
+        }
+        scene.flush()?;
+        scene.tree().major_compact(1_024, ABOVE_ALL)?;
+        assert!(scene.tree().table_count() > 4);
+        let mut lost = damage_frame(&scene, 102);
+        lost.extend(damage_frame(&scene, 250));
+        assert_eq!(scene.compact_all()?.damage_recorded, 2, "{layout:?}");
+        scene.check(SeqNo::MAX, &lost)?;
+        scene.reopen()?;
+        scene.check(SeqNo::MAX, &lost)?;
+    }
+    Ok(())
+}
+
+/// A read of a value the environment refuses a filter says nothing about the
+/// value: the compaction fails, and the next one has nothing to mark.
+#[test]
+fn value_a_filter_is_refused_is_not_marked() -> crate::Result<()> {
+    let mut scene = Scene::new(|fs| read_by_a_filter(Frames::Single.config(fs, Layout::Row)))?;
+    for i in 0..KEYS {
+        scene.put(i, 200);
+    }
+    scene.flush()?;
+    let (file, frame) = frame_of(scene.tree(), 102).unwrap();
+    let start = {
+        let version = scene.tree().current_version();
+        let blob = version.blob_files.get(file).unwrap();
+        blob.frame_span(frame).unwrap().0
+    };
+    assert!(compact_refused_each_read_at(&scene, start)? > 0);
+    scene.check(SeqNo::MAX, &no_loss())
+}
+
+/// Compacts with the first read at `offset` of a file refused, then the second
+/// and so on, until none is left to refuse. Each refusal fails the compaction,
+/// and no loss is ever listed. Returns how many there were.
+fn compact_refused_each_read_at(scene: &Scene, offset: u64) -> crate::Result<u64> {
+    let mut refused = 0;
+    loop {
+        let denied = FaultRule::new(FaultOp::ReadAt, Fault::Error(ErrorKind::PermissionDenied));
+        let denied = denied.at_offset(offset).skip(refused).once();
+        scene.injector.arm(denied);
+        let result = scene.compact_all();
+        let hit = scene.injector.exhausted_rules() > 0;
+        scene.injector.clear();
+        assert_eq!(scene.tree().damaged_ranges()?, []);
+        if !hit {
+            assert_eq!(result?.damage_recorded, 0);
+            return Ok(refused);
+        }
+        assert!(
+            matches!(&result, Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
+            "read {refused}: {result:?}"
+        );
+        refused += 1;
+    }
+}
+
+/// Rows of cells of which the second half of each four keep their objects in a
+/// blob file the next compaction moves.
+fn half_dead_cells(config: impl Fn(&Arc<dyn Fs>) -> Config + 'static) -> crate::Result<Scene> {
+    let mut scene = Scene::new(config)?;
+    write_cells(&mut scene, 0..ROWS)?;
+    scene.flush()?;
+    write_cells(&mut scene, (0..ROWS).filter(|i| i % 4 < 2))?;
+    scene.flush()?;
+    scene.compact_all()?;
+    Ok(scene)
+}
+
+/// A read of a cell the environment refuses a compaction that moves it fails
+/// the compaction, and the next one moves the cell.
+#[test]
+fn cell_a_move_is_refused_is_not_marked() -> crate::Result<()> {
+    let scene = half_dead_cells(|fs| Frames::Single.config(fs, Layout::Row))?;
+    let start = {
+        let entry = scene
+            .tree()
+            .get_internal_entry(&key(VICTIM), SeqNo::MAX)?
+            .unwrap();
+        let handle = row_refs(&entry.value)?[1].0.vhandle;
+        let version = scene.tree().current_version();
+        let blob = version.blob_files.get(handle.blob_file_id).unwrap();
+        blob.frame_span(handle.frame).unwrap().0
+    };
+    let refused = compact_refused_each_read_at(&scene, start)?;
+    assert!(refused > 1, "self-check: the scan of the file and the copy");
+    for i in 0..ROWS {
+        let row = blob_tree(&scene).get_cells(key(i), SeqNo::MAX)?.unwrap();
+        assert_eq!(row.resolve(LARGE[1])?.unwrap(), body(i, LARGE[1]), "{i}");
+    }
+    Ok(())
+}
+
+/// Cells moved into files of another codec are decoded on the way, which finds
+/// the damage as a check of a copy does.
+#[cfg(feature = "lz4")]
+#[test]
+fn move_of_cells_to_another_codec_marks_the_damaged_one() -> crate::Result<()> {
+    use crate::CompressionType;
+
+    let config = |fs: &Arc<dyn Fs>, codec| {
+        let config = Frames::Single.config(fs, Layout::Row);
+        config.blob_compression(codec)
+    };
+    let mut scene = half_dead_cells(move |fs| config(fs, CompressionType::Lz4))?;
+    scene.config = Box::new(move |fs| config(fs, CompressionType::None));
+    scene.reopen()?;
+    damage_last_cell(&scene, VICTIM)?;
+    assert_eq!(scene.compact_all()?.damage_recorded, 1);
+    for i in 0..ROWS {
+        let row = blob_tree(&scene).get_cells(key(i), SeqNo::MAX)?.unwrap();
+        assert_eq!(row.resolve(LARGE[0])?.unwrap(), body(i, LARGE[0]), "{i}");
+        let last = row.resolve(LARGE[1]);
+        if i == VICTIM {
+            assert_damaged_at(i, &last);
+        } else {
+            assert_eq!(last?.unwrap(), body(i, LARGE[1]), "{i}");
+        }
+    }
+    Ok(())
+}
+
+/// A value punched out of a blob file is found by the head of its frames, past
+/// the values in chunks that are all there.
+#[test]
+fn value_in_chunks_that_was_punched_out_is_found_by_its_head() -> crate::Result<()> {
+    let mut scene = Scene::new(|fs| Frames::Chunked.config(fs, Layout::Row))?;
+    for i in 0..3 {
+        scene.put(i, Frames::Chunked.value_len());
+    }
+    scene.flush()?;
+    let (file, head) = frame_of(scene.tree(), 2).unwrap();
+    let version = scene.tree().current_version();
+    let blob = version.blob_files.get(file).unwrap();
+    assert!(head > 2, "self-check: the values before it have chunks");
+    assert_eq!(blob.first_excised_frame()?, None);
+
+    let mut bytes = read_file(&*scene.fs, blob.path());
+    let (start, _) = blob.frame_span(head).unwrap();
+    let last = u32::try_from(blob.frame_count()).unwrap() - 1;
+    let (_, end) = blob.frame_span(last).unwrap();
+    bytes[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()].fill(0);
+    write_file(&*scene.fs, blob.path(), &bytes);
+    assert_eq!(blob.first_excised_frame()?, Some(start));
+    Ok(())
+}
+
+/// Slices over rows of cells mark a lost cell and a lost block of rows once
+/// each, whichever slice gets there, and every other cell still reads.
+#[test]
+fn tight_pass_over_lost_cells_and_rows_keeps_every_other_cell() -> crate::Result<()> {
+    let mut scene = Scene::new(|fs| Frames::Single.config(fs, Layout::Row))?;
+    write_cells(&mut scene, 0..KEYS)?;
+    scene.flush()?;
+    write_cells(&mut scene, (0..KEYS).filter(|i| i % 4 < 2))?;
+    scene.flush()?;
+    scene.compact_all()?;
+    scene.reopen()?;
+    tight_space::make_space_tight(scene.tree())?;
+    // Of the half still in the first file.
+    let victim = 102;
+    damage_last_cell(&scene, victim)?;
+    let rows = {
+        let version = scene.tree().current_version();
+        let table = version.iter_tables().next().unwrap().clone();
+        scene.damage_block(&table, KEYS - 20)?
+    };
+    assert!(!rows.contains(&victim), "self-check");
+
+    let result = scene.compact_all()?;
+    assert!(
+        scene.injector.punches_for("").len() > 2,
+        "self-check: the pass runs in slices"
+    );
+    assert_eq!(result.damage_recorded, 2);
+    for reopened in [false, true] {
+        for i in 0..KEYS {
+            let row = blob_tree(&scene).get_cells(key(i), SeqNo::MAX);
+            if rows.contains(&i) {
+                assert_damaged_at(i, &row.map(|row| row.is_some()));
+                continue;
+            }
+            let row = row?.unwrap();
+            assert_eq!(row.resolve(LARGE[0])?.unwrap(), body(i, LARGE[0]), "{i}");
+            let last = row.resolve(LARGE[1]);
+            if i == victim {
+                assert_damaged_at(i, &last);
+            } else {
+                assert_eq!(last?.unwrap(), body(i, LARGE[1]), "{i}");
+            }
+        }
+        if !reopened {
+            scene.reopen()?;
+        }
+    }
+    Ok(())
+}
+
+/// A merge that nobody asks for the objects it drops still marks the rows of
+/// lost ones, and fails on a pointer it cannot read rather than pass it on.
+#[test]
+fn merge_marks_lost_objects_without_a_watcher_of_drops() -> crate::Result<()> {
+    use crate::{InternalValue, compaction::stream::CompactionStream};
+
+    let mut scene = Scene::new(|fs| Frames::Single.config(fs, Layout::Row))?;
+    for i in 0..KEYS {
+        scene.put(i, 200);
+    }
+    scene.flush()?;
+    damage_frame(&scene, 102);
+    let (file, _) = frame_of(scene.tree(), 102).unwrap();
+    let version = scene.tree().current_version();
+    version
+        .blob_files
+        .get(file)
+        .unwrap()
+        .find_lost_frames()?
+        .expect("the frame is damaged");
+    let merged = |row: InternalValue| {
+        let known = crate::compaction::damage::DamageLedger::default().known_losses(&version);
+        let lost = crate::compaction::damage::LostObjects::of(known);
+        assert!(lost.is_some());
+        CompactionStream::new(core::iter::once(Ok(row)), 0)
+            .with_lost_objects(lost)
+            .collect::<Vec<_>>()
+    };
+
+    let row = scene
+        .tree()
+        .get_internal_entry(&key(102), SeqNo::MAX)?
+        .unwrap();
+    let rows = merged(row.clone());
+    assert!(
+        matches!(&rows[..], [Ok(row)] if row.key.value_type == crate::ValueType::DamagedValue),
+        "{rows:?}"
+    );
+
+    let mut cut = row;
+    cut.value = cut.value.slice(..1);
+    let rows = merged(cut);
+    assert!(matches!(&rows[..], [Err(_)]), "{rows:?}");
+    Ok(())
+}
+
 /// A search for lost frames that a read error stops keeps nothing: the frame
 /// may be readable later.
 #[test]

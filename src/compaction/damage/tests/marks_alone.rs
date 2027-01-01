@@ -147,6 +147,9 @@ fn made_up_row_of_marks_alone_is_not_counted_as_written() -> crate::Result<()> {
         assert_verified(&mut scene)?;
 
         damage_made_up_rows(&scene);
+        for table in scene.tree().current_version().iter_tables() {
+            assert!(table.find_lost_blocks()?.is_none(), "{layout:?}");
+        }
         scene.close();
         other_paths::remove_manifest(&scene)?;
         let report = (scene.config)(&scene.fs).repair_with_salvage(true)?;

@@ -274,6 +274,107 @@ fn block_that_reads_the_second_time_is_not_lost() -> crate::Result<()> {
     Ok(())
 }
 
+/// A table put back while a search reads it is searched again: what the search
+/// found is no longer in the file.
+#[test]
+fn search_during_which_the_table_is_put_back_starts_over() -> crate::Result<()> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let written = table_of(dir.path(), |_| (ValueType::Value, vec![b'v'; 20]))?;
+    let fault = crate::fs::FaultFs::new(StdFs);
+    let injector = fault.injector();
+    let table = Table::recover(RecoverParams::new(
+        (*written.path).clone(),
+        written.checksum(),
+        1,
+        Arc::new(fault),
+        crate::comparator::default_comparator(),
+        Arc::new(crate::Cache::with_capacity_bytes(0)),
+    ))?;
+    let block = table.punch_offset_for(&key(100))?;
+    invert(&written.path, block + 40)?;
+    let reads = Arc::new(AtomicU32::new(0));
+    let (path, seen) = ((*written.path).clone(), Arc::clone(&reads));
+    let searched = table.clone();
+    injector.hook_read_at(
+        "1",
+        block,
+        Arc::new(move || match seen.fetch_add(1, Ordering::SeqCst) {
+            // The two reads of the first search see the damage, which the
+            // second one does not.
+            0 => {
+                searched.0.lost_blocks.forget();
+            }
+            2 => invert(&path, block + 40).expect("the table is live"),
+            _ => {}
+        }),
+    );
+    assert!(table.find_lost_blocks()?.is_none());
+    assert!(table.lost_blocks().is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    // The hook holds the table.
+    injector.clear();
+    Ok(())
+}
+
+/// A damaged block without parity has no frame to write back in its place.
+#[test]
+fn damaged_block_without_parity_has_no_recovered_frame() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let table = table_of(dir.path(), reference)?;
+    let block = table.punch_offset_for(&key(100))?;
+    invert(&table.path, block + 40)?;
+    assert_eq!(crate::verify::recovered_frame(&table, block)?, None);
+    Ok(())
+}
+
+/// Lost rows that pointed at no blob file charge none: every value the links
+/// record was read back.
+#[test]
+fn lost_block_of_plain_values_releases_no_blob_value() -> crate::Result<()> {
+    let plain = |i| {
+        if (80..120).contains(&i) {
+            (ValueType::Value, vec![b'v'; 20])
+        } else {
+            reference(i)
+        }
+    };
+    let dir = tempfile::tempdir()?;
+    let table = table_linking(dir.path(), plain, ROWS - 40)?;
+    invert(&table.path, table.punch_offset_for(&key(100))? + 40)?;
+    let lost = table.find_lost_blocks()?.expect("a block is lost");
+    assert!(lost.references.garbage.get(&7).is_none());
+    Ok(())
+}
+
+/// Only damaged data blocks can be given up: a cut is refused over damage to
+/// another section, with a damaged data block beside it or without.
+#[test]
+fn cut_past_damage_is_refused_when_another_section_is_damaged() -> crate::Result<()> {
+    for block_too in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let table = table_of(dir.path(), reference)?;
+        let links = table.regions.linked_blob_files.expect("links").offset().0;
+        invert(&table.path, links + 20)?;
+        if block_too {
+            invert(&table.path, table.punch_offset_for(&key(150))? + 40)?;
+        }
+        let refused = table.cut_to(key(50).into(), true).map(|_| ());
+        assert!(
+            matches!(
+                refused,
+                Err(crate::Error::CutOverDamage {
+                    file: crate::TreeFile::Table(1),
+                    ..
+                })
+            ),
+            "with a block: {block_too}, {refused:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A walk past lost blocks leaves them out from either end, wherever it is
 /// started over, and gives every other block once.
 #[test]
@@ -306,6 +407,11 @@ fn walk_past_lost_blocks_leaves_them_out_from_both_ends() -> crate::Result<()> {
     let mut backward = offsets(&mut walk.by_ref().rev())?;
     backward.reverse();
     assert_eq!(backward, readable);
+    walk.rewind();
+    let fd = crate::table::util::LookupFd::default();
+    let mut through_fd = offsets(&mut core::iter::from_fn(|| walk.next_back_with(&fd)))?;
+    through_fd.reverse();
+    assert_eq!(through_fd, readable);
 
     // Between the keys the lost block held there is no block to read.
     walk.rewind();

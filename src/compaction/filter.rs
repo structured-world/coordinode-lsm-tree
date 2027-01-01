@@ -140,8 +140,8 @@ impl AccessorShared<'_> {
             None,
         );
 
-        self.noting_damage(
-            vhandle,
+        self.opts.damage.noting_damage_in(
+            vhandle.blob_file_id,
             accessor.get(
                 self.opts.tree_id,
                 user_key,
@@ -149,16 +149,6 @@ impl AccessorShared<'_> {
                 &self.opts.config.cache,
             ),
         )
-    }
-
-    /// `read`, of the object `vhandle` names, noting its file when it failed
-    /// on what the file holds.
-    fn noting_damage<T>(&self, vhandle: &ValueHandle, read: crate::Result<T>) -> crate::Result<T> {
-        read.inspect_err(|e| {
-            if e.is_block_damage() {
-                self.opts.damage.suspect(vhandle.blob_file_id);
-            }
-        })
     }
 }
 
@@ -175,19 +165,21 @@ impl crate::blob_tree::field_row::ObjectSource for AccessorShared<'_> {
             #[cfg(feature = "metrics")]
             None,
         );
-        self.noting_damage(
-            &indirection.vhandle,
-            accessor.get_stored(
-                self.opts.tree_id,
-                key,
-                &indirection.vhandle,
-                indirection.stored,
-                &self.opts.config.cache,
-            ),
-        )?
-        .ok_or(crate::Error::InvalidHeader(
-            "field row: a reference names a blob file the version does not hold",
-        ))
+        self.opts
+            .damage
+            .noting_damage_in(
+                indirection.vhandle.blob_file_id,
+                accessor.get_stored(
+                    self.opts.tree_id,
+                    key,
+                    &indirection.vhandle,
+                    indirection.stored,
+                    &self.opts.config.cache,
+                ),
+            )?
+            .ok_or(crate::Error::InvalidHeader(
+                "field row: a reference names a blob file the version does not hold",
+            ))
     }
 }
 

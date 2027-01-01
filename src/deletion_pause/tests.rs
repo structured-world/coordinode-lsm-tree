@@ -384,6 +384,27 @@ fn a_failed_punch_retains_the_extent_and_the_untried_remainder() {
     assert!(!pause.has_pending_reclaims(), "nothing left to retry");
 }
 
+/// Damaged extents given up while a checkpoint is being taken are punched once
+/// it is done, not under it and not never.
+#[test]
+fn a_punch_asked_for_under_a_pause_runs_when_the_pause_ends() {
+    let fs = MemFs::new();
+    fs.create_dir_all(Path::new("/d")).unwrap();
+    let path = Path::new("/d/1").to_path_buf();
+    write_file(&fs, &path, &[b'x'; 4096]);
+    let dyn_fs: Arc<dyn Fs> = Arc::new(fs.clone());
+
+    let pause = DeletionPause::new_shared();
+    let guard = pause.acquire();
+    pause.punch_or_retain(&dyn_fs, &path, vec![(0, 2048)]);
+    assert_eq!(fs.punched_bytes(), 0, "a checkpoint may share the file");
+
+    drop(guard);
+    pause.retry_pending_reclaims();
+    assert_eq!(fs.punched_bytes(), 2048);
+    assert!(!pause.has_pending_reclaims());
+}
+
 /// A removal deferred while a pin is being taken is not run by the pin, which
 /// performs no file I/O: the next pin release runs it.
 #[test]

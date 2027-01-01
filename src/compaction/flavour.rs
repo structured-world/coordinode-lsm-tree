@@ -1749,20 +1749,6 @@ fn tally_block(
     }
 }
 
-/// What `read` makes of a value's frames read from `source`, whose file is
-/// noted in `damage` when they do not check or decode.
-fn or_suspect<T>(
-    read: crate::Result<T>,
-    source: &BlobFile,
-    damage: &super::damage::DamageLedger,
-) -> crate::Result<T> {
-    read.inspect_err(|e| {
-        if e.is_block_damage() {
-            damage.suspect(source.id());
-        }
-    })
-}
-
 /// What a relocating pass separates new values under: the tree's separation
 /// options and the blob codec of the compaction's runtime snapshot.
 pub(crate) struct FreshValues {
@@ -1984,13 +1970,10 @@ impl RelocatingCompaction {
                 *indirection = *copy;
                 continue;
             }
+            let copy = self.copy_frame(&item.key.user_key, item.key.seqno, indirection);
             let copy = self
-                .copy_frame(&item.key.user_key, item.key.seqno, indirection)
-                .inspect_err(|e| {
-                    if e.is_block_damage() {
-                        self.damage.suspect(indirection.vhandle.blob_file_id);
-                    }
-                })?;
+                .damage
+                .noting_damage_in(indirection.vhandle.blob_file_id, copy)?;
             self.cell_copies.insert(indirection.vhandle, copy);
             *indirection = copy;
         }
@@ -2054,12 +2037,12 @@ impl RelocatingCompaction {
         let verbatim = self.blob_writer.select_copy_output(blob_file, class)?;
         let copy = match &source {
             crate::vlog::blob_file::reader::CopySource::Frames { frames, .. } if !verbatim => {
-                let value = or_suspect(decode_copied(blob_file, frames), blob_file, &self.damage)?;
+                let value = decode_copied(blob_file, frames)?;
                 self.blob_writer.write(key, seqno, &value)?
             }
             crate::vlog::blob_file::reader::CopySource::Frames { frames, value_len } => {
                 if self.check_copies {
-                    or_suspect(check_copied(blob_file, frames), blob_file, &self.damage)?;
+                    check_copied(blob_file, frames)?;
                 }
                 // A row's objects may have been written at older sequence
                 // numbers than the row (one it borrows), and its copies follow
@@ -2278,13 +2261,16 @@ impl RelocatingCompaction {
                 // Past the outputs holding a source's dictionary: decoded and
                 // written anew.
                 (Some(frames), _) if !verbatim => {
-                    let value = or_suspect(decode_copied(source, frames), source, &self.damage)?;
+                    let value = self
+                        .damage
+                        .noting_damage_in(source.id(), decode_copied(source, frames))?;
                     self.blob_writer
                         .write(&item.key.user_key, item.key.seqno, &value)?
                 }
                 (Some(frames), _) => {
                     if self.check_copies {
-                        or_suspect(check_copied(source, frames), source, &self.damage)?;
+                        self.damage
+                            .noting_damage_in(source.id(), check_copied(source, frames))?;
                     }
                     // A value is listed at the seqno its table gives it. An
                     // ingestion writes its blob entries before it is given

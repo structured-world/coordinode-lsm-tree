@@ -76,10 +76,12 @@ impl BlobFile {
         for at in 0..self.frame_count() {
             // A frame number is a `u32`: the file has no more.
             let frame = u32::try_from(at).map_err(|_| super::reader::invalid_blob())?;
-            if self.0.frames.is_chunk(at) || !self.holds_frame(frame) {
+            if self.0.frames.is_chunk(at) {
                 continue;
             }
-            let Some((start, end)) = self.frame_span(frame) else {
+            let span = self.frame_span(frame);
+            let Some((start, end)) = span.filter(|&(start, _)| start >= self.0.live_data_start)
+            else {
                 continue;
             };
             // Only a frame that starts without the magic is read whole.
