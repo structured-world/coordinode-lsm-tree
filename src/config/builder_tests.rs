@@ -115,6 +115,38 @@ fn fs_aware_builders_thread_to_initial_runtime_config() -> crate::Result<()> {
     Ok(())
 }
 
+/// The threads of a read and the size of the write buffer a tree opens with
+/// are those its builder was told, and unset they are the documented ones.
+#[test]
+fn read_threads_and_write_buffer_size_reach_the_open_tree() -> crate::Result<()> {
+    use crate::runtime_config::RuntimeConfig;
+    use crate::{AbstractTree, AnyTree, Backpressure};
+
+    let folder = tempfile::tempdir()?;
+    let config = || {
+        Config::new(
+            folder.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+    };
+    let unset = config().initial_runtime_config;
+    assert_eq!(unset.read_threads, RuntimeConfig::DEFAULT_READ_THREADS);
+
+    let AnyTree::Standard(tree) = config().read_threads(7).write_buffer_size(4_096).open()? else {
+        panic!("a tree with no kv separation");
+    };
+    let runtime = tree.runtime_config();
+    assert_eq!(runtime.read_threads, 7);
+    assert_eq!(runtime.backpressure.memtable_stop, Some(4_096));
+    let strategy = crate::compaction::Leveled::default();
+    tree.insert("a", "small", 0);
+    assert_eq!(tree.write_backpressure(&strategy), Backpressure::None);
+    tree.insert("b", vec![0; 4_096], 1);
+    assert_eq!(tree.write_backpressure(&strategy), Backpressure::Stop);
+    Ok(())
+}
+
 #[test]
 #[should_panic(expected = "index block restart interval must be greater than zero")]
 fn index_restart_interval_policy_rejects_zero_values() {
