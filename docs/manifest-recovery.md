@@ -503,7 +503,10 @@ file that reads otherwise (`PreparedFileMismatch`) or not at all
 its earlier content, the ingestion's files are removed, and the ingestion can
 be repeated. The check vouches for the bytes the file system returns. It does
 not drop the page cache, so it does not show that the storage medium holds
-them. The install after it is that of `finish`.
+them. Its reads are charged to the tree's compaction rate limiter
+(`Config::compaction_rate_limit`): with a rate set, a large replacement is read
+back at that rate, beside writes and flushes, which go on meanwhile. The install
+after it is that of `finish`.
 
 The install records both in the tables folder. A replacing ingestion takes an
 id of its own when it starts and writes it into each of its tables
