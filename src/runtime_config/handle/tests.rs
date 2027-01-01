@@ -335,6 +335,42 @@ fn the_cold_reads_word_follows_the_published_strategy_and_threads() {
     assert_eq!(handle.cold_reads().parts, 2, "the limit is kept");
 }
 
+/// A strategy and a limit of threads set side by side leave the cold-read word
+/// at what the snapshot published last says. Guards against the one that
+/// published first storing its word last, which every later lookup would read.
+#[test]
+fn the_cold_reads_word_set_by_two_at_once_is_the_last_snapshots() {
+    use crate::io_policy::IoStrategy;
+
+    let handle = RuntimeConfigHandle::new(RuntimeConfig::default());
+    let splitting = IoStrategy::for_scheduler(true).on_device(Some(false));
+    let barrier = Barrier::new(2);
+    // Counted, and asserted once both are done: a panic between two waits
+    // would leave the other thread at the barrier.
+    let mut stale = 0;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..STRESS_READS_PER_THREAD {
+                barrier.wait();
+                handle.set_io_strategy(if round % 2 == 0 {
+                    splitting
+                } else {
+                    IoStrategy::NONE
+                });
+                barrier.wait();
+            }
+        });
+        for round in 0..STRESS_READS_PER_THREAD {
+            barrier.wait();
+            let updated = handle.try_update(|cfg| cfg.read_threads = 2 + round % 3);
+            barrier.wait();
+            stale +=
+                usize::from(updated.is_err() || handle.cold_reads() != handle.load().cold_reads());
+        }
+    });
+    assert_eq!(stale, 0);
+}
+
 #[test]
 fn snapshot_held_during_update_is_unchanged() {
     // A snapshot captured before update() must remain at the
