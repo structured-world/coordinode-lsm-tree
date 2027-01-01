@@ -3079,6 +3079,37 @@ impl Writer {
         self.range_tombstone_coverage = Some((start, end));
     }
 
+    /// Takes over the range tombstones of `source`, a table whose rows, or what
+    /// is left of them, are all written, with the key range it records: that
+    /// one reaches down to the least start of a tombstone, which the rows
+    /// written need not. `comparator` is the tree's.
+    #[cfg(feature = "std")]
+    pub(crate) fn take_over_range_tombstones(
+        &mut self,
+        source: &crate::table::Table,
+        comparator: &dyn crate::comparator::UserComparator,
+    ) -> crate::Result<()> {
+        // A block landing later would set the key range back to its own keys.
+        self.settle_pending_blocks()?;
+        let range = &source.metadata.key_range;
+        // The end of a tombstone may lie past the recorded range, and only a
+        // table without rows has to cover it.
+        let mut end = range.max();
+        for rt in source.range_tombstones() {
+            if comparator.compare(&rt.end, end) == core::cmp::Ordering::Greater {
+                end = &rt.end;
+            }
+            self.write_range_tombstone(rt.clone());
+        }
+        if self.meta.item_count == 0 {
+            self.cover_range_tombstones(range.min().clone(), end.clone());
+        } else {
+            self.meta.first_key = Some(range.min().clone());
+            self.meta.last_key = Some(range.max().clone());
+        }
+        Ok(())
+    }
+
     /// Writes an item.
     ///
     /// # Note

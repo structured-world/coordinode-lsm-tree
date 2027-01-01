@@ -1072,16 +1072,22 @@ fn salvage_attempt(
         )?
     };
 
-    // Fail closed on range tombstones, present OR hidden: the positional walk
-    // re-emits only point entries, so salvaging an SST that carries range
-    // tombstones would drop them and let lower-level keys they cover reappear
+    // Fail closed on range tombstones, present OR hidden, in a DAMAGED table:
+    // one lost from the copy would let lower-level keys it covers reappear
     // after repair (a merge-semantics violation). A re-stamped TOC can also
     // RENAME the range_tombstones section to a recognized name whose block
     // decodes cleanly (an empty `filter`), hiding it from `range_tombstones()`
     // without tripping the degradation flag — but the persisted
     // `range_tombstone_count` still records it, so cross-check the count too.
-    // Reject either way until the writer path can re-emit range tombstones.
-    if !table.range_tombstones().is_empty() || table.metadata.range_tombstone_count > 0 {
+    //
+    // A row rewrite is of a table the repair has taken for whole, and is made
+    // for what its blob files lost: the walk carries the tombstones over, all
+    // that the count records. Refused, the table would be left out with them.
+    let tombstones = table.range_tombstones().len() as u64;
+    let carries_tombstones = RowRewrites::of(options).is_some()
+        && tombstones > 0
+        && tombstones == table.metadata.range_tombstone_count;
+    if !carries_tombstones && (tombstones > 0 || table.metadata.range_tombstone_count > 0) {
         return Err(crate::Error::FeatureUnsupported(
             "salvage of an SST with range tombstones",
         ));
@@ -1102,8 +1108,9 @@ fn salvage_attempt(
     // STRUCTURAL (each
     // section decodes its own bytes, independent of the data blocks), so a
     // corrupt DATA block still salvages. A table that DOES carry a visible
-    // deletion (a delete bitmap; range tombstones were rejected above) is
-    // exempt: its deletions are accounted for and applied.
+    // delete bitmap is exempt: its deletions are accounted for and applied.
+    // One that carries range tombstones into a row rewrite is not: another
+    // deletion may hide beside them.
     #[cfg(feature = "columnar")]
     let has_visible_deletion = table.has_delete_bitmap_section();
     #[cfg(not(feature = "columnar"))]
@@ -3000,7 +3007,15 @@ fn salvage_blocks(
         lists_damage = true;
     }
 
-    let wrote = blocks_salvaged > 0 || lists_damage;
+    // Present only in a row rewrite (see the caller). What they delete stays
+    // deleted though every row beside them lost its value.
+    let carries_tombstones = !table.range_tombstones().is_empty();
+    let wrote = blocks_salvaged > 0 || lists_damage || carries_tombstones;
+    if carries_tombstones {
+        writer
+            .take_over_range_tombstones(table, comparator.as_ref())
+            .map_err(output_failure)?;
+    }
     if wrote {
         // Blob links: EXACTLY the derived map. A dropped block's indirections
         // do not exist in the copy, so no id beyond the recovered rows can be

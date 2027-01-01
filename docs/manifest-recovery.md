@@ -328,7 +328,8 @@ completed and only the file's removal lagged the crash, or a pass under
 `Config::salvage_on_compaction` relocated the prefix and punched out the rest,
 all of it damaged. The file does not tell which. In the second case tables still
 reference the lost values, so each table that lists the file is rewritten without
-the entries that point into it (below), keeping its other rows. Another copy of
+the entries that point into it (below), keeping its other rows and the ranges it
+deletes. Another copy of
 the same file that still holds its values is taken instead, and nothing is
 dropped.
 Recovery completes the drop instead of publishing an empty-suffix handle —
@@ -651,9 +652,11 @@ section rather than corrupt a present one: its visibility is equally
 unrecoverable, so by default it is excluded and the flag recovers it by accepting
 resurrection. The flag governs policy, not mechanism: enabling resurrection
 opens the door, but recovery can only walk through it where salvage can actually
-re-emit the table. Salvage cannot re-emit a range-tombstone table, so such a
-table is excluded whatever the flag; the delete-bitmap path, which salvage can
-re-emit, is where the flag has observable effect. An exclusion forced by
+re-emit the table. Salvage does not re-emit a damaged range-tombstone table, so
+such a table is excluded whatever the flag; the delete-bitmap path, which salvage
+can re-emit, is where the flag has observable effect. A table that is whole itself
+and is rewritten only because a blob file it references lost values keeps its
+range tombstones, also when none of its rows is left. An exclusion forced by
 salvage's mechanical limits is still a valid tree that opens with no manual step,
 not a dead-end.
 

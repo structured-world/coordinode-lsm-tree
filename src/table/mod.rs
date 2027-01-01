@@ -11740,7 +11740,6 @@ impl Table {
     /// The frames from byte `cut` on that are damaged and recovered by their
     /// parity, by offset, as they were written. `None` when a section besides
     /// the data blocks is damaged past that.
-    #[cfg(feature = "std")]
     #[expect(clippy::type_complexity, reason = "the overrides of a digest")]
     fn frames_recovered_beside(
         &self,
@@ -12159,23 +12158,18 @@ impl Table {
         recorded: Checksum,
     ) -> crate::Result<Checksum> {
         let on_disk = self.suffix_checksum_for(bound)?;
-        // no-std: a walk of the sections over `Fs`, as the blob files have.
-        #[cfg(feature = "std")]
         if on_disk != recorded
             && let Some(bound) = bound
             && self.checksum_once_punched(bound)? == Some(recorded)
         {
             return Ok(recorded);
         }
-        #[cfg(not(feature = "std"))]
-        let _ = recorded;
         Ok(on_disk)
     }
 
     /// The digest of the rest from `bound` on with its data blocks that cannot
     /// be read back punched out. `None` when there is none, or other parts are
     /// damaged too.
-    #[cfg(feature = "std")]
     pub(crate) fn checksum_once_punched(&self, bound: &UserKey) -> crate::Result<Option<Checksum>> {
         let rest = self.with_restriction(bound.clone());
         // Searched without keeping what is found: this only compares.

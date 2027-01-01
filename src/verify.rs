@@ -939,11 +939,16 @@ fn scan_one_table(
 }
 
 /// How the blocks of a table's live rest read.
-#[cfg(feature = "std")]
 pub(crate) enum RestBlocks {
     /// The block or section at this offset is the first one that does not.
     /// Without an offset the catalogue that places them does not.
-    Damaged(Option<u64>),
+    Damaged(
+        #[cfg_attr(
+            not(feature = "std"),
+            expect(dead_code, reason = "named by a refused cut, which needs `std`")
+        )]
+        Option<u64>,
+    ),
     /// All of them do. These frames, by their offset, are damaged on disk, in
     /// their payload or in their parity, and are given as they were written.
     Readable(Vec<(u64, Vec<u8>)>),
@@ -955,7 +960,6 @@ pub(crate) enum RestBlocks {
 /// # Errors
 ///
 /// An environmental failure, which says nothing about the blocks.
-#[cfg(feature = "std")]
 pub(crate) fn check_rest(
     table: &crate::table::Table,
     data_start: u64,
@@ -1013,7 +1017,6 @@ pub(crate) fn check_rest(
 /// # Errors
 ///
 /// An environmental failure, or a header that does not decode.
-#[cfg(feature = "std")]
 pub(crate) fn recovered_frame(
     table: &crate::table::Table,
     offset: u64,
@@ -1031,7 +1034,7 @@ pub(crate) fn recovered_frame(
 /// The frame of `table`'s block at `offset`, whose header is intact, as it was
 /// written: the payload recovered by its Page-ECC parity where it is damaged,
 /// and the parity of that payload. `None` when it is not recovered.
-#[cfg(all(feature = "std", feature = "page_ecc"))]
+#[cfg(feature = "page_ecc")]
 fn recover_frame(table: &crate::table::Table, offset: u64) -> crate::Result<Option<Vec<u8>>> {
     use crate::table::BlockHandle;
     use crate::table::block::{Block, BlockOffset, BlockTransform, EccParams};
@@ -1067,7 +1070,7 @@ fn recover_frame(table: &crate::table::Table, offset: u64) -> crate::Result<Opti
 }
 
 /// Without the ECC codecs no block is recovered.
-#[cfg(all(feature = "std", not(feature = "page_ecc")))]
+#[cfg(not(feature = "page_ecc"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the build with the codecs reads the block"

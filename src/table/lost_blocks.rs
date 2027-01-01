@@ -81,7 +81,6 @@ impl LostBlocks {
 
     /// Where those from byte `from` on lie, an offset and a length each,
     /// ascending.
-    #[cfg(feature = "std")]
     pub(crate) fn extents_from(&self, from: u64) -> &[(u64, u64)] {
         let first = self.extents.partition_point(|&(at, _)| at < from);
         self.extents.get(first..).unwrap_or_default()

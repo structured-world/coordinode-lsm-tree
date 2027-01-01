@@ -639,6 +639,64 @@ fn restore_from_a_copy_of_a_file_already_cut_is_refused_as_excised() -> crate::R
     Ok(())
 }
 
+/// A slice that ends within the first frame of a blob file cuts nothing off
+/// its start, and punches the damaged frames behind it out all the same: a
+/// restore says that the values are gone, not that the file is whole.
+#[test]
+fn restore_of_a_file_cut_within_its_first_frame_is_refused_as_excised() -> crate::Result<()> {
+    let mut scene = Scene::new(|fs| {
+        let config = config(fs, Target::BlobFile);
+        let options = config.kv_separation_opts.clone().unwrap();
+        // Many values a frame.
+        config.with_kv_separation(Some(options.block_size(60_000)))
+    })?;
+    for i in 0..KEYS {
+        scene.put(i, VALUE_LEN);
+    }
+    scene.flush()?;
+    for i in (0..KEYS).step_by(2) {
+        scene.put(i, VALUE_LEN);
+    }
+    scene.flush()?;
+    scene.compact_all()?;
+    scene.reopen()?;
+    leave_room(scene.tree(), 10)?;
+
+    let (file, last) = frame_of(scene.tree(), KEYS - 1).unwrap();
+    assert!(
+        last > 0,
+        "self-check: the file has a frame behind the first"
+    );
+    damage_frame(&scene, KEYS - 1);
+    scene
+        .tree()
+        .tree_config()
+        .fail_tight_after_first_slice
+        .store(true, core::sync::atomic::Ordering::SeqCst);
+    assert!(scene.compact_all().is_err(), "the pass stops");
+    scene.reopen()?;
+    let path = {
+        let version = scene.tree().current_version();
+        let blob = version.blob_files.get(file).unwrap();
+        assert_eq!(blob.live_data_start(), 0, "self-check: no prefix is cut");
+        assert!(
+            blob.first_excised_frame()?.is_some(),
+            "self-check: the damage is punched out"
+        );
+        blob.path().to_path_buf()
+    };
+    let copy = std::path::absolute("/copy").unwrap();
+    write_file(&*scene.fs, &copy, &read_file(&*scene.fs, &path));
+
+    let file = TreeFile::BlobFile(file);
+    let open = scene.tree().restore_file(file, &copy);
+    assert!(matches!(open, Err(Error::Excised { .. })), "{open:?}");
+    scene.close();
+    let closed = (scene.config)(&scene.fs).restore_file(file, &copy);
+    assert!(matches!(closed, Err(Error::Excised { .. })), "{closed:?}");
+    Ok(())
+}
+
 /// The manifest lost between the slices, a salvaging repair rebuilds a tree
 /// that opens with every key outside the damage, the first ones after the
 /// punched prefix and after the lost block among them.
@@ -733,6 +791,63 @@ fn repair_over_a_blob_file_punched_whole_keeps_the_rows_beside_its_values() -> c
                 scene.truth(i, SeqNo::MAX).map(Vec::as_slice),
                 "manifest lost: {manifest_lost}, key {i}, {report:?}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// A table whose values lie in a blob file with punched out frames is rewritten
+/// without the lost ones, and keeps the range it deletes with its other rows:
+/// left out, it would take them along, and the older rows under the deletion
+/// would read again. The next repair takes the rewritten table for whole.
+#[test]
+fn repair_over_punched_out_frames_keeps_the_deleted_range_of_a_table() -> crate::Result<()> {
+    for every_frame in [false, true] {
+        let mut scene = Scene::new(|fs| config(fs, Target::BlobFile))?;
+        for i in 0..200 {
+            scene.put(i, VALUE_LEN);
+        }
+        scene.flush()?;
+        // The deletion starts below the first row written beside it.
+        scene.delete_range(40, 60);
+        for i in 200..KEYS {
+            scene.put(i, VALUE_LEN);
+        }
+        scene.flush()?;
+
+        let (file, _) = frame_of(scene.tree(), 250).unwrap();
+        let (path, holes) = {
+            let version = scene.tree().current_version();
+            let blob = version.blob_files.get(file).unwrap();
+            let frames = u32::try_from(blob.frame_count()).unwrap();
+            let holes: Vec<_> = (0..frames)
+                .filter(|&frame| every_frame || frame_of(scene.tree(), 250) == Some((file, frame)))
+                .map(|frame| blob.frame_span(frame).unwrap())
+                .collect();
+            (blob.path().to_path_buf(), holes)
+        };
+        let lost: BTreeSet<u32> = (200..KEYS)
+            .filter(|&i| every_frame || frame_of(scene.tree(), i) == frame_of(scene.tree(), 250))
+            .collect();
+        assert!(every_frame || lost.len() < 50, "self-check: {lost:?}");
+        scene.close();
+        for (start, end) in holes {
+            scene.fs.punch_hole(&path, start, end - start)?;
+        }
+
+        for run in 0..2 {
+            scene.close();
+            other_paths::remove_manifest(&scene)?;
+            let report = (scene.config)(&scene.fs).repair_with_salvage(true)?;
+            scene.reopen()?;
+            for i in 0..KEYS {
+                let expected = scene.truth(i, SeqNo::MAX).filter(|_| !lost.contains(&i));
+                assert_eq!(
+                    scene.tree().get(key(i), SeqNo::MAX)?.as_deref(),
+                    expected.map(Vec::as_slice),
+                    "every frame: {every_frame}, repair {run}, key {i}, {report:?}"
+                );
+            }
         }
     }
     Ok(())

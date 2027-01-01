@@ -94,7 +94,8 @@ impl Target<'_> {
                 let table = Table::recover(table_params(self.config, self.fs, path, id))?;
                 table.first_excised_block(table.punch_offset_for(bound)?)?
             }
-            Covered::FromByte(start) if start > 0 => {
+            // A cut within the first frame starts at `0`, as a whole file does.
+            Covered::FromByte(start) => {
                 let (TreeFile::Table(id) | TreeFile::BlobFile(id)) = self.file;
                 crate::vlog::recover_blob_file_from(
                     path,
@@ -109,7 +110,7 @@ impl Target<'_> {
                 )?
                 .first_excised_frame()?
             }
-            Covered::FromKey(_, None) | Covered::FromByte(_) => None,
+            Covered::FromKey(_, None) => None,
         };
         excised.map_or(Ok(()), |offset| Err(Error::Excised { offset }))
     }
