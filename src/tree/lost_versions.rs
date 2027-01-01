@@ -6,8 +6,11 @@
 
 use super::{TableEntry, TableEntryWithBlock, TablePointLookup, TableValue, Tree};
 use crate::{
-    DamagedRange, InternalValue, PinnableSlice, SeqNo, Table, UserKey, comparator::UserComparator,
-    memtable::Memtable, range::MergeWalk, version::SuperVersion,
+    DamagedRange, InternalValue, PinnableSlice, SeqNo, Table, UserKey,
+    comparator::UserComparator,
+    memtable::Memtable,
+    range::MergeWalk,
+    version::{SuperVersion, Version},
 };
 use alloc::sync::Arc;
 #[cfg(feature = "columnar")]
@@ -61,6 +64,25 @@ pub(crate) type LostVersion<'a> = (SeqNo, &'a DamagedRange);
 #[cold]
 pub(crate) fn damaged(range: &DamagedRange) -> crate::Error {
     crate::Error::Damaged(alloc::boxed::Box::new(range.clone()))
+}
+
+/// Of each range `version` lists that lost a version of `key` a read at `seqno`
+/// would see, the newest such version. Tombstones over them are not looked at.
+pub(crate) fn lost_versions_of<'a>(
+    version: &'a Version,
+    key: &'a [u8],
+    seqno: SeqNo,
+    comparator: &'a dyn UserComparator,
+) -> impl Iterator<Item = LostVersion<'a>> {
+    version
+        .sorted_damaged_ranges(comparator)
+        .near((Bound::Included(key), Bound::Included(key)), comparator)
+        .filter(move |range| range.lowest_seqno() < seqno)
+        .filter_map(move |range| {
+            // A seqno below `seqno` exists, the range's lowest.
+            let highest = range.highest_lost_of(key, comparator)?.min(seqno - 1);
+            Some((highest, range))
+        })
 }
 
 /// How far down its versions a read of a key goes.
@@ -267,9 +289,7 @@ impl Tree {
             #[cfg(feature = "metrics")]
             metrics: None,
         };
-        // No rows are asked for, so none is merged.
-        let chain = crate::damaged_range::scan::LostChain::default();
-        crate::damaged_range::scan::LostInScan::of(&state, &tombstones, bounds, seqno, &chain)
+        crate::damaged_range::scan::LostInScan::of(&state, &tombstones, bounds, seqno)
             .and_then(|mut lost| lost.next(crate::damaged_range::scan::Side::Front, || None))
             .map_or(Ok(()), |found| found.map(|_| ()))
     }
@@ -283,16 +303,7 @@ impl Tree {
         seqno: SeqNo,
         comparator: &'a dyn UserComparator,
     ) -> Option<LostVersion<'a>> {
-        super_version
-            .version
-            .sorted_damaged_ranges(comparator)
-            .near((Bound::Included(key), Bound::Included(key)), comparator)
-            .filter(|range| range.lowest_seqno() < seqno)
-            .filter_map(|range| {
-                // A seqno below `seqno` exists, the range's lowest.
-                let highest = range.highest_lost_of(key, comparator)?.min(seqno - 1);
-                Some((highest, range))
-            })
+        lost_versions_of(&super_version.version, key, seqno, comparator)
             .filter(|(highest, _)| {
                 !Self::is_suppressed_by_range_tombstones(
                     super_version,
@@ -305,46 +316,40 @@ impl Tree {
             .max_by_key(|(highest, _)| *highest)
     }
 
-    /// Fails when a scan at `seqno` that resolved `key` by going to `depth`,
-    /// under `overlay`, a memtable with its own cutoff, answers with a version
-    /// no newer than one lost to damage. A point read, which has the version it
-    /// answers with, asks no lookup for it ([`Self::newest_version_above`]).
+    /// Whether a read of `key` at `seqno` going to `depth`, under `overlay`, a
+    /// memtable with its own cutoff, ends at something newer than `lost`. Looks
+    /// the key up, so it may see a write a scan begun before does not.
     ///
     /// # Errors
     ///
-    /// [`Error::Damaged`](crate::Error::Damaged) then, or whatever reading the
-    /// versions of the key fails with.
+    /// Whatever reading the versions of the key fails with.
     #[cold]
-    pub(crate) fn check_versions_not_lost(
+    pub(crate) fn read_ends_above(
         super_version: &SuperVersion,
         overlay: Option<&(Arc<Memtable>, SeqNo)>,
         key: &[u8],
         seqno: SeqNo,
         comparator: &dyn UserComparator,
         depth: ReadDepth,
-    ) -> crate::Result<()> {
-        let Some((newest_lost, range)) =
-            Self::newest_lost_version(super_version, key, seqno, comparator)
-        else {
-            return Ok(());
-        };
+        lost: SeqNo,
+    ) -> crate::Result<bool> {
         // What ends the read above the lost version may lie in any source, a
         // base of the same seqno as an operand on top of it included.
-        let ends_above = overlay.is_some_and(|(memtable, cutoff)| {
-            overlay_ends_above(memtable, *cutoff, key, newest_lost, depth)
-        }) || match depth {
+        if overlay.is_some_and(|(memtable, cutoff)| {
+            overlay_ends_above(memtable, *cutoff, key, lost, depth)
+        }) {
+            return Ok(true);
+        }
+        match depth {
             ReadDepth::NewestVersion => {
-                Self::newest_version::<TableValue>(super_version, key, seqno, comparator)?
-                    .is_some_and(|newest| newest.seqno() > newest_lost)
+                Ok(
+                    Self::newest_version::<TableValue>(super_version, key, seqno, comparator)?
+                        .is_some_and(|newest| newest.seqno() > lost),
+                )
             }
             ReadDepth::ThroughOperands => {
-                MergeWalk::new(super_version, key, seqno).ends_above(newest_lost)?
+                MergeWalk::new(super_version, key, seqno).ends_above(lost)
             }
-        };
-        if ends_above {
-            Ok(())
-        } else {
-            Err(damaged(range))
         }
     }
 

@@ -194,6 +194,211 @@ fn row_written_over_a_lost_chain_is_returned_after_a_seek() -> crate::Result<()>
     Ok(())
 }
 
+/// A write or a deletion that lands over a merge chain the scan is already at
+/// does not make up for the loss under it: the operands are never merged onto
+/// the version older than the loss, which the scan would take for the base.
+#[test]
+fn write_landing_during_a_scan_does_not_hide_the_loss_under_a_chain() -> crate::Result<()> {
+    let first = *LOST.start();
+    for deleted in [false, true] {
+        for seekable in [false, true] {
+            for backward in [false, true] {
+                let (mut scene, _) = marked_with(|config| {
+                    Layout::Row
+                        .apply(config)
+                        .with_merge_operator(Some(Arc::new(Concat)))
+                })?;
+                scene.tree().merge(key(first), b"+", scene.seqno);
+                scene.seqno += 1;
+                // Keeps the scan busy at either end until the write has landed.
+                let bounds = key(first - 1)..=key(LOST.end() + 1);
+                let tree = scene.tree();
+                let mut items: Box<dyn DoubleEndedIterator<Item = _>> = if seekable {
+                    Box::new(tree.range_seekable(bounds, SeqNo::MAX, None))
+                } else {
+                    Box::new(tree.range(bounds, SeqNo::MAX, None))
+                };
+                let mut next = || {
+                    let item = if backward {
+                        items.next_back()
+                    } else {
+                        items.next()
+                    };
+                    item.map(|item| {
+                        item.into_inner()
+                            .map(|(key, value)| (index_of(&key), value))
+                    })
+                };
+                let outside = next().expect("a row outside of the range")?;
+                assert!(!LOST.contains(&outside.0), "self-check");
+                if deleted {
+                    tree.remove_range(key(first), key(first + 1), scene.seqno);
+                } else {
+                    tree.insert(key(first), b"new", scene.seqno);
+                }
+
+                let mut failures = 0;
+                while let Some(met) = next() {
+                    match met {
+                        // The write itself may still be met.
+                        Ok((i, value)) if i == first => assert_eq!(
+                            value.as_ref(),
+                            b"new",
+                            "deleted: {deleted}, seekable: {seekable}, backward: {backward}"
+                        ),
+                        Ok((i, _)) => assert!(!LOST.contains(&i), "key {i}"),
+                        Err(Error::Damaged(_)) => failures += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+                assert_eq!(failures, 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A scan of one key finds the loss overwritten, but its rows were read before
+/// the write: an older row fails it, the new one or none does not.
+#[test]
+fn scan_of_one_key_fails_when_its_rows_miss_the_write_over_the_loss() -> crate::Result<()> {
+    use crate::damaged_range::scan::{LostInScan, Side};
+
+    let (mut scene, _) = marked(Layout::Row)?;
+    let first = *LOST.start();
+    let row =
+        |seqno: SeqNo| InternalValue::from_components(key(first), b"row", seqno, ValueType::Value);
+    let written = scene.seqno;
+    scene.put(first);
+    let tree = standard_tree(&scene);
+    let state = crate::range::IterState {
+        version: tree.get_version_for_snapshot(SeqNo::MAX)?,
+        ephemeral: None,
+        merge_operator: None,
+        blob_source: None,
+        comparator: tree.config.comparator.clone(),
+        prefix_hash: None,
+        #[cfg(feature = "metrics")]
+        metrics: None,
+    };
+    let bound = core::ops::Bound::Included(crate::UserKey::from(key(first)));
+    for side in [Side::Front, Side::Back] {
+        let scan = |mut rows: Vec<InternalValue>| {
+            let mut lost = LostInScan::of(&state, &[], (&bound, &bound), SeqNo::MAX)
+                .expect("the key lies in a lost range");
+            core::iter::from_fn(move || lost.next(side, || rows.pop().map(Ok))).collect::<Vec<_>>()
+        };
+        let older = scan(vec![row(1)]);
+        assert!(matches!(older[..], [Err(Error::Damaged(_))]), "{older:?}");
+        let newer = scan(vec![row(written)]);
+        assert!(
+            matches!(&newer[..], [Ok(row)] if row.key.seqno == written),
+            "{newer:?}"
+        );
+        assert!(scan(Vec::new()).is_empty());
+    }
+    Ok(())
+}
+
+/// What [`Interrupted`] runs, and how many comparisons before it does.
+type Interrupt = (usize, Box<dyn FnOnce()>);
+
+std::thread_local! {
+    static INTERRUPT: core::cell::RefCell<Option<Interrupt>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Byte order, with [`INTERRUPT`] run amid a comparison of this thread.
+struct Interrupted;
+
+impl crate::UserComparator for Interrupted {
+    fn name(&self) -> &'static str {
+        "interrupted"
+    }
+
+    fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+        let due = INTERRUPT.with_borrow_mut(|interrupt| match interrupt {
+            Some((0, _)) => interrupt.take(),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        });
+        if let Some((_, run)) = due {
+            run();
+        }
+        a.cmp(b)
+    }
+}
+
+/// A write over a loss that lands at any point of a scan of its key, its
+/// opening included, is either returned or leaves the loss to fail the scan:
+/// the key is never passed over as if nothing had been there.
+#[test]
+fn write_landing_at_any_point_of_a_scan_never_hides_the_key() -> crate::Result<()> {
+    let first = *LOST.start();
+    for seekable in [false, true] {
+        for backward in [false, true] {
+            for memtable_has_rows in [false, true] {
+                let mut outcomes = [0; 2];
+                for point in 0.. {
+                    let scene = Scene::new(|config| {
+                        Layout::Row.apply(config).comparator(Arc::new(Interrupted))
+                    })?;
+                    let range = DamagedRange::new(key(first).into(), key(first + 9).into(), 1, 5);
+                    scene.register(Vec::new(), &[range])?;
+                    if memtable_has_rows {
+                        scene.tree().insert(key(0), b"other", 9);
+                    }
+                    let tree = scene.tree().clone();
+                    let write = Box::new(move || {
+                        tree.insert(key(first), b"new", 10);
+                    });
+                    INTERRUPT.set(Some((point, write)));
+                    let bounds = key(first)..=key(first);
+                    let mut items: Box<dyn DoubleEndedIterator<Item = _>> = if seekable {
+                        Box::new(scene.tree().range_seekable(bounds, SeqNo::MAX, None))
+                    } else {
+                        Box::new(scene.tree().range(bounds, SeqNo::MAX, None))
+                    };
+                    let mut met = Vec::new();
+                    while let Some(item) = if backward {
+                        items.next_back()
+                    } else {
+                        items.next()
+                    } {
+                        met.push(item.into_inner().map(|(_, value)| value.to_vec()));
+                    }
+                    drop(items);
+                    let in_time = INTERRUPT.take().is_none();
+                    match &met[..] {
+                        [Ok(value)] if value == b"new" => outcomes[0] += 1,
+                        [Err(Error::Damaged(_))] => outcomes[1] += 1,
+                        // Landed once the scan had looked for what ends the
+                        // loss: both are met.
+                        [Err(Error::Damaged(_)), Ok(value)]
+                        | [Ok(value), Err(Error::Damaged(_))]
+                            if value == b"new" =>
+                        {
+                            outcomes[1] += 1;
+                        }
+                        _ => panic!(
+                            "point {point}, seekable: {seekable}, backward: {backward}, \
+                             rows: {memtable_has_rows}: {met:?}"
+                        ),
+                    }
+                    if !in_time {
+                        break;
+                    }
+                }
+                assert!(outcomes.iter().all(|&n| n > 0), "{outcomes:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuses every merge.
 struct Refuse;
 
