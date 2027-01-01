@@ -555,7 +555,8 @@ impl SkipMap {
     pub(crate) fn test_flip_first_key_byte(&self) {
         let node = self.first_node();
         assert_ne!(node, UNSET, "skiplist must be non-empty to corrupt");
-        let off = self.node_key_offset(node);
+        // SAFETY: the first node is published.
+        let off = unsafe { self.header(node) }.key_offset();
         // SAFETY: `off` is the first node's just-allocated key region (len >= 1).
         unsafe {
             if let Some(b) = self.arena.get_bytes_mut(off, 1).first_mut() {
@@ -574,7 +575,8 @@ impl SkipMap {
             self.value_in_arena(node),
             "the first value must be in the arena"
         );
-        let at = self.node_value_idx(node) + 4;
+        // SAFETY: the first node is published.
+        let at = unsafe { self.header(node) }.value_at() + 4;
         // SAFETY: a non-empty arena value's first byte follows its length word.
         unsafe {
             if let Some(b) = self.value_arena.get_bytes_mut(at, 1).first_mut() {
@@ -585,14 +587,9 @@ impl SkipMap {
 
     /// Test-only: whether `node`'s value lies in the arena.
     #[cfg(test)]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
     pub(crate) fn value_in_arena(&self, node: u32) -> bool {
         // SAFETY: `node` is a published node.
-        let meta = unsafe { self.meta(node) };
-        meta[10] & VALUE_IN_ARENA != 0
+        unsafe { self.header(node) }.value_in_arena()
     }
 
     /// Test-only: corrupts the first node's `value_type` low bits to an invalid
@@ -642,14 +639,16 @@ impl SkipMap {
     pub(crate) fn verify_kv_digests(&self) -> crate::Result<()> {
         let mut node = self.first_node();
         while node != UNSET {
-            match self.node_kv_digest(node) {
+            // SAFETY: the links lead to published nodes only.
+            let header = unsafe { self.header(node) };
+            match header.kv_digest() {
                 NodeKvDigest::Absent => {}
                 NodeKvDigest::Present(stored, algo) => {
                     // Decode the key fallibly: a corrupt value_type on a
                     // digest-bearing node must fail closed here, not panic.
                     let item = InternalValue::new(
-                        self.node_internal_key_checked(node)?,
-                        self.node_value(node),
+                        self.node_internal_key_checked(header)?,
+                        self.node_value(header),
                     );
                     let recomputed = crate::table::block::kv_checksum::kv_digest(&item, algo)
                         .ok_or(crate::Error::FeatureUnsupported("kv-checksum-algorithm"))?;
@@ -673,7 +672,7 @@ impl SkipMap {
                     // the algorithm metadata was corrupted in RAM. Refuse to
                     // verify under it instead of risking a flipped tag passing.
                     return Err(crate::Error::MemtableKvChecksumCorruptAlgorithm {
-                        seqno: self.node_seqno(node),
+                        seqno: header.seqno(),
                         tag,
                     });
                 }
@@ -870,155 +869,48 @@ impl SkipMap {
         unsafe { self.arena.get_bytes(node, OFF_TOWER) }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: 4-byte slice always converts to [u8; 4]"
-    )]
-    fn node_key_offset(&self, node: u32) -> u32 {
-        let m = unsafe { self.meta(node) };
-        u32::from_ne_bytes(m[0..4].try_into().expect("4 bytes"))
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: 2-byte slice always converts to [u8; 2]"
-    )]
-    fn node_key_len(&self, node: u32) -> u16 {
-        let m = unsafe { self.meta(node) };
-        u16::from_ne_bytes(m[8..10].try_into().expect("2 bytes"))
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "ValueType discriminant written during alloc_node is always valid"
-    )]
-    fn node_value_type(&self, node: u32) -> ValueType {
-        let m = unsafe { self.meta(node) };
-        // Mask off the KV_DIGEST_PRESENT flag (high bit): the low bits hold the
-        // ValueType discriminant, the high bit is the insert-digest presence
-        // flag and is not part of the type.
-        let byte = m[10] & VALUE_TYPE_MASK;
-        debug_assert!(
-            ValueType::try_from(byte).is_ok(),
-            "invalid ValueType byte {byte} at node offset {node}, meta={m:?}",
-        );
-        ValueType::try_from(byte).expect("valid ValueType discriminant")
-    }
-
-    /// Reads a node's insert-time per-KV digest slot, distinguishing "no
-    /// digest" from "digest present but its algorithm metadata is corrupt".
+    /// The header of a node, for a reader of its fields.
     ///
-    /// The algorithm is recovered from the `wire_tag` packed in bits 5..=6 of
-    /// the `value_type` byte, so each node verifies under its own algorithm
-    /// regardless of later config changes. `AtInsert` only ever stores a 4-byte
-    /// algorithm tag, so a present-digest node tagged with a non-4-byte or
-    /// unknown algorithm is metadata corruption (e.g. a single-bit flip in the
-    /// algorithm bits): reported as [`NodeKvDigest::CorruptAlgorithm`] rather
-    /// than silently verified under the wrong algorithm, which could let a
-    /// flipped tag pass the residence check.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: 4-byte slice always converts to [u8; 4]"
-    )]
-    fn node_kv_digest(&self, node: u32) -> NodeKvDigest {
-        // SAFETY: `node` is a published skiplist node; its metadata header
-        // [0..OFF_TOWER) was fully written in `alloc_node` before the node was
-        // linked (CAS with Release), so the read is valid for the map's lifetime.
-        let m = unsafe { self.meta(node) };
-        if m[10] & KV_DIGEST_PRESENT == 0 {
-            return NodeKvDigest::Absent;
-        }
-        let algo_tag = (m[10] & KV_ALGO_MASK) >> KV_ALGO_SHIFT;
-        match ChecksumAlgorithm::from_wire_tag(algo_tag) {
-            Some(algo) if algo.digest_size() == 4 => {
-                let digest = u32::from_ne_bytes(m[12..16].try_into().expect("4 bytes"));
-                NodeKvDigest::Present(digest, algo)
-            }
-            // Unknown tag, or a known-but-non-4-byte algorithm (Xxh3_64): a
-            // present-digest node never legitimately carries one, so this is
-            // corruption of the algorithm bits or the presence bit.
-            _ => NodeKvDigest::CorruptAlgorithm(algo_tag),
-        }
+    /// # Safety
+    ///
+    /// `node` must be a published node: its header is then fully written, and
+    /// never rewritten.
+    #[expect(clippy::expect_used, reason = "infallible: `meta` is OFF_TOWER bytes")]
+    unsafe fn header(&self, node: u32) -> Header<'_> {
+        // SAFETY: a published node was returned by `alloc_node`.
+        let meta = unsafe { self.meta(node) };
+        Header(meta.try_into().expect("OFF_TOWER bytes"))
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: 4-byte slice always converts to [u8; 4]"
-    )]
-    fn node_value_idx(&self, node: u32) -> u32 {
-        let m = unsafe { self.meta(node) };
-        u32::from_ne_bytes(m[4..8].try_into().expect("4 bytes"))
+    /// Returns the raw `user_key` bytes stored in the arena for the node whose
+    /// header is `header`.
+    fn node_user_key_bytes(&self, header: Header<'_>) -> &[u8] {
+        // SAFETY: a header is taken of a published node (CAS with Release), so
+        // its key_offset and key_len were fully written during alloc_node. The
+        // arena block backing the key is never freed while the SkipMap lives.
+        unsafe { self.arena.get_bytes(header.key_offset(), header.key_len()) }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: 8-byte slice always converts to [u8; 8]"
-    )]
-    fn node_seqno(&self, node: u32) -> SeqNo {
-        let m = unsafe { self.meta(node) };
-        u64::from_ne_bytes(m[16..24].try_into().expect("8 bytes"))
-    }
-
-    /// Returns the raw `user_key` bytes stored in the arena for `node`.
-    fn node_user_key_bytes(&self, node: u32) -> &[u8] {
-        let off = self.node_key_offset(node);
-        let len = u32::from(self.node_key_len(node));
-        // SAFETY: `node` is reachable via skiplist links only after publication
-        // (CAS with Release), so its metadata (key_offset, key_len) was fully
-        // written during alloc_node.  The arena block backing off..off+len is
-        // never freed while the SkipMap lives.
-        unsafe { self.arena.get_bytes(off, len) }
-    }
-
-    /// Reconstructs the [`InternalKey`] for `node`.
+    /// Reconstructs the [`InternalKey`] of the node whose header is `header`.
     ///
     /// Zero-copy on the default `Slice` backend: the user key is a refcounted
     /// view into the arena block that stores it (inline for short keys), so no
     /// allocation or byte copy happens per reconstructed key. The `bytes`
     /// backend cannot view foreign allocations and copies, as before.
-    fn node_internal_key(&self, node: u32) -> InternalKey {
+    fn node_internal_key(&self, header: Header<'_>) -> InternalKey {
         #[cfg(not(feature = "bytes_1"))]
         // SAFETY: key_offset/key_len were written during alloc_node and the
         // node is only reachable after its publishing CAS (happens-before);
         // published key bytes are never rewritten.
-        let user_key: UserKey = UserKey::from_view(unsafe {
-            self.arena.get_view(
-                self.node_key_offset(node),
-                u32::from(self.node_key_len(node)),
-            )
+        let user_key = UserKey::from_view(unsafe {
+            self.arena.get_view(header.key_offset(), header.key_len())
         });
         #[cfg(feature = "bytes_1")]
-        let user_key: UserKey = self.node_user_key_bytes(node).into();
-        let seqno = self.node_seqno(node);
-        let vt = self.node_value_type(node);
+        let user_key: UserKey = self.node_user_key_bytes(header).into();
         InternalKey {
             user_key,
-            seqno,
-            value_type: vt,
+            seqno: header.seqno(),
+            value_type: header.value_type(),
         }
     }
 
@@ -1028,146 +920,59 @@ impl SkipMap {
     /// Used on the residence-verify path ([`Self::verify_kv_digests`]) so a node
     /// whose metadata was corrupted in RAM fails closed with
     /// [`crate::Error::InvalidTag`] rather than aborting the process via the
-    /// `expect` in [`Self::node_value_type`].
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    fn node_internal_key_checked(&self, node: u32) -> crate::Result<InternalKey> {
-        // SAFETY: `node` is reached via skiplist links only after publication,
-        // so its metadata header is fully initialized; reading the value_type
-        // byte (index 10, within [0..OFF_TOWER)) is valid.
-        let vt_byte = unsafe { self.meta(node) }[10] & VALUE_TYPE_MASK;
+    /// `expect` in [`Header::value_type`].
+    fn node_internal_key_checked(&self, header: Header<'_>) -> crate::Result<InternalKey> {
+        let vt_byte = header.value_type_byte();
         let value_type = ValueType::try_from(vt_byte)
             .map_err(|()| crate::Error::InvalidTag(("memtable-value-type", vt_byte)))?;
         Ok(InternalKey {
-            user_key: self.node_user_key_bytes(node).into(),
-            seqno: self.node_seqno(node),
+            user_key: self.node_user_key_bytes(header).into(),
+            seqno: header.seqno(),
             value_type,
         })
     }
 
-    /// A view of `node`'s value bytes in the arena, or `None` when its value
-    /// lives in the value store. Zero-copy, as [`Self::node_internal_key`].
-    #[cfg(not(feature = "bytes_1"))]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: fixed-width slices always convert to arrays"
-    )]
-    fn arena_value(&self, node: u32) -> Option<UserValue> {
-        // SAFETY: `node` is a published node, its header fully written.
-        let m = unsafe { self.meta(node) };
-        if m[10] & VALUE_IN_ARENA == 0 {
-            return None;
-        }
-        let value_at = u32::from_ne_bytes(m[4..8].try_into().expect("4 bytes"));
-        // SAFETY: the insert wrote the length word and the value bytes at
-        // `value_at` in the value arena before the publishing CAS; published
-        // bytes are never rewritten.
-        Some(UserValue::from_view(unsafe {
-            self.value_arena.get_len_prefixed_view(value_at)
-        }))
-    }
-
-    /// The entry at `node`, its key and its value, read from one look at the
-    /// node's header: the iterators build every entry they yield this way.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: fixed-width slices always convert to arrays; \
-                  the ValueType discriminant written during alloc_node is valid"
-    )]
-    fn node_entry(&self, node: u32) -> InternalValue {
-        // SAFETY: `node` is a published node, its header fully written.
-        let m = unsafe { self.meta(node) };
-        let key_off = u32::from_ne_bytes(m[0..4].try_into().expect("4 bytes"));
-        let key_len = u32::from(u16::from_ne_bytes(m[8..10].try_into().expect("2 bytes")));
-        let seqno = u64::from_ne_bytes(m[16..24].try_into().expect("8 bytes"));
-        let value_type =
-            ValueType::try_from(m[10] & VALUE_TYPE_MASK).expect("valid ValueType discriminant");
-        #[cfg(not(feature = "bytes_1"))]
-        // SAFETY: as `node_internal_key`: the key span was written before the
-        // publishing CAS and is never rewritten.
-        let user_key = UserKey::from_view(unsafe { self.arena.get_view(key_off, key_len) });
-        #[cfg(feature = "bytes_1")]
-        // SAFETY: as above.
-        let user_key: UserKey = unsafe { self.arena.get_bytes(key_off, key_len) }.into();
-        #[cfg(not(feature = "bytes_1"))]
-        let value = if m[10] & VALUE_IN_ARENA == 0 {
-            self.node_value_from_store(m)
-        } else {
-            let value_at = u32::from_ne_bytes(m[4..8].try_into().expect("4 bytes"));
-            // SAFETY: as `arena_value`.
-            UserValue::from_view(unsafe { self.value_arena.get_len_prefixed_view(value_at) })
-        };
-        #[cfg(feature = "bytes_1")]
-        let value = self.node_value_from_store(m);
+    /// The entry of the node whose header is `header`, its key and its value.
+    fn node_entry(&self, header: Header<'_>) -> InternalValue {
         InternalValue {
-            key: InternalKey {
-                user_key,
-                seqno,
-                value_type,
-            },
-            value,
+            key: self.node_internal_key(header),
+            value: self.node_value(header),
         }
     }
 
-    /// The value the store holds for the node whose header is `m`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
+    /// Reads the value of the node whose header is `header`: a view of its
+    /// bytes in the arena, zero-copy as [`Self::node_internal_key`], or its
+    /// buffer from the lock-free value store (wait-free either way).
+    fn node_value(&self, header: Header<'_>) -> UserValue {
+        #[cfg(not(feature = "bytes_1"))]
+        if header.value_in_arena() {
+            // SAFETY: the insert wrote the length word and the value bytes at
+            // this offset in the value arena before the publishing CAS;
+            // published bytes are never rewritten.
+            return UserValue::from_view(unsafe {
+                self.value_arena.get_len_prefixed_view(header.value_at())
+            });
+        }
+        // SAFETY: this is the index the insert reserved and wrote
+        // (`ValueStore::reserve` then `write`) before allocating the node,
+        // and the node is only reachable after the skiplist CAS that published
+        // it (establishing happens-before for the value write).
+        unsafe { self.values.get(header.value_at()) }
+    }
+
+    /// The bytes of the value of the node whose header is `header`, where they
+    /// lie: no handle to them is made, so none is counted.
     #[expect(
         clippy::expect_used,
         reason = "infallible: a 4-byte slice always converts to [u8; 4]"
     )]
-    fn node_value_from_store(&self, m: &[u8]) -> UserValue {
-        let value_idx = u32::from_ne_bytes(m[4..8].try_into().expect("4 bytes"));
-        // SAFETY: as `node_value`: the insert reserved and wrote this index
-        // before the node was published.
-        unsafe { self.values.get(value_idx) }
-    }
-
-    /// Reads the value for `node`: a view of its bytes in the arena, or its
-    /// buffer from the lock-free value store (wait-free either way).
-    fn node_value(&self, node: u32) -> UserValue {
-        #[cfg(not(feature = "bytes_1"))]
-        if let Some(value) = self.arena_value(node) {
-            return value;
-        }
-        // SAFETY: node_value_idx is the index the insert reserved and wrote
-        // (`ValueStore::reserve` then `write`) before allocating this node,
-        // and the node is only reachable after the skiplist CAS that published
-        // it (establishing happens-before for the value write).
-        unsafe { self.values.get(self.node_value_idx(node)) }
-    }
-
-    /// The bytes of `node`'s value where they lie: no handle to them is made,
-    /// so none is counted.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "metadata is exactly OFF_TOWER (24) bytes by construction"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: fixed-width slices always convert to arrays"
-    )]
-    fn node_value_bytes(&self, node: u32) -> &[u8] {
-        // SAFETY: `node` is a published node, its header fully written.
-        let m = unsafe { self.meta(node) };
-        let value_at = u32::from_ne_bytes(m[4..8].try_into().expect("4 bytes"));
-        if m[10] & VALUE_IN_ARENA == 0 {
+    fn node_value_bytes(&self, header: Header<'_>) -> &[u8] {
+        let value_at = header.value_at();
+        if !header.value_in_arena() {
             // SAFETY: as `node_value`.
             return unsafe { self.values.get_ref(value_at) };
         }
-        // SAFETY: as `arena_value`: the length word and the bytes it counts
+        // SAFETY: as `node_value`: the length word and the bytes it counts
         // were written in one allocation, which lies within one block.
         unsafe {
             let len = self.value_arena.get_bytes(value_at, 4);
@@ -1592,12 +1397,15 @@ impl SkipMap {
         if node == UNSET {
             return None;
         }
+        // SAFETY: the search reached `node` over the skiplist links, which lead
+        // to published nodes only.
+        let header = unsafe { self.header(node) };
         // Key identity is byte equality (see `comparator::same_user_key`), so
         // no comparator dispatch is needed to reject a different key.
-        if !crate::comparator::same_user_key(self.node_user_key_bytes(node), key) {
+        if !crate::comparator::same_user_key(self.node_user_key_bytes(header), key) {
             return None;
         }
-        Some(self.node_entry(node))
+        Some(self.node_entry(header))
     }
 
     /// Finds the first node whose key > `target`, or UNSET.
@@ -1846,46 +1654,133 @@ fn lexicographic_from(a: &[u8], b: &[u8], from: usize) -> (CmpOrdering, usize) {
 // Entry reference
 // ---------------------------------------------------------------------------
 
+/// The header of a published node, found in the arena. Finding it resolves the
+/// arena block, an acquire load the compiler never merges with another, so it
+/// is done once per node and the fields are read from here.
+#[derive(Clone, Copy)]
+struct Header<'a>(&'a [u8; OFF_TOWER as usize]);
+
+#[expect(
+    clippy::expect_used,
+    reason = "infallible: fixed-width slices always convert to arrays; \
+              the ValueType discriminant written during alloc_node is valid"
+)]
+impl Header<'_> {
+    fn key_offset(self) -> u32 {
+        u32::from_ne_bytes(self.0[0..4].try_into().expect("4 bytes"))
+    }
+
+    fn key_len(self) -> u32 {
+        u32::from(u16::from_ne_bytes(
+            self.0[8..10].try_into().expect("2 bytes"),
+        ))
+    }
+
+    /// Where the value is: its offset in the value arena when it lies there
+    /// ([`Self::value_in_arena`]), otherwise its index in the value store.
+    fn value_at(self) -> u32 {
+        u32::from_ne_bytes(self.0[4..8].try_into().expect("4 bytes"))
+    }
+
+    fn value_in_arena(self) -> bool {
+        self.0[10] & VALUE_IN_ARENA != 0
+    }
+
+    /// The `ValueType` discriminant, the flags that share its byte masked off.
+    fn value_type_byte(self) -> u8 {
+        self.0[10] & VALUE_TYPE_MASK
+    }
+
+    fn value_type(self) -> ValueType {
+        ValueType::try_from(self.value_type_byte()).expect("valid ValueType discriminant")
+    }
+
+    fn seqno(self) -> SeqNo {
+        u64::from_ne_bytes(self.0[16..24].try_into().expect("8 bytes"))
+    }
+
+    /// Reads a node's insert-time per-KV digest slot, distinguishing "no
+    /// digest" from "digest present but its algorithm metadata is corrupt".
+    ///
+    /// The algorithm is recovered from the `wire_tag` packed in bits 5..=6 of
+    /// the `value_type` byte, so each node verifies under its own algorithm
+    /// regardless of later config changes. `AtInsert` only ever stores a 4-byte
+    /// algorithm tag, so a present-digest node tagged with a non-4-byte or
+    /// unknown algorithm is metadata corruption (e.g. a single-bit flip in the
+    /// algorithm bits): reported as [`NodeKvDigest::CorruptAlgorithm`] rather
+    /// than silently verified under the wrong algorithm, which could let a
+    /// flipped tag pass the residence check.
+    fn kv_digest(self) -> NodeKvDigest {
+        if self.0[10] & KV_DIGEST_PRESENT == 0 {
+            return NodeKvDigest::Absent;
+        }
+        let algo_tag = (self.0[10] & KV_ALGO_MASK) >> KV_ALGO_SHIFT;
+        match ChecksumAlgorithm::from_wire_tag(algo_tag) {
+            Some(algo) if algo.digest_size() == 4 => {
+                let digest = u32::from_ne_bytes(self.0[12..16].try_into().expect("4 bytes"));
+                NodeKvDigest::Present(digest, algo)
+            }
+            // Unknown tag, or a known-but-non-4-byte algorithm (Xxh3_64): a
+            // present-digest node never legitimately carries one, so this is
+            // corruption of the algorithm bits or the presence bit.
+            _ => NodeKvDigest::CorruptAlgorithm(algo_tag),
+        }
+    }
+}
+
 /// A reference to a key-value pair stored in the skiplist arena.
+///
+/// It holds the node's header, so a walk that decides on an entry and then
+/// builds it finds the header once.
 pub(crate) struct Entry<'a> {
     map: &'a SkipMap,
-    node: u32,
+    header: Header<'a>,
 }
 
 impl<'a> Entry<'a> {
+    /// The entry of `node`, a published node an iterator reached.
+    fn new(map: &'a SkipMap, node: u32) -> Self {
+        Self {
+            map,
+            // SAFETY: an iterator reaches a node over the skiplist links, which
+            // lead to published nodes only.
+            header: unsafe { map.header(node) },
+        }
+    }
+
     /// The user key where it lies in the arena.
     pub(crate) fn user_key(&self) -> &'a [u8] {
-        self.map.node_user_key_bytes(self.node)
+        self.map.node_user_key_bytes(self.header)
     }
 
     /// The seqno, read from the node's header alone.
     pub(crate) fn seqno(&self) -> SeqNo {
-        self.map.node_seqno(self.node)
+        self.header.seqno()
     }
 
     /// The value type, read from the node's header alone.
     pub(crate) fn value_type(&self) -> ValueType {
-        self.map.node_value_type(self.node)
+        self.header.value_type()
     }
 
     /// Reconstructs the [`InternalKey`] (allocates a new `Slice` for `user_key`).
     pub(crate) fn key(&self) -> InternalKey {
-        self.map.node_internal_key(self.node)
+        self.map.node_internal_key(self.header)
     }
 
     /// Reconstructs the value (allocates a new `Slice`).
     pub(crate) fn value(&self) -> UserValue {
-        self.map.node_value(self.node)
+        self.map.node_value(self.header)
     }
 
     /// The value where it lies, for a reader that keeps no handle to it.
     pub(crate) fn value_bytes(&self) -> &'a [u8] {
-        self.map.node_value_bytes(self.node)
+        self.map.node_value_bytes(self.header)
     }
 
-    /// The key and the value together, read from one look at the node.
+    /// The key and the value together.
     pub(crate) fn internal_value(&self) -> InternalValue {
-        self.map.node_entry(self.node)
+        self.map.node_entry(self.header)
     }
 }
 
@@ -2015,10 +1910,7 @@ impl<'a> Iterator for Iter<'a> {
             }
         }
 
-        Some(Entry {
-            map: self.map,
-            node,
-        })
+        Some(Entry::new(self.map, node))
     }
 }
 
@@ -2047,10 +1939,7 @@ impl DoubleEndedIterator for Iter<'_> {
             self.back = self.map.step_back(node, &mut self.batch);
         }
 
-        Some(Entry {
-            map: self.map,
-            node,
-        })
+        Some(Entry::new(self.map, node))
     }
 }
 
@@ -2119,7 +2008,7 @@ impl Range<'_> {
         };
         let node = self.map.seek_ge_parts(user_key, newest_seqno);
         if node == UNSET
-            || !crate::comparator::same_user_key(self.map.node_user_key_bytes(node), user_key)
+            || !crate::comparator::same_user_key(Entry::new(self.map, node).user_key(), user_key)
             || self.map.compare_nodes(node, self.back) == CmpOrdering::Greater
             || self.map.back_passed_front(node, self.front)
         {
@@ -2163,10 +2052,7 @@ impl<'a> Iterator for Range<'a> {
             }
         }
 
-        Some(Entry {
-            map: self.map,
-            node,
-        })
+        Some(Entry::new(self.map, node))
     }
 }
 
@@ -2206,10 +2092,7 @@ impl DoubleEndedIterator for Range<'_> {
             self.back = self.map.step_back(node, &mut self.batch);
         }
 
-        Some(Entry {
-            map: self.map,
-            node,
-        })
+        Some(Entry::new(self.map, node))
     }
 }
 
