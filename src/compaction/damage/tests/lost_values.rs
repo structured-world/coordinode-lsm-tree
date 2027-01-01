@@ -563,6 +563,45 @@ fn value_a_filter_is_refused_is_not_marked() -> crate::Result<()> {
     scene.check(SeqNo::MAX, &no_loss())
 }
 
+/// The values a lost block held are garbage as the table's blob links tell, and
+/// only where those add up with the blob file: a count damaged by one value, in
+/// links that carry no checksum, leaves all of them counted as live. Nothing is
+/// then freed that a row still reads.
+#[test]
+fn values_of_a_lost_block_stay_live_when_the_link_count_is_damaged() -> crate::Result<()> {
+    for miscounted in [false, true] {
+        let mut scene = Scene::new(|fs| Frames::Single.config(fs, Layout::Row))?;
+        for i in 0..KEYS {
+            scene.put(i, 200);
+        }
+        scene.flush()?;
+        let (file, _) = frame_of(scene.tree(), 102).unwrap();
+        let table = scene.table_in(0);
+        let lost = scene.damage_block(&table, 102)?;
+        if miscounted {
+            let mut bytes = read_file(&*scene.fs, &table.path);
+            let links = table.regions.linked_blob_files.unwrap().offset().0;
+            // Past the number of records and the blob file's id.
+            let count = usize::try_from(links).unwrap() + 4 + 8;
+            assert_eq!(bytes[count..count + 8], u64::from(KEYS).to_le_bytes());
+            bytes[count] += 1;
+            write_file(&*scene.fs, &table.path, &bytes);
+        }
+        drop(table);
+        assert_eq!(scene.compact_all()?.damage_recorded, 1);
+
+        let version = scene.tree().current_version();
+        let garbage = version.gc_stats().get(&file).map_or(0, |entry| entry.len);
+        let expected = if miscounted { 0 } else { lost.len() };
+        assert_eq!(garbage, expected, "miscounted: {miscounted}");
+        drop(version);
+        scene.check(SeqNo::MAX, &lost)?;
+        scene.reopen()?;
+        scene.check(SeqNo::MAX, &lost)?;
+    }
+    Ok(())
+}
+
 /// Compacts with the first read at `offset` of a file refused, then the second
 /// and so on, until none is left to refuse. Each refusal fails the compaction,
 /// and no loss is ever listed. Returns how many there were.

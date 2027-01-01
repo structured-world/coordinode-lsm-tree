@@ -853,33 +853,39 @@ impl Table {
                 // this once only: it is taken without promoting or caching it,
                 // which keeps a statistics call over every table from churning
                 // the descriptors the workload is using.
-                let links = self.read_blob_file_references(|| {
-                    Ok(self
-                        .file_accessor
-                        .peek_or_open_table(&self.global_id(), &self.path)?)
-                })?;
+                let links = self.untraced_blob_file_references(None)?;
                 Ok(links.unwrap_or_default().into_boxed_slice().into())
             })
             .map(|links| &**links)
     }
 
     pub fn list_blob_file_references(&self) -> crate::Result<Option<Vec<LinkedFile>>> {
-        self.read_blob_file_references(|| {
-            Ok(self
-                .file_accessor
-                .get_or_open_table(&self.global_id(), &self.path)?
-                .0)
-        })
+        self.read_blob_file_references(
+            || {
+                Ok(self
+                    .file_accessor
+                    .get_or_open_table(&self.global_id(), &self.path)?
+                    .0)
+            },
+            None,
+        )
     }
 
     /// [`Self::list_blob_file_references`] for verification: the descriptor is
     /// taken without promoting or caching it, so the check leaves no trace.
-    fn untraced_blob_file_references(&self) -> crate::Result<Option<Vec<LinkedFile>>> {
-        self.read_blob_file_references(|| {
-            Ok(self
-                .file_accessor
-                .peek_or_open_table(&self.global_id(), &self.path)?)
-        })
+    /// `pace` is told of the read.
+    fn untraced_blob_file_references(
+        &self,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
+    ) -> crate::Result<Option<Vec<LinkedFile>>> {
+        self.read_blob_file_references(
+            || {
+                Ok(self
+                    .file_accessor
+                    .peek_or_open_table(&self.global_id(), &self.path)?)
+            },
+            pace,
+        )
     }
 
     /// The blob objects this table's cell rows own, as `(blob file, object)`
@@ -891,6 +897,14 @@ impl Table {
     ///
     /// When the section cannot be read, fails its checks, or does not parse.
     pub(crate) fn owned_blob_objects(&self) -> crate::Result<Vec<(crate::vlog::BlobFileId, u64)>> {
+        self.owned_blob_objects_paced(None)
+    }
+
+    /// [`Self::owned_blob_objects`], `pace` told of the read.
+    fn owned_blob_objects_paced(
+        &self,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
+    ) -> crate::Result<Vec<(crate::vlog::BlobFileId, u64)>> {
         let Some(handle) = self.regions.owned_blob_objects else {
             return Ok(Vec::new());
         };
@@ -907,7 +921,7 @@ impl Table {
             Some(ecc) => transform.with_ecc(ecc),
             None => transform,
         };
-        let block = Block::from_file(
+        let (block, ..) = Block::from_file_issuing_paced(
             fd.as_ref(),
             handle,
             crate::table::block::BlockIdentity {
@@ -917,6 +931,9 @@ impl Table {
                 window_log: 0,
             },
             &transform,
+            || {},
+            crate::table::block::FrameRead::paced(pace),
+            &mut 0,
         )?;
         if block.header.block_type != BlockType::OwnedBlobObjects {
             return Err(crate::Error::InvalidTag((
@@ -953,13 +970,18 @@ impl Table {
     fn read_blob_file_references(
         &self,
         open: impl FnOnce() -> crate::Result<Arc<dyn FsFile>>,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
     ) -> crate::Result<Option<Vec<LinkedFile>>> {
         Ok(if let Some(handle) = &self.regions.linked_blob_files {
             let fd = open()?;
 
             // Read the exact region using pread-style helper
-            let buf =
-                crate::file::read_exact(fd.as_ref(), *handle.offset(), handle.size() as usize)?;
+            let buf = crate::file::read_exact_paced(
+                fd.as_ref(),
+                *handle.offset(),
+                handle.size() as usize,
+                pace,
+            )?;
 
             Some(crate::table::writer::parse_linked_blob_files(&buf)?)
         } else {
@@ -1451,10 +1473,12 @@ impl Table {
     /// verification reads must not evict the live working set either).
     /// Decodes under the table's data-block codec context, so
     /// it fits every gate that walks `block_index` (Data or Columnar role).
+    /// `pace` is told of the read.
     fn load_block_from_disk(
         &self,
         handle: &BlockHandle,
         block_type: BlockType,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
     ) -> crate::Result<(Block, crate::Slice)> {
         let fd = self
             .file_accessor
@@ -1482,6 +1506,7 @@ impl Table {
             },
             &transform,
             || {},
+            crate::table::block::FrameRead::paced(pace),
         )?;
         // Swap-defence role check, mirroring `load_block`. Before the
         // decompress: a block that is not what the index claims has no
@@ -3166,7 +3191,7 @@ impl Table {
         }
         #[cfg(feature = "columnar")]
         {
-            self.row_group_block_handles(entry)
+            self.row_group_block_handles(entry, None)
         }
         #[cfg(not(feature = "columnar"))]
         {
@@ -3175,18 +3200,19 @@ impl Table {
     }
 
     /// The handles of a row group's directory and pages, read from disk.
-    /// See [`Self::data_unit_blocks`].
+    /// See [`Self::data_unit_blocks`]. `pace` is told of the read.
     #[cfg(feature = "columnar")]
     fn row_group_block_handles(
         &self,
         group: &BlockHandle,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
     ) -> crate::Result<alloc::vec::Vec<(BlockHandle, BlockType)>> {
         let (fd, _) = self
             .file_accessor
             .get_or_open_table(&self.global_id(), &self.path)?;
         let directory_len = crate::table::row_group::indexed_directory_len(group)?;
         let directory_handle = BlockHandle::new(group.offset(), directory_len);
-        let directory_block = Block::from_file(
+        let (directory_block, ..) = Block::from_file_issuing_paced(
             fd.as_ref(),
             directory_handle,
             crate::table::block::BlockIdentity {
@@ -3202,6 +3228,9 @@ impl Table {
                 #[cfg(zstd_any)]
                 None,
             )?,
+            || {},
+            crate::table::block::FrameRead::paced(pace),
+            &mut 0,
         )?;
         if directory_block.header.block_type != BlockType::ColumnPageDirectory {
             return Err(crate::Error::InvalidTag((
@@ -3297,7 +3326,7 @@ impl Table {
                 #[cfg(feature = "std")]
                 self.scrub_unit(&handle, role)?;
                 #[cfg(not(feature = "std"))]
-                self.load_block_from_disk(&handle, role)?;
+                self.load_block_from_disk(&handle, role, None)?;
             }
         }
         Ok(())
@@ -4917,7 +4946,7 @@ impl Table {
         // one out would let a reference to it be written back after the drop,
         // a row holding what the accounting already charged.
         self.verify_owned_blob_objects(derived_owned, restricted)?;
-        let Some(recorded) = self.untraced_blob_file_references()? else {
+        let Some(recorded) = self.untraced_blob_file_references(None)? else {
             // No section is valid ONLY for a table with no indirections; a
             // non-empty derived map with no recorded section is a dropped /
             // renamed section hiding live blob references.
@@ -7508,14 +7537,18 @@ impl Table {
                 continue;
             }
 
-            check(&self.decode_from_disk(&handle)?)?;
+            check(&self.decode_from_disk(&handle, None)?)?;
         }
         Ok(())
     }
 
     /// Reads the data block `handle` names from the file, past the block
-    /// cache, and decodes every row of it.
-    fn decode_from_disk(&self, handle: &BlockHandle) -> crate::Result<DecodedBlock> {
+    /// cache, and decodes every row of it. `pace` is told of each read.
+    fn decode_from_disk(
+        &self,
+        handle: &BlockHandle,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
+    ) -> crate::Result<DecodedBlock> {
         use crate::table::block::ParsedItem as _;
 
         // Keep the block as it came off disk (`raw`) and derive the views
@@ -7524,17 +7557,17 @@ impl Table {
         // header copy plus a refcount bump on the payload, not a copy.
         #[cfg(feature = "columnar")]
         let (raw, frame, row, batch) = if self.metadata.columnar {
-            let (raw, frame, batch) = self.load_row_group_from_disk(handle)?;
+            let (raw, frame, batch) = self.load_row_group_from_disk(handle, pace)?;
             (raw, frame, None, Some(batch))
         } else {
-            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data)?;
+            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data, pace)?;
             let row =
                 DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
             (raw, frame, Some(row), None)
         };
         #[cfg(not(feature = "columnar"))]
         let (raw, frame, row) = {
-            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data)?;
+            let (raw, frame) = self.load_block_from_disk(handle, BlockType::Data, pace)?;
             let row =
                 DataBlock::from_loaded(raw.clone(), self.metadata.kv_checksum_algo.is_some())?;
             (raw, frame, Some(row))
@@ -7587,14 +7620,16 @@ impl Table {
     fn load_row_group_from_disk(
         &self,
         group: &BlockHandle,
+        pace: Option<&dyn crate::table::util::ReadPacer>,
     ) -> crate::Result<(Block, crate::Slice, crate::table::columnar::ColumnBatch)> {
-        let mut blocks = self.data_unit_blocks(group)?.into_iter();
+        let mut blocks = self.row_group_block_handles(group, pace)?.into_iter();
         let Some((directory_handle, directory_role)) = blocks.next() else {
             return Err(crate::Error::InvalidHeader(
                 "columnar: row group has no directory",
             ));
         };
-        let (directory, frame) = self.load_block_from_disk(&directory_handle, directory_role)?;
+        let (directory, frame) =
+            self.load_block_from_disk(&directory_handle, directory_role, pace)?;
         let directory_decoded = crate::table::column_page::PageDirectory::decode(&directory.data)?;
         let mut pages = alloc::vec::Vec::with_capacity(directory_decoded.entries().len());
         // The zone blocks in the order they lie: the head one, then the rest.
@@ -7606,7 +7641,7 @@ impl Table {
         let mut block_zones = alloc::vec::Vec::with_capacity(zone_blocks.len());
         let mut listed = zone_blocks.iter();
         for (handle, role) in blocks {
-            let block = self.load_block_from_disk(&handle, role)?.0;
+            let block = self.load_block_from_disk(&handle, role, pace)?.0;
             if role == BlockType::ColumnZones {
                 let column_id =
                     listed
@@ -7671,10 +7706,10 @@ impl Table {
         use crate::table::block::ParsedItem as _;
         #[cfg(feature = "columnar")]
         if self.metadata.columnar {
-            let (_, _, batch) = self.load_row_group_from_disk(block_handle)?;
+            let (_, _, batch) = self.load_row_group_from_disk(block_handle, None)?;
             return crate::table::columnar::column_batch_to_entries(&batch);
         }
-        let (block, _frame) = self.load_block_from_disk(block_handle, BlockType::Data)?;
+        let (block, _frame) = self.load_block_from_disk(block_handle, BlockType::Data, None)?;
         let data_block = DataBlock::from_loaded(block, self.metadata.kv_checksum_algo.is_some())?;
         Ok(data_block
             .try_iter(self.comparator.clone())?
@@ -11583,7 +11618,9 @@ impl Table {
     /// With `past_damage` a rest of which only data blocks are damaged is cut
     /// all the same: the digest is the one the file has once those blocks are
     /// punched out, whose places are returned with the view for the caller to
-    /// punch when the cut is installed.
+    /// punch when the cut is installed. It tells which of the table's blob
+    /// links add up, for what the blocks referenced
+    /// ([`Self::find_lost_blocks_paced`]).
     ///
     /// # Errors
     ///
@@ -11593,7 +11630,7 @@ impl Table {
     pub(crate) fn cut_to(
         &self,
         lower: UserKey,
-        past_damage: bool,
+        past_damage: Option<lost_blocks::LinkAddsUp<'_>>,
     ) -> crate::Result<(Self, Vec<(u64, u64)>)> {
         let start = self
             .restrict_lower_bound()
@@ -11638,8 +11675,8 @@ impl Table {
                 }
             };
             if damaged.is_some()
-                && past_damage
-                && let Some((lost, recovered)) = self.lost_data_blocks_alone(cut)?
+                && let Some(link_adds_up) = past_damage
+                && let Some((lost, recovered)) = self.lost_data_blocks_alone(cut, link_adds_up)?
             {
                 let excised = lost.extents_from(cut).to_vec();
                 digest = crate::file::checksum_from_with_zeroed(
@@ -11669,7 +11706,9 @@ impl Table {
 
     /// The live data blocks that cannot be read back, looked for now, when
     /// they are all that is damaged in the live rest of the file: the rest of
-    /// its sections check. `None` when something else is, or nothing at all.
+    /// its sections check, and its blob links, which carry no checksum, name
+    /// all that its readable rows reference. `None` when something else is, or
+    /// nothing at all.
     ///
     /// With them come the frames from byte `cut` on that are damaged and
     /// recovered by their parity, by offset, as they were written.
@@ -11678,10 +11717,14 @@ impl Table {
     fn lost_data_blocks_alone(
         &self,
         cut: u64,
+        link_adds_up: lost_blocks::LinkAddsUp<'_>,
     ) -> crate::Result<Option<(Arc<lost_blocks::LostBlocks>, Vec<(u64, Vec<u8>)>)>> {
-        let Some(lost) = self.find_lost_blocks()? else {
+        let Some(lost) = self.find_lost_blocks_paced(None, link_adds_up)? else {
             return Ok(None);
         };
+        if lost.links_fall_short() {
+            return Ok(None);
+        }
         // Starting the data walk past every block leaves the other sections.
         let mut recovered = match crate::verify::check_rest(self, self.data_section_len())? {
             crate::verify::RestBlocks::Readable(recovered) => recovered,

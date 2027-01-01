@@ -90,8 +90,14 @@ impl Cost {
 
 /// What a slice's merge hands on, in its order.
 pub(super) enum Event {
-    /// A row the merge keeps, and whether it is known to start a key.
-    Kept(InternalValue, bool),
+    /// A row the merge keeps.
+    Kept {
+        item: InternalValue,
+        /// Whether it is known to start a key.
+        starts_key: bool,
+        /// Whether the merge rewrote it as lost, its value found damaged.
+        newly_lost: bool,
+    },
     /// Versions the merge drops: those of one key, or of keys it keeps no
     /// row of.
     Dropped(DroppedRun),
@@ -100,7 +106,7 @@ pub(super) enum Event {
 impl Event {
     fn key(&self) -> &UserKey {
         match self {
-            Self::Kept(item, _) => &item.key.user_key,
+            Self::Kept { item, .. } => &item.key.user_key,
             Self::Dropped(run) => run.key(),
         }
     }
@@ -420,7 +426,7 @@ impl<'a> SliceGovernor<'a> {
         // The last held event is the key's row unless versions were dropped
         // since.
         if self.ready < self.held.len()
-            && let Some(Event::Kept(item, _)) = self.held.back()
+            && let Some(Event::Kept { item, .. }) = self.held.back()
         {
             return Some(&item.key.user_key);
         }
@@ -428,7 +434,7 @@ impl<'a> SliceGovernor<'a> {
             .range(self.ready..)
             .rev()
             .find_map(|event| match event {
-                Event::Kept(item, _) => Some(&item.key.user_key),
+                Event::Kept { item, .. } => Some(&item.key.user_key),
                 Event::Dropped(_) => None,
             })
     }
@@ -523,7 +529,8 @@ impl<'a> SliceGovernor<'a> {
     }
 
     /// Holds `item` until its key ends; `false` once the slice ends before
-    /// the key before it, and the merge stops.
+    /// the key before it, and the merge stops. `newly_lost` goes with the row:
+    /// a row let go of is the slice's that takes its key to count as lost.
     ///
     /// # Errors
     ///
@@ -532,6 +539,7 @@ impl<'a> SliceGovernor<'a> {
         &mut self,
         item: InternalValue,
         starts_key: bool,
+        newly_lost: bool,
         dropped: &RefCell<Drops>,
     ) -> crate::Result<bool> {
         let measuring = matches!(self.first_key, FirstKey::Measuring);
@@ -568,7 +576,11 @@ impl<'a> SliceGovernor<'a> {
         // Bounded by the rows held, which the limit keeps far below the
         // address space.
         self.held_key_bytes += item.key.user_key.len() + item.value.len();
-        self.held.push_back(Event::Kept(item, starts_key));
+        self.held.push_back(Event::Kept {
+            item,
+            starts_key,
+            newly_lost,
+        });
         if passing {
             // The key was measured to fit: all but its last row go on, which
             // stays to tell the key by until it ends.
@@ -786,7 +798,7 @@ impl<'a> SliceGovernor<'a> {
     /// merged (all for `None`), ready. Unless versions were dropped since the
     /// key's last row, every held event lies below `next`.
     fn hand_on_next(&mut self, next: Option<&UserKey>) {
-        if matches!(self.held.back(), Some(Event::Kept(..))) {
+        if matches!(self.held.back(), Some(Event::Kept { .. })) {
             self.ready = self.held.len();
         } else {
             self.hand_on_below(next);

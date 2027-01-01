@@ -5,7 +5,11 @@
 //! compaction over the table fails on one, so that its next run passes over
 //! them and records what they held as lost.
 
-use super::Table;
+use super::{
+    Table,
+    util::{Pacer, ReadCharge},
+    writer::LinkedFile,
+};
 use crate::{
     SeqNo,
     blob_tree::{
@@ -30,7 +34,14 @@ pub(crate) struct LostBlocks {
     ranges: Vec<DamagedRange>,
     /// The blob objects only the blocks' rows owned.
     references: LostReferences,
+    /// Whether the table's blob links fall short of what the rows read back
+    /// reference.
+    links_fall_short: bool,
 }
+
+/// Whether a blob link, as read from a table, adds up with everything else
+/// that is known of its blob file ([`crate::version::Version::accounts_for`]).
+pub(crate) type LinkAddsUp<'a> = &'a dyn Fn(&LinkedFile) -> crate::Result<bool>;
 
 /// The blob objects the rows of lost blocks owned: garbage once a compaction
 /// replaces the table, as no row that could release them is left.
@@ -47,6 +58,13 @@ impl LostBlocks {
     /// The blob objects only the blocks' rows owned.
     pub(crate) fn references(&self) -> &LostReferences {
         &self.references
+    }
+
+    /// Whether the table's blob links fall short of what its rows read back
+    /// reference: the links carry no checksum, and are damaged then.
+    #[cfg(feature = "std")]
+    pub(crate) fn links_fall_short(&self) -> bool {
+        self.links_fall_short
     }
 
     /// Whether the block at `offset` is one of them.
@@ -81,38 +99,41 @@ impl Table {
     /// those that fail twice as lost. Returns them, `None` when there is none.
     ///
     /// Rows a block still holds are never read around its damage: the block is
-    /// lost whole.
+    /// lost whole. `pace` is told of every read the search makes of the file.
+    /// Of the values the blocks held only those are told whose link
+    /// `link_adds_up`.
     ///
     /// # Errors
     ///
     /// Fails, keeping nothing, when a read fails for a reason that is not the
     /// block's own bytes, or when the block index cannot be read.
-    #[cfg(feature = "std")]
-    pub(crate) fn find_lost_blocks(&self) -> crate::Result<Option<Arc<LostBlocks>>> {
-        self.find_lost_blocks_counting(&|_| {})
-    }
-
-    /// [`Self::find_lost_blocks`], telling `read` the bytes of a block each
-    /// time it is read from the file, also when the search then fails.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::find_lost_blocks`].
-    pub(crate) fn find_lost_blocks_counting(
+    pub(crate) fn find_lost_blocks_paced(
         &self,
-        read: &dyn Fn(u64),
+        pace: Option<&Pacer>,
+        link_adds_up: LinkAddsUp<'_>,
     ) -> crate::Result<Option<Arc<LostBlocks>>> {
         loop {
             let mark = self.0.lost_blocks.begin_search();
-            let lost = self.search_lost_blocks(read)?.map(Arc::new);
+            let lost = self.search_lost_blocks(pace, link_adds_up)?.map(Arc::new);
             if self.0.lost_blocks.keep(lost.clone(), mark) {
                 return Ok(lost);
             }
         }
     }
 
-    /// The blocks that cannot be read back now, `count` told what is read.
-    fn search_lost_blocks(&self, count: &dyn Fn(u64)) -> crate::Result<Option<LostBlocks>> {
+    /// [`Self::find_lost_blocks_paced`], unpaced and taking every link to add
+    /// up.
+    #[cfg(test)]
+    pub(crate) fn find_lost_blocks(&self) -> crate::Result<Option<Arc<LostBlocks>>> {
+        self.find_lost_blocks_paced(None, &|_| Ok(true))
+    }
+
+    /// The blocks that cannot be read back now.
+    fn search_lost_blocks(
+        &self,
+        pace: Option<&Pacer>,
+        link_adds_up: LinkAddsUp<'_>,
+    ) -> crate::Result<Option<LostBlocks>> {
         // Damage to a row nobody wrote loses nothing, and no merge reads it.
         if self.holds_marks_alone() {
             return Ok(None);
@@ -129,8 +150,18 @@ impl Table {
         let mut held = crate::HashMap::default();
         let mut held_cells = Vec::new();
 
-        let punch = self.punch_offset()?;
-        for keyed in self.untraced_index_walk() {
+        let punch = match (self.restrict_lower_bound(), pace) {
+            (Some(bound), Some(pace)) => {
+                self.punch_offset_paced(bound, ReadCharge::Maintenance, Arc::clone(pace))?
+            }
+            _ => self.punch_offset()?,
+        };
+        let mut walk = self.untraced_index_walk();
+        if let Some(pace) = pace {
+            walk = walk.with_pace(Arc::clone(pace));
+        }
+        let pace = pace.map(|pace| &**pace);
+        for keyed in walk {
             let keyed = keyed?;
             let handle = *keyed.as_ref();
             let offset = handle.offset().0;
@@ -140,15 +171,7 @@ impl Table {
             // A compaction follows the rows' references too: a block with one
             // that does not decode is as lost to it as one that fails whole.
             let read = Self::twice_or_damage(|| {
-                let block = self.decode_from_disk(&handle);
-                // A damaged block was read too, a refused one was not.
-                if block
-                    .as_ref()
-                    .map_or_else(crate::Error::is_block_damage, |_| true)
-                {
-                    count(u64::from(handle.size()));
-                }
-                let block = block?;
+                let block = self.decode_from_disk(&handle, pace)?;
                 let last = block.entries.last();
                 let ends_in_operand = last.is_some_and(|row| row.key.value_type.is_merge_operand());
                 let references = if links_blobs {
@@ -197,12 +220,18 @@ impl Table {
         }
 
         if links_blobs && !lost.extents.is_empty() {
-            lost.references = if self.1.is_none() {
-                self.references_besides(&held, held_cells)?
-            } else {
+            let links = self.links_if_undamaged(pace)?;
+            lost.links_fall_short = !links
+                .as_ref()
+                .is_some_and(|links| self.links_cover(links, &held));
+            lost.references = match links {
                 // The table's links count the rows of the part a slice took
                 // over too, which this view cannot tell from the lost ones.
-                known.map_or_default(|k| k.references.clone())
+                _ if self.1.is_some() => known.map_or_default(|k| k.references.clone()),
+                Some(links) => {
+                    self.references_besides(links, &held, held_cells, pace, link_adds_up)?
+                }
+                None => LostReferences::default(),
             };
         }
 
@@ -245,28 +274,80 @@ impl Table {
         }
     }
 
-    /// The blob objects the table records as its own besides those the rows
-    /// read back hold: `held` by blob file, `held_cells` those of rows of
-    /// cells.
+    /// The table's blob links, `None` when they are damaged as far as they
+    /// tell by themselves: they do not parse, or list a blob file twice.
+    fn links_if_undamaged(
+        &self,
+        pace: Option<&dyn super::util::ReadPacer>,
+    ) -> crate::Result<Option<Vec<LinkedFile>>> {
+        let damaged = match self.untraced_blob_file_references(pace) {
+            Ok(links) => {
+                let links = links.unwrap_or_default();
+                let mut listed = crate::HashSet::default();
+                if links.iter().all(|link| listed.insert(link.blob_file_id)) {
+                    return Ok(Some(links));
+                }
+                crate::Error::InvalidHeader("linked_blob_files: a blob file is listed twice")
+            }
+            Err(e) if e.is_block_damage() => e,
+            Err(e) => return Err(e),
+        };
+        self.warn_of_unknown_references(&damaged);
+        Ok(None)
+    }
+
+    fn warn_of_unknown_references(&self, damaged: &crate::Error) {
+        log::warn!(
+            "table {}: its blob links cannot be read ({damaged}); values its lost blocks held \
+             stay counted as live",
+            self.metadata.id,
+        );
+    }
+
+    /// Whether `links` name every blob file the rows read back reference, with
+    /// no fewer values and no narrower a span of keys than `held` of them.
+    fn links_cover(
+        &self,
+        links: &[LinkedFile],
+        held: &crate::HashMap<BlobFileId, LinkedFile>,
+    ) -> bool {
+        use core::cmp::Ordering;
+
+        held.values().all(|held| {
+            links
+                .iter()
+                .find(|link| link.blob_file_id == held.blob_file_id)
+                .is_some_and(|link| {
+                    let cmp = self.comparator.as_ref();
+                    link.len >= held.len
+                        && link.bytes >= held.bytes
+                        && link.on_disk_bytes >= held.on_disk_bytes
+                        && link.block_bytes >= held.block_bytes
+                        && cmp.compare(&link.first_key, &held.first_key) != Ordering::Greater
+                        && cmp.compare(&link.last_key, &held.last_key) != Ordering::Less
+                })
+        })
+    }
+
+    /// The blob objects the table records as its own, in `links` and its list
+    /// of owned objects, besides those the rows read back hold: `held` by blob
+    /// file, `held_cells` those of rows of cells.
     ///
-    /// Objects a damaged record leaves unknown are left out: they stay
-    /// counted as live, which keeps their file longer and loses nothing.
+    /// Objects a damaged record leaves unknown are left out, as are those of a
+    /// link that does not add up: they stay counted as live, which keeps their
+    /// file longer and loses nothing.
     fn references_besides(
         &self,
-        held: &crate::HashMap<BlobFileId, super::writer::LinkedFile>,
+        links: Vec<LinkedFile>,
+        held: &crate::HashMap<BlobFileId, LinkedFile>,
         mut held_cells: Vec<(BlobFileId, u64)>,
+        pace: Option<&dyn super::util::ReadPacer>,
+        link_adds_up: LinkAddsUp<'_>,
     ) -> crate::Result<LostReferences> {
-        let recorded = self
-            .untraced_blob_file_references()
-            .and_then(|links| Ok((links.unwrap_or_default(), self.owned_blob_objects()?)));
-        let (links, owned) = match recorded {
-            Ok(recorded) => recorded,
+        let owned = match self.owned_blob_objects_paced(pace) {
+            Ok(owned) => owned,
             Err(e) if e.is_block_damage() => {
-                log::warn!(
-                    "table {}: its blob links cannot be read ({e}); values its lost blocks held \
-                     stay counted as live",
-                    self.metadata.id,
-                );
+                self.warn_of_unknown_references(&e);
                 return Ok(LostReferences::default());
             }
             Err(e) => return Err(e),
@@ -288,7 +369,7 @@ impl Table {
             ) else {
                 continue;
             };
-            if len > 0 {
+            if len > 0 && link_adds_up(&link)? {
                 references.garbage.add(
                     link.blob_file_id,
                     FragmentationEntry::new(len, bytes, on_disk).with_block_bytes(block),

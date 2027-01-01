@@ -336,7 +336,10 @@ compact again. A block that Page-ECC recovers does not stop the pass, nor does o
 parity alone is damaged: the digest recorded is that of the intact bytes. With
 `Config::salvage_on_compaction` the pass goes on instead and gives the damaged blocks
 and values up, so that file can no longer be put back; see
-[Compacting over damage](#compacting-over-damage).
+[Compacting over damage](#compacting-over-damage). It still fails with
+`Error::CutOverDamage` when another part of the file is damaged as well, such as a
+table's list of the blob files it uses: that list has no checksum of its own, so it is
+held against the rows that can be read.
 
 | Error | Meaning | What to do |
 |-------|---------|------------|
@@ -364,7 +367,8 @@ older version of a key in a lower level, or a key deleted since, would show agai
 **What counts as damage.** A data block or blob frame that fails its checksum or does
 not decode, that Page ECC does not recover, and that fails again when it is read from
 the file a second time, past the cache. An I/O error is not damage: it fails the
-compaction as before, and nothing is recorded. Damage to a table's block index, range
+compaction as before, and nothing is recorded, also when it comes while the compaction
+looks for what else is damaged. Damage to a table's block index, range
 tombstones or delete bitmap fails the compaction too, since what the table holds is
 then not known.
 
@@ -408,7 +412,9 @@ back lie under the deletion too, so write that key back with the rest.
 `restore_file` can no longer bring the lost rows back from an intact copy. Leave the option
 off where such a copy may exist, and turn it on where the tree has to keep going without
 one. A table that records a loss is written with a table version that releases before this
-option refuse; a tree that lost nothing writes the files it always did. A tree without
+option refuse; a tree that lost nothing writes the files it always did. The blob values a
+lost block pointed at become garbage only where the counts of every table add up with the
+blob file; otherwise they stay counted as live, and keep their space. A tree without
 recorded losses pays one check of a flag per read. In one with them a read looks up the
 ranges near its keys in an ordered list, however many the tree holds.
 

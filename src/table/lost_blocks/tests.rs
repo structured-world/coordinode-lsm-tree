@@ -48,7 +48,17 @@ fn table_linking(
     values: u32,
 ) -> crate::Result<Table> {
     let path = dir.join("1");
-    let mut writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?.use_data_block_size(256);
+    let writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?.use_data_block_size(256);
+    let (_, checksum) = write_linking(writer, value, values)?;
+    open(path, checksum)
+}
+
+/// Writes [`ROWS`] rows and the link of `values` values to `writer`'s table.
+fn write_linking(
+    mut writer: Writer,
+    value: impl Fn(u32) -> (ValueType, Vec<u8>),
+    values: u32,
+) -> crate::Result<(crate::TableId, crate::Checksum)> {
     for i in 0..ROWS {
         let (value_type, bytes) = value(i);
         writer.write(InternalValue::from_components(key(i), bytes, 1, value_type))?;
@@ -62,8 +72,7 @@ fn table_linking(
         first_key: key(0).into(),
         last_key: key(ROWS - 1).into(),
     });
-    let (_, checksum) = writer.finish()?.expect("the table is written");
-    open(path, checksum)
+    Ok(writer.finish()?.expect("the table is written"))
 }
 
 fn open(path: std::path::PathBuf, checksum: crate::Checksum) -> crate::Result<Table> {
@@ -132,6 +141,70 @@ fn block_with_a_malformed_reference_is_lost() -> crate::Result<()> {
 fn lost_values(table: &Table) -> crate::Result<usize> {
     let lost = table.find_lost_blocks()?.expect("a block is lost");
     Ok(lost.references.garbage.get(&7).map_or(0, |entry| entry.len))
+}
+
+/// Counts the bytes read from the file, and paces nothing.
+#[derive(Default)]
+struct Counted(core::sync::atomic::AtomicU64);
+
+impl crate::table::util::ReadPacer for Counted {
+    fn active(&self) -> bool {
+        false
+    }
+
+    fn pace(&self, _offset: u64, _len: u64) {}
+
+    fn read_bytes(&self, len: u64) {
+        self.0.fetch_add(len, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The search tells every byte it reads and no other: a row group whose
+/// directory is damaged costs the two reads of the directory, not its pages,
+/// an intact one its directory twice, and the blob links are read too.
+#[test]
+fn search_tells_the_bytes_it_reads_and_no_other() -> crate::Result<()> {
+    let columnar: &[bool] = if cfg!(feature = "columnar") {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &columnar in columnar {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("1");
+        let writer = Writer::new(path.clone(), 1, 0, Arc::new(StdFs))?.use_data_block_size(1_024);
+        #[cfg(feature = "columnar")]
+        let writer = writer.use_columnar(columnar);
+        let (_, checksum) = write_linking(writer, reference, ROWS)?;
+        let table = open(path, checksum)?;
+        assert_eq!(table.metadata.columnar, columnar);
+
+        let damaged = table.punch_offset_for(&key(100))?;
+        let mut expected = u64::from(table.regions.linked_blob_files.expect("links").size());
+        for unit in table.untraced_index_walk() {
+            let unit = unit?;
+            let blocks = table.data_unit_blocks(unit.as_ref())?;
+            let sizes = blocks.iter().map(|(block, _)| u64::from(block.size()));
+            // A row block is its unit's only one.
+            let first = sizes.clone().next().expect("a unit has a block");
+            expected += if unit.offset().0 == damaged {
+                2 * first
+            } else if columnar {
+                first + sizes.sum::<u64>()
+            } else {
+                first
+            };
+        }
+        invert(&table.path, damaged + 10)?;
+
+        let counted = Arc::new(Counted::default());
+        let pacer: crate::table::util::Pacer = counted.clone();
+        let lost = table.find_lost_blocks_paced(Some(&pacer), &|_| Ok(true))?;
+        assert!(lost.is_some_and(|lost| lost.contains(damaged)));
+        let read = counted.0.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read, expected, "columnar: {columnar}");
+    }
+    Ok(())
 }
 
 /// Inverts 40 bytes at `offset`: more than the parity of a block recovers.
@@ -360,17 +433,61 @@ fn cut_past_damage_is_refused_when_another_section_is_damaged() -> crate::Result
         if block_too {
             invert(&table.path, table.punch_offset_for(&key(150))? + 40)?;
         }
-        let refused = table.cut_to(key(50).into(), true).map(|_| ());
-        assert!(
-            matches!(
-                refused,
-                Err(crate::Error::CutOverDamage {
-                    file: crate::TreeFile::Table(1),
-                    ..
-                })
-            ),
-            "with a block: {block_too}, {refused:?}"
-        );
+        assert_cut_refused(&table);
+    }
+    Ok(())
+}
+
+fn assert_cut_refused(table: &Table) {
+    let refused = table
+        .cut_to(key(50).into(), Some(&|_| Ok(true)))
+        .map(|_| ());
+    assert!(
+        matches!(
+            refused,
+            Err(crate::Error::CutOverDamage {
+                file: crate::TreeFile::Table(1),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Blob links carry no checksum, so damage to one that still parses shows only
+/// against the rows: a cut past a damaged block, whose digest would name the
+/// links as the table's content, is refused when they name another blob file,
+/// fewer values or a narrower span of keys than the readable rows do, and made
+/// when they are whole.
+#[test]
+fn cut_past_damage_is_refused_when_blob_links_miss_what_rows_reference() -> crate::Result<()> {
+    // Of the one record after the count: nothing, the lowest byte of the blob
+    // file's id, that of the number of values, and the last of its first key,
+    // which follows five numbers and the key's length.
+    let first_key_end = 4 + 5 * 8 + 2 + key(0).len() - 1;
+    // 7 becomes 6, 200 becomes 72, and `key00000` becomes `key00001`.
+    for changed in [
+        None,
+        Some((4, 1)),
+        Some((4 + 8, 0x80)),
+        Some((first_key_end, 1)),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let table = table_of(dir.path(), reference)?;
+        let links = table.regions.linked_blob_files.expect("links").offset().0;
+        if let Some((at, bits)) = changed {
+            let mut bytes = std::fs::read(&*table.path)?;
+            let at = usize::try_from(links).expect("a small file") + at;
+            *bytes.get_mut(at).expect("within the record") ^= bits;
+            std::fs::write(&*table.path, bytes)?;
+        }
+        invert(&table.path, table.punch_offset_for(&key(150))? + 40)?;
+        if changed.is_some() {
+            assert_cut_refused(&table);
+        } else {
+            let (_, excised) = table.cut_to(key(50).into(), Some(&|_| Ok(true)))?;
+            assert_eq!(excised.len(), 1);
+        }
     }
     Ok(())
 }

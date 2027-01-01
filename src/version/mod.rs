@@ -990,6 +990,82 @@ impl Version {
         self.iter_tables().find(|x| x.metadata.id == id)
     }
 
+    /// Whether `link`, as read from table `id` of this version, adds up: every
+    /// value of a blob file is owned by one table or is garbage, so the file's
+    /// own totals are what all tables link and the garbage together. The links
+    /// of a table carry no checksum, and this is what vouches for their counts.
+    ///
+    /// `false` also where that cannot be told: the links of a table a
+    /// tight-space pass cut count the values its outputs took over too.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the links of another table are refused, not when they are
+    /// damaged.
+    pub(crate) fn accounts_for(
+        &self,
+        id: TableId,
+        link: &crate::table::writer::LinkedFile,
+    ) -> crate::Result<bool> {
+        let Some(file) = self.blob_files.get(link.blob_file_id) else {
+            return Ok(false);
+        };
+        let meta = file.meta();
+        // What is left of each total, which a count that is off can exceed.
+        let mut left = [
+            meta.item_count,
+            meta.total_uncompressed_bytes,
+            meta.own_frame_bytes(),
+            meta.block_entry_bytes,
+        ];
+        let mut take = |taken: [u64; 4]| {
+            for (left, taken) in left.iter_mut().zip(taken) {
+                let Some(rest) = left.checked_sub(taken) else {
+                    return false;
+                };
+                *left = rest;
+            }
+            true
+        };
+        let of_link = |link: &crate::table::writer::LinkedFile| {
+            [
+                link.len as u64,
+                link.bytes,
+                link.on_disk_bytes,
+                link.block_bytes,
+            ]
+        };
+        if !take(of_link(link)) {
+            return Ok(false);
+        }
+        if let Some(garbage) = self.gc_stats.get(&link.blob_file_id)
+            && !take([
+                garbage.len as u64,
+                garbage.bytes,
+                garbage.on_disk_bytes,
+                garbage.block_bytes,
+            ])
+        {
+            return Ok(false);
+        }
+        for table in self.iter_tables().filter(|table| table.id() != id) {
+            let links = match table.blob_links() {
+                Ok(links) => links,
+                Err(e) if e.is_block_damage() => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            for other in links
+                .iter()
+                .filter(|other| other.blob_file_id == link.blob_file_id)
+            {
+                if !take(of_link(other)) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(left == [0; 4])
+    }
+
     /// Gets the n-th level.
     pub fn level(&self, n: usize) -> Option<&Level> {
         self.levels.get(n)

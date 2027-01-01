@@ -814,6 +814,58 @@ fn refused_read_fails_the_compaction_and_marks_nothing() -> crate::Result<()> {
     Ok(())
 }
 
+/// A search for damage that found some in one input and is refused a read of
+/// another knows only a part of what is lost: the compaction fails with the
+/// refusal, and does not go on with that part.
+#[test]
+fn search_refused_a_read_after_it_found_damage_fails_the_compaction() -> crate::Result<()> {
+    for damaged_first in [true, false] {
+        for skip in 0.. {
+            let mut scene = Scene::new(|fs| config_on(fs, Layout::Row))?;
+            for from in [0, 1] {
+                for i in (from..KEYS).step_by(2) {
+                    scene.put(i, 150);
+                }
+                scene.flush()?;
+            }
+            let version = scene.tree().current_version();
+            let mut tables: Vec<_> = version.iter_tables().cloned().collect();
+            drop(version);
+            tables.sort_by_key(Table::id);
+            let [first, second] = &tables[..] else {
+                panic!("two inputs: {}", tables.len());
+            };
+            scene.damage_block(first, 100)?;
+            scene.damage_block(second, 201)?;
+            // Whichever input is searched last, one of the two cases refuses it.
+            let (refused, i) = if damaged_first {
+                (second, 201)
+            } else {
+                (first, 100)
+            };
+            let denied = FaultRule::new(FaultOp::ReadAt, Fault::Error(ErrorKind::PermissionDenied))
+                .on_path(refused.path.to_str().unwrap())
+                .at_offset(refused.punch_offset_for(&key(i))?);
+            drop(tables);
+            scene.injector.arm(denied.skip(skip).once());
+            let result = scene.pull_down(0, 3);
+            let hit = scene.injector.exhausted_rules() > 0;
+            scene.injector.clear();
+            if !hit {
+                assert!(skip > 0, "no read was refused");
+                assert_eq!(result?.damage_recorded, 2);
+                break;
+            }
+            assert!(
+                matches!(&result, Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
+                "read {skip}: {result:?}"
+            );
+            assert_eq!(scene.tree().damaged_ranges()?, []);
+        }
+    }
+    Ok(())
+}
+
 /// Where the blocks of `table` marked unreadable for good lie: the index.
 fn index_copies(table: &Table) -> Vec<u64> {
     core::iter::once(table.regions.tli)

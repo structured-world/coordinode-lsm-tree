@@ -326,7 +326,8 @@ fn attempt_compaction(
 
 /// Runs the merge of `payload`, and when it fails on damage in what it read,
 /// finds every block and frame of its inputs that cannot be read back, for the
-/// next attempt to pass over.
+/// next attempt to pass over. A search that fails is what the run fails with:
+/// what is lost is not known then, whatever part of it the search came to.
 fn merge_noting_damage(
     compaction_state: CompactionGuard<'_>,
     version_history_lock: VersionsReadGuard<'_>,
@@ -337,9 +338,10 @@ fn merge_noting_damage(
     if opts.config.salvage_on_compaction
         && let Err(e) = &result
         && e.is_block_damage()
-        && let Err(search) = find_damage(opts, payload)
     {
-        log::error!("Could not look for the damage a compaction failed on: {search}");
+        find_damage(opts, payload).inspect_err(|_| {
+            log::error!("Could not look for the damage a compaction failed on ({e})");
+        })?;
     }
     result
 }
@@ -364,26 +366,34 @@ fn find_damage(opts: &Options, payload: &CompactionPayload) -> crate::Result<()>
         .clone();
     // Before the search adds to them.
     let passed_over = opts.known_losses(&version);
-    let read = |bytes| opts.work.read(bytes);
+    let pace = input_pacer(opts);
+    let mut found = false;
     for &id in &payload.table_ids {
         if let Some(table) = version.get_table(id)
-            && let Some(lost) = table.find_lost_blocks_counting(&read)?
+            && let Some(lost) =
+                table.find_lost_blocks_paced(Some(&pace), &|link| version.accounts_for(id, link))?
             && !passed_over
                 .blocks_of(table)
                 .is_some_and(|known| known.include(&lost))
         {
-            opts.damage.note_found();
+            found = true;
         }
     }
     for id in opts.damage.take_suspects() {
         if let Some(blob_file) = version.blob_files.get(id)
-            && let Some(lost) = blob_file.find_lost_frames_counting(&read)?
+            && let Some(lost) =
+                blob_file.find_lost_frames_counting(&|bytes| opts.work.read(bytes))?
             && !passed_over
                 .frames_of(id)
                 .is_some_and(|known| known.include(&lost))
         {
-            opts.damage.note_found();
+            found = true;
         }
+    }
+    // Noted once the whole search succeeded: the next attempt goes on without
+    // what was found, so it must be all there is.
+    if found {
+        opts.damage.note_found();
     }
     Ok(())
 }
@@ -3596,6 +3606,12 @@ fn run_tight_space_compaction(
             let mut removed_ids: Vec<TableId> = Vec::new();
             let mut next_views: Vec<Table> = Vec::new();
             let mut excised_blocks: Vec<(TableId, Extents)> = Vec::new();
+            let before_slice = opts
+                .version_history
+                .read()
+                .latest_version_ref()
+                .version
+                .clone();
             for view in &current_views {
                 if ends_before(view, boundary) {
                     removed_ids.push(view.id());
@@ -3629,7 +3645,9 @@ fn run_tight_space_compaction(
                         }
                         _ => boundary.clone(),
                     };
-                    let (restricted, excised) = view.cut_to(bound, salvage)?;
+                    let link_adds_up = |link: &_| before_slice.accounts_for(view.id(), link);
+                    let (restricted, excised) =
+                        view.cut_to(bound, salvage.then_some(&link_adds_up))?;
                     if !excised.is_empty() {
                         excised_blocks.push((view.id(), excised));
                     }
@@ -3637,6 +3655,9 @@ fn run_tight_space_compaction(
                     next_views.push(restricted);
                 }
             }
+            // A version held on to would keep what the slice replaces from
+            // being punched out.
+            drop(before_slice);
 
             // Bind the blob files this slice publishes, exactly as its SST
             // outputs were bound above — both the freshly written ones and the
@@ -4380,9 +4401,6 @@ fn run_subcompaction(
         &mut plain_emit
     };
 
-    // The rows rewritten as lost that the governor holds, in the merge's order:
-    // those past the slice's end are the next one's to count.
-    let mut held_lost = alloc::collections::VecDeque::new();
     let mut idx = 0_usize;
     let mut starts_key = false;
     while let Some(item) = merge_iter.next() {
@@ -4414,11 +4432,8 @@ fn run_subcompaction(
                 // Nothing was held before a row decided where it came.
                 governor::Decided::End => break,
                 governor::Decided::Hold => {
-                    if newly_lost {
-                        held_lost.push_back((item.key.user_key.clone(), item.key.seqno));
-                    }
-                    let go_on = governor.hold(item, starts_key, &dropped)?;
-                    hand_on(governor, &ledger, &mut held_lost, &opts.damage, &mut *emit)?;
+                    let go_on = governor.hold(item, starts_key, newly_lost, &dropped)?;
+                    hand_on(governor, &ledger, &opts.damage, &mut *emit)?;
                     if !go_on {
                         break;
                     }
@@ -4446,7 +4461,7 @@ fn run_subcompaction(
     drop(merge_iter);
     if let Some(governor) = governor.as_deref_mut() {
         governor.finish(&dropped)?;
-        hand_on(governor, &ledger, &mut held_lost, &opts.damage, &mut *emit)?;
+        hand_on(governor, &ledger, &opts.damage, &mut *emit)?;
     }
 
     if let Some(filter) = compaction_filter {
@@ -4504,25 +4519,24 @@ fn run_subcompaction(
 
 /// Hands what a slice's `governor` lets through to the ownership `ledger`,
 /// in the merge's order: its kept rows on toward `emit`, its dropped
-/// versions into the ledger's accounting. The first of `held_lost`, the held
-/// rows rewritten as lost, is counted in `damage` as it goes on.
+/// versions into the ledger's accounting. A row rewritten as lost is counted
+/// in `damage` as it goes on.
 #[cfg(feature = "std")]
 fn hand_on(
     governor: &mut governor::SliceGovernor<'_>,
     ledger: &core::cell::RefCell<super::ownership::OwnershipLedger>,
-    held_lost: &mut alloc::collections::VecDeque<(UserKey, crate::SeqNo)>,
     damage: &super::damage::DamageLedger,
     emit: &mut dyn FnMut(InternalValue, bool) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let mut ledger = ledger.borrow_mut();
     while let Some(event) = governor.pop_ready() {
         match event {
-            governor::Event::Kept(item, starts_key) => {
-                if held_lost.front().is_some_and(|(key, seqno)| {
-                    *seqno == item.key.seqno
-                        && crate::comparator::same_user_key(key, &item.key.user_key)
-                }) {
-                    held_lost.pop_front();
+            governor::Event::Kept {
+                item,
+                starts_key,
+                newly_lost,
+            } => {
+                if newly_lost {
                     damage.wrote_lost_row();
                 }
                 ledger.admit(item, starts_key, emit)?;
