@@ -264,18 +264,25 @@ impl Tree {
         bounds: (&Bound<UserKey>, &Bound<UserKey>),
         seqno: SeqNo,
     ) -> crate::Result<()> {
-        let mut tombstones: Vec<_> = core::iter::once(&super_version.active_memtable)
+        let mut tombstones = Vec::new();
+        for memtable in core::iter::once(&super_version.active_memtable)
             .chain(super_version.sealed_memtables.iter())
-            .flat_map(|memtable| memtable.range_tombstones_sorted())
-            .collect();
+        {
+            // Over every key: what is left of a lost range is reported whole,
+            // past the bounds too.
+            memtable.for_each_visible_range_tombstone(
+                (Bound::Unbounded, Bound::Unbounded),
+                seqno,
+                |rt| tombstones.push((rt.clone(), seqno)),
+            );
+        }
         tombstones.extend(
             super_version
                 .version
                 .iter_tables()
                 .flat_map(Table::visible_range_tombstones)
-                .map(alloc::borrow::Cow::into_owned),
+                .map(|rt| (rt.into_owned(), seqno)),
         );
-        let tombstones: Vec<_> = tombstones.into_iter().map(|rt| (rt, seqno)).collect();
         let state = crate::range::IterState {
             version: super_version.clone(),
             ephemeral: None,

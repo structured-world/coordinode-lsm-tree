@@ -8,6 +8,8 @@
 //! In the `1pct` cases the walk passes 99 of 100 entries over, so they show
 //! what an entry costs that is not kept; in the `all` cases it keeps every
 //! one, so they show whether deciding first costs the kept ones anything.
+//! The `tombstones` cases do the same over range tombstones, one of them a
+//! scan that meets none of those the memtable holds.
 //! Keys and values are too long to be held inline in a handle.
 
 #![expect(
@@ -33,6 +35,9 @@ const ONE_PERCENT: u64 = ENTRIES / 100;
 
 /// Operands newer than the snapshot the merge point read is made at.
 const NEWER_OPERANDS: u64 = 1_000;
+
+/// Range tombstones of the memtable the `tombstones` cases read.
+const TOMBSTONES: u64 = 10_000;
 
 /// A read under its name, and what it answers.
 type Case<'a> = (&'static str, u64, Box<dyn Fn() -> u64 + 'a>);
@@ -81,6 +86,26 @@ fn build(hundredth: SeqNo, others: SeqNo) -> (TempDir, Tree) {
     (dir, tree)
 }
 
+/// A tree of one memtable holding a hundred entries and `TOMBSTONES` range
+/// tombstones past them, each over a range of its own, every hundredth written
+/// at seqno 2 and the others at 1.
+fn build_tombstones() -> (TempDir, Tree) {
+    let (dir, tree) = open(|config| config);
+    for i in 0..100 {
+        tree.insert(
+            format!("tenant/0001/object/{i:016}").as_bytes(),
+            [7_u8; 100].as_slice(),
+            0,
+        );
+    }
+    for i in 0..TOMBSTONES {
+        let key = |end: &str| format!("tenant/0002/object/{i:016}/{end}");
+        let seqno = if i % 100 == 0 { 2 } else { 1 };
+        tree.remove_range(key("a"), key("b"), seqno);
+    }
+    (dir, tree)
+}
+
 /// Runs `op` `iters` times for Criterion's `iter_custom` and reports the tail
 /// latency of one call.
 fn timed(label: &str, iters: u64, op: &dyn Fn() -> u64) -> Duration {
@@ -115,6 +140,14 @@ fn bench_memtable_walks(c: &mut Criterion) {
         tree.approximate_range_cardinality::<&[u8], _>(.., seqno)
             .expect("cardinality")
             .rows
+    };
+
+    // A scan of the entries meets none of the tombstones, a change stream from
+    // seqno 2 one in a hundred.
+    let (_tombstones_dir, tombstones) = build_tombstones();
+    let scanned = || {
+        let entries = b"tenant/0001/".as_slice()..b"tenant/0001/object/0000000000000010".as_slice();
+        tombstones.range(entries, SeqNo::MAX, None).count() as u64
     };
 
     // One key whose newest operands all lie past the snapshot, and the same
@@ -159,6 +192,17 @@ fn bench_memtable_walks(c: &mut Criterion) {
             "range_cardinality_1pct",
             ONE_PERCENT,
             Box::new(|| cardinality(&few_old, 2)),
+        ),
+        ("scan_of_10_beside_tombstones", 10, Box::new(scanned)),
+        (
+            "scan_since_tombstones_1pct",
+            TOMBSTONES / 100,
+            Box::new(|| changes(&tombstones, 2)),
+        ),
+        (
+            "scan_since_tombstones_all",
+            TOMBSTONES + 100,
+            Box::new(|| changes(&tombstones, 0)),
         ),
     ];
 

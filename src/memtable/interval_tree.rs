@@ -14,6 +14,7 @@ use crate::{SeqNo, UserKey, comparator::SharedComparator};
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
 use core::cmp::Ordering;
+use core::ops::ControlFlow;
 
 /// An AVL-balanced BST keyed by range tombstone `start`, augmented with
 /// subtree-level metadata for efficient interval queries.
@@ -286,21 +287,25 @@ fn visit_containing(
     }
 }
 
-/// The first tombstone in order that comes after `after` and that `window`
-/// meets. A subtree is left out whole by its seqno bounds, by its greatest
-/// end, and, right of a tombstone starting past the window, by its starts.
-fn first_in_window<'a>(
-    node: Option<&'a Node>,
+/// Hands `visit` the tombstones that come after `after` and that `window`
+/// meets, in order, until it breaks. A subtree is left out whole by its seqno
+/// bounds, by its greatest end, and, right of a tombstone starting past the
+/// window, by its starts.
+fn visit_in_window<B>(
+    node: Option<&Node>,
     after: Option<&RangeTombstone>,
     window: &Window<'_>,
+    visit: &mut impl FnMut(&RangeTombstone) -> ControlFlow<B>,
     comparator: &dyn crate::comparator::UserComparator,
-) -> Option<&'a RangeTombstone> {
-    let n = node?;
+) -> ControlFlow<B> {
+    let Some(n) = node else {
+        return ControlFlow::Continue(());
+    };
     if n.subtree_max_seqno < window.from
         || n.subtree_min_seqno > window.last
         || !window.reached_by_end(&n.subtree_max_end)
     {
-        return None;
+        return ControlFlow::Continue(());
     }
 
     let is_after = after.is_none_or(|after| {
@@ -308,17 +313,18 @@ fn first_in_window<'a>(
     });
     if is_after {
         // Everything left of a tombstone at or before `after` is before it too.
-        if let Some(found) = first_in_window(n.left.as_deref(), after, window, comparator) {
-            return Some(found);
-        }
-        if window.meets_tombstone(&n.tombstone) {
-            return Some(&n.tombstone);
-        }
+        visit_in_window(n.left.as_deref(), after, window, visit, comparator)?;
     }
     if !window.reached_by_start(&n.tombstone.start) {
-        return None;
+        return ControlFlow::Continue(());
     }
-    first_in_window(n.right.as_deref(), after, window, comparator)
+    if is_after && window.holds_seqno(n.tombstone.seqno) && window.reached_by_end(&n.tombstone.end)
+    {
+        visit(&n.tombstone)?;
+    }
+    // Everything right of a tombstone past `after` is past it too.
+    let after = if is_after { None } else { after };
+    visit_in_window(n.right.as_deref(), after, window, visit, comparator)
 }
 
 /// In-order traversal to produce sorted output.
@@ -435,13 +441,29 @@ impl IntervalTree {
         after: Option<&RangeTombstone>,
         window: &Window<'_>,
     ) -> Option<RangeTombstone> {
-        first_in_window(
+        visit_in_window(
             self.root.as_deref(),
             after,
             window,
+            &mut |tombstone| ControlFlow::Break(tombstone.clone()),
             self.comparator.as_ref(),
         )
-        .cloned()
+        .break_value()
+    }
+
+    /// Hands `visit` the tombstones `window` meets, in order. Those outside it
+    /// are passed over by whole subtrees, and none is copied.
+    pub(crate) fn for_each_in(&self, window: &Window<'_>, mut visit: impl FnMut(&RangeTombstone)) {
+        let _: ControlFlow<core::convert::Infallible> = visit_in_window(
+            self.root.as_deref(),
+            None,
+            window,
+            &mut |tombstone| {
+                visit(tombstone);
+                ControlFlow::Continue(())
+            },
+            self.comparator.as_ref(),
+        );
     }
 
     /// Returns the highest-seqno visible tombstone that fully covers `[min, max]`,

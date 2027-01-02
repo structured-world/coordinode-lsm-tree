@@ -251,6 +251,8 @@ fn a_memtable_without_range_tombstones_answers_past_their_lock() {
         scope.spawn(move || {
             let mut met = 0;
             mt.for_each_range_tombstone_containing(b"f", |_| met += 1);
+            let whole = (Bound::Unbounded, Bound::Unbounded);
+            mt.for_each_visible_range_tombstone(whole, SeqNo::MAX, |_| met += 1);
             let answers = (
                 mt.is_key_suppressed_by_range_tombstone(b"f", 5, SeqNo::MAX),
                 mt.range_tombstone_count(),
@@ -271,6 +273,35 @@ fn a_memtable_without_range_tombstones_answers_past_their_lock() {
     assert!(!mt.is_key_suppressed_by_range_tombstone(b"n", 5, SeqNo::MAX));
     assert_eq!(mt.range_tombstone_count(), 1);
     assert_eq!(mt.range_tombstones_sorted().len(), 1);
+}
+
+/// The snapshot bound is exclusive, as for rows: a read at a tombstone's own
+/// seqno does not see it, and one at seqno 0 sees none, one at seqno 0 among
+/// them.
+#[test]
+fn for_each_visible_range_tombstone_at_its_seqno_is_not_met() {
+    let mt = new_memtable(0);
+    for (start, end, seqno) in [(b"a", b"c", 0), (b"b", b"f", 5), (b"x", b"z", 2)] {
+        let _ = mt.insert_range_tombstone(start.to_vec().into(), end.to_vec().into(), seqno);
+    }
+    let seen = |bounds, read_seqno| {
+        let mut seqnos = Vec::new();
+        mt.for_each_visible_range_tombstone(bounds, read_seqno, |rt| seqnos.push(rt.seqno));
+        seqnos
+    };
+
+    let whole = (Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(seen(whole, 0), [] as [SeqNo; 0]);
+    assert_eq!(seen(whole, 1), [0]);
+    assert_eq!(seen(whole, 5), [0, 2]);
+    assert_eq!(seen(whole, 6), [0, 5, 2], "in key order");
+
+    // `[a, c)` ends at the lower bound, `[x, z)` starts at the upper one.
+    let between = (
+        Bound::Included(b"c".as_slice()),
+        Bound::Excluded(b"x".as_slice()),
+    );
+    assert_eq!(seen(between, SeqNo::MAX), [5]);
 }
 
 #[test]

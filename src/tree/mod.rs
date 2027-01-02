@@ -3116,30 +3116,33 @@ impl Tree {
                 Bound::Unbounded => true,
             })
         };
-        // A range tombstone covers `[start, end)`; it is delivered when that
-        // span overlaps the scope, since a deletion reaching into the range
-        // affects replay within it.
-        let rt_in_range = |rt: &RangeTombstone| -> bool {
-            let Some((lo, hi)) = key_range else {
-                return true;
-            };
-            (match lo {
-                // `rt.end` is EXCLUSIVE: the tombstone reaches keys strictly
-                // below it, so it clears the lower bound only when its end is
-                // ABOVE the bound key (for an excluded bound this over-includes
-                // the touching case, which is harmless: replaying an extra
-                // idempotent deletion event cannot corrupt a consumer).
-                Bound::Included(b) | Bound::Excluded(b) => {
-                    cmp.compare(rt.end.as_ref(), b.as_ref()) == Ordering::Greater
-                }
-                Bound::Unbounded => true,
-            }) && (match hi {
-                Bound::Included(b) => {
-                    cmp.compare(rt.start.as_ref(), b.as_ref()) != Ordering::Greater
-                }
-                Bound::Excluded(b) => cmp.compare(rt.start.as_ref(), b.as_ref()) == Ordering::Less,
-                Bound::Unbounded => true,
-            })
+        // The scope bounds as borrowed slices, for SST key-range pruning.
+        let ref_bounds = key_range.map(|(lo, hi)| {
+            (
+                lo.as_ref().map(AsRef::<[u8]>::as_ref),
+                hi.as_ref().map(AsRef::<[u8]>::as_ref),
+            )
+        });
+        // What a range tombstone has to meet to be delivered, up to the seqno
+        // `last`: its span `[start, end)` overlaps the scope, since a deletion
+        // reaching into the range affects replay within it. For an excluded
+        // lower bound this over-includes one reaching just past the bound key,
+        // which is harmless: replaying an extra idempotent deletion event
+        // cannot corrupt a consumer.
+        let window_to = |last: SeqNo| {
+            let (lo, hi) = ref_bounds.unwrap_or((Bound::Unbounded, Bound::Unbounded));
+            crate::changed_in_range::Window {
+                lo,
+                hi,
+                from: target_seqno,
+                last,
+                comparator: cmp.as_ref(),
+            }
+        };
+        let range_tombstone_event = |rt: &RangeTombstone| ScanSinceEvent::RangeTombstone {
+            start_key: rt.start.clone(),
+            end_key: rt.end.clone(),
+            seqno: rt.seqno,
         };
         // The active memtable is the one source a writer can still change, and
         // the seqno cap alone does not exclude that: a caller may commit with an
@@ -3195,7 +3198,14 @@ impl Tree {
                     .map(|entry| entry.internal_value())
                     .collect()
             });
-            let rts = super_version.active_memtable.range_tombstones_sorted();
+            let mut rts: Vec<ScanSinceEvent> = Vec::new();
+            if let Some(cap) = end_seqno {
+                super_version
+                    .active_memtable
+                    .for_each_range_tombstone_in(&window_to(cap), |rt| {
+                        rts.push(range_tombstone_event(rt));
+                    });
+            }
             // Explicit: the gate and the guard must outlive the capture above,
             // and writers resume the moment they go.
             #[cfg(feature = "std")]
@@ -3217,24 +3227,7 @@ impl Tree {
         // applied on read). See `merge_source_events`.
         let mut sources: Vec<Vec<ScanSinceEvent>> = Vec::new();
 
-        let in_window = |seqno: SeqNo| seqno >= target_seqno && seqno <= end_seqno;
-        let range_tombstone_event = |rt: &RangeTombstone| {
-            in_window(rt.seqno).then(|| ScanSinceEvent::RangeTombstone {
-                start_key: rt.start.clone(),
-                end_key: rt.end.clone(),
-                seqno: rt.seqno,
-            })
-        };
-
-        // The scope bounds as borrowed slices, for SST key-range pruning.
-        fn as_ref_bound(b: &Bound<UserKey>) -> Bound<&[u8]> {
-            match b {
-                Bound::Included(k) => Bound::Included(k.as_ref()),
-                Bound::Excluded(k) => Bound::Excluded(k.as_ref()),
-                Bound::Unbounded => Bound::Unbounded,
-            }
-        }
-        let ref_bounds = key_range.map(|(lo, hi)| (as_ref_bound(lo), as_ref_bound(hi)));
+        let window = window_to(end_seqno);
 
         // A change of the window that was lost cannot be delivered, nor its
         // absence go unsaid.
@@ -3258,11 +3251,7 @@ impl Tree {
             }
             source.push(Self::map_event(entry, version, &resolve_indirection)?);
         }
-        for rt in active_range_tombstones {
-            if rt_in_range(&rt) {
-                source.extend(range_tombstone_event(&rt));
-            }
-        }
+        source.extend(active_range_tombstones);
         sources.push(source);
 
         // Sealed memtables, NEWEST first: the list is kept in seal order, and
@@ -3276,7 +3265,7 @@ impl Tree {
             // found once. A plain loop: the same walk as a `filter` and a
             // `map` takes longer over the entries it passes.
             for entry in memtable.range_entries(memtable_keys.clone()) {
-                if !in_window(entry.seqno()) {
+                if !window.holds_seqno(entry.seqno()) {
                     continue;
                 }
                 let entry = entry.internal_value();
@@ -3284,11 +3273,9 @@ impl Tree {
                     source.push(Self::map_event(entry, version, &resolve_indirection)?);
                 }
             }
-            for rt in memtable.range_tombstones_sorted() {
-                if rt_in_range(&rt) {
-                    source.extend(range_tombstone_event(&rt));
-                }
-            }
+            memtable.for_each_range_tombstone_in(&window, |rt| {
+                source.push(range_tombstone_event(rt));
+            });
             sources.push(source);
         }
 
@@ -3307,8 +3294,8 @@ impl Tree {
             if !keys_in_scope {
                 let mut source = Vec::new();
                 for rt in table.visible_range_tombstones() {
-                    if rt_in_range(&rt) {
-                        source.extend(range_tombstone_event(&rt));
+                    if window.meets_tombstone(&rt) {
+                        source.push(range_tombstone_event(&rt));
                     }
                 }
                 if !source.is_empty() {
@@ -3340,8 +3327,8 @@ impl Tree {
             // prefix's deletions are re-emitted by the slice output that
             // superseded it, so the raw list would duplicate those events.
             for rt in table.visible_range_tombstones() {
-                if rt_in_range(&rt) {
-                    source.extend(range_tombstone_event(&rt));
+                if window.meets_tombstone(&rt) {
+                    source.push(range_tombstone_event(&rt));
                 }
             }
             sources.push(source);
