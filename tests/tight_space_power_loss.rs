@@ -117,21 +117,70 @@ fn lose_manifest(fs: &Arc<dyn Fs>) -> lsm_tree::Result<()> {
     Ok(())
 }
 
-#[test]
-fn repair_keeps_the_slices_of_a_tight_space_pass_cut_short() -> lsm_tree::Result<()> {
-    repair_after_a_pass_cut_at_each_sync(false)
+/// How many tests share the points one pass is stopped at. Each point has a
+/// tree of its own, so the runner can take the shares side by side.
+const SHARES: usize = 4;
+
+/// The points of `0..=last` in the share `share`: every [`SHARES`]-th one, so
+/// the later points, which cost more, spread over all the shares.
+fn points_of(share: usize, last: usize) -> impl Iterator<Item = usize> {
+    (share..=last).step_by(SHARES)
+}
+
+/// A module `$name` of [`SHARES`] tests, which together call `$check` for
+/// every point.
+macro_rules! test_in_shares {
+    ($name:ident, $check:ident($arg:expr)) => {
+        mod $name {
+            #[test]
+            fn first_share() -> lsm_tree::Result<()> {
+                super::$check($arg, 0)
+            }
+
+            #[test]
+            fn second_share() -> lsm_tree::Result<()> {
+                super::$check($arg, 1)
+            }
+
+            #[test]
+            fn third_share() -> lsm_tree::Result<()> {
+                super::$check($arg, 2)
+            }
+
+            #[test]
+            fn fourth_share() -> lsm_tree::Result<()> {
+                super::$check($arg, 3)
+            }
+        }
+    };
 }
 
 #[test]
-fn repair_keeps_the_slices_of_a_relocating_pass_cut_short() -> lsm_tree::Result<()> {
-    repair_after_a_pass_cut_at_each_sync(true)
+fn shares_of_the_points_cover_each_exactly_once() {
+    // No point at all past the first, fewer than the shares, and uneven ones.
+    for last in [0, 2, 3, 4, 157] {
+        let mut points = (0..SHARES)
+            .flat_map(|share| points_of(share, last))
+            .collect::<Vec<_>>();
+        points.sort_unstable();
+        assert_eq!(points, (0..=last).collect::<Vec<_>>());
+    }
 }
+
+test_in_shares!(
+    repair_keeps_the_slices_of_a_tight_space_pass_cut_short,
+    repair_after_a_pass_cut_at_each_sync(false)
+);
+test_in_shares!(
+    repair_keeps_the_slices_of_a_relocating_pass_cut_short,
+    repair_after_a_pass_cut_at_each_sync(true)
+);
 
 /// A pass a power loss cuts short, and then the manifest lost too: the slices
 /// installed before the loss hold the only copy of the keys their inputs were
 /// restricted past, so a repair must keep them beside those inputs. Every key
 /// reads its latest value after it.
-fn repair_after_a_pass_cut_at_each_sync(blobs: bool) -> lsm_tree::Result<()> {
+fn repair_after_a_pass_cut_at_each_sync(blobs: bool, share: usize) -> lsm_tree::Result<()> {
     let (_, clean) = crash_stack();
     let fs: Arc<dyn Fs> = clean.clone();
     let tree = before_pass(&fs, blobs)?;
@@ -140,7 +189,7 @@ fn repair_after_a_pass_cut_at_each_sync(blobs: bool) -> lsm_tree::Result<()> {
     let syncs = clean.injector().take_syncs().len();
     drop(tree);
 
-    for kept in 0..=syncs {
+    for kept in points_of(share, syncs) {
         let (crash, fault) = crash_stack();
         let fs: Arc<dyn Fs> = fault.clone();
         let tree = before_pass(&fs, blobs)?;
@@ -243,32 +292,32 @@ enum Removed {
     AskedAfterToo,
 }
 
-#[test]
-fn repair_applies_each_operand_once_after_a_pass_killed_before_removals() -> lsm_tree::Result<()> {
-    repair_after_a_pass_stopped_at_each_change(Removed::Nothing)
-}
-
-#[test]
-fn repair_applies_each_operand_once_after_a_pass_killed_amid_removals() -> lsm_tree::Result<()> {
-    repair_after_a_pass_stopped_at_each_change(Removed::AllButTheLast)
-}
-
-#[test]
-fn repair_applies_each_operand_once_after_a_pass_killed_past_removals() -> lsm_tree::Result<()> {
-    repair_after_a_pass_stopped_at_each_change(Removed::AskedBefore)
-}
-
-#[test]
-fn repair_applies_no_operand_twice_after_a_pass_the_disk_refused() -> lsm_tree::Result<()> {
-    repair_after_a_pass_stopped_at_each_change(Removed::AskedAfterToo)
-}
+test_in_shares!(
+    repair_applies_each_operand_once_after_a_pass_killed_before_removals,
+    repair_after_a_pass_stopped_at_each_change(super::Removed::Nothing)
+);
+test_in_shares!(
+    repair_applies_each_operand_once_after_a_pass_killed_amid_removals,
+    repair_after_a_pass_stopped_at_each_change(super::Removed::AllButTheLast)
+);
+test_in_shares!(
+    repair_applies_each_operand_once_after_a_pass_killed_past_removals,
+    repair_after_a_pass_stopped_at_each_change(super::Removed::AskedBefore)
+);
+test_in_shares!(
+    repair_applies_no_operand_twice_after_a_pass_the_disk_refused,
+    repair_after_a_pass_stopped_at_each_change(super::Removed::AskedAfterToo)
+);
 
 /// A pass stopped after any one change it makes to the disk, and then the
 /// manifest lost: between two inputs' restrictions, or before an input it
 /// consumed whole is removed, the repair still applies every operand once.
 /// Only where the process outlived the changes refused to it may the repair
 /// refuse the store instead.
-fn repair_after_a_pass_stopped_at_each_change(removed: Removed) -> lsm_tree::Result<()> {
+fn repair_after_a_pass_stopped_at_each_change(
+    removed: Removed,
+    share: usize,
+) -> lsm_tree::Result<()> {
     let clean = FaultFs::new(MemFs::new());
     let injector = clean.injector();
     injector.hold_removals_of_other_threads();
@@ -283,7 +332,7 @@ fn repair_after_a_pass_stopped_at_each_change(removed: Removed) -> lsm_tree::Res
     );
     drop(tree);
 
-    for made in 0..=changes {
+    for made in points_of(share, changes) {
         let disk = MemFs::new();
         let faulty = FaultFs::new(disk.clone());
         let injector = faulty.injector();
@@ -358,60 +407,66 @@ fn crash_stack() -> (CrashFs, Arc<FaultFs<CrashFs>>) {
     (crash, fault)
 }
 
+test_in_shares!(
+    tight_space_pass_survives_a_power_loss_at_every_sync,
+    reopen_after_a_pass_cut_at_each_sync(false)
+);
+test_in_shares!(
+    relocating_pass_survives_a_power_loss_at_every_sync,
+    reopen_after_a_pass_cut_at_each_sync(true)
+);
+
 /// A power loss after any sync of a tight-space pass reopens into a tree
 /// whose every key reads its latest value: the slices installed before
 /// the loss serve their keys, the inputs serve the rest, and no read reaches
 /// a prefix a slice punched.
-#[test]
-fn tight_space_pass_survives_a_power_loss_at_every_sync() -> lsm_tree::Result<()> {
-    for blobs in [false, true] {
-        let (_, clean) = crash_stack();
-        let fs: Arc<dyn Fs> = clean.clone();
+fn reopen_after_a_pass_cut_at_each_sync(blobs: bool, share: usize) -> lsm_tree::Result<()> {
+    let (_, clean) = crash_stack();
+    let fs: Arc<dyn Fs> = clean.clone();
+    let tree = before_pass(&fs, blobs)?;
+    let tables_before = tree.table_count();
+    drop(clean.injector().take_syncs());
+    pass(&tree)?;
+    let tables_after = tree.table_count();
+    let syncs = clean.injector().take_syncs().len();
+    assert!(
+        !clean.injector().punches_for("").is_empty(),
+        "self-check: the pass is a tight-space one, it punches (blobs: {blobs})",
+    );
+    assert!(
+        tree.table_count() > 1 && tree.table_count() != tables_before,
+        "self-check: the pass rewrote the inputs in slices (blobs: {blobs})",
+    );
+    drop(tree);
+
+    for kept in points_of(share, syncs) {
+        let (crash, fault) = crash_stack();
+        let fs: Arc<dyn Fs> = fault.clone();
         let tree = before_pass(&fs, blobs)?;
-        let tables_before = tree.table_count();
-        drop(clean.injector().take_syncs());
-        pass(&tree)?;
-        let tables_after = tree.table_count();
-        let syncs = clean.injector().take_syncs().len();
-        assert!(
-            !clean.injector().punches_for("").is_empty(),
-            "self-check: the pass is a tight-space one, it punches (blobs: {blobs})",
-        );
-        assert!(
-            tree.table_count() > 1 && tree.table_count() != tables_before,
-            "self-check: the pass rewrote the inputs in slices (blobs: {blobs})",
-        );
+        if kept < syncs {
+            fault.injector().power_off_after_syncs(kept);
+        }
+        // The power going out fails the pass; the reopen after the crash
+        // is what this checks either way.
+        let returned = pass(&tree).is_ok();
         drop(tree);
+        crash.crash();
 
-        for kept in 0..=syncs {
-            let (crash, fault) = crash_stack();
-            let fs: Arc<dyn Fs> = fault.clone();
-            let tree = before_pass(&fs, blobs)?;
-            if kept < syncs {
-                fault.injector().power_off_after_syncs(kept);
-            }
-            // The power going out fails the pass; the reopen after the crash
-            // is what this checks either way.
-            let returned = pass(&tree).is_ok();
-            drop(tree);
-            crash.crash();
-
-            let fs: Arc<dyn Fs> = Arc::new(crash.clone());
-            let tree = open_on(&fs, blobs)?;
-            if returned {
-                assert_eq!(
-                    tables_after,
-                    tree.table_count(),
-                    "a pass that returned was lost (sync {kept} of {syncs}, blobs: {blobs})",
-                );
-            }
-            for i in 0..KEYS {
-                assert_eq!(
-                    tree.get(key(i), SeqNo::MAX)?.as_deref(),
-                    Some(value(i, latest(i, blobs), blobs).as_slice()),
-                    "key {i} after a power loss at sync {kept} of {syncs} (blobs: {blobs})",
-                );
-            }
+        let fs: Arc<dyn Fs> = Arc::new(crash.clone());
+        let tree = open_on(&fs, blobs)?;
+        if returned {
+            assert_eq!(
+                tables_after,
+                tree.table_count(),
+                "a pass that returned was lost (sync {kept} of {syncs}, blobs: {blobs})",
+            );
+        }
+        for i in 0..KEYS {
+            assert_eq!(
+                tree.get(key(i), SeqNo::MAX)?.as_deref(),
+                Some(value(i, latest(i, blobs), blobs).as_slice()),
+                "key {i} after a power loss at sync {kept} of {syncs} (blobs: {blobs})",
+            );
         }
     }
     Ok(())

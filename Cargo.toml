@@ -674,6 +674,12 @@ path = "benches/scan_since.rs"
 required-features = ["std"]
 
 [[bench]]
+name = "memtable_walks"
+harness = false
+path = "benches/memtable_walks.rs"
+required-features = ["std"]
+
+[[bench]]
 name = "changed_in_range"
 harness = false
 path = "benches/changed_in_range.rs"

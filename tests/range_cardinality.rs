@@ -181,6 +181,46 @@ fn memtable_only_is_counted() {
     assert!((card.selectivity - 1.0).abs() < 1e-9);
 }
 
+/// Entries a snapshot does not see count neither as rows nor in the total the
+/// selectivity is taken of, in the active memtable and in a sealed one; the
+/// range estimate leaves them out too. An inverted or missing seqno cutoff in
+/// either walk changes the counts.
+#[test]
+fn memtable_rows_past_the_snapshot_are_not_counted() {
+    let folder = get_tmp_folder();
+    let tree = build_memtable_only(folder.path());
+    for i in 100..150u32 {
+        tree.insert(key(i), vec![b'v'; 64], 5);
+    }
+    tree.rotate_memtable().expect("a memtable to seal");
+    for i in 200..210u32 {
+        tree.insert(key(i), vec![b'v'; 64], 4);
+    }
+    for i in 210..230u32 {
+        tree.insert(key(i), vec![b'v'; 64], 6);
+    }
+
+    // Seqno 5 is exclusive: it sees the 100 at 0 and the 10 at 4.
+    for (snapshot, rows) in [(5, 110), (6, 160), (SeqNo::MAX, 180)] {
+        let card = tree
+            .approximate_range_cardinality::<&[u8], _>(.., snapshot)
+            .expect("cardinality");
+        assert_eq!(card.rows, rows, "rows at snapshot {snapshot}");
+        assert!((card.selectivity - 1.0).abs() < 1e-9);
+        let stats = tree
+            .approximate_range_stats::<&[u8], _>(.., snapshot)
+            .expect("stats");
+        assert_eq!(stats.key_count, rows, "keys at snapshot {snapshot}");
+    }
+
+    // 50 of the sealed memtable's rows and the 10 visible active ones.
+    let part = tree
+        .approximate_range_cardinality(key(50)..key(230), 5)
+        .expect("cardinality");
+    assert_eq!(part.rows, 60);
+    assert!((part.selectivity - 60.0 / 110.0).abs() < 1e-9);
+}
+
 #[test]
 fn falls_back_without_zone_map() {
     // With the zone map disabled (default), the row count falls back to the

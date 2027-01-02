@@ -396,11 +396,11 @@ fn overlay_ends_above(
         &Bound::Included(UserKey::from(key)),
     );
     overlay
-        .range_internal(versions)
-        .take_while(|version| version.key.seqno > seqno)
-        .filter(|version| version.key.seqno < cutoff)
+        .range_entries(versions)
+        .take_while(|version| version.seqno() > seqno)
+        .filter(|version| version.seqno() < cutoff)
         .any(|version| {
-            depth == ReadDepth::NewestVersion || !version.key.value_type.is_merge_operand()
+            depth == ReadDepth::NewestVersion || !version.value_type().is_merge_operand()
         })
 }
 

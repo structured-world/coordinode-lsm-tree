@@ -731,11 +731,11 @@ fn memtable_span(
     hi: &Bound<UserKey>,
 ) -> Option<(UserKey, UserKey)> {
     let (ilo, ihi) = crate::range::internal_bounds(lo, hi);
-    let mut rows = memtable.range_internal((ilo, ihi));
-    let first = rows.next().map(|row| row.key.user_key);
+    let mut rows = memtable.range_entries((ilo, ihi));
+    let first = rows.next().map(|row| row.key().user_key);
     let last = rows
         .next_back()
-        .map(|row| row.key.user_key)
+        .map(|row| row.key().user_key)
         .or_else(|| first.clone());
     first.zip(last)
 }

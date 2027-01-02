@@ -28,10 +28,10 @@ const BATCH_BASE_BYTES: u64 = 8;
 /// the key and value columns, its seqno and its value type.
 const ROW_OVERHEAD_BYTES: u64 = 4 + 4 + 8 + 1;
 
-/// The encoded size a row adds to a batch.
-fn row_bytes(row: &InternalValue) -> u64 {
+/// The encoded size a row of `key` and `value` adds to a batch.
+fn row_bytes(key: &[u8], value: &[u8]) -> u64 {
     // Lengths of in-memory slices: their sum stays far below u64.
-    (row.key.user_key.len() + row.value.len()) as u64 + ROW_OVERHEAD_BYTES
+    (key.len() + value.len()) as u64 + ROW_OVERHEAD_BYTES
 }
 
 /// The rows of one batch as they are gathered, and the size their encoding
@@ -43,14 +43,15 @@ struct Gather {
 }
 
 impl Gather {
-    /// Whether `row` joins the batch: the first row always does, a later one
-    /// only within the share.
-    fn fits(&self, row: &InternalValue) -> bool {
-        self.entries.is_empty() || self.bytes + row_bytes(row) <= self.share
+    /// Whether a row of `row_bytes` joins the batch: the first row always
+    /// does, a later one only within the share.
+    fn fits(&self, row_bytes: u64) -> bool {
+        self.entries.is_empty() || self.bytes + row_bytes <= self.share
     }
 
-    fn push(&mut self, row: InternalValue) {
-        self.bytes += row_bytes(&row);
+    /// Adds `row`, whose encoding takes `row_bytes`.
+    fn push(&mut self, row: InternalValue, row_bytes: u64) {
+        self.bytes += row_bytes;
         self.entries.push(row);
     }
 
@@ -182,11 +183,12 @@ impl RowCursor {
                         // Exclusive MVCC, as every read at a snapshot.
                         Some(Ok(row)) if row.key.seqno < snapshot => {
                             skip = None;
-                            if !gather.fits(&row) {
+                            let bytes = row_bytes(&row.key.user_key, &row.value);
+                            if !gather.fits(bytes) {
                                 *resume = Some((row.key.user_key.clone(), row.key.seqno));
                                 break;
                             }
-                            gather.push(row);
+                            gather.push(row, bytes);
                         }
                         Some(Ok(_)) => {}
                     }
@@ -195,14 +197,19 @@ impl RowCursor {
             RowInput::Memtable { memtable, lo, hi } => {
                 // A row that does not fit stays past `lo`, read by the next
                 // batch.
+                // Built before it is measured: at most one row a batch does
+                // not fit, and measuring in place would find the key and the
+                // value of every other row twice.
                 for row in memtable
-                    .range_internal((lo.clone(), hi.clone()))
-                    .filter(|row| row.key.seqno < snapshot)
+                    .range_entries((lo.as_ref(), hi.as_ref()))
+                    .filter(|entry| entry.seqno() < snapshot)
+                    .map(|entry| entry.internal_value())
                 {
-                    if !gather.fits(&row) {
+                    let bytes = row_bytes(&row.key.user_key, &row.value);
+                    if !gather.fits(bytes) {
                         break;
                     }
-                    gather.push(row);
+                    gather.push(row, bytes);
                     if !gather.open() {
                         break;
                     }

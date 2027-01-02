@@ -56,7 +56,8 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # admission tests, which replay 70,000 keys for twelve rounds past their
 # cache to see it give the rows up; and the read-ahead test, which decodes a
 # block in every stored form. The tight-space power-loss tests, which reopen
-# or repair the tree at every sync or change of a pass, take 11-51s.
+# or repair the tree at every sync or change of a pass, each take a share of
+# those points: 1-18s, measured on a busy machine.
 [[profile.default.overrides]]
 filter = "test(partial_decode_) | test(lazy_block) | test(ecc_heal_scheduled) | test(block_layout_section_roundtrips_for_large_zstd) | test(compatibility_matrix_round_trips) | test(_past_its_cache_gives_up_its_rows) | test(a_scan_reading_ahead_decodes_every_stored_form_of_a_block) | binary(tight_space_power_loss)"
 slow-timeout = { period = "30s", terminate-after = 4 }
