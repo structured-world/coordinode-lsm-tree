@@ -197,15 +197,19 @@ impl RowCursor {
             RowInput::Memtable { memtable, lo, hi } => {
                 // A row that does not fit stays past `lo`, read by the next
                 // batch.
-                for entry in memtable
+                // Built before it is measured: at most one row a batch does
+                // not fit, and measuring in place would find the key and the
+                // value of every other row twice.
+                for row in memtable
                     .range_entries((lo.as_ref(), hi.as_ref()))
                     .filter(|entry| entry.seqno() < snapshot)
+                    .map(|entry| entry.internal_value())
                 {
-                    let bytes = row_bytes(entry.user_key(), entry.value_bytes());
+                    let bytes = row_bytes(&row.key.user_key, &row.value);
                     if !gather.fits(bytes) {
                         break;
                     }
-                    gather.push(entry.internal_value(), bytes);
+                    gather.push(row, bytes);
                     if !gather.open() {
                         break;
                     }

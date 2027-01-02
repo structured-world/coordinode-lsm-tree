@@ -977,10 +977,6 @@ impl SkipMap {
 
     /// The bytes of the value of the node whose header is `header`, where they
     /// lie: no handle to them is made, so none is counted.
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible: a 4-byte slice always converts to [u8; 4]"
-    )]
     fn node_value_bytes(&self, header: Header<'_>) -> &[u8] {
         let value_at = header.value_at();
         if !header.value_in_arena() {
@@ -989,14 +985,7 @@ impl SkipMap {
         }
         // SAFETY: as `node_value`: the length word and the bytes it counts
         // were written in one allocation, which lies within one block.
-        unsafe {
-            let len = self.value_arena.get_bytes(value_at, 4);
-            let len = u32::from_ne_bytes(len.try_into().expect("4 bytes"));
-            // Were it empty, its length word could end the block, and the
-            // offset after it lie in one that is not allocated.
-            debug_assert!(len > 0, "an insert keeps an inline value in its slot");
-            self.value_arena.get_bytes(value_at + 4, len)
-        }
+        unsafe { self.value_arena.get_len_prefixed_bytes(value_at) }
     }
 
     // -----------------------------------------------------------------------

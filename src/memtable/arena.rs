@@ -299,6 +299,26 @@ impl Arena {
         unsafe { core::slice::from_raw_parts(ptr.add(off), len as usize) }
     }
 
+    /// The bytes at the encoded `offset` behind their native-endian `u32`
+    /// length, found with one block lookup for both.
+    ///
+    /// # Safety
+    ///
+    /// As [`get_bytes`](Self::get_bytes), for the length word and the bytes it
+    /// counts, which the caller wrote at `offset` in one allocation.
+    pub(crate) unsafe fn get_len_prefixed_bytes(&self, offset: u32) -> &[u8] {
+        let (ptr, off) = unsafe { self.decode(offset) };
+        // SAFETY: the caller guarantees the length word is allocated and
+        // written at `offset`; it may be unaligned.
+        let len = unsafe { ptr.add(off).cast::<u32>().read_unaligned() } as usize;
+        debug_assert!(
+            off + 4 + len <= BLOCK_SIZE as usize,
+            "get_len_prefixed_bytes: off={off} + 4 + len={len} exceeds BLOCK_SIZE",
+        );
+        // SAFETY: as `get_bytes`, for the `len` bytes after the length word.
+        unsafe { core::slice::from_raw_parts(ptr.add(off + 4), len) }
+    }
+
     /// Returns a zero-copy [`ByteView`](crate::byteview::ByteView) of `len`
     /// bytes at the encoded `offset`.
     ///

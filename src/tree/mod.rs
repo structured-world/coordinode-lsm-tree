@@ -3271,14 +3271,16 @@ impl Tree {
         for memtable in super_version.sealed_memtables.iter().rev() {
             let mut source = Vec::new();
             // The walk is bounded by internal keys; the user bounds decide at
-            // their own key, whatever version sits there.
-            for entry in memtable.range_entries(memtable_keys.clone()) {
-                if in_window(entry.seqno()) && in_key_range(entry.user_key()) {
-                    source.push(Self::map_event(
-                        entry.internal_value(),
-                        version,
-                        &resolve_indirection,
-                    )?);
+            // their own key, whatever version sits there. So few entries of
+            // the window fail them that each is built first: its key is then
+            // found once.
+            for entry in memtable
+                .range_entries(memtable_keys.clone())
+                .filter(|entry| in_window(entry.seqno()))
+                .map(|entry| entry.internal_value())
+            {
+                if in_key_range(&entry.key.user_key) {
+                    source.push(Self::map_event(entry, version, &resolve_indirection)?);
                 }
             }
             for rt in memtable.range_tombstones_sorted() {
