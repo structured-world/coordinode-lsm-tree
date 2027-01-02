@@ -29,13 +29,13 @@ dir = "target/nextest"
 [profile.default]
 slow-timeout = { period = "10s", terminate-after = 6 }
 fail-fast = true
-# Process-exit grace before a test is flagged "leaky". The default 100ms
-# occasionally trips on ordinary teardown under a fully parallel run (the
-# flagged test is a different, often trivial one each time — probing with a
-# 1ms timeout marks even pure in-memory unit tests). A genuine leak (a
-# surviving child process holding the output pipes) never closes them, so a
-# longer grace loses no detection.
-leak-timeout = "500ms"
+# Process-exit grace before a test is flagged "leaky". On an overloaded machine
+# the closing of a test's output pipes is noticed late: at a load average of 28
+# per core, 500ms flagged 2 of 1342 tests, a different, often trivial one each
+# time, while no process held a pipe of another test; 10s flagged none of 4026.
+# A surviving child process holds the pipes past any grace, so it is still
+# found.
+leak-timeout = "10s"
 
 # Property tests default to 32 cases via the shared
 # `common::proptest_config()` helper (PROPTEST_CASES /
@@ -97,7 +97,7 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 status-level = "all"
 final-status-level = "flaky"
 # See the default profile: teardown grace, not a detection trade-off.
-leak-timeout = "500ms"
+leak-timeout = "10s"
 
 [profile.ci.junit]
 path = "junit.xml"
