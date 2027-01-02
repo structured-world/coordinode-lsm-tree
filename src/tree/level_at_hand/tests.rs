@@ -283,16 +283,30 @@ fn a_batch_of_blocks_in_the_page_cache_is_told_without_the_stages() -> crate::Re
 #[cfg(all(target_os = "linux", feature = "metrics"))]
 #[test]
 fn keys_of_one_block_the_cache_does_not_keep_read_it_once() -> crate::Result<()> {
+    let (mut read, mut there_are) = (Vec::new(), Vec::new());
     for (locator, runs) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
-        one_read_a_block_uncached(locator, runs)?;
+        let Some((blocks_read, blocks)) = blocks_read_uncached(locator, runs)? else {
+            return Ok(());
+        };
+        read.push((locator, runs, blocks_read));
+        there_are.push((locator, runs, blocks));
     }
+    assert_eq!(
+        read, there_are,
+        "(locator, runs, (data, filter) blocks) read and there are"
+    );
     Ok(())
 }
 
-/// Checks the reads of a level of `runs` runs, each of all keys, its tables
-/// with a `locator` or without.
+/// The data and filter blocks a batch of all keys reads of a level of `runs`
+/// runs, each of all keys, its tables with a `locator` or without, and how many
+/// there are; `None` where the system does not tell what it holds.
 #[cfg(all(target_os = "linux", feature = "metrics"))]
-fn one_read_a_block_uncached(locator: bool, runs: SeqNo) -> crate::Result<()> {
+#[expect(clippy::type_complexity, reason = "two pairs of counts")]
+fn blocks_read_uncached(
+    locator: bool,
+    runs: SeqNo,
+) -> crate::Result<Option<((u64, u64), (u64, u64))>> {
     use crate::config::{LocatorPolicy, PinningPolicy};
     use core::sync::atomic::Ordering::Relaxed;
 
@@ -331,7 +345,7 @@ fn one_read_a_block_uncached(locator: bool, runs: SeqNo) -> crate::Result<()> {
         assert_eq!(table.locator_index.is_some(), locator);
         std::fs::read(&*table.path)?;
         if crate::table::tests::refuses_nowait(&std::fs::File::open(&*table.path)?)? {
-            return Ok(());
+            return Ok(None);
         }
     }
     let version = tree.current_version();
@@ -378,12 +392,23 @@ fn one_read_a_block_uncached(locator: bool, runs: SeqNo) -> crate::Result<()> {
         .iter()
         .map(|table| table.metadata.data_block_count)
         .sum::<u64>();
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (blocks, runs),
-        "(data, filter) blocks read, locator {locator}, {runs} runs"
-    );
-    Ok(())
+    // A filter is in one block or in several, each for a range of keys.
+    let filters = tables
+        .iter()
+        .map(|table| {
+            let mut offsets: Vec<u64> = keys
+                .iter()
+                .map(|key| match table.filter_source(key.as_bytes()) {
+                    crate::table::FilterSource::Block(handle) => *handle.offset(),
+                    _ => panic!("the filter is in blocks"),
+                })
+                .collect();
+            offsets.dedup();
+            offsets.len() as u64
+        })
+        .sum::<u64>();
+    let read = (after.0 - before.0, after.1 - before.1);
+    Ok(Some((read, (blocks, filters))))
 }
 
 /// Through a ring a level asked for more keys than pay for the stages leaves
