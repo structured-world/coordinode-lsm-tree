@@ -59,6 +59,10 @@ pub(crate) struct MemoryReads {
     room: Option<u64>,
     /// The file of the table last read.
     file: Option<(TableId, Arc<dyn FsFile>)>,
+    /// The data block last read for the index, by its table and offset: the
+    /// keys after it follow in order, and those that lie in it too are
+    /// answered from it whether the cache keeps it or not.
+    last: Option<(TableId, u64, BlockRef<'static>)>,
     held: crate::held_reads::HeldReads,
 }
 
@@ -83,6 +87,7 @@ impl MemoryReads {
             keys,
             room: None,
             file: None,
+            last: None,
             held: crate::held_reads::HeldReads::default(),
         }
     }
@@ -917,7 +922,13 @@ impl Table {
         }
         let cold = (AtHand::Cold, (0, 0));
         self.block_index.cached_walk(key, seqno, cold, |handle| {
-            let block = cached_held_block(
+            if let Some((table, offset, block)) = &reads.last
+                && *table == self.id()
+                && *offset == *handle.offset()
+            {
+                return search(handle, block, None);
+            }
+            let cached = cached_held_block(
                 self.global_id(),
                 &self.cache,
                 handle,
@@ -925,18 +936,19 @@ impl Table {
                 #[cfg(feature = "metrics")]
                 &self.metrics,
                 ReadCharge::Foreground,
-            )?
-            .map(BlockRef::Held)
-            .or_else(|| {
-                self.block_in_memory(handle, BlockType::Data, reads)
-                    .map(BlockRef::Read)
-            });
-            match block {
-                Some(block) => search(handle, &block, None),
+            )?;
+            if let Some(block) = cached {
+                return search(handle, &BlockRef::Held(block), None);
+            }
+            let Some(block) = self.block_in_memory(handle, BlockType::Data, reads) else {
                 // The blocks before it hold no version the snapshot sees, so
                 // this one holds the newest, if the table holds the key.
-                None => Ok(Some((AtHand::Located(*handle), (0, 0)))),
-            }
+                return Ok(Some((AtHand::Located(*handle), (0, 0))));
+            };
+            let block = BlockRef::Read(block);
+            let found = search(handle, &block, None);
+            reads.last = Some((self.id(), *handle.offset(), block));
+            found
         })
     }
 

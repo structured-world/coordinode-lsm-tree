@@ -277,6 +277,78 @@ fn a_batch_of_blocks_in_the_page_cache_is_told_without_the_stages() -> crate::Re
     Ok(())
 }
 
+/// The keys of one data block the index names are answered from one read of it,
+/// though the cache has no room for it.
+#[cfg(all(target_os = "linux", feature = "metrics"))]
+#[test]
+fn keys_of_one_block_the_cache_does_not_keep_read_it_once() -> crate::Result<()> {
+    use core::sync::atomic::Ordering::Relaxed;
+
+    // Not a file system of memory, which may refuse to tell.
+    let folder = crate::table::tests::build_disk_folder()?;
+    let open = || {
+        Config::new(
+            folder.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .data_block_size_policy(BlockSizePolicy::all(4_096))
+        .locator_policy(crate::config::LocatorPolicy::disabled())
+        .use_cache(Arc::new(
+            Cache::with_capacity_bytes(1 << 10).with_row_cache(false),
+        ))
+        .open()
+    };
+    {
+        let tree = open()?;
+        for i in 0..KEYS {
+            tree.insert(key(i), key(i), 1);
+        }
+        tree.flush_active_memtable(0)?;
+    }
+    let tree = open()?;
+    let [table] = <[Table; 1]>::try_from(tables(&tree)).unwrap_or_else(|_| panic!("one table"));
+    std::fs::read(&*table.path)?;
+    if crate::table::tests::refuses_nowait(&std::fs::File::open(&*table.path)?)? {
+        return Ok(());
+    }
+    let version = tree.current_version();
+    let Some(level) = version.level(0) else {
+        panic!("the version has the level");
+    };
+    let keys: Vec<String> = (0..KEYS).map(key).collect();
+    let remaining: Vec<(usize, u64)> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, key)| (idx, hash(key)))
+        .collect();
+    let mut results = alloc::vec![None; keys.len()];
+    let before = tree.metrics().data_block_load_io.load(Relaxed);
+    let not_told = resolve_at_hand(
+        level,
+        0,
+        &remaining,
+        &Lookup {
+            keys: &keys,
+            comparator: tree.tree_config().comparator.as_ref(),
+            seqno: SeqNo::MAX,
+        },
+        &mut results,
+        // As few as are read one by one on every file system.
+        &mut MemoryReads::of_level(true, 1),
+    );
+    assert_eq!(not_told.answered, keys.len(), "all of them at hand");
+    for (key, found) in keys.iter().zip(&results) {
+        assert_eq!(
+            found.as_ref().map(|found| &*found.value),
+            Some(key.as_bytes())
+        );
+    }
+    let read = tree.metrics().data_block_load_io.load(Relaxed) - before;
+    assert_eq!(read as u64, table.metadata.data_block_count);
+    Ok(())
+}
+
 /// Through a ring a level asked for more keys than pay for the stages leaves
 /// blocks the page cache holds to them, to be read in one call; one asked for
 /// no more reads them where it looks, as a level of any size does through a

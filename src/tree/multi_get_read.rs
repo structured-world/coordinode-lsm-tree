@@ -52,7 +52,19 @@ struct MemoryValues {
     on: bool,
     /// The blob file last read.
     file: Option<(crate::vlog::BlobFileId, Arc<dyn FsFile>)>,
+    /// The blocks read, for the other values of the batch in them: the cache
+    /// may keep none of them. They take no memory of their own, as a value is
+    /// a view into its block.
+    blocks: crate::HashMap<crate::cache::BlobFrameAt, crate::vlog::accessor::HeldFrame>,
     held: crate::held_reads::HeldReads,
+}
+
+impl MemoryValues {
+    /// The value of `key` that `read` reads, if it lies in a block read before.
+    fn in_block_read(&self, key: &[u8], read: &ValueRead<'_>) -> Option<UserValue> {
+        let block = self.blocks.get(&read.vhandle.frame_at())?;
+        crate::blob_tree::BlobSource::value_in_frame(block, read.vhandle.index, key)
+    }
 }
 
 /// The large values of a batch planned and not read yet, to be read together.
@@ -429,6 +441,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let mut in_memory = MemoryValues {
             on: out.reads_in_memory(),
             file: None,
+            blocks: crate::HashMap::default(),
             held: crate::held_reads::HeldReads::default(),
         };
         // Then the keys the first pass leaves out: those the memtables
@@ -514,8 +527,16 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                     self.jobs += 1;
                 }
                 ValuePlan::Read(read) => {
+                    if read.in_block
+                        && let Some(value) = in_memory.in_block_read(ctx.key(idx), &read)
+                    {
+                        self.results[idx] = Some(value);
+                        continue;
+                    }
+                    // A block is read here, however large: put off, it would be
+                    // read for each of its values.
                     #[cfg(all(feature = "std", target_os = "linux"))]
-                    if in_memory.on && read.len >= large::MIN_LEN {
+                    if in_memory.on && !read.in_block && read.len >= large::MIN_LEN {
                         large.push(large::LargeRead {
                             idx,
                             key: ctx.key(idx),
@@ -664,13 +685,18 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             reads.file = Some((id, source.open_blob_file(read.blob_file).ok()?));
         }
         let (_, file) = reads.file.as_ref()?;
-        let value = source.value_in_memory(
+        let (value, frame) = source.value_in_memory(
             self.ctx.version(),
             self.ctx.key(idx),
             read,
             file.as_ref(),
             &mut reads.held,
         )?;
+        if read.in_block
+            && let Some(block) = frame
+        {
+            reads.blocks.insert(read.vhandle.frame_at(), block);
+        }
         reads.on = true;
         Some(value)
     }

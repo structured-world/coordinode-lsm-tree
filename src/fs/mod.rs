@@ -1822,6 +1822,11 @@ struct ReadsInTurn {
     submitted: alloc::collections::VecDeque<QueuedRead>,
     /// How many of `submitted`, from the front, the device was asked for.
     asked: usize,
+    /// Whether a read told not to wait was refused, as every other one would
+    /// be: none is told any more, as each costs a call that says nothing. Kept
+    /// for the queue, not for a file: a backend's files mostly share a system,
+    /// and where they do not only the overlap of this queue's reads is lost.
+    refused: bool,
 }
 
 /// The most bytes of reads that lie one after another brought at once out of
@@ -1930,9 +1935,13 @@ impl ReadQueue for ReadsInTurn {
             .pop_front_if(|read| handed < min || read.buf.is_full())
         {
             handed += 1;
-            let Self { submitted, asked } = self;
+            let Self {
+                submitted,
+                asked,
+                refused: refuses,
+            } = self;
             // Whether those behind it are still to be asked for.
-            let first_to_wait = *asked == 0 && !submitted.is_empty();
+            let first_to_wait = *asked == 0 && !*refuses && !submitted.is_empty();
             *asked = asked.checked_sub(1).unwrap_or_default();
             if read.buf.is_full() {
                 // Brought with one before it, or wanting no byte.
@@ -1961,6 +1970,7 @@ impl ReadQueue for ReadsInTurn {
             let mut ask = |refused: bool| {
                 // A system that cannot say what it holds would be asked at
                 // every read, held or not.
+                *refuses = refused;
                 if !refused {
                     crate::file::ask_ahead_of(
                         (&file, offset, size),

@@ -496,6 +496,116 @@ fn a_wait_for_one_hands_over_the_reads_brought_with_it() -> crate::Result<()> {
     Ok(())
 }
 
+/// A file that counts how often its descriptor is asked for, as each read told
+/// not to wait does; read through its reader otherwise.
+#[cfg(target_os = "linux")]
+struct AskedForDescriptor {
+    file: std::fs::File,
+    asked: core::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Read for AskedForDescriptor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Write for AskedForDescriptor {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Seek for AskedForDescriptor {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FsFile for AskedForDescriptor {
+    fn sync_all(&self) -> io::Result<()> {
+        FsFile::sync_all(&self.file)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        FsFile::sync_data(&self.file)
+    }
+
+    fn metadata(&self) -> io::Result<FsMetadata> {
+        FsFile::metadata(&self.file)
+    }
+
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        FsFile::set_len(&self.file, size)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        FsFile::read_at(&self.file, buf, offset)
+    }
+
+    fn backing_fd(&self) -> Option<i32> {
+        self.asked
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.file.backing_fd()
+    }
+
+    fn lock_exclusive(&self) -> io::Result<()> {
+        FsFile::lock_exclusive(&self.file)
+    }
+}
+
+/// A file system that refuses reads told not to wait refuses them all: once one
+/// was refused the others are plain, with no call before each that tells
+/// nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_refused_once_tells_no_other_read_not_to_wait() -> crate::Result<()> {
+    use core::sync::atomic::Ordering::Relaxed;
+
+    // `proc` makes what is read as it is read, and never says it would wait.
+    let path = "/proc/filesystems";
+    let bytes = std::fs::read(path)?;
+    let plain = std::fs::File::open(path)?;
+    assert!(
+        crate::table::tests::refuses_nowait(&plain)?,
+        "self-check: it refuses"
+    );
+    let counted = Arc::new(AskedForDescriptor {
+        file: plain,
+        asked: 0.into(),
+    });
+    let file: Arc<dyn FsFile> = counted.clone();
+
+    let mut asked = alloc::vec::Vec::new();
+    for reads in [2, 8] {
+        // Apart from one another, and then two in a row.
+        let mut offsets: alloc::vec::Vec<u64> = (0..reads).map(|at| at * 6).collect();
+        offsets.push(reads * 6 - 2);
+        let before = counted.asked.load(Relaxed);
+        let mut queue = super::StdFs.read_queue();
+        submit_at(queue.as_mut(), &file, &offsets, 4);
+        let mut read = 0;
+        queue.wait(offsets.len(), &mut |done| {
+            done.result.expect("read");
+            assert_eq!(done.buf.filled_bytes(), &bytes[done.tag..done.tag + 4]);
+            read += 1;
+        });
+        assert_eq!(read, offsets.len());
+        asked.push(counted.asked.load(Relaxed) - before);
+    }
+    assert!(asked[0] > 0, "the first is told");
+    assert_eq!(asked[0], asked[1], "however many reads there are");
+    Ok(())
+}
+
 /// Of two reads one right behind the other the device is asked for both by the
 /// call that finds neither held: the later one is on its way before anything
 /// else asks for it.

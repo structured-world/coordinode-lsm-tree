@@ -470,6 +470,8 @@ pub(crate) struct ValueRead<'v> {
     pub(crate) offset: u64,
     pub(crate) len: usize,
     pub(crate) record: bool,
+    /// Whether it reads a block, which may hold other values of the batch.
+    pub(crate) in_block: bool,
     /// What a read of the value on its own claims its load as; `None` where
     /// it claims none, and this read then has nobody to share with.
     pub(crate) shared_as: Option<crate::cache::LoadIdentity>,
@@ -673,6 +675,7 @@ impl BlobSource {
                 offset,
                 len: len as usize,
                 record: true,
+                in_block: false,
                 shared_as: Some(LoadIdentity::BlobFrame),
             });
         }
@@ -726,6 +729,10 @@ impl BlobSource {
             offset,
             len,
             record: false,
+            in_block: matches!(
+                indirection.stored,
+                crate::blob_tree::handle::Stored::InBlock(_)
+            ),
             shared_as,
         })
     }
@@ -1044,7 +1051,9 @@ impl BlobSource {
     /// The value of `key` that `read` reads through `file`, if the system
     /// holds all of it in memory: read without waiting, and decoded, cached
     /// and shared as a queued read of it is. A read that fails or does not
-    /// check out is `None` too, for the queued one to meet it again.
+    /// check out is `None` too, for the queued one to meet it again. The block
+    /// read comes back beside the value, for the other values of the batch in
+    /// it: the cache may not keep it.
     pub(crate) fn value_in_memory(
         &self,
         version: &Version,
@@ -1052,7 +1061,7 @@ impl BlobSource {
         read: &ValueRead<'_>,
         file: &dyn crate::fs::FsFile,
         held: &mut crate::held_reads::HeldReads,
-    ) -> Option<UserValue> {
+    ) -> Option<(UserValue, Option<crate::vlog::accessor::HeldFrame>)> {
         let timer = Self::time_read(read);
         let bytes = held.read(
             self.cache.held_streak(),
@@ -1067,6 +1076,7 @@ impl BlobSource {
 
     /// [`Self::value_in_memory`] for a large value, read into what `memory`
     /// makes: asking whether the system holds it is a small part of its read.
+    /// Not for a value in a block, which this does not hand back.
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub(crate) fn large_value_in_memory(
         &self,
@@ -1078,7 +1088,8 @@ impl BlobSource {
     ) -> Option<UserValue> {
         let timer = Self::time_read(read);
         let bytes = crate::file::read_if_held(file, read.offset, read.len, |_| memory())?;
-        self.finish_in_memory(version, key, read, &bytes, timer)
+        let (value, _) = self.finish_in_memory(version, key, read, &bytes, timer)?;
+        Some(value)
     }
 
     /// Times `read` from here on, for the estimate that decides whether misses
@@ -1089,7 +1100,8 @@ impl BlobSource {
         read.shared_as.map(|_| crate::Cache::time_load())
     }
 
-    /// The value of `key` out of `bytes`, which `read` read out of memory.
+    /// The value of `key` out of `bytes`, which `read` read out of memory, and
+    /// the frame it lies in as [`Self::finish_value`] hands it back.
     #[inline]
     fn finish_in_memory(
         &self,
@@ -1098,21 +1110,22 @@ impl BlobSource {
         read: &ValueRead<'_>,
         bytes: &crate::Slice,
         timer: Option<crate::inflight::LoadTimer>,
-    ) -> Option<UserValue> {
+    ) -> Option<(UserValue, Option<crate::vlog::accessor::HeldFrame>)> {
         self.count_issued(version, read);
         let Some(timer) = timer else {
-            return self.finish_unshared(version, key, read.value_at(), bytes);
+            let value = self.finish_unshared(version, key, read.value_at(), bytes)?;
+            return Some((value, None));
         };
         let lead = match self.claim_read(read) {
             ValueTurn::Read(lead) => lead,
             // The bytes are here: nothing is left to wait on another read for.
             ValueTurn::Later(_) => None,
         };
-        let (value, _) = self
+        let (value, frame) = self
             .finish_value(version, key, read.value_at(), bytes, lead)
             .ok()?;
         self.cache.record_batch_poll(timer, 1);
-        value
+        Some((value?, frame))
     }
 
     /// [`Self::finish_value`] for bytes nobody shares and the cache does not

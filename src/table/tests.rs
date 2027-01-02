@@ -12017,7 +12017,7 @@ fn a_damaged_filter_block_fails_the_filter_check_only() -> crate::Result<()> {
 }
 
 /// Values no codec shrinks, `len` bytes each.
-fn incompressible(state: &mut u64, len: usize) -> Vec<u8> {
+pub(crate) fn incompressible(state: &mut u64, len: usize) -> Vec<u8> {
     (0..len)
         .map(|_| {
             *state ^= *state << 13;

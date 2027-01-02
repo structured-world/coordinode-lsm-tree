@@ -136,6 +136,83 @@ fn a_batch_of_values_in_the_page_cache_is_answered_in_one_pass() -> crate::Resul
     Ok(())
 }
 
+/// The values of a batch in one compressed block are taken out of one decode of
+/// it, though the cache keeps none: decoded for each, a block would cost the
+/// batch as many times as it holds values of it. Whether the block is a small
+/// read or a large one.
+#[cfg(feature = "lz4")]
+#[test]
+fn values_of_one_block_the_cache_does_not_keep_are_decoded_once() -> crate::Result<()> {
+    // All of them in one block, compressed to little or not at all.
+    let small = |i: u8| alloc::vec![i; LEN];
+    let large = |i: u8| {
+        let mut state = 0x9E37_79B9_7F4A_7C15 ^ u64::from(i);
+        crate::table::tests::incompressible(&mut state, LEN)
+    };
+    for (name, value) in [
+        ("small", &small as &dyn Fn(u8) -> Vec<u8>),
+        ("large", &large),
+    ] {
+        let folder = crate::table::tests::build_disk_folder()?;
+        let open = || -> crate::Result<BlobTree> {
+            let tree = Config::new(
+                folder.path(),
+                SequenceNumberCounter::default(),
+                SequenceNumberCounter::default(),
+            )
+            .with_shared_fs(Arc::new(crate::fs::StdFs))
+            .use_cache(Arc::new(Cache::with_capacity_bytes(0)))
+            .with_kv_separation(Some(KvSeparationOptions::default().block_size(128 << 10)))
+            .blob_compression(crate::CompressionType::Lz4)
+            .open()?;
+            match tree {
+                AnyTree::Blob(tree) => Ok(tree),
+                AnyTree::Standard(_) => panic!("a tree with kv separation opens as a blob tree"),
+            }
+        };
+        {
+            let tree = open()?;
+            for i in 0..KEYS {
+                tree.insert([i], value(i), u64::from(i));
+            }
+            tree.flush_active_memtable(0)?;
+        }
+        let tree = open()?;
+        for blob_file in tree.current_version().blob_files.iter() {
+            std::fs::read(&blob_file.0.path)?;
+            let file = std::fs::File::open(&blob_file.0.path)?;
+            if crate::table::tests::refuses_nowait(&file)? {
+                return Ok(());
+            }
+        }
+        // Brings the table's blocks into the page cache.
+        tree.get([0], SeqNo::MAX)?;
+
+        let (answer, jobs, reads) = first_pass(&tree, (0..KEYS).rev().map(|i| [i]).collect())?;
+        assert_eq!((jobs, reads), (0, 0), "{name}");
+        let Some(answer) = answer else {
+            panic!("{name}: the first pass answers");
+        };
+        let found: Vec<UserValue> = answer?.into_iter().rev().flatten().collect();
+        assert_eq!(found.len(), usize::from(KEYS), "{name}");
+        for (i, found) in (0..).zip(&found) {
+            assert!(**found == *value(i), "{name}: {i}");
+        }
+        // The values of a decoded block lie in it one right behind the other.
+        for pair in found.windows(2) {
+            let [one, next] = pair else {
+                panic!("windows of two");
+            };
+            assert_eq!(
+                one.as_ptr_range().end,
+                next.as_ptr(),
+                "{name}: of one decode"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A key asked again takes the value read for it: a batch of values the page
 /// cache holds is answered in its first pass all the same, whatever order the
 /// keys come in. A large batch mostly repeats some key, and one that did was
