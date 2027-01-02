@@ -326,15 +326,10 @@ invariants grouped by subsystem (block layout, manifest, compaction,
 snapshot / seqno, range tombstones, recovery / ECC, columnar) — the rule, why it
 holds, and where it is enforced.
 
-## Support the project
+## Funding
 
-<div align="center">
-
-![USDT TRC-20 Donation QR Code](assets/usdt-qr.svg)
-
-USDT (TRC-20): `TFDsezHa1cBkoeZT5q2T49Wp66K8t2DmdA`
-
-</div>
+[Donate to Structured World](https://sw.foundation/donate?repo=structured-world%2Fcoordinode-lsm-tree)
+to support open source development.
 
 ## Credits
 
