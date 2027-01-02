@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798849924666,
+  "lastUpdate": 1798849929746,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -173070,6 +173070,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 0.430760237,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "06257c47015577fa5a4b624750313e2a76516486",
+          "message": "perf(read): make a single get and the read of a large value cheaper (#1215)\n\n## Summary\n\n- A single `get` of a small value takes 5 to 11% fewer instructions when\na cache answers it, and about 6% less time.\n- A separated value of 16 KiB to 1 MiB is read from the page cache 3 to\n7 times faster when `get`s follow one another.\n- Two new settings bound what a tree and the process use, and a third\none names a limit that was reachable only through the runtime\nconfiguration.\n\nThis is the first of two parts of #1196. `multi_get` itself is the\nsecond one. Until it lands a `multi_get` of large separated values costs\nwhat it did, which is several times the `get`s of the same keys, as\nthose got cheaper.\n\n## Changes\n\n- **Row cache:** a point read hashes its key once for the lookup, the\nadmission and the insert.\n- **Versions:** the version a lookup finds travels without its key, so\nan entry is no longer moved through memory on every level.\n- **Searches:** the searches of a run and of a filter's partitions ask\nthe comparator once whether it orders as bytes do.\n- **Separated values:** the memory of values of 4 KiB and more is kept\nbetween reads and used again, instead of being returned to the system\nand faulted in by the next read. Compressed values are decoded straight\ninto it.\n- **Cold large values:** one known not to be in the page cache is no\nlonger first asked for without waiting; the kernel read half of it then.\n- **Settings:** `Config::read_threads` (4 by default),\n`set_read_buffer_size` (process-wide, 16 MiB by default, 0 for none) and\n`Config::write_buffer_size` (no limit by default). Each can be changed\nwhile trees are open.\n- `RuntimeConfig` gains the field `read_threads`, so code that\nconstructs it exhaustively needs it.\n- CI runs the tests of the kept memory in a process each on the emulated\ntargets, where the others share one.\n\n## Measurements\n\nLinux, 8 cores. Ratios of time against the base, below 1 is faster;\nmedians of paired runs, base and branch in turn. The times were taken\nbefore a value that is not kept came to be counted out when it is let go\nof. That changes nothing for a batch the read buffer holds, and adds\n0.09% of instructions to `get`s of 2,000 values of 16 KiB held together,\ntwice the buffer.\n\nSingle `get`s of 256 B, 10 pairs:\n\n| Read from | against `main` | against v8.2.1 |\n|---|---|---|\n| block cache | 0.935 | 0.955 |\n| row cache | 0.936 | 0.956 |\n| a cache of 1 MiB | 1.007 (0.983-1.032) | 0.993 |\n\nInstructions of the same reads against `main`: row cache -11.4%, block\ncache -6.8%, page cache -2.3%; values of 16 KiB from the block cache\n-1.4%.\n\nSeparated values from the page cache, keys read one after another by\n`get`, us a key, 5 pairs:\n\n| Value, keys | `main` | branch | ratio |\n|---|---|---|---|\n| 1 MiB, 10 | 1,457 | 213 | 0.15 |\n| 128 KiB, 100 | 193 | 36 | 0.19 |\n| 128 KiB, 10 | 176 | 33 | 0.19 |\n| 16 KiB, 100 | 28.0 | 8.5 | 0.30 |\n| 16 KiB, 100, 8 callers | 27.1 | 9.4 | 0.35 |\n| 16 KiB, 1 | 8.36 | 8.25 | 0.99 |\n| 4 KiB, 100 | 6.60 | 6.57 | 0.99 |\n\n`multi_get` is at the level of `main`: -1.3 to +0.3% instructions, and\n0.99 to 1.03 in time over the same large values.\n\nWhat it costs: a process keeps up to 16 MiB of memory between reads of\nseparated values.\n\n## Testing\n\nTests of the changed areas on macOS, clippy (default, all features, and\nfor Linux), formatting, docs and the no-std build pass. The full suite,\nLinux and Windows included, runs in CI.\n\nRelated to #1196\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added configurable limits for read concurrency, write buffering,\ncompaction, and retained read-buffer memory.\n* Cold large reads can now be divided into a configurable number of\nparts, based on available read threads.\n* **Bug Fixes**\n  * Improved handling of tombstones and hash-colliding cache keys.\n* Improved memory reuse for large reads and decoded values, within a\nconfigurable retained-memory limit.\n* **Documentation**\n  * Documented read and write buffer settings, defaults, and behavior.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-02T00:39:38+02:00",
+          "tree_id": "7e9fb7db390ee70c745dc1344a9cd184b982ecd0",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/06257c47015577fa5a4b624750313e2a76516486"
+        },
+        "date": 1798849928075,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 3840.319,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 325.227472ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 3073.4489999999996,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 1.303686562s\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 9310.886,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 2.264720148s\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 49294.978,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 146250.267,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 26.639,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 139.984895,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 1.068100107,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 27.087,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 148.504575,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 1.07099495,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
