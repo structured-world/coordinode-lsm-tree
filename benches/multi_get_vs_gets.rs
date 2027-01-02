@@ -121,7 +121,8 @@ fn open(dir: &Path, fs: &Arc<dyn Fs>, place: Place, value_len: usize) -> lsm_tre
     .open()
 }
 
-/// Writes `count` records of incompressible values, in one level.
+/// Writes `count` records of incompressible values, in one level. Each value
+/// starts with the number of its record, which tells whose answer it is.
 fn write(dir: &Path, value_len: usize, count: u64) -> lsm_tree::Result<()> {
     let tree = open(dir, &file_system(false)?, Place::Pages, value_len)?;
     let mut draw = Draw(0x9E37_79B9_7F4A_7C15);
@@ -131,6 +132,7 @@ fn write(dir: &Path, value_len: usize, count: u64) -> lsm_tree::Result<()> {
         for chunk in value.chunks_mut(8) {
             chunk.copy_from_slice(&draw.next().to_le_bytes()[..chunk.len()]);
         }
+        value[..8].copy_from_slice(&i.to_le_bytes());
         tree.insert(key(i), value.as_slice(), i);
         unflushed += value_len;
         if unflushed >= 64 << 20 {
@@ -214,12 +216,13 @@ fn run(
     let mut draw = Draw(0xD1B5_4A32_D192_ED03);
     let (mut gets, mut batches, mut ratios) = (Vec::new(), Vec::new(), Vec::new());
     for pair in 0..pairs {
-        let keys: Vec<String> = if in_row {
+        let records: Vec<u64> = if in_row {
             let first = draw.next() % (count - batch as u64 + 1);
-            (first..first + batch as u64).map(key).collect()
+            (first..first + batch as u64).collect()
         } else {
-            (0..batch).map(|_| key(draw.next() % count)).collect()
+            (0..batch).map(|_| draw.next() % count).collect()
         };
+        let keys: Vec<String> = records.iter().copied().map(key).collect();
         let mut times = [0.0f64; 2];
         for turn in 0..2 {
             let batched = (pair + turn) % 2 == 0;
@@ -256,12 +259,11 @@ fn run(
             let found = read(&tree, &keys, batched)?;
             let took = start.elapsed().as_secs_f64() * 1e6;
             assert_eq!(found.len(), keys.len(), "an answer for every key");
-            assert!(
-                found
-                    .iter()
-                    .all(|value| value.as_ref().is_some_and(|value| value.len() == value_len)),
-                "every key exists"
-            );
+            for (record, value) in records.iter().zip(&found) {
+                let value = value.as_ref().expect("every key exists");
+                assert_eq!(value.len(), value_len, "record {record}");
+                assert_eq!(value[..8], record.to_le_bytes(), "record {record}");
+            }
             times[usize::from(batched)] = took;
         }
         let [singles, batched] = times;
