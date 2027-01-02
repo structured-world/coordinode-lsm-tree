@@ -277,40 +277,62 @@ fn a_batch_of_blocks_in_the_page_cache_is_told_without_the_stages() -> crate::Re
     Ok(())
 }
 
-/// The keys of one data block the index names are answered from one read of it,
-/// though the cache has no room for it.
+/// The keys of one block are answered from one read of it, though the cache has
+/// no room for it and they fill many groups: a filter block, and a data block
+/// whether a locator or the index names it, in every run of a level.
 #[cfg(all(target_os = "linux", feature = "metrics"))]
 #[test]
 fn keys_of_one_block_the_cache_does_not_keep_read_it_once() -> crate::Result<()> {
+    for (locator, runs) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        one_read_a_block_uncached(locator, runs)?;
+    }
+    Ok(())
+}
+
+/// Checks the reads of a level of `runs` runs, each of all keys, its tables
+/// with a `locator` or without.
+#[cfg(all(target_os = "linux", feature = "metrics"))]
+fn one_read_a_block_uncached(locator: bool, runs: SeqNo) -> crate::Result<()> {
+    use crate::config::{LocatorPolicy, PinningPolicy};
     use core::sync::atomic::Ordering::Relaxed;
 
     // Not a file system of memory, which may refuse to tell.
     let folder = crate::table::tests::build_disk_folder()?;
     let open = || {
-        Config::new(
+        let config = Config::new(
             folder.path(),
             SequenceNumberCounter::default(),
             SequenceNumberCounter::default(),
         )
         .data_block_size_policy(BlockSizePolicy::all(4_096))
-        .locator_policy(crate::config::LocatorPolicy::disabled())
+        .filter_block_pinning_policy(PinningPolicy::all(false))
         .use_cache(Arc::new(
             Cache::with_capacity_bytes(1 << 10).with_row_cache(false),
-        ))
-        .open()
+        ));
+        if locator {
+            config.open()
+        } else {
+            config.locator_policy(LocatorPolicy::disabled()).open()
+        }
     };
     {
         let tree = open()?;
-        for i in 0..KEYS {
-            tree.insert(key(i), key(i), 1);
+        for seqno in 1..=runs {
+            for i in 0..KEYS {
+                tree.insert(key(i), key(i), seqno);
+            }
+            tree.flush_active_memtable(0)?;
         }
-        tree.flush_active_memtable(0)?;
     }
     let tree = open()?;
-    let [table] = <[Table; 1]>::try_from(tables(&tree)).unwrap_or_else(|_| panic!("one table"));
-    std::fs::read(&*table.path)?;
-    if crate::table::tests::refuses_nowait(&std::fs::File::open(&*table.path)?)? {
-        return Ok(());
+    let tables = tables(&tree);
+    assert_eq!(tables.len() as u64, runs);
+    for table in &tables {
+        assert_eq!(table.locator_index.is_some(), locator);
+        std::fs::read(&*table.path)?;
+        if crate::table::tests::refuses_nowait(&std::fs::File::open(&*table.path)?)? {
+            return Ok(());
+        }
     }
     let version = tree.current_version();
     let Some(level) = version.level(0) else {
@@ -323,7 +345,14 @@ fn keys_of_one_block_the_cache_does_not_keep_read_it_once() -> crate::Result<()>
         .map(|(idx, key)| (idx, hash(key)))
         .collect();
     let mut results = alloc::vec![None; keys.len()];
-    let before = tree.metrics().data_block_load_io.load(Relaxed);
+    let read = || {
+        let metrics = tree.metrics();
+        (
+            metrics.data_block_load_io.load(Relaxed) as u64,
+            metrics.filter_block_load_io.load(Relaxed) as u64,
+        )
+    };
+    let before = read();
     let not_told = resolve_at_hand(
         level,
         0,
@@ -344,8 +373,16 @@ fn keys_of_one_block_the_cache_does_not_keep_read_it_once() -> crate::Result<()>
             Some(key.as_bytes())
         );
     }
-    let read = tree.metrics().data_block_load_io.load(Relaxed) - before;
-    assert_eq!(read as u64, table.metadata.data_block_count);
+    let after = read();
+    let blocks = tables
+        .iter()
+        .map(|table| table.metadata.data_block_count)
+        .sum::<u64>();
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (blocks, runs),
+        "(data, filter) blocks read, locator {locator}, {runs} runs"
+    );
     Ok(())
 }
 

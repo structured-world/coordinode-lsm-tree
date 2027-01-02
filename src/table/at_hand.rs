@@ -59,11 +59,52 @@ pub(crate) struct MemoryReads {
     room: Option<u64>,
     /// The file of the table last read.
     file: Option<(TableId, Arc<dyn FsFile>)>,
-    /// The data block last read for the index, by its table and offset: the
-    /// keys after it follow in order, and those that lie in it too are
-    /// answered from it whether the cache keeps it or not.
-    last: Option<(TableId, u64, BlockRef<'static>)>,
     held: crate::held_reads::HeldReads,
+}
+
+/// The blocks last read for the keys of a run, for the next of them: the keys
+/// follow in order, from group to group too, so those that need the same block
+/// are answered from one read of it whether the cache keeps it or not. One for
+/// every run: between two groups of one run come those of the others.
+#[derive(Default)]
+pub(crate) struct LastReads {
+    /// The filter block the last group ended with.
+    filter: LastRead,
+    /// The data block a locator named the last group ended with.
+    located: LastRead,
+    /// The data block last read for the index.
+    indexed: LastRead,
+}
+
+/// A block read, with its table and offset.
+#[derive(Default)]
+struct LastRead(Option<(TableId, u64, BlockRef<'static>)>);
+
+impl LastRead {
+    /// The block, if it is the one at `handle` of `table`.
+    #[inline]
+    fn get(&self, table: TableId, handle: &BlockHandle) -> Option<&BlockRef<'static>> {
+        match &self.0 {
+            Some((of, offset, block)) if *of == table && *offset == *handle.offset() => Some(block),
+            _ => None,
+        }
+    }
+
+    /// Takes the block out, if it is the one at `handle` of `table`.
+    #[inline]
+    fn take(&mut self, table: TableId, handle: &BlockHandle) -> Option<BlockRef<'static>> {
+        self.get(table, handle)?;
+        self.0.take().map(|(_, _, block)| block)
+    }
+
+    /// Keeps `held`, the block at `handle` of `table`, if it was read: the
+    /// cache keeps one it lends.
+    #[inline]
+    fn keep(&mut self, table: TableId, handle: &BlockHandle, held: Option<BlockRef<'_>>) {
+        if let Some(BlockRef::Read(block)) = held {
+            self.0 = Some((table, *handle.offset(), BlockRef::Read(block)));
+        }
+    }
 }
 
 /// The most keys of a level whose blocks are read one by one where a queue
@@ -87,7 +128,6 @@ impl MemoryReads {
             keys,
             room: None,
             file: None,
-            last: None,
             held: crate::held_reads::HeldReads::default(),
         }
     }
@@ -413,7 +453,8 @@ fn keep<T>(keys: &mut PerKey<T>, mut wanted: impl FnMut(&mut T) -> bool) {
 /// Point-reads up to [`GROUP`] keys as [`Table::get`] does, reading nothing
 /// from the files but what `reads` may: `asked` names them, in key order, each
 /// with the table that may hold it. Every key but the absent ones is handed to `tell` once, with
-/// its position and its table, in no order.
+/// its position and its table, in no order. `last` goes from group to group of
+/// one run.
 ///
 /// `counted` is given each table with the keys it told and what they count. A
 /// key told [`AtHand::Cold`] or [`AtHand::Located`] is not among them: it is
@@ -425,11 +466,12 @@ pub(crate) fn get_group_at_hand<'a, 'k>(
     asked: impl Iterator<Item = Asked<'a, 'k>>,
     snapshot: SeqNo,
     reads: &mut MemoryReads,
+    last: &mut LastReads,
     tell: impl FnMut(usize, Place<'a>, AtHand),
     mut counted: impl FnMut(&'a Table, Counted),
 ) {
     let mut parts: PerKey<Part<'a>> = PerKey::new();
-    answer_group(asked, snapshot, reads, &mut parts, tell);
+    answer_group(asked, snapshot, reads, last, &mut parts, tell);
     for part in &parts {
         counted(part.place.table, part.counted);
     }
@@ -444,6 +486,7 @@ fn answer_group<'a, 'k>(
     asked: impl Iterator<Item = Asked<'a, 'k>>,
     snapshot: SeqNo,
     reads: &mut MemoryReads,
+    last: &mut LastReads,
     parts: &mut PerKey<Part<'a>>,
     mut tell: impl FnMut(usize, Place<'a>, AtHand),
 ) {
@@ -528,9 +571,11 @@ fn answer_group<'a, 'k>(
             .filter(|block| block.held.is_none())
         {
             let table = parts[block.part].place.table;
-            block.held = table
-                .block_in_memory(&block.handle, BlockType::Filter, reads)
-                .map(BlockRef::Read);
+            block.held = last.filter.take(table.id(), &block.handle).or_else(|| {
+                table
+                    .block_in_memory(&block.handle, BlockType::Filter, reads)
+                    .map(BlockRef::Read)
+            });
         }
         let mut filters: PerKey<GroupFilter<'_>> = PerKey::new();
         for block in &filter_blocks {
@@ -545,6 +590,12 @@ fn answer_group<'a, 'k>(
             }
         }
         filter_group(&mut keys, parts, &filters, &mut tell);
+        drop(filters);
+        if let Some(block) = filter_blocks.last_mut() {
+            let table = parts[block.part].place.table;
+            last.filter
+                .keep(table.id(), &block.handle, block.held.take());
+        }
     } else {
         filter_group(&mut keys, parts, &[], &mut tell);
     }
@@ -553,7 +604,7 @@ fn answer_group<'a, 'k>(
         rows_of_group(&mut keys, parts, &mut tell);
     }
     if !keys.is_empty() {
-        search_group(&mut keys, parts, reads, &mut tell);
+        search_group(&mut keys, parts, reads, last, &mut tell);
     }
 }
 
@@ -666,6 +717,7 @@ fn search_group<'a>(
     keys: &mut PerKey<Wanted<'a, '_>>,
     parts: &mut PerKey<Part<'a>>,
     reads: &mut MemoryReads,
+    last: &mut LastReads,
     tell: &mut impl FnMut(usize, Place<'a>, AtHand),
 ) {
     let parts = parts.as_mut_slice();
@@ -725,18 +777,24 @@ fn search_group<'a>(
                 blocks[done].held = None;
             }
             let block = &mut blocks[at];
-            if block.held.is_none()
-                && let Some(got) = table.block_in_memory(&block.handle, BlockType::Data, reads)
-            {
-                block.held = Some(BlockRef::Read(got));
-                read = Some(at);
+            if block.held.is_none() {
+                block.held = last.located.take(table.id(), &block.handle).or_else(|| {
+                    table
+                        .block_in_memory(&block.handle, BlockType::Data, reads)
+                        .map(BlockRef::Read)
+                });
+                if block.held.is_some() {
+                    read = Some(at);
+                }
             }
         }
         let located = key.located.map(|(block, hint)| {
             let block = &blocks[block];
             (&block.handle, block.held.as_ref().map(|held| (held, hint)))
         });
-        let told = match table.search_at_hand(key.key, part.seqno, key.hash, located, reads) {
+        let indexed = &mut last.indexed;
+        let found = table.search_at_hand(key.key, part.seqno, key.hash, located, reads, indexed);
+        let told = match found {
             Ok(Some((mut told, block))) => {
                 if let AtHand::Found(item) = &mut told {
                     part.counted.read |= 1 << key.at;
@@ -757,6 +815,12 @@ fn search_group<'a>(
             }
         };
         tell(key.at, part.place, told);
+    }
+    if let Some(at) = read {
+        let block = &mut blocks[at];
+        let table = parts[block.part].place.table;
+        last.located
+            .keep(table.id(), &block.handle, block.held.take());
     }
 }
 
@@ -779,6 +843,7 @@ impl Table {
             core::iter::once(asked),
             seqno,
             &mut MemoryReads::of_level(false, 1),
+            &mut LastReads::default(),
             |_, _, told| answer = Some(told),
             |_, _| {},
         );
@@ -892,6 +957,7 @@ impl Table {
         key_hash: u64,
         located: Option<(&BlockHandle, Option<(&BlockRef<'_>, Option<(u64, bool)>)>)>,
         reads: &mut MemoryReads,
+        last: &mut LastRead,
     ) -> crate::Result<Option<(AtHand, (u64, u64))>> {
         let search = |handle: &BlockHandle, block: &BlockRef<'_>, hint| -> crate::Result<_> {
             let layout = block.layout::<InternalValue, DataBlockParsedItem>()?;
@@ -922,10 +988,7 @@ impl Table {
         }
         let cold = (AtHand::Cold, (0, 0));
         self.block_index.cached_walk(key, seqno, cold, |handle| {
-            if let Some((table, offset, block)) = &reads.last
-                && *table == self.id()
-                && *offset == *handle.offset()
-            {
+            if let Some(block) = last.get(self.id(), handle) {
                 return search(handle, block, None);
             }
             let cached = cached_held_block(
@@ -947,7 +1010,7 @@ impl Table {
             };
             let block = BlockRef::Read(block);
             let found = search(handle, &block, None);
-            reads.last = Some((self.id(), *handle.offset(), block));
+            last.keep(self.id(), handle, Some(block));
             found
         })
     }

@@ -13,7 +13,9 @@ use super::read_job::TableAt;
 use super::{BlockTask, TaskKeys};
 use crate::comparator::{DefaultUserComparator, UserComparator};
 use crate::table::BlockHandle;
-use crate::table::at_hand::{Asked, AtHand, Counted, GROUP, MemoryReads, Place, get_group_at_hand};
+use crate::table::at_hand::{
+    Asked, AtHand, Counted, GROUP, LastReads, MemoryReads, Place, get_group_at_hand,
+};
 use crate::table::probe_stats::PlanCounts;
 use crate::value::KeyVersion;
 use crate::version::{Level, Run};
@@ -259,6 +261,7 @@ fn resolve_run_at_hand<'a, K: AsRef<[u8]>>(
     let mut cursor = RunCursor::new(run, remaining.len(), comparator);
     // Where the keys told cold fall in the run, by position in the group.
     let mut cold_at = [0_usize; GROUP];
+    let mut last = LastReads::default();
     for group in remaining.chunks(GROUP) {
         let asked = asked_of_run(&mut cursor, group, u32::MAX, keys);
         // A bit per key of the group, set in any order and read in the
@@ -268,6 +271,7 @@ fn resolve_run_at_hand<'a, K: AsRef<[u8]>>(
             asked,
             seqno,
             reads,
+            &mut last,
             |at_group, place, told| {
                 let bit = 1 << at_group;
                 match told {
@@ -372,9 +376,12 @@ fn resolve_runs_at_hand<'a, K: AsRef<[u8]>>(
         comparator,
         seqno,
     } = lookup;
-    let mut cursors: Vec<RunCursor<'a, '_>> = level
+    let mut runs: Vec<(RunCursor<'a, '_>, LastReads)> = level
         .iter()
-        .map(|run| RunCursor::new(run, remaining.len(), comparator))
+        .map(|run| {
+            let cursor = RunCursor::new(run, remaining.len(), comparator);
+            (cursor, LastReads::default())
+        })
         .collect();
     let mut not_told = NotTold::default();
     // What each table told of the group at hand. Counted once every run was
@@ -386,12 +393,13 @@ fn resolve_runs_at_hand<'a, K: AsRef<[u8]>>(
         // those a run could not tell, and those a run answered.
         let mut open = u32::MAX;
         let (mut untold, mut found) = (0_u32, 0_u32);
-        for cursor in &mut cursors {
+        for (cursor, last) in &mut runs {
             let asked = asked_of_run(cursor, group, open, keys);
             get_group_at_hand(
                 asked,
                 seqno,
                 reads,
+                last,
                 |at_group, _, told| {
                     let bit = 1 << at_group;
                     let newest = &mut results[group[at_group].0];
