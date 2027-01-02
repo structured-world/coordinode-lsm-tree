@@ -897,7 +897,17 @@ impl SkipMap {
     /// view into the arena block that stores it (inline for short keys), so no
     /// allocation or byte copy happens per reconstructed key. The `bytes`
     /// backend cannot view foreign allocations and copies, as before.
+    #[expect(
+        clippy::inline_always,
+        reason = "every entry a walk keeps; out of line it costs a call per entry"
+    )]
+    #[inline(always)]
     fn node_internal_key(&self, header: Header<'_>) -> InternalKey {
+        // Read before the key is built: reading the type can panic, and a key
+        // alive across that is built on the stack and then copied, a copy that
+        // stalls on the narrower writes it reads back.
+        let value_type = header.value_type();
+        let seqno = header.seqno();
         #[cfg(not(feature = "bytes_1"))]
         // SAFETY: key_offset/key_len were written during alloc_node and the
         // node is only reachable after its publishing CAS (happens-before);
@@ -909,8 +919,8 @@ impl SkipMap {
         let user_key: UserKey = self.node_user_key_bytes(header).into();
         InternalKey {
             user_key,
-            seqno: header.seqno(),
-            value_type: header.value_type(),
+            seqno,
+            value_type,
         }
     }
 
@@ -943,6 +953,11 @@ impl SkipMap {
     /// Reads the value of the node whose header is `header`: a view of its
     /// bytes in the arena, zero-copy as [`Self::node_internal_key`], or its
     /// buffer from the lock-free value store (wait-free either way).
+    #[expect(
+        clippy::inline_always,
+        reason = "every entry a walk keeps; out of line it costs a call per entry"
+    )]
+    #[inline(always)]
     fn node_value(&self, header: Header<'_>) -> UserValue {
         #[cfg(not(feature = "bytes_1"))]
         if header.value_in_arena() {
