@@ -52,17 +52,21 @@ struct MemoryValues {
     on: bool,
     /// The blob file last read.
     file: Option<(crate::vlog::BlobFileId, Arc<dyn FsFile>)>,
-    /// The blocks read, for the other values of the batch in them: the cache
-    /// may keep none of them. They take no memory of their own, as a value is
-    /// a view into its block.
-    blocks: crate::HashMap<crate::cache::BlobFrameAt, crate::vlog::accessor::HeldFrame>,
+    /// The block last read of each blob file, by its frame, for the other
+    /// values of the batch in it: the cache may not keep it. The one before it
+    /// is of no more use, as values are asked for in key order and a blob file
+    /// keeps them so.
+    blocks: crate::HashMap<crate::vlog::BlobFileId, (u32, crate::vlog::accessor::HeldFrame)>,
     held: crate::held_reads::HeldReads,
 }
 
 impl MemoryValues {
     /// The value of `key` that `read` reads, if it lies in a block read before.
     fn in_block_read(&self, key: &[u8], read: &ValueRead<'_>) -> Option<UserValue> {
-        let block = self.blocks.get(&read.vhandle.frame_at())?;
+        let (frame, block) = self.blocks.get(&read.vhandle.blob_file_id)?;
+        if *frame != read.vhandle.frame {
+            return None;
+        }
         crate::blob_tree::BlobSource::value_in_frame(block, read.vhandle.index, key)
     }
 }
@@ -695,7 +699,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             &mut block,
         )?;
         if let Some(block) = block {
-            reads.blocks.insert(read.vhandle.frame_at(), block);
+            reads.blocks.insert(id, (read.vhandle.frame, block));
         }
         reads.on = true;
         Some(value)
