@@ -814,9 +814,15 @@ fn cache_bytes_or(group: u64) -> u64 {
 /// cold loads must take before concurrent misses of one block share a load
 /// (`never` turns sharing off), and `COMPARE_ROWS_ADAPTIVE=off` sends every
 /// key of a row-cache arm through the row cache instead of the tree's chosen
-/// share. Both are for studying run-to-run behaviour; no published group sets
-/// them. A value neither form names stops the run.
+/// share. `COMPARE_ROWS=off` keeps no rows in any arm. All are for studying a
+/// configuration; no published group sets them. A value no form names stops
+/// the run.
 fn studied_cache(cache: lsm_tree::Cache) -> lsm_tree::Cache {
+    let cache = match std::env::var("COMPARE_ROWS") {
+        Ok(v) if v == "off" => cache.with_row_cache(false),
+        Ok(v) => panic!("COMPARE_ROWS: only `off` is known: {v}"),
+        Err(_) => cache,
+    };
     let cache = match std::env::var("COMPARE_LOAD_COALESCING_US") {
         Ok(v) if v == "never" => cache.with_load_coalescing_after(std::time::Duration::MAX),
         Ok(v) => cache.with_load_coalescing_after(std::time::Duration::from_micros(
@@ -833,7 +839,33 @@ fn studied_cache(cache: lsm_tree::Cache) -> lsm_tree::Cache {
     }
 }
 
-/// [`rocksdb_options`] with a block cache of `cache_bytes`.
+/// What RocksDB caches: `COMPARE_ROCKSDB_CACHE`, for studying a configuration.
+/// No published group sets it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RocksDbCache {
+    None,
+    /// Blocks alone, in a HyperClockCache: the default.
+    Blocks,
+    /// Rows alone.
+    Rows,
+    /// Blocks and rows out of one capacity, as ours shares its own.
+    Both,
+}
+
+impl RocksDbCache {
+    /// A value it does not know stops the run, as `COMPARE_SIZES` does.
+    fn from_env() -> Self {
+        match std::env::var("COMPARE_ROCKSDB_CACHE").as_deref() {
+            Ok("none") => Self::None,
+            Ok("blocks") | Err(std::env::VarError::NotPresent) => Self::Blocks,
+            Ok("rows") => Self::Rows,
+            Ok("both") => Self::Both,
+            other => panic!("COMPARE_ROCKSDB_CACHE: none, blocks, rows or both: {other:?}"),
+        }
+    }
+}
+
+/// [`rocksdb_options`] with a cache of `cache_bytes`.
 fn rocksdb_options_cached(
     compression: Compression,
     hash_index: bool,
@@ -841,11 +873,18 @@ fn rocksdb_options_cached(
     cache_bytes: u64,
 ) -> rocksdb::Options {
     let mut block_opts = rocksdb::BlockBasedOptions::default();
-    let cache = rocksdb::Cache::new_hyper_clock_cache(
-        usize::try_from(cache_bytes_or(cache_bytes)).expect("cache size fits usize"),
-        0,
-    );
-    block_opts.set_block_cache(&cache);
+    let capacity = usize::try_from(cache_bytes_or(cache_bytes)).expect("cache size fits usize");
+    let cached = RocksDbCache::from_env();
+    // Rows go to an LRU cache: the HyperClockCache is made for blocks alone.
+    let rows = matches!(cached, RocksDbCache::Rows | RocksDbCache::Both)
+        .then(|| rocksdb::Cache::new_lru_cache(capacity));
+    match (cached, &rows) {
+        (RocksDbCache::Blocks, _) => {
+            block_opts.set_block_cache(&rocksdb::Cache::new_hyper_clock_cache(capacity, 0));
+        }
+        (RocksDbCache::Both, Some(shared)) => block_opts.set_block_cache(shared),
+        _ => block_opts.disable_cache(),
+    }
     block_opts.set_ribbon_filter(10.0);
     if hash_index {
         // Data-block hash index: a point get resolves a key to its in-block
@@ -882,6 +921,9 @@ fn rocksdb_options_cached(
         i32::try_from(COMPRESSION_THREADS).expect("COMPRESSION_THREADS fits i32"),
     );
     opts.set_block_based_table_factory(&block_opts);
+    if let Some(rows) = &rows {
+        opts.set_row_cache(rows);
+    }
     if let Some(codec) = blob_files {
         set_blob_files(&mut opts, codec);
     }
@@ -1437,6 +1479,9 @@ fn point_read_variant(
             .collect();
         // Timed per read: a draw reads fewer keys than are stored.
         run.measure_ops(group_name, n, reads.keys.len() as u64, arms);
+        for (label, warm) in &warm {
+            warm.print_cache_held(&format!("{group_name}/{label}/{n}"));
+        }
     }
 }
 
@@ -2606,22 +2651,26 @@ fn bench_seeded(run: &mut Run) {
     for (suffix, spec) in BLOB_SPECS {
         open_cold_variant(run, &format!("open_cold{suffix}"), none, *spec, &mut seeds);
     }
-    multi_get_variant(
-        run,
-        "multi_get",
-        none,
-        Spec::reads(none),
-        CACHE_BYTES,
-        &mut seeds,
-    );
-    multi_get_variant(
-        run,
-        "multi_get_zstd22",
-        zstd,
-        Spec::reads(zstd),
-        CACHE_BYTES,
-        &mut seeds,
-    );
+    for (suffix, batch) in [("", usize::MAX), ("_100", 100)] {
+        multi_get_variant(
+            run,
+            &format!("multi_get{suffix}"),
+            none,
+            Spec::reads(none),
+            batch,
+            CACHE_BYTES,
+            &mut seeds,
+        );
+        multi_get_variant(
+            run,
+            &format!("multi_get{suffix}_zstd22"),
+            zstd,
+            Spec::reads(zstd),
+            batch,
+            CACHE_BYTES,
+            &mut seeds,
+        );
+    }
     range_scan_variant(run, "range_scan", none, Spec::reads(none), &mut seeds);
     range_scan_variant(
         run,
@@ -2681,6 +2730,7 @@ fn bench_seeded(run: &mut Run) {
             &format!("multi_get{suffix}"),
             none,
             spec,
+            usize::MAX,
             BATCH_CACHE_BYTES,
             &mut seeds,
         );
@@ -2729,6 +2779,27 @@ enum WarmEngine {
 }
 
 impl WarmEngine {
+    /// Prints the bytes the engine's block cache holds beside its capacity,
+    /// once `case` was measured: RocksDB's does not keep to its own strictly,
+    /// and a time read out of more memory is not one of equal caches.
+    fn print_cache_held(&self, case: &str) {
+        let (held, capacity) = match self {
+            Self::Ours { tree, .. } => {
+                let cache = &tree.tree_config().cache;
+                (Some(cache.size()), Some(cache.capacity()))
+            }
+            Self::RocksDb { db, .. } => {
+                let bytes = |property| db.property_int_value(property).ok().flatten();
+                (
+                    bytes("rocksdb.block-cache-usage"),
+                    bytes("rocksdb.block-cache-capacity"),
+                )
+            }
+            Self::SurrealKv { .. } => return,
+        };
+        eprintln!("compare-rocksdb: {case} block cache holds {held:?} of {capacity:?} bytes");
+    }
+
     /// The directory holding the engine's files.
     fn dir(&self) -> &Path {
         match self {
@@ -2791,17 +2862,18 @@ impl WarmEngine {
     }
 }
 
-/// Batched read head-to-head: one `multi_get` call resolves the whole key set,
-/// versus the per-key `point_read` loop in [`point_read_variant`]. This is where
+/// Batched read head-to-head: `multi_get` calls of up to `batch` keys resolve
+/// the whole key set, in the scattered order it was written in, versus the
+/// per-key `point_read` loop in [`point_read_variant`]. This is where
 /// our batched read path (one bloom probe and one data-block decode shared by the
 /// co-located keys of each table) meets RocksDB's optimized batched MultiGet
 /// (`batched_multi_get_cf`, not the legacy per-key `multi_get`). At `n = 70k` the
-/// working set exceeds the 16 MiB block cache, so the batch's blocks are cold.
+/// working set exceeds the 16 MiB block cache, so a batch's blocks are cold.
 ///
 /// Apples-to-apples matches [`point_read_variant`]: identical [`WorkloadInputs`],
 /// the same seeded state and matched compression / bloom / cache of
-/// `cache_bytes` ([`SeedStates`]). The only difference from `point_read` is one batched
-/// call instead of an N-iteration `get` loop. SurrealKV has no batch-get API, so
+/// `cache_bytes` ([`SeedStates`]). The only difference from `point_read` is batched
+/// calls instead of an N-iteration `get` loop. SurrealKV has no batch-get API, so
 /// it is omitted here (its sequential cost is already on the `point_read` chart);
 /// the series is `ours` vs `rocksdb` (plus `blob_tree` on the None variant).
 fn multi_get_variant(
@@ -2809,6 +2881,7 @@ fn multi_get_variant(
     group_name: &str,
     compression: Compression,
     spec: Spec,
+    batch: usize,
     cache_bytes: u64,
     seeds: &mut SeedStates,
 ) {
@@ -2850,11 +2923,14 @@ fn multi_get_variant(
             .iter()
             .map(|(engine, warm)| paired::Arm {
                 label: engine.label(),
-                routine: multi_get_routine(warm, &inputs),
+                routine: multi_get_routine(warm, &inputs, batch),
                 metrics: None,
             })
             .collect();
         run.measure(group_name, n, arms);
+        for (engine, warm) in &warm {
+            warm.print_cache_held(&format!("{group_name}/{}/{n}", engine.label()));
+        }
     }
 }
 
@@ -2910,16 +2986,20 @@ fn verify_multi_get(warm: &WarmEngine, inputs: &WorkloadInputs) {
     }
 }
 
-/// One batched lookup of the whole key set, timed.
-fn multi_get_routine<'a>(warm: &'a WarmEngine, inputs: &'a WorkloadInputs) -> paired::Routine<'a> {
+/// Batched lookups of the whole key set, up to `batch` keys each, timed.
+fn multi_get_routine<'a>(
+    warm: &'a WarmEngine,
+    inputs: &'a WorkloadInputs,
+    batch: usize,
+) -> paired::Routine<'a> {
     match warm {
         WarmEngine::Ours { tree, .. } => Box::new(move |iters| {
             let start = std::time::Instant::now();
             for _ in 0..iters {
-                let got = tree
-                    .multi_get(inputs.keys.iter(), MAX_SEQNO)
-                    .expect("ours: multi_get");
-                std::hint::black_box(got);
+                for keys in inputs.keys.chunks(batch) {
+                    let got = tree.multi_get(keys, MAX_SEQNO).expect("ours: multi_get");
+                    std::hint::black_box(got);
+                }
             }
             start.elapsed()
         }),
@@ -2937,15 +3017,16 @@ fn multi_get_routine<'a>(warm: &'a WarmEngine, inputs: &'a WorkloadInputs) -> pa
             Box::new(move |iters| {
                 let start = std::time::Instant::now();
                 for _ in 0..iters {
-                    let got =
-                        db.batched_multi_get_cf_opt(&cf, inputs.keys.iter(), false, &read_opts);
-                    // Every result is checked, as ours fails on any `Err`: a
-                    // key answered with an error costs RocksDB no value read.
-                    assert!(
-                        got.iter().all(|r| matches!(r, Ok(Some(_)))),
-                        "rocksdb: batched_multi_get_cf answered a key with an error or nothing"
-                    );
-                    std::hint::black_box(got);
+                    for keys in inputs.keys.chunks(batch) {
+                        let got = db.batched_multi_get_cf_opt(&cf, keys, false, &read_opts);
+                        // Every result is checked, as ours fails on any `Err`: a
+                        // key answered with an error costs RocksDB no value read.
+                        assert!(
+                            got.iter().all(|r| matches!(r, Ok(Some(_)))),
+                            "rocksdb: batched_multi_get_cf answered a key with an error or nothing"
+                        );
+                        std::hint::black_box(got);
+                    }
                 }
                 start.elapsed()
             })
@@ -5059,6 +5140,10 @@ const GROUP_NOTES: &[(&str, &str)] = &[
     (
         "multi_get",
         "One batched lookup of the whole key set on a warm engine (RocksDB: batched_multi_get_cf). The groups of 1 and 4 MiB values give both engines a 128 MiB block cache, above the 64 MiB one batch reads: at 16 MiB RocksDB's HyperClockCache kept a batch's blocks past its capacity (64 MiB measured) while ours admitted none of them, so the group compared two cache policies and not two batched reads.",
+    ),
+    (
+        "multi_get_100",
+        "As multi_get, the key set read in batches of 100 keys scattered over it.",
     ),
     (
         "range_scan",

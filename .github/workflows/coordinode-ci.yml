@@ -726,12 +726,14 @@ jobs:
         # and cargo runs all tests of the library in one. The ones that open
         # trees by the thousand filled the 16 GB of the runner that way, so each
         # of them gets a process of its own. So do the ones of the memory kept
-        # between reads: it is the process's, and the tests count it.
+        # between reads and of the threads that read large values: both are the
+        # process's, and the tests count them.
         env:
           TARGET: ${{ matrix.target }}
           OWN_PROCESS: >-
             repair::cut_short_tests::
             byteview::recycle::
+            tree::multi_get_read::large::
         run: |
           cross_test=(cross test -r --features lz4 --target "$TARGET")
           read -ra groups <<< "$OWN_PROCESS"

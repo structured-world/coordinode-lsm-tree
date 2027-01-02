@@ -441,69 +441,124 @@ enum FirstLayerWalk {
     Truncated,
 }
 
-/// Parse a wire-format BuRR header (rejecting a wrong `expected_type`) and
-/// walk per-layer payloads in place to the first non-bumped layer, returning
-/// its dot-product `acc` and recomputed fingerprint. No allocation — used on
-/// the LSM table read hot path where the wire buffer is already in the block
-/// cache, so re-parsing in place avoids the per-probe heap allocation an
-/// intermediate `DecodedFilter` would cost.
-#[inline]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "r/w/b/m are well-known params from the BuRR/Ribbon literature; single-letter naming matches the rest of the module."
-)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "every slice/index in this function is preceded by an explicit \
-              length check: bytes[..MAGIC_BYTES.len()] and the per-byte \
-              MAGIC_BYTES.len() + N reads are gated by `bytes.len() < HEADER_LEN` \
-              on the line above (HEADER_LEN >= MAGIC_BYTES.len() + 6 + 8); \
-              the bytes[seed_off..seed_off+8] window is bounded by HEADER_LEN; \
-              per-layer windows are gated by checked_add endpoints + \
-              `bytes.len() < ...`. Raw indexing avoids per-field Option \
-              unwrapping on the read hot loop."
-)]
-fn walk_first_layer<const EARLY_OUT: bool>(
-    bytes: &[u8],
-    hash: u64,
-    expected_type: u8,
-) -> crate::Result<FirstLayerWalk> {
-    if bytes.len() < HEADER_LEN {
-        return Err(crate::Error::InvalidHeader("BurrFilter"));
+impl FirstLayerWalk {
+    /// The answer of a membership walk.
+    #[inline]
+    #[expect(
+        clippy::match_same_arms,
+        reason = "`Found` and `Truncated` both answer possibly-present, for opposite \
+                  reasons: one found the key's fingerprint, the other could not read \
+                  far enough to rule it out. Merging them would put one comment on \
+                  two unrelated outcomes and hide the fail-closed rule."
+    )]
+    const fn may_be_present(&self) -> bool {
+        match self {
+            Self::Found(_) => true,
+            Self::Absent | Self::AllBumped => false,
+            // Truncated payload → fail closed: report possibly-present so the
+            // table read path falls through to a real index lookup rather than
+            // a false negative on substituted zeros.
+            Self::Truncated => true,
+        }
     }
 
-    if bytes[..MAGIC_BYTES.len()] != MAGIC_BYTES {
-        return Err(crate::Error::InvalidHeader("BurrFilter"));
+    /// The value a retrieval walk recovered.
+    #[inline]
+    const fn recovered(&self) -> Option<u64> {
+        match self {
+            Self::Found(acc) => Some(*acc),
+            // `Absent` is unreachable without the early-out; mapped to "cannot
+            // answer" rather than asserted away, so a future change to the walk
+            // degrades to the index fallback instead of a wrong locator.
+            Self::Absent | Self::AllBumped | Self::Truncated => None,
+        }
     }
-    let filter_type = bytes[MAGIC_BYTES.len()];
-    if filter_type != expected_type {
-        return Err(crate::Error::InvalidTag(("FilterType", filter_type)));
-    }
-    let version = bytes[MAGIC_BYTES.len() + 1];
-    if version != FORMAT_VERSION {
-        return Err(crate::Error::InvalidHeader("BurrFilter version"));
-    }
+}
 
-    let r = bytes[MAGIC_BYTES.len() + 2];
-    let w = bytes[MAGIC_BYTES.len() + 3];
-    let b = bytes[MAGIC_BYTES.len() + 4];
-    let num_layers = bytes[MAGIC_BYTES.len() + 5];
-    if !(1..=64).contains(&r) || w != 64 || b == 0 || num_layers == 0 {
-        return Err(crate::Error::InvalidHeader("BurrFilter params"));
+/// The fixed header of a wire-format BuRR, checked.
+#[derive(Clone, Copy)]
+struct ProbeHeader {
+    r: u8,
+    b: u8,
+    num_layers: u8,
+    root_seed: u64,
+}
+
+impl ProbeHeader {
+    /// Parses the header of `bytes`, rejecting a wrong `expected_type`.
+    #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "every index is below HEADER_LEN, which the length check on the \
+                  first line covers. Raw indexing avoids per-field Option \
+                  unwrapping on the read hot path."
+    )]
+    fn parse(bytes: &[u8], expected_type: u8) -> crate::Result<Self> {
+        if bytes.len() < HEADER_LEN {
+            return Err(crate::Error::InvalidHeader("BurrFilter"));
+        }
+
+        if bytes[..MAGIC_BYTES.len()] != MAGIC_BYTES {
+            return Err(crate::Error::InvalidHeader("BurrFilter"));
+        }
+        let filter_type = bytes[MAGIC_BYTES.len()];
+        if filter_type != expected_type {
+            return Err(crate::Error::InvalidTag(("FilterType", filter_type)));
+        }
+        let version = bytes[MAGIC_BYTES.len() + 1];
+        if version != FORMAT_VERSION {
+            return Err(crate::Error::InvalidHeader("BurrFilter version"));
+        }
+
+        // r <= 64 → one solution row is one word; a wider one is rejected here.
+        let r = bytes[MAGIC_BYTES.len() + 2];
+        let w = bytes[MAGIC_BYTES.len() + 3];
+        let b = bytes[MAGIC_BYTES.len() + 4];
+        let num_layers = bytes[MAGIC_BYTES.len() + 5];
+        if !(1..=64).contains(&r) || w != 64 || b == 0 || num_layers == 0 {
+            return Err(crate::Error::InvalidHeader("BurrFilter params"));
+        }
+        let seed_off = MAGIC_BYTES.len() + 6;
+        let mut root_seed = [0; 8];
+        root_seed.copy_from_slice(&bytes[seed_off..seed_off + 8]);
+        Ok(Self {
+            r,
+            b,
+            num_layers,
+            root_seed: u64::from_le_bytes(root_seed),
+        })
     }
-    let seed_off = MAGIC_BYTES.len() + 6;
-    let root_seed = u64::from_le_bytes(
-        bytes[seed_off..seed_off + 8]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?,
-    );
+}
 
-    // r <= 64 → one solution row is one word. We mirror the in-memory probe
-    // invariants without storing a stride at all; if r > 64 ever lands the
-    // validation above already rejected it.
-    let mut pos = HEADER_LEN;
+/// One layer of a wire-format BuRR where it lies, checked.
+struct ProbeLayer<'a> {
+    params: Params,
+    thresholds: &'a [u8],
+    z: &'a [u8],
+    /// Where the next layer starts.
+    end: usize,
+}
 
-    for layer_idx in 0..num_layers {
+impl<'a> ProbeLayer<'a> {
+    /// Parses layer `layer_idx`, which starts at `pos`.
+    #[expect(
+        clippy::inline_always,
+        reason = "every filter and locator probe of a read; out of line the layer \
+                  is handed over through memory, field by field"
+    )]
+    #[inline(always)]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "every window is gated by a checked_add endpoint compared to \
+                  `bytes.len()`. Raw indexing avoids per-field Option unwrapping \
+                  on the read hot path."
+    )]
+    fn parse(
+        bytes: &'a [u8],
+        pos: usize,
+        header: &ProbeHeader,
+        layer_idx: u8,
+    ) -> crate::Result<Self> {
         // Same checked-add guard as `decode`; on 32-bit a corrupted pos
         // could let unchecked `pos + LAYER_HEADER_LEN` wrap past
         // `bytes.len()` and panic at the slice indexing below.
@@ -513,87 +568,217 @@ fn walk_first_layer<const EARLY_OUT: bool>(
         else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer header"));
         };
-        let m_bytes: [u8; 4] = bytes[pos..pos + 4]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
-        let num_blocks_bytes: [u8; 4] = bytes[pos + 4..pos + 8]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
-        let z_byte_len_bytes: [u8; 4] = bytes[pos + 8..pos + 12]
-            .try_into()
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter"))?;
-        let m = u32::from_le_bytes(m_bytes) as usize;
-        let num_blocks = u32::from_le_bytes(num_blocks_bytes) as usize;
-        let z_byte_len = u32::from_le_bytes(z_byte_len_bytes) as usize;
-        pos = header_end;
+        let word = |at: usize| {
+            let mut word = [0; 4];
+            word.copy_from_slice(&bytes[at..at + 4]);
+            u32::from_le_bytes(word) as usize
+        };
+        let m = word(pos);
+        let num_blocks = word(pos + 4);
+        let z_byte_len = word(pos + 8);
 
         if m == 0 {
             return Err(crate::Error::InvalidHeader("BurrFilter layer m"));
         }
-        let expected_blocks = m.div_ceil(usize::from(b));
+        let expected_blocks = m.div_ceil(usize::from(header.b));
         // A length too large to count matches no stored one.
-        let expected_z_len = super::packed::z_byte_len(m, r);
+        let expected_z_len = super::packed::z_byte_len(m, header.r);
         if num_blocks != expected_blocks || expected_z_len != Some(z_byte_len) {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         }
         // Validate per-layer Ribbon params (m vs w etc.) at parse time
         // instead of fail-closing inside the probe loop.
-        let layer_params_base = Params::new(m, usize::from(w), usize::from(r), Mode::Standard)
-            .map_err(|_| crate::Error::InvalidHeader("BurrFilter layer params"))?;
+        let params = Params::new(m, 64, usize::from(header.r), Mode::Standard)
+            .map_err(|_| crate::Error::InvalidHeader("BurrFilter layer params"))?
+            .with_seed(derive_layer_seed(header.root_seed, layer_idx));
         // Checked endpoints — see the same pattern in `decode`. Avoids
         // wraparound on 32-bit when `pos + num_blocks + z_byte_len`
         // overflows usize; an overflow fails as a short payload does.
-        let Some((thresholds_end, z_end)) =
-            pos.checked_add(num_blocks).and_then(|thresholds_end| {
-                thresholds_end
-                    .checked_add(z_byte_len)
-                    .filter(|&z_end| z_end <= bytes.len())
-                    .map(|z_end| (thresholds_end, z_end))
-            })
+        let Some((thresholds_end, end)) =
+            header_end
+                .checked_add(num_blocks)
+                .and_then(|thresholds_end| {
+                    thresholds_end
+                        .checked_add(z_byte_len)
+                        .filter(|&end| end <= bytes.len())
+                        .map(|end| (thresholds_end, end))
+                })
         else {
             return Err(crate::Error::InvalidHeader("BurrFilter layer payload"));
         };
-        let thresholds = &bytes[pos..thresholds_end];
-        let z = &bytes[thresholds_end..z_end];
-        pos = z_end;
+        Ok(Self {
+            params,
+            thresholds: &bytes[header_end..thresholds_end],
+            z: &bytes[thresholds_end..end],
+            end,
+        })
+    }
 
-        let seed = derive_layer_seed(root_seed, layer_idx);
-        let layer_params = layer_params_base.with_seed(seed);
-
-        let equation: StandardEquation = standard_equation_from_hash(hash, seed, &layer_params);
+    /// The equation of `hash` in this layer, its columns asked into the
+    /// processor's cache.
+    #[expect(
+        clippy::inline_always,
+        reason = "every filter and locator probe of a read; out of line the layer \
+                  is read back from memory"
+    )]
+    #[inline(always)]
+    fn aim(&self, hash: u64) -> StandardEquation {
+        let equation = standard_equation_from_hash(hash, self.params.seed, &self.params);
 
         // The band's columns are two adjacent runs of `r` words — the segment
         // the band starts in and the next — so the whole window is one
         // contiguous `2 * r * 8`-byte span. Prefetch it before the threshold
         // check so the hash-random cold miss overlaps the is_bumped work.
         // Hint only; clamped to `z`.
-        let win_start = (equation.start / super::packed::SEGMENT_ROWS) * usize::from(r) * 8;
-        super::prefetch::prefetch_span(
-            z.as_ptr().wrapping_add(win_start),
-            (2 * usize::from(r) * 8).min(z.len().saturating_sub(win_start)),
+        let win_start = (equation.start / super::packed::SEGMENT_ROWS) * self.params.r * 8;
+        crate::prefetch::prefetch_span(
+            self.z.as_ptr().wrapping_add(win_start),
+            (2 * self.params.r * 8).min(self.z.len().saturating_sub(win_start)),
         );
-
-        if is_bumped(&equation, thresholds, b) {
-            continue;
-        }
-
-        debug_assert_eq!(equation.coeff_hi, 0, "w <= 64 keeps coeff_hi == 0");
-        return Ok(
-            match super::packed::walk_band::<EARLY_OUT>(
-                z,
-                r,
-                equation.start,
-                equation.coeff_lo,
-                equation.fingerprint,
-            ) {
-                super::packed::BandWalk::Reduced(acc) => FirstLayerWalk::Found(acc),
-                super::packed::BandWalk::Mismatch => FirstLayerWalk::Absent,
-                super::packed::BandWalk::Truncated => FirstLayerWalk::Truncated,
-            },
-        );
+        equation
     }
 
+    /// Whether this layer left the key at `equation` to the next one.
+    #[inline]
+    fn bumps(&self, header: &ProbeHeader, equation: &StandardEquation) -> bool {
+        is_bumped(equation, self.thresholds, header.b)
+    }
+
+    /// What this layer holds at `equation`, which it did not bump.
+    #[inline]
+    fn reduce<const EARLY_OUT: bool>(
+        &self,
+        header: &ProbeHeader,
+        equation: &StandardEquation,
+    ) -> FirstLayerWalk {
+        debug_assert_eq!(equation.coeff_hi, 0, "w <= 64 keeps coeff_hi == 0");
+        match super::packed::walk_band::<EARLY_OUT>(
+            self.z,
+            header.r,
+            equation.start,
+            equation.coeff_lo,
+            equation.fingerprint,
+        ) {
+            super::packed::BandWalk::Reduced(acc) => FirstLayerWalk::Found(acc),
+            super::packed::BandWalk::Mismatch => FirstLayerWalk::Absent,
+            super::packed::BandWalk::Truncated => FirstLayerWalk::Truncated,
+        }
+    }
+}
+
+/// Walks the layers from `layer_idx`, which starts at `pos`, to the first that
+/// did not bump `hash`.
+#[expect(
+    clippy::inline_always,
+    reason = "the whole of a single probe; out of line the header and the answer \
+              go through memory at every filter and locator of a read"
+)]
+#[inline(always)]
+fn walk_layers_from<const EARLY_OUT: bool>(
+    bytes: &[u8],
+    header: &ProbeHeader,
+    mut pos: usize,
+    layer_idx: u8,
+    hash: u64,
+) -> crate::Result<FirstLayerWalk> {
+    for layer_idx in layer_idx..header.num_layers {
+        let layer = ProbeLayer::parse(bytes, pos, header, layer_idx)?;
+        let equation = layer.aim(hash);
+        if !layer.bumps(header, &equation) {
+            return Ok(layer.reduce::<EARLY_OUT>(header, &equation));
+        }
+        pos = layer.end;
+    }
     Ok(FirstLayerWalk::AllBumped)
+}
+
+/// Parse a wire-format BuRR header (rejecting a wrong `expected_type`) and
+/// walk per-layer payloads in place to the first non-bumped layer, returning
+/// its dot-product `acc` and recomputed fingerprint. No allocation — used on
+/// the LSM table read hot path where the wire buffer is already in the block
+/// cache, so re-parsing in place avoids the per-probe heap allocation an
+/// intermediate `DecodedFilter` would cost.
+#[inline]
+fn walk_first_layer<const EARLY_OUT: bool>(
+    bytes: &[u8],
+    hash: u64,
+    expected_type: u8,
+) -> crate::Result<FirstLayerWalk> {
+    let header = ProbeHeader::parse(bytes, expected_type)?;
+    walk_layers_from::<EARLY_OUT>(bytes, &header, HEADER_LEN, 0, hash)
+}
+
+/// A wire-format BuRR parsed once for the probes of many hashes, whose cache
+/// misses overlap: every hash is aimed first, which asks for the memory its
+/// probe reads, and answered afterwards. `KIND` is the payload's type byte.
+pub(crate) struct WireProbes<'a, const KIND: u8> {
+    bytes: &'a [u8],
+    header: ProbeHeader,
+    /// The layer nearly every key is answered by.
+    first: ProbeLayer<'a>,
+}
+
+/// Where a hash is probed in the first layer.
+pub(crate) struct AimedHash {
+    hash: u64,
+    equation: StandardEquation,
+}
+
+impl<'a, const KIND: u8> WireProbes<'a, KIND> {
+    /// # Errors
+    ///
+    /// As [`contains_hash_from_bytes`], for the header and the first layer.
+    pub(crate) fn parse(bytes: &'a [u8]) -> crate::Result<Self> {
+        let header = ProbeHeader::parse(bytes, KIND)?;
+        let first = ProbeLayer::parse(bytes, HEADER_LEN, &header, 0)?;
+        Ok(Self {
+            bytes,
+            header,
+            first,
+        })
+    }
+
+    /// Aims at `hash`, asking for the memory its probe reads.
+    #[inline]
+    pub(crate) fn aim(&self, hash: u64) -> AimedHash {
+        AimedHash {
+            hash,
+            equation: self.first.aim(hash),
+        }
+    }
+
+    #[inline]
+    fn walk<const EARLY_OUT: bool>(&self, aimed: &AimedHash) -> crate::Result<FirstLayerWalk> {
+        if self.first.bumps(&self.header, &aimed.equation) {
+            return self.walk_past_first::<EARLY_OUT>(aimed.hash);
+        }
+        Ok(self
+            .first
+            .reduce::<EARLY_OUT>(&self.header, &aimed.equation))
+    }
+
+    /// Walks the layers after the first, for the few keys it bumped.
+    #[cold]
+    #[inline(never)]
+    fn walk_past_first<const EARLY_OUT: bool>(&self, hash: u64) -> crate::Result<FirstLayerWalk> {
+        walk_layers_from::<EARLY_OUT>(self.bytes, &self.header, self.first.end, 1, hash)
+    }
+}
+
+impl WireProbes<'_, BURR_FILTER_TYPE_BYTE> {
+    /// [`contains_hash_from_bytes`] of an aimed hash.
+    #[inline]
+    pub(crate) fn contains(&self, aimed: &AimedHash) -> crate::Result<bool> {
+        Ok(self.walk::<true>(aimed)?.may_be_present())
+    }
+}
+
+impl WireProbes<'_, BURR_RETRIEVAL_TYPE_BYTE> {
+    /// [`recover_value_from_bytes`] of an aimed hash.
+    #[inline]
+    pub(crate) fn recover(&self, aimed: &AimedHash) -> crate::Result<Option<u64>> {
+        Ok(self.walk::<false>(aimed)?.recovered())
+    }
 }
 
 /// Single-pass parse + membership probe over raw wire bytes.
@@ -611,24 +796,10 @@ fn walk_first_layer<const EARLY_OUT: bool>(
 ///   fail-closed `true` path: a structurally invalid header is a real error
 ///   returned upstream so the table read path can surface it.
 #[inline]
-#[expect(
-    clippy::match_same_arms,
-    reason = "`Found` and `Truncated` both answer possibly-present, for opposite \
-              reasons: one found the key's fingerprint, the other could not read \
-              far enough to rule it out. Merging them would put one comment on \
-              two unrelated outcomes and hide the fail-closed rule."
-)]
 pub(crate) fn contains_hash_from_bytes(bytes: &[u8], hash: u64) -> crate::Result<bool> {
     // Early-out: each result bit is compared as it is reduced, so an absent
     // key stops at the first disagreeing bit — about two of them on average.
-    match walk_first_layer::<true>(bytes, hash, BURR_FILTER_TYPE_BYTE)? {
-        FirstLayerWalk::Found(_) => Ok(true),
-        FirstLayerWalk::Absent | FirstLayerWalk::AllBumped => Ok(false),
-        // Truncated payload → fail closed: report possibly-present so the
-        // table read path falls through to a real index lookup rather than
-        // a false negative on substituted zeros.
-        FirstLayerWalk::Truncated => Ok(true),
-    }
+    Ok(walk_first_layer::<true>(bytes, hash, BURR_FILTER_TYPE_BYTE)?.may_be_present())
 }
 
 /// Single-pass parse + locator recovery over raw retrieval-BuRR wire bytes.
@@ -652,13 +823,7 @@ pub(crate) fn recover_value_from_bytes(bytes: &[u8], hash: u64) -> crate::Result
     // No early-out: a retrieval needs all `r` bits and has no fingerprint to
     // compare them against. `acc` carries exactly those bits, so no extra
     // masking is needed here.
-    match walk_first_layer::<false>(bytes, hash, BURR_RETRIEVAL_TYPE_BYTE)? {
-        FirstLayerWalk::Found(acc) => Ok(Some(acc)),
-        // `Absent` is unreachable without the early-out; mapped to "cannot
-        // answer" rather than asserted away, so a future change to the walk
-        // degrades to the index fallback instead of a wrong locator.
-        FirstLayerWalk::Absent | FirstLayerWalk::AllBumped | FirstLayerWalk::Truncated => Ok(None),
-    }
+    Ok(walk_first_layer::<false>(bytes, hash, BURR_RETRIEVAL_TYPE_BYTE)?.recovered())
 }
 
 /// Probe a decoded BuRR filter with a pre-computed hash. Returns
@@ -698,7 +863,7 @@ pub(crate) fn contains_hash(decoded: &DecodedFilter<'_>, hash: u64) -> bool {
         // Same contiguous two-segment window as the borrowed-bytes walk.
         let z = layer.z_bytes;
         let win_start = (equation.start / super::packed::SEGMENT_ROWS) * usize::from(decoded.r) * 8;
-        super::prefetch::prefetch_span(
+        crate::prefetch::prefetch_span(
             z.as_ptr().wrapping_add(win_start),
             (2 * usize::from(decoded.r) * 8).min(z.len().saturating_sub(win_start)),
         );

@@ -128,6 +128,35 @@ fn batch_with_a_repeated_key_over_a_lost_range_answers_each() -> crate::Result<(
     Ok(())
 }
 
+/// Separated values are read in key order whatever order they are asked in, and
+/// the keys once more after that: a key answered by then is not taken for one
+/// nothing was found of, and a lost one still fails the batch.
+#[test]
+fn batch_of_separated_values_out_of_order_over_a_lost_range_answers_each() -> crate::Result<()> {
+    let (mut scene, _) = marked_with(|config| {
+        Layout::Row.apply(config).with_kv_separation(Some(
+            KvSeparationOptions::default().separation_threshold(64),
+        ))
+    })?;
+    let (put, deleted) = (*LOST.start(), *LOST.end());
+    scene.put(put);
+    scene.delete(deleted);
+    scene.flush()?;
+    // Read over the lost range too: the newer versions alone answer there.
+    let asked = [61, put, 7, deleted, 61, 3, put, 200, 5];
+    let batch = |keys: &[u32]| {
+        scene
+            .tree()
+            .multi_get(keys.iter().map(|&i| key(i)), SeqNo::MAX)
+    };
+    for (i, read) in asked.into_iter().zip(batch(&asked)?) {
+        assert_eq!(read.as_deref(), scene.truth(i, SeqNo::MAX), "key {i}");
+    }
+    let lost = put + 1;
+    assert_damaged_at(lost, &batch(&[61, lost, 7, 61, 3]));
+    Ok(())
+}
+
 /// A row read ahead of the failure that comes before it is returned from
 /// whichever end is asked next, once.
 #[test]

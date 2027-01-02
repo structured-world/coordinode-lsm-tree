@@ -277,6 +277,16 @@ pub struct DecoderMeta {
     cached_entries_end: usize,
 }
 
+impl DecoderMeta {
+    /// Where in the block payload a search for a key starts: the middle of the
+    /// binary index.
+    #[inline]
+    pub(crate) const fn search_start(&self) -> usize {
+        self.binary_index_offset as usize
+            + self.binary_index_len as usize / 2 * self.binary_index_step_size as usize
+    }
+}
+
 /// A block's trailer as [`DecoderMeta`], parsed by the first read that asks
 /// for it and kept for the reads after it, which then build their decoder
 /// with [`Decoder::from_meta`]. A trailer that does not parse keeps nothing:

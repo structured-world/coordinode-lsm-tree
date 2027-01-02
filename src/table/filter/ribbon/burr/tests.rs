@@ -851,6 +851,12 @@ fn burr_wire_rejects_corrupted_m_below_w() {
         matches!(err, crate::Error::InvalidHeader("BurrFilter layer params")),
         "expected InvalidHeader(\"BurrFilter layer params\"), got: {err:?}",
     );
+    // The single probe takes the layer apart in place, by the same rules.
+    let err = super::contains_hash_from_bytes(&bytes, 0).expect_err("m < w must reject");
+    assert!(
+        matches!(err, crate::Error::InvalidHeader("BurrFilter layer params")),
+        "expected InvalidHeader(\"BurrFilter layer params\"), got: {err:?}",
+    );
 }
 
 #[test]
@@ -1727,4 +1733,75 @@ fn the_bytes_a_build_writes_are_pinned() {
         3_493_293_976_891_526_240,
     ];
     assert_eq!(digests, pinned, "the wire bytes of a build changed");
+}
+
+/// Probes of a filter parsed once answer as the single probes do, for keys of
+/// the first layer, for those it bumped to a later one, and for absent ones.
+#[test]
+fn wire_probes_of_many_hashes_answer_as_single_probes() {
+    use super::wire::{BURR_FILTER_TYPE_BYTE, BURR_RETRIEVAL_TYPE_BYTE, WireProbes};
+    use super::{contains_hash_from_bytes, recover_value_from_bytes};
+
+    let hash = |i: u64| crate::hash::hash64(&i.to_le_bytes());
+    let present: Vec<u64> = (0..5_000).map(hash).collect();
+    let probed: Vec<u64> = (0..10_000).map(hash).collect();
+
+    let params = BurrParams::with_fp_rate(present.len(), 0.01).expect("params");
+    let filter = BurrBuilder::new(params)
+        .expect("builder")
+        .build_from_hashes(&present)
+        .expect("build");
+    assert!(filter.layer_count() > 1, "some keys are bumped");
+    let bytes = filter.to_wire_bytes();
+    let probes = WireProbes::<BURR_FILTER_TYPE_BYTE>::parse(&bytes).expect("a filter");
+    let aimed: Vec<_> = probed.iter().map(|&hash| probes.aim(hash)).collect();
+    for (&hash, aimed) in probed.iter().zip(&aimed) {
+        assert_eq!(
+            probes.contains(aimed).expect("sound"),
+            contains_hash_from_bytes(&bytes, hash).expect("sound"),
+        );
+    }
+
+    let values: Vec<u64> = (0..5_000).collect();
+    let locator = BurrBuilder::new(retrieval_params(present.len(), 24.0))
+        .expect("builder")
+        .build_from_hashes_with_values(&present, &values)
+        .expect("build");
+    assert!(locator.layer_count() > 1, "some keys are bumped");
+    let bytes = locator.to_wire_bytes();
+    let probes = WireProbes::<BURR_RETRIEVAL_TYPE_BYTE>::parse(&bytes).expect("a locator");
+    let aimed: Vec<_> = probed.iter().map(|&hash| probes.aim(hash)).collect();
+    for (&hash, aimed) in probed.iter().zip(&aimed) {
+        assert_eq!(
+            probes.recover(aimed).expect("sound"),
+            recover_value_from_bytes(&bytes, hash).expect("sound"),
+        );
+    }
+}
+
+/// A payload of the other kind, and one cut short, are refused when parsed.
+#[test]
+fn wire_probes_of_a_wrong_or_short_payload_are_refused() {
+    use super::wire::{BURR_FILTER_TYPE_BYTE, BURR_RETRIEVAL_TYPE_BYTE, WireProbes};
+
+    let hashes: Vec<u64> = (0..50_u64)
+        .map(|i| crate::hash::hash64(&i.to_le_bytes()))
+        .collect();
+    let params = BurrParams::with_fp_rate(hashes.len(), 0.01).expect("params");
+    let bytes = BurrBuilder::new(params)
+        .expect("builder")
+        .build_from_hashes(&hashes)
+        .expect("build")
+        .to_wire_bytes();
+    assert!(matches!(
+        WireProbes::<BURR_RETRIEVAL_TYPE_BYTE>::parse(&bytes),
+        Err(crate::Error::InvalidTag((
+            "FilterType",
+            BURR_FILTER_TYPE_BYTE
+        )))
+    ));
+    assert!(matches!(
+        WireProbes::<BURR_FILTER_TYPE_BYTE>::parse(&bytes[..super::wire::HEADER_LEN]),
+        Err(crate::Error::InvalidHeader("BurrFilter layer header"))
+    ));
 }

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026-present, Dmitry Prudnikov
 
-//! Read-prefetch hints for the BuRR query hot path.
+//! Read-prefetch hints for the point-read hot path.
 //!
-//! Each filter probe XOR-reduces a `[start, start + w)` window of coefficient
-//! words, where `start` is hash-derived (effectively random per probe), so the
-//! first access is a cold cache miss on essentially every check. Prefetching the
-//! window before the preceding threshold work overlaps that miss with useful
-//! computation. Mirrors the random-offset span prefetch RocksDB issues in its
-//! ribbon filter (`util/ribbon_impl.h` `PrefetchSegmentRange`).
+//! A filter probe reads a window of words at a hash-derived place, and so does
+//! a lookup in the block cache: effectively random addresses, whose first
+//! access is a cold cache miss on essentially every read. Asked for ahead, the
+//! miss overlaps the work before it, and the misses of many keys overlap each
+//! other.
 //!
 //! A prefetch is a pure hint: it never faults (even on an invalid address),
 //! never changes the result, and degrades to a no-op on targets without a
@@ -17,17 +16,17 @@
 //! a given binary); it is NOT a runtime-detected ISA feature, so there is no
 //! SIGILL risk: the x86_64 hint is SSE1, baseline on every x86_64 CPU.
 
-// These are bare hardware-hint wrappers on the filter probe hot path: a real
+// These are bare hardware-hint wrappers on the point-read hot path: a real
 // call would defeat the purpose, so force inlining.
 #![expect(
     clippy::inline_always,
-    reason = "bare prefetch-intrinsic wrappers on the probe hot path must inline"
+    reason = "bare prefetch-intrinsic wrappers on the read hot path must inline"
 )]
 
 /// Issues a read-prefetch hint (to all cache levels) for the cache line holding
 /// `ptr`. A no-op on targets without a prefetch intrinsic.
 #[inline(always)]
-pub(super) fn prefetch_read(ptr: *const u8) {
+pub(crate) fn prefetch_read(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
         // `_mm_prefetch` takes the hint as a const generic in current Rust (not a
@@ -67,15 +66,23 @@ pub(super) fn prefetch_read(ptr: *const u8) {
 }
 
 /// Prefetches the `byte_len`-byte span starting at `base`, one hint per 64-byte
-/// cache line, to overlap the cold first-access miss on the hash-random
-/// coefficient window. `base` may be computed with `wrapping_add` past the end
-/// of its allocation: a prefetch of an out-of-range address is harmless.
+/// cache line. `base` may be computed with `wrapping_add` past the end of its
+/// allocation: a prefetch of an out-of-range address is harmless.
 #[inline(always)]
-pub(super) fn prefetch_span(base: *const u8, byte_len: usize) {
+pub(crate) fn prefetch_span(base: *const u8, byte_len: usize) {
     const CACHE_LINE: usize = 64;
     let mut off = 0;
     while off < byte_len {
         prefetch_read(base.wrapping_add(off));
         off += CACHE_LINE;
     }
+}
+
+/// Prefetches `value` whole: unlike [`prefetch_span`], the line of its last
+/// byte too, which is one more where it does not start at a line's start.
+#[inline(always)]
+pub(crate) fn prefetch_value<T>(value: &T) {
+    let (base, len) = (core::ptr::from_ref(value).cast::<u8>(), size_of::<T>());
+    prefetch_span(base, len);
+    prefetch_read(base.wrapping_add(len.wrapping_sub(1)));
 }

@@ -93,6 +93,13 @@ pub(super) struct BlockRequest<'a> {
     pub(super) file: Arc<dyn FsFile>,
     pub(super) offset: u64,
     pub(super) buf: crate::fs::QueuedBuf,
+    /// The parts a single read issues this one in if it is cold
+    /// ([`crate::file::parts_of`]).
+    #[cfg_attr(
+        not(feature = "std"),
+        expect(dead_code, reason = "a read is issued in parts by threads")
+    )]
+    pub(super) parts: u8,
 }
 
 /// Work a read asks for that is not one block read: it may block, so its
@@ -189,7 +196,7 @@ pub(super) enum JobDone {
     #[cfg(feature = "columnar")]
     Loaded {
         index: usize,
-        entries: crate::Result<Vec<(usize, InternalValue)>>,
+        entries: crate::Result<Vec<(usize, crate::value::KeyVersion)>>,
     },
     Serial {
         result: crate::Result<super::tables_read::SerialLevel>,
@@ -379,8 +386,27 @@ pub(super) trait ReadSink<'a> {
     /// Takes a job the read asks for.
     fn job(&mut self, job: Job);
 
+    /// Tells that up to about `jobs` jobs are asked for from here on in this
+    /// pass, the next one among them.
+    fn expect_jobs(&mut self, jobs: usize) {
+        let _ = jobs;
+    }
+
+    /// Tells that up to `reads` block reads are about to be asked for.
+    fn expect_reads(&mut self, reads: usize) {
+        let _ = reads;
+    }
+
     /// Takes a block read the read asks for.
     fn read(&mut self, read: BlockRequest<'a>);
+
+    /// Whether the read may take a block the system holds in memory itself,
+    /// where it looks for it, instead of asking for its read. Only a driver
+    /// that would do the same work on the same thread says so: one that keeps
+    /// the work apart from the thread it resumes the read on does not.
+    fn reads_in_memory(&self) -> bool {
+        false
+    }
 
     /// Whether the read may lead the cold loads of the blocks it asks for,
     /// so a point read missing one meanwhile waits for it. Only a driver that

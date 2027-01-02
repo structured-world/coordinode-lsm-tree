@@ -10,6 +10,7 @@ use crate::{
     fs::{Fs, FsFile, ReadBuf, SyncMode},
     slice::UnfilledSlice,
 };
+use alloc::sync::Arc;
 #[cfg(feature = "std")]
 use std::io::Write;
 
@@ -623,6 +624,63 @@ fn would_wait(fd: i32, offset: u64, size: usize) -> bool {
     size > ASK_PIECE && crate::fs::is_cached(fd, offset + size / 2) == Some(false)
 }
 
+/// The `size` bytes of `file` at `offset` if the page cache holds every one of
+/// them and the backend can tell; `None` otherwise, having waited for nothing.
+/// Of a range it lacks, one the device takes at once is asked of it. `memory`
+/// makes the slice read into.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) fn read_if_held(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    memory: impl FnOnce(usize) -> UnfilledSlice,
+) -> Option<Slice> {
+    let fd = file.backing_fd()?;
+    if would_wait(fd, offset, size) {
+        return None;
+    }
+    let mut slice = memory(size);
+    let mut target = slice.target();
+    crate::fs::read_cached(fd, &mut target, offset);
+    if target.filled() != size {
+        return None;
+    }
+    // SAFETY: as in `read_exact_or`.
+    #[expect(unsafe_code, reason = "see safety")]
+    Some(unsafe { slice.assume_filled() })
+}
+
+/// Elsewhere nothing tells.
+#[cfg(not(all(feature = "std", target_os = "linux")))]
+pub(crate) fn read_if_held(
+    _file: &dyn FsFile,
+    _offset: u64,
+    _size: usize,
+    _memory: fn(usize) -> UnfilledSlice,
+) -> Option<Slice> {
+    None
+}
+
+/// The `size` bytes of `file` at `offset`, waiting for the device if need be;
+/// `None` if the read fails or the file ends first. `memory` makes the slice
+/// read into.
+pub(crate) fn read_whole(
+    file: &dyn FsFile,
+    offset: u64,
+    size: usize,
+    memory: fn(usize) -> UnfilledSlice,
+) -> Option<Slice> {
+    let mut slice = memory(size);
+    let mut target = slice.target();
+    file.read_at_buf(&mut target, offset).ok()?;
+    if target.filled() != size {
+        return None;
+    }
+    // SAFETY: as in `read_exact_or`.
+    #[expect(unsafe_code, reason = "see safety")]
+    Some(unsafe { slice.assume_filled() })
+}
+
 /// Reads into `target`, nothing of it filled yet, from `file` at `offset`, and
 /// calls `waits` as [`read_exact_or`] does. A file that ends first leaves
 /// `target` short.
@@ -630,7 +688,7 @@ fn would_wait(fd: i32, offset: u64, size: usize) -> bool {
 /// # Errors
 ///
 /// The read's error.
-fn fill_or(
+pub(crate) fn fill_or(
     file: &dyn FsFile,
     offset: u64,
     target: &mut ReadBuf<'_>,
@@ -656,14 +714,70 @@ fn fill_or(
 
 /// The most bytes asked of the device in one piece: the kernel reads no more
 /// of one request ahead than the device takes at once, and drops the rest.
-#[cfg(all(feature = "std", target_os = "linux"))]
-const ASK_PIECE: u64 = 512 << 10;
+pub(crate) const ASK_PIECE: u64 = 512 << 10;
+
+/// Asks the device for the `size` bytes of `file` at `offset`, which a read
+/// will want. Best effort: that read waits for what was not asked for.
+pub(crate) fn ask_ahead(file: &dyn FsFile, offset: u64, size: u64) {
+    let mut done = 0;
+    while done < size {
+        let piece = (size - done).min(ASK_PIECE);
+        let asked = match offset.checked_add(done) {
+            Some(at) => file.prefetch(at, piece),
+            // Past every file: the read itself says so.
+            None => return,
+        };
+        if let Err(e) = asked {
+            log::debug!("read not asked for ahead: {e}");
+            return;
+        }
+        done += piece;
+    }
+}
+
+/// Asks the device for `reads`, each a file, an offset and a size, as
+/// [`ask_ahead`] does, those that lie one after another as one: a device
+/// charges a request far more than its bytes. `waiting` is the read about to
+/// wait, asked for only with the one right behind it.
+pub(crate) fn ask_ahead_of<'f>(
+    waiting: (&'f Arc<dyn FsFile>, u64, u64),
+    reads: impl Iterator<Item = (&'f Arc<dyn FsFile>, u64, u64)>,
+) {
+    let (mut file, mut offset, mut size) = waiting;
+    let mut alone = true;
+    for next in reads {
+        if Arc::ptr_eq(file, next.0) && offset.checked_add(size) == Some(next.1) {
+            size += next.2;
+        } else {
+            if !alone {
+                ask_ahead(file.as_ref(), offset, size);
+            }
+            (file, offset, size) = next;
+        }
+        alone = false;
+    }
+    if !alone {
+        ask_ahead(file.as_ref(), offset, size);
+    }
+}
 
 /// Whether a read of `size` bytes is issued in parts when it is cold, as
 /// `cold` says of the device under the file.
 #[cfg(feature = "std")]
 pub(crate) const fn may_split(size: usize, cold: crate::table::util::ColdReads) -> bool {
     cold.parts > 1 && size >= SPLIT_MIN
+}
+
+/// The parts a read of `size` bytes is issued in when it is cold: one where it
+/// is not to be split (see [`may_split`]).
+pub(crate) const fn parts_of(size: usize, cold: crate::table::util::ColdReads) -> u8 {
+    if may_split(size, cold) { cold.parts } else { 1 }
+}
+
+/// Without `std` no read is issued in parts.
+#[cfg(not(feature = "std"))]
+pub(crate) const fn may_split(_size: usize, _cold: crate::table::util::ColdReads) -> bool {
+    false
 }
 
 /// [`read_exact`], issued in `parts` parts (see [`fill_split`]).

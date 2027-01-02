@@ -53,10 +53,39 @@ impl HeldBlock<'_> {
     }
 }
 
-/// A row lookup aimed at its entry (see [`ShardedCache::place`]).
+/// A block lookup aimed at its entry (see [`ShardedCache::aim`]).
+pub(crate) struct AimedBlock<'a>(crate::sharded_cache::Aimed<'a, CacheKey, Item>);
+
+impl<'a> AimedBlock<'a> {
+    /// Asks for the memory of the entry.
+    #[inline]
+    pub(crate) fn ask(&self) {
+        self.0.ask();
+    }
+
+    /// Holds the block where the cache holds it, counting a hit.
+    #[inline]
+    pub(crate) fn held(&self) -> Option<HeldBlock<'a>> {
+        self.0.get_held().map(HeldBlock)
+    }
+}
+
+/// A row lookup aimed at its entry (see [`ShardedCache::aim`]).
 pub(crate) struct AimedRow<'a>(crate::sharded_cache::Aimed<'a, CacheKey, Item>);
 
 impl AimedRow<'_> {
+    /// Asks for the memory of the entry.
+    #[inline]
+    pub(crate) fn ask(&self) {
+        self.0.ask();
+    }
+
+    /// The row, if it is one of `user_key`.
+    #[inline]
+    pub(crate) fn get(&self, user_key: &[u8]) -> Option<crate::value::KeyVersion> {
+        self.take(user_key, crate::value::KeyVersion::of)
+    }
+
     /// What `take` takes of the row where the cache holds it, if it is one of
     /// `user_key`.
     #[inline]
@@ -326,6 +355,9 @@ pub struct Cache {
     /// The chunked values being read in order by ranges, to read ahead of
     /// those reads. Only a read that goes to the file consults it.
     streams: crate::vlog::read_streams::ReadStreams,
+    /// How long the reads of batches have found what they ask for in the page
+    /// cache.
+    held_streak: crate::held_reads::HeldStreak,
 }
 
 /// What the reads of the value whose head lies at `head` are followed by.
@@ -727,6 +759,7 @@ impl Cache {
                 rustc_hash::FxBuildHasher,
             ),
             streams: crate::vlog::read_streams::ReadStreams::new(),
+            held_streak: crate::held_reads::HeldStreak::default(),
         }
     }
 
@@ -769,6 +802,12 @@ impl Cache {
     /// lies at `head`, about to be read, which nothing asked for.
     pub(crate) fn chunks_found_held(&self, vlog_id: crate::TreeId, head: BlobFrameAt, last: u32) {
         self.streams.found_held(stream_of(vlog_id, head), last);
+    }
+
+    /// How long the reads of batches have found what they ask for in the page
+    /// cache.
+    pub(crate) fn held_streak(&self) -> &crate::held_reads::HeldStreak {
+        &self.held_streak
     }
 
     /// Records that a file refused a read that does not wait (see
@@ -1487,6 +1526,15 @@ impl Cache {
         Some(HeldBlock(held))
     }
 
+    /// Aims a lookup at the block a touching [`Self::held_block`] holds.
+    #[inline]
+    pub(crate) fn aim_block(&self, id: GlobalTableId, offset: BlockOffset) -> AimedBlock<'_> {
+        AimedBlock(
+            self.data
+                .aim((TAG_BLOCK, id.tree_id(), id.table_id(), *offset).into()),
+        )
+    }
+
     /// The decoded directory of the row group at `offset`, with its block's
     /// on-disk length, when it is cached. `touch` says whether the lookup may
     /// promote the entry and count as a hit, as [`Self::get_block`] does, or
@@ -1726,6 +1774,16 @@ impl Cache {
                 .place((TAG_ROW, id.tree_id(), id.table_id(), key_hash).into()),
         );
         place.take(user_key, take).ok_or(place)
+    }
+
+    /// Aims a lookup at the row [`Self::get_row`] reads, asking for the
+    /// memory it starts at.
+    #[inline]
+    pub(crate) fn aim_row(&self, id: GlobalTableId, key_hash: u64) -> AimedRow<'_> {
+        AimedRow(
+            self.data
+                .aim((TAG_ROW, id.tree_id(), id.table_id(), key_hash).into()),
+        )
     }
 
     /// Caches the resolved point-read result (`user_key`, `seqno`,

@@ -178,7 +178,7 @@ impl BurrFilter {
             // the hash-random cold miss on them overlaps the is_bumped work. A
             // hint only: the result is unchanged.
             let columns = equation.start / SEGMENT_ROWS * usize::from(self.params.r) * 8;
-            super::prefetch::prefetch_span(
+            crate::prefetch::prefetch_span(
                 layer.z.as_ptr().wrapping_add(columns),
                 usize::from(self.params.r) * 16,
             );
@@ -241,7 +241,7 @@ impl BurrFilter {
             // Prefetch the band's column words before the threshold check so
             // the cold miss on them overlaps the is_bumped work.
             let columns = equation.start / SEGMENT_ROWS * usize::from(self.params.r) * 8;
-            super::prefetch::prefetch_span(
+            crate::prefetch::prefetch_span(
                 layer.z.as_ptr().wrapping_add(columns),
                 usize::from(self.params.r) * 16,
             );

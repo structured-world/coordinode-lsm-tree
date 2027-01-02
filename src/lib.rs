@@ -291,6 +291,9 @@ mod row_gate;
 /// shared by many readers reads and decodes it once.
 mod inflight;
 
+/// Reads a batch makes of bytes the page cache likely holds.
+mod held_reads;
+
 #[doc(hidden)]
 pub mod checksum;
 
@@ -416,6 +419,7 @@ pub mod mvcc_stream;
 mod key_domain;
 mod path;
 mod pinnable_slice;
+mod prefetch;
 mod prefix;
 
 #[doc(hidden)]

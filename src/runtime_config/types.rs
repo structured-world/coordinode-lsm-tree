@@ -927,16 +927,23 @@ pub struct RuntimeConfig {
     /// The most threads one read runs on, the caller's own among them; one, or
     /// zero, for reads that start none.
     ///
-    /// A cold read of a value or block of 1 MiB or more starts threads, for as
-    /// long as it lasts: it is issued as several requests at once, up to four,
-    /// on a device found to reward it.
+    /// Two reads start threads, for as long as they last:
+    ///
+    /// - A cold read of a value or block of 1 MiB or more is issued as several
+    ///   requests at once, up to four, on a device found to reward it.
+    /// - A batch (`multi_get`) of values of 64 KiB and more, kept in blob files
+    ///   and held by the system's page cache, is copied out of it and checked
+    ///   by several threads: one more for each 2 MiB, and only while the system
+    ///   has idle processors for them (Linux).
     ///
     /// More threads shorten such reads and cost processor time that other work
     /// of the machine would have had; the bytes read and the values returned
     /// are the same. Lower it where the processors are shared with other
     /// services or a tree should not take more than its callers' own threads.
-    /// Above four it changes nothing. Each read has the threads for itself: with
-    /// many callers at once there may be as many times more.
+    /// Raise it where batches of large values are read by few callers on a
+    /// machine with many processors. Each read has the threads for itself: with
+    /// many callers at once there may be as many times more, but for the
+    /// copying, which looks for idle processors first.
     ///
     /// Takes effect on the next read. Unused without the `std` feature.
     /// Default: [`Self::DEFAULT_READ_THREADS`].

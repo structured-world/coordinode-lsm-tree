@@ -45,6 +45,32 @@ fn read_from_a_file_shorter_than_the_block_fails_as_eof() {
     assert!(buf.into_slice().is_none());
 }
 
+/// So does a read that tells before it waits.
+#[test]
+fn read_from_or_of_a_file_shorter_than_the_block_fails_as_eof() {
+    let file = file_of(b"abc");
+    let mut buf = QueuedBuf::new(8);
+    let err = buf
+        .read_from_or(file.as_ref(), 0, |_| {})
+        .expect_err("the file ends at 3 bytes");
+    assert_eq!(err.kind(), crate::io::ErrorKind::UnexpectedEof);
+    assert_eq!(buf.filled_bytes(), b"abc");
+}
+
+/// What a destination was filled with is not counted by a buffer that has no
+/// memory yet: the bytes were written elsewhere.
+#[test]
+fn a_buffer_without_memory_counts_no_progress_of_another() {
+    let mut other = QueuedBuf::new(4);
+    let mut block = other.block_buf();
+    block.append(b"abcd");
+    let progress = block.progress();
+    let mut buf = QueuedBuf::new(4);
+    buf.settle(&progress);
+    assert_eq!(buf.filled(), 0);
+    assert!(buf.storage.is_none());
+}
+
 /// A read resumed past the bytes already filled reads on from there.
 #[test]
 fn read_from_resumes_past_the_filled_part() {
@@ -138,11 +164,35 @@ fn advance_stops_at_the_bytes_known_written() {
 /// submitted.
 #[test]
 fn a_short_buffer_keeps_its_bytes_in_place_when_moved() {
-    let buf = QueuedBuf::new(4);
+    let mut buf = QueuedBuf::new(4);
     let at = buf.addr();
     let mut held = vec![buf];
-    let moved = held.pop().expect("held");
+    let mut moved = held.pop().expect("held");
     assert_eq!(moved.addr(), at);
+}
+
+/// A buffer waiting for its read holds no memory: the reads of a batch a queue
+/// carries out one after the other then take, each, the memory the one before
+/// gave back, and not a buffer apiece from the start.
+#[test]
+fn a_buffer_no_read_has_reached_holds_no_memory() {
+    let mut buf = QueuedBuf::new(4096);
+    assert_eq!(buf.capacity(), 4096);
+    assert_eq!(buf.filled_bytes(), b"");
+    assert!(!buf.is_full());
+    assert!(buf.storage.is_none());
+    buf.fill_with(|block| block.append(b"abc"));
+    assert!(buf.storage.is_some());
+    assert_eq!(buf.filled_bytes(), b"abc");
+}
+
+/// An empty read is filled from the start, and is an empty block without a
+/// read ever reaching it.
+#[test]
+fn an_empty_buffer_is_an_empty_block_without_a_read() {
+    let buf = QueuedBuf::new(0);
+    assert!(buf.is_full());
+    assert_eq!(buf.into_slice().as_deref(), Some(&b""[..]));
 }
 
 /// The block shares the read's allocation: turning the buffer into the

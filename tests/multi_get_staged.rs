@@ -6,8 +6,8 @@ use lsm_tree::{
     AbstractTree, AnyTree, Cache, Config, SeqNo, SequenceNumberCounter, Slice,
     config::{BlockSizePolicy, CompressionPolicy, LocatorPolicy, PinningPolicy},
     fs::{
-        BlockRead, Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, QueuedRead, ReadDone,
-        ReadQueue, ReadWake, StdFs,
+        BlockRead, FaultFs, Fs, FsDirEntry, FsFile, FsMetadata, FsOpenOptions, QueuedRead,
+        ReadDone, ReadQueue, ReadWake, StdFs,
     },
     io,
     runtime_config::RuntimeConfig,
@@ -48,6 +48,13 @@ impl Record {
     }
 }
 
+/// Opens a [`StdFs`] file that lends no descriptor: bytes the page cache holds
+/// are otherwise read through it, past the batches and queues these backends
+/// watch.
+fn open_lending_no_descriptor(path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
+    FaultFs::new(StdFs).open(path, opts)
+}
+
 /// A backend recording every batched read, delegating to [`StdFs`].
 struct StageFs(Record);
 
@@ -71,7 +78,7 @@ impl Fs for StageFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -275,6 +282,43 @@ fn a_cold_level_is_read_in_as_many_batches_whatever_its_table_count() -> lsm_tre
                 "{what}: the present keys resolve, the absent ones do not"
             );
         }
+    }
+    Ok(())
+}
+
+/// A cold batch reads no more of the file than the single reads of its keys:
+/// where a table has a locator, no index block, among several runs and in one.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_cold_batch_reads_no_index_block_where_a_locator_names_the_data() -> lsm_tree::Result<()> {
+    for tables in [1, 4] {
+        let dir = tempfile::tempdir()?;
+        let record = Record::default();
+        let (tree, keys) = tree(dir.path(), Shape::Whole, tables, 0, &record)?;
+        // The absent keys may pass a filter, and are then looked for through
+        // the index by either read.
+        let keys: Vec<String> = keys.into_iter().filter(|key| !key.ends_with('x')).collect();
+        let read = || {
+            let metrics = tree.metrics();
+            (
+                metrics.filter_block_io(),
+                metrics.index_block_io(),
+                metrics.data_block_io(),
+            )
+        };
+        let start = read();
+        let values = tree.multi_get(&keys, SeqNo::MAX)?;
+        let of_batch = read();
+        assert_eq!(values, one_by_one(&tree, &keys)?);
+        let of_gets = read();
+        assert!(values.iter().all(Option::is_some));
+        assert_eq!(of_batch.1 - start.1, 0, "{tables} tables: index bytes");
+        assert!(of_batch.2 > start.2, "{tables} tables: data read");
+        assert!(
+            of_batch.0 - start.0 <= of_gets.0 - of_batch.0
+                && of_batch.2 - start.2 <= of_gets.2 - of_batch.2,
+            "{tables} tables: the batch read {start:?}..{of_batch:?}, the gets up to {of_gets:?}"
+        );
     }
     Ok(())
 }
@@ -526,6 +570,79 @@ fn a_read_failing_at_any_stage_under_fault_injection_still_answers() -> lsm_tree
     for skip in 0..count as u64 {
         let (_, agree) = reads(Some(skip))?;
         assert!(agree, "read {skip} of {count} failed");
+    }
+    Ok(())
+}
+
+/// A level left to the serial path answers what the batched read would have:
+/// the newest of the versions two level-0 runs hold of a key, and the keys a
+/// deeper level of one run holds, whichever read of the batch fails.
+#[test]
+fn levels_read_serially_after_a_failure_answer_the_newest_versions() -> lsm_tree::Result<()> {
+    use lsm_tree::fs::{Fault, FaultFs, FaultOp, FaultRule};
+
+    let dir = tempfile::tempdir()?;
+    let config = |fs: Arc<dyn Fs>| {
+        Config::new(
+            dir.path(),
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(fs)
+        .use_cache(Arc::new(Cache::with_capacity_bytes(0)))
+        .filter_block_pinning_policy(PinningPolicy::all(false))
+        .index_block_pinning_policy(PinningPolicy::all(false))
+    };
+    let written = [
+        [("a", "bottom"), ("c", "bottom"), ("e", "bottom")],
+        [("a", "older"), ("b", "older"), ("d", "older")],
+        [("a", "newer"), ("b", "newer"), ("d", "newer")],
+    ];
+    {
+        let tree = config(Arc::new(StdFs)).open()?;
+        for (seqno, rows) in (1..).zip(written) {
+            for (key, value) in rows {
+                tree.insert(key, value, seqno);
+            }
+            tree.flush_active_memtable(0)?;
+            if seqno == 1 {
+                tree.major_compact(u64::MAX, 0)?;
+            }
+        }
+    }
+    let faulty = FaultFs::new(StdFs);
+    let injector = faulty.injector();
+    let tree = config(Arc::new(faulty)).open()?;
+    assert_eq!(tree.l0_run_count(), 2, "the case under test");
+
+    let keys = ["a", "b", "bb", "c", "d", "e", "f"];
+    let expected = [
+        Some("newer"),
+        Some("newer"),
+        None,
+        Some("bottom"),
+        Some("newer"),
+        Some("bottom"),
+        None,
+    ];
+    let before = injector.read_count();
+    tree.multi_get(keys, SeqNo::MAX)?;
+    let count = (injector.read_count() - before) as u64;
+    assert!(count > 2, "a cold read reads every level, got {count}");
+    for skip in 0..count {
+        injector.arm(
+            FaultRule::new(
+                FaultOp::ReadAt,
+                Fault::Error(io::ErrorKind::PermissionDenied),
+            )
+            .skip(skip)
+            .once(),
+        );
+        let values = tree.multi_get(keys, SeqNo::MAX)?;
+        injector.clear();
+        let values: Vec<_> = values.iter().map(Option::as_deref).collect();
+        let expected: Vec<_> = expected.iter().map(|v| v.map(str::as_bytes)).collect();
+        assert_eq!(values, expected, "read {skip} of {count} failed");
     }
     Ok(())
 }
@@ -817,7 +934,7 @@ impl Fs for SlowFirstFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -861,8 +978,11 @@ fn a_table_moves_on_while_a_slower_file_of_its_stage_is_read() -> lsm_tree::Resu
     let dir = tempfile::tempdir()?;
     let seen = Arc::new(Mutex::new(SlowFirst::default()));
     let fs: Arc<dyn Fs> = Arc::new(SlowFirstFs(Arc::clone(&seen)));
-    // No cache, so every table's index is read in a stage after its filter.
-    let (tree, keys) = tree_on(dir.path(), Shape::Whole, 4, 0, &fs)?;
+    // No cache and no locator, so every table's index is read in a stage after
+    // its filter.
+    let (tree, keys) = tree_tuned(dir.path(), Shape::Whole, 4, 0, &fs, &|config| {
+        config.locator_policy(LocatorPolicy::disabled())
+    })?;
     *seen.lock().unwrap_or_else(PoisonError::into_inner) = SlowFirst::default();
 
     let values = tree.multi_get(&keys, SeqNo::MAX)?;
@@ -1072,7 +1192,7 @@ impl Fs for HoldingFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -1145,7 +1265,7 @@ impl Fs for WakeFs {
     }
 
     fn open(&self, path: &Path, opts: &FsOpenOptions) -> io::Result<Box<dyn FsFile>> {
-        StdFs.open(path, opts)
+        open_lending_no_descriptor(path, opts)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -1900,32 +2020,126 @@ fn a_snapshot_older_than_part_of_the_level_reads_only_the_tables_it_sees() -> ls
     Ok(())
 }
 
-/// A table whose file cannot be opened for its stages is read through the
-/// serial path instead, and the batch answers as a key-by-key read does.
+/// Whichever file a batch opens cannot be opened that once, for the stages of a
+/// table or for its data blocks, what it was for is read through the serial
+/// path instead, and the batch answers as a key-by-key read does.
 #[test]
-fn a_table_that_cannot_be_opened_for_its_stages_is_read_serially() -> lsm_tree::Result<()> {
+fn a_table_that_cannot_be_opened_once_is_read_serially() -> lsm_tree::Result<()> {
     use lsm_tree::fs::{Fault, FaultFs, FaultOp, FaultRule};
 
     const TABLES: u32 = 4;
     for shape in SHAPES {
-        let dir = tempfile::tempdir()?;
-        let faulty = FaultFs::new(StdFs);
-        let injector = faulty.injector();
-        let fs: Arc<dyn Fs> = Arc::new(faulty);
-        // A descriptor cache of one, so the staged read opens the files itself.
-        let (tree, keys) = tree_tuned(dir.path(), shape, TABLES, LARGE_CACHE, &fs, &|config| {
-            config.use_descriptor_table(Some(Arc::new(lsm_tree::DescriptorTable::new(1))))
-        })?;
-        injector.arm(
-            FaultRule::new(FaultOp::Open, Fault::Error(io::ErrorKind::PermissionDenied))
-                .on_path("tables")
-                .once(),
-        );
+        // The open to fail, none the first time: how many there are is told by
+        // that read.
+        let mut opens = 0;
+        let mut failing = None;
+        loop {
+            let dir = tempfile::tempdir()?;
+            let faulty = FaultFs::new(StdFs);
+            let injector = faulty.injector();
+            let fs: Arc<dyn Fs> = Arc::new(faulty);
+            // A descriptor cache of one, so the staged read opens the files
+            // itself.
+            let (tree, keys) =
+                tree_tuned(dir.path(), shape, TABLES, LARGE_CACHE, &fs, &|config| {
+                    config.use_descriptor_table(Some(Arc::new(lsm_tree::DescriptorTable::new(1))))
+                })?;
+            injector.clear();
+            if let Some(nth) = failing {
+                injector.arm(
+                    FaultRule::new(FaultOp::Open, Fault::Error(io::ErrorKind::PermissionDenied))
+                        .on_path("tables")
+                        .skip(nth)
+                        .once(),
+                );
+            }
 
-        let values = tree.multi_get(&keys, SeqNo::MAX)?;
-        injector.clear();
-        assert_eq!(values, one_by_one(&tree, &keys)?, "{shape:?}");
+            let values = tree.multi_get(&keys, SeqNo::MAX)?;
+            if failing.is_none() {
+                opens = injector.open_count() as u64;
+                assert!(opens >= u64::from(TABLES), "{shape:?}: {opens} opens");
+            }
+            injector.clear();
+            assert_eq!(values, one_by_one(&tree, &keys)?, "{shape:?}, {failing:?}");
+
+            let next = failing.map_or(0, |nth| nth + 1);
+            if next == opens {
+                break;
+            }
+            failing = Some(next);
+        }
     }
+    Ok(())
+}
+
+/// A table kept back by the metadata budget, and by the descriptor cap once the
+/// tables after it took the places, is read when those are over; a block
+/// another read cached while it waited is not read again.
+#[test]
+fn a_table_kept_back_takes_the_blocks_cached_while_it_waited() -> lsm_tree::Result<()> {
+    use lsm_tree::resumable::Step;
+
+    // Small, past the budget by its filter alone, small.
+    const ROWS: [u32; 3] = [200, 20_000, 200];
+    let key = |table: usize, row: u32| format!("t{table}r{row:05}");
+    let config = |dir: &Path| {
+        Config::new(
+            dir,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_shared_fs(Arc::new(FaultFs::new(StdFs)))
+        .use_cache(Arc::new(Cache::with_capacity_bytes(LARGE_CACHE)))
+        .use_descriptor_table(Some(Arc::new(lsm_tree::DescriptorTable::new(2))))
+        .filter_block_pinning_policy(PinningPolicy::all(false))
+        .index_block_pinning_policy(PinningPolicy::all(false))
+        .locator_policy(LocatorPolicy::disabled())
+        .multi_get_metadata_budget(8 << 10)
+    };
+    let dir = tempfile::tempdir()?;
+    {
+        let tree = config(dir.path()).open()?;
+        for (table, rows) in ROWS.into_iter().enumerate() {
+            for row in 0..rows {
+                tree.insert(key(table, row), key(table, row), 0);
+            }
+            tree.flush_active_memtable(0)?;
+        }
+    }
+    let keys: Vec<String> = (0..ROWS.len())
+        .flat_map(|table| [10, 90, 150].map(|row| key(table, row)))
+        .collect();
+
+    let mut largest_read = [0; 2];
+    for beside in [false, true] {
+        let tree = config(dir.path()).open()?;
+        let mut step = tree.start_multi_get(keys.iter().map(String::as_str), SeqNo::MAX)?;
+        if beside {
+            assert!(tree.get(key(1, 10), SeqNo::MAX)?.is_some());
+        }
+        let found = loop {
+            let mut read = match step {
+                Step::Done(found) => break found?,
+                Step::Pending(read) => read,
+            };
+            for job in read.take_jobs() {
+                read.complete_job(job.run());
+            }
+            for mut request in read.take_reads() {
+                let largest = &mut largest_read[usize::from(beside)];
+                *largest = request.buf.capacity().max(*largest);
+                let result = request.buf.read_from(request.file.as_ref(), request.offset);
+                read.complete_read(request.tag, result, request.buf);
+            }
+            step = read.resume();
+        };
+        for (key, found) in keys.iter().zip(&found) {
+            assert_eq!(found.as_deref(), Some(key.as_bytes()), "beside {beside}");
+        }
+    }
+    let [alone, beside] = largest_read;
+    assert!(alone > 8 << 10, "the filter kept back is read: {alone}");
+    assert!(beside < 8 << 10, "it was cached meanwhile: {beside}");
     Ok(())
 }
 
@@ -1944,9 +2158,10 @@ fn two_backend_tree(
             SequenceNumberCounter::default(),
         )
         .with_shared_fs(Arc::clone(primary))
-        // No cache, so every table's index is read in a stage after its
-        // filter.
+        // No cache and no locator, so every table's index is read in a stage
+        // after its filter.
         .use_cache(Arc::new(Cache::with_capacity_bytes(0)))
+        .locator_policy(LocatorPolicy::disabled())
         .filter_block_pinning_policy(PinningPolicy::all(false))
         .index_block_pinning_policy(PinningPolicy::all(false));
         if route {

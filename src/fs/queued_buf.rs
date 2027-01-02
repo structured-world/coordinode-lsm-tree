@@ -14,6 +14,11 @@ use core::mem::MaybeUninit;
 /// unzeroed, which a read fills in place and which then becomes the block's
 /// [`Slice`] without a copy.
 ///
+/// The memory is taken when the read reaches the buffer, not when the buffer
+/// is made: a queue that reads one block after the other then reads each into
+/// the memory the one before gave back, which is still in the processor's
+/// cache, and holds no memory for the reads still waiting.
+///
 /// It keeps count of how much of it is initialized and how much was filled,
 /// as a [`BlockBuf`] does, and fills only through one: see
 /// [`fill_with`](Self::fill_with).
@@ -29,7 +34,11 @@ use core::mem::MaybeUninit;
 /// assert_eq!(buf.into_slice().as_deref(), Some(&b"hello"[..]));
 /// ```
 pub struct QueuedBuf {
-    storage: Storage,
+    /// `None` until something asks to write the bytes.
+    storage: Option<Storage>,
+    /// Makes them.
+    memory: fn(usize) -> UnfilledSlice,
+    len: usize,
     /// The bytes from the start known to be initialized.
     init: usize,
     filled: usize,
@@ -44,6 +53,14 @@ enum Storage {
 }
 
 impl Storage {
+    fn of(slice: UnfilledSlice) -> Self {
+        if slice.bytes_move_with_it() {
+            Self::Boxed(Box::new(slice))
+        } else {
+            Self::Direct(slice)
+        }
+    }
+
     fn get(&self) -> &UnfilledSlice {
         match self {
             Self::Direct(slice) => slice,
@@ -62,15 +79,21 @@ impl Storage {
 impl QueuedBuf {
     /// A destination of `len` bytes, none of them written.
     #[must_use]
-    pub fn new(len: usize) -> Self {
-        let slice = UnfilledSlice::new(len);
-        let storage = if slice.bytes_move_with_it() {
-            Storage::Boxed(Box::new(slice))
-        } else {
-            Storage::Direct(slice)
-        };
+    pub const fn new(len: usize) -> Self {
+        Self::in_memory_of(UnfilledSlice::new, len)
+    }
+
+    /// [`Self::new`] for a value a batched read hands out: its memory serves
+    /// a later batch once the value is let go of.
+    pub(crate) const fn recycled(len: usize) -> Self {
+        Self::in_memory_of(UnfilledSlice::recycled, len)
+    }
+
+    const fn in_memory_of(memory: fn(usize) -> UnfilledSlice, len: usize) -> Self {
         Self {
-            storage,
+            storage: None,
+            memory,
+            len,
             init: 0,
             filled: 0,
         }
@@ -79,7 +102,7 @@ impl QueuedBuf {
     /// How many bytes the read wants.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.storage.get().uninit().len()
+        self.len
     }
 
     /// How many bytes have been written so far.
@@ -97,7 +120,10 @@ impl QueuedBuf {
     /// The bytes written so far: the whole block once [`is_full`](Self::is_full).
     #[must_use]
     pub fn filled_bytes(&self) -> &[u8] {
-        let bytes = self.storage.get().uninit();
+        let Some(storage) = &self.storage else {
+            return &[];
+        };
+        let bytes = storage.get().uninit();
         // SAFETY: the first `filled` bytes are initialized (`filled <= init`),
         // and `MaybeUninit<u8>` has the layout of `u8`.
         #[expect(unsafe_code, reason = "see safety")]
@@ -164,6 +190,56 @@ impl QueuedBuf {
         Ok(())
     }
 
+    /// [`Self::read_from`] for a buffer none of which is filled yet, which
+    /// calls `waits` before it waits for the device, as
+    /// [`crate::file::read_exact_or`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_from`].
+    pub(crate) fn read_from_or(
+        &mut self,
+        file: &dyn FsFile,
+        offset: u64,
+        waits: impl FnOnce(bool),
+    ) -> crate::io::Result<()> {
+        debug_assert_eq!(self.filled, 0, "the read starts at the first byte");
+        self.fill_with(|block| {
+            block.fill_unfilled(|target| crate::file::fill_or(file, offset, target, waits))
+        })?;
+        if !self.is_full() {
+            return Err(crate::io::Error::new(
+                crate::io::ErrorKind::UnexpectedEof,
+                "QueuedBuf::read_from_or: the file ends before the block does",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fills the buffer, none of it filled yet, as a single read takes a large
+    /// value or block: in `parts` parts if the page cache does not hold it, and
+    /// otherwise as [`Self::read_from`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_from`].
+    #[cfg(feature = "std")]
+    pub(crate) fn read_large_from(
+        &mut self,
+        file: &dyn FsFile,
+        offset: u64,
+        parts: u8,
+    ) -> crate::io::Result<()> {
+        debug_assert_eq!(self.filled, 0, "a large read starts at its first byte");
+        if !crate::file::is_cold(file, offset) {
+            return self.read_from(file, offset);
+        }
+        crate::file::fill_split(file, offset, self.uninit_mut(), parts)?;
+        self.filled = self.capacity();
+        self.init = self.filled;
+        Ok(())
+    }
+
     /// The buffer as a [`BlockBuf`], from where it stands. What is filled
     /// through it counts here once [`Self::settle`] is given its progress.
     pub(crate) fn block_buf(&mut self) -> BlockBuf<'_> {
@@ -174,7 +250,10 @@ impl QueuedBuf {
     /// Counts what a [`BlockBuf`] from [`Self::block_buf`] was filled with,
     /// if it is still over this buffer's memory.
     pub(crate) fn settle(&mut self, progress: &BlockProgress) {
-        let bytes = self.storage.get().uninit();
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let bytes = storage.get().uninit();
         if progress.at != bytes.as_ptr() || progress.len != bytes.len() {
             return;
         }
@@ -190,7 +269,7 @@ impl QueuedBuf {
     /// The caller must not read a byte of it before writing that byte, and
     /// must not use the pointer once this buffer is dropped or turned into a
     /// slice.
-    #[cfg(io_uring_fs)]
+    #[cfg(all(feature = "std", target_os = "linux"))]
     pub(crate) unsafe fn unfilled_ptr(&mut self) -> (*mut u8, usize) {
         let filled = self.filled;
         let rest = self.uninit_mut().get_mut(filled..).unwrap_or_default();
@@ -202,7 +281,7 @@ impl QueuedBuf {
     /// # Safety
     ///
     /// The `n` bytes after those filled so far must have been written.
-    #[cfg(io_uring_fs)]
+    #[cfg(all(feature = "std", target_os = "linux"))]
     pub(crate) unsafe fn assume_written(&mut self, n: usize) {
         let remaining = self.capacity() - self.filled;
         self.filled += n.min(remaining);
@@ -212,8 +291,8 @@ impl QueuedBuf {
     /// The address of the bytes, which stays put while the buffer moves: a
     /// queue tells its reads apart by it.
     #[cfg(feature = "std")]
-    pub(crate) fn addr(&self) -> usize {
-        self.storage.get().uninit().as_ptr() as usize
+    pub(crate) fn addr(&mut self) -> usize {
+        self.uninit_mut().as_ptr() as usize
     }
 
     /// The block, once the buffer is filled; `None` while it is not.
@@ -222,7 +301,11 @@ impl QueuedBuf {
         if !self.is_full() {
             return None;
         }
-        let slice = match self.storage {
+        // Full with no memory taken only when it wants no byte.
+        let storage = self
+            .storage
+            .unwrap_or_else(|| Storage::of((self.memory)(self.len)));
+        let slice = match storage {
             Storage::Direct(slice) => slice,
             Storage::Boxed(slice) => *slice,
         };
@@ -232,7 +315,10 @@ impl QueuedBuf {
     }
 
     fn uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        self.storage.get_mut().uninit_mut()
+        self.storage
+            .get_or_insert_with(|| Storage::of((self.memory)(self.len)))
+            .get_mut()
+            .uninit_mut()
     }
 }
 

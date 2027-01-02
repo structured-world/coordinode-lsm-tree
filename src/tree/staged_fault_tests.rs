@@ -108,3 +108,27 @@ fn an_index_handle_past_any_block_size_fails_the_batch_as_single_reads() -> crat
     crate::test_forge::forge_tli_mirrors_oversized_handles(&path, id)?;
     assert_batch_fails_as_single_reads(dir.path(), tree_with_whole_filters)
 }
+
+/// A tree whose filters and indexes are whole, and whose data blocks the index
+/// alone names.
+fn tree_with_whole_indexes(dir: &std::path::Path) -> crate::Result<AnyTree> {
+    Config::new(
+        dir,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .filter_block_pinning_policy(PinningPolicy::all(false))
+    .index_block_pinning_policy(PinningPolicy::all(false))
+    .locator_policy(crate::config::LocatorPolicy::disabled())
+    .open()
+}
+
+/// So does one whose index addresses data blocks past any block size: no
+/// buffer of that size is asked for.
+#[test]
+fn a_data_block_handle_past_any_block_size_fails_the_batch_as_single_reads() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, id) = write_table(dir.path(), tree_with_whole_indexes)?;
+    crate::test_forge::forge_tli_mirrors_oversized_handles(&path, id)?;
+    assert_batch_fails_as_single_reads(dir.path(), tree_with_whole_indexes)
+}

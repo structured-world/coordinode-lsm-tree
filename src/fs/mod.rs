@@ -92,7 +92,7 @@ pub use std_fs::StdFs;
 #[cfg(feature = "std")]
 pub(crate) use std_fs::is_cross_device;
 #[cfg(all(feature = "std", target_os = "linux"))]
-pub(crate) use std_fs::{is_cached, read_cached};
+pub(crate) use std_fs::{is_cached, read_cached, read_cached_into};
 
 #[cfg(io_uring_fs)]
 pub use io_uring_fs::{IoUringFs, is_io_uring_available};
@@ -1722,6 +1722,15 @@ pub struct ReadDone {
     note = "`Fs::read_queue` provides one for every backend; implement `ReadQueue` only for a backend that can take reads while others are in flight"
 )]
 pub trait ReadQueue {
+    /// Tells the queue that `reads` more are about to be submitted, so it can
+    /// make room for them at once rather than as they come. It is told nothing
+    /// by a caller that does not know, and may be given more or fewer.
+    ///
+    /// The default does nothing.
+    fn reserve(&mut self, reads: usize) {
+        let _ = reads;
+    }
+
     /// Queues `read`. A backend may issue it at once or hold it until the
     /// next [`wait`](Self::wait); either way the reads submitted between two
     /// waits travel together.
@@ -1798,6 +1807,194 @@ pub trait ReadQueue {
 pub trait ReadWake: Send + Sync {
     /// A read is ready to be handed over.
     fn wake(&self);
+}
+
+/// The [`ReadQueue`] of a backend that has no batched read of its own: a wait
+/// reads as many as it was asked for, one after another in the order they were
+/// submitted, and hands each over before it reads the next, while the
+/// processor still caches its bytes, with those one call brought along.
+///
+/// The first read the page cache does not hold asks the device for all those
+/// behind it before it waits, so their requests overlap its own; reads the
+/// page cache holds pay nothing for that.
+#[derive(Default)]
+struct ReadsInTurn {
+    submitted: alloc::collections::VecDeque<QueuedRead>,
+    /// How many of `submitted`, from the front, the device was asked for.
+    asked: usize,
+    /// Whether a read told not to wait was refused, as every other one would
+    /// be: none is told any more, as each costs a call that says nothing. Kept
+    /// for the queue, not for a file: a backend's files mostly share a system,
+    /// and where they do not only the overlap of this queue's reads is lost.
+    refused: bool,
+}
+
+/// The most bytes of reads that lie one after another brought at once out of
+/// the page cache: half the 256 KiB a core's own cache holds on the smallest
+/// servers, for the first of them to still be there when it is handed over.
+#[cfg(all(feature = "std", target_os = "linux"))]
+const HELD_RUN_BYTES: usize = 128 << 10;
+
+/// The most reads in such a run: as many blocks of 4 KiB as it has bytes for.
+#[cfg(all(feature = "std", target_os = "linux"))]
+const HELD_RUN_READS: usize = HELD_RUN_BYTES / (4 << 10);
+
+/// Reads what the page cache holds of `first` and of the reads `behind` that
+/// lie one after another right behind it, none of them begun, with one call
+/// that waits for nothing. Returns whether the file's system refuses such
+/// reads; `None` if nothing lies right behind `first` or it has no descriptor,
+/// and nothing was read.
+///
+/// Told for `first` alone, the kernel would ask the device for its bytes at
+/// once, and for those right behind it in a request of their own: two where
+/// one serves, which a device charges for far more than for the bytes.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn read_held_run(
+    first: &mut QueuedRead,
+    behind: &mut alloc::collections::VecDeque<QueuedRead>,
+) -> Option<bool> {
+    let fd = first.file.backing_fd()?;
+    let mut len = first.buf.capacity();
+    let mut count = 1;
+    for next in behind.iter().take(HELD_RUN_READS - 1) {
+        // No overflow: the run so far is within its bound, or is `first` alone,
+        // a buffer that fits memory.
+        let longer = len.checked_add(next.buf.capacity())?;
+        if longer > HELD_RUN_BYTES
+            || next.buf.filled() != 0
+            || !alloc::sync::Arc::ptr_eq(&first.file, &next.file)
+            || first.offset.checked_add(len as u64) != Some(next.offset)
+        {
+            break;
+        }
+        len = longer;
+        count += 1;
+    }
+    if count == 1 {
+        return None;
+    }
+
+    let mut spans = [libc::iovec {
+        iov_base: core::ptr::null_mut(),
+        iov_len: 0,
+    }; HELD_RUN_READS];
+    let run = core::iter::once(&mut *first).chain(behind.iter_mut());
+    for (span, read) in spans.iter_mut().zip(run.take(count)) {
+        // SAFETY: the kernel only writes the bytes, and they are counted
+        // filled below, as many as it reports written.
+        #[expect(unsafe_code, reason = "see safety")]
+        let (bytes, len) = unsafe { read.buf.unfilled_ptr() };
+        *span = libc::iovec {
+            iov_base: bytes.cast(),
+            iov_len: len,
+        };
+    }
+    // SAFETY: each span is the memory of a buffer of its own, which outlives
+    // the call.
+    #[expect(unsafe_code, reason = "see safety")]
+    let (mut got, refused) = unsafe { read_cached_into(fd, spans.get(..count)?, first.offset) };
+    for read in core::iter::once(first).chain(behind).take(count) {
+        let filled = got.min(read.buf.capacity());
+        // SAFETY: the kernel fills the spans in their order, and reports it
+        // wrote this many bytes of this one.
+        #[expect(unsafe_code, reason = "see safety")]
+        unsafe {
+            read.buf.assume_written(filled);
+        }
+        got -= filled;
+    }
+    Some(refused)
+}
+
+/// Elsewhere nothing tells.
+#[cfg(not(all(feature = "std", target_os = "linux")))]
+fn read_held_run(
+    _first: &mut QueuedRead,
+    _behind: &mut alloc::collections::VecDeque<QueuedRead>,
+) -> Option<bool> {
+    None
+}
+
+impl ReadQueue for ReadsInTurn {
+    fn reserve(&mut self, reads: usize) {
+        self.submitted.reserve(reads);
+    }
+
+    fn submit(&mut self, read: QueuedRead) {
+        self.submitted.push_back(read);
+    }
+
+    fn outstanding(&self) -> usize {
+        self.submitted.len()
+    }
+
+    fn wait(&mut self, min: usize, on_done: &mut dyn FnMut(ReadDone)) {
+        let mut handed = 0;
+        while let Some(mut read) = self
+            .submitted
+            .pop_front_if(|read| handed < min || read.buf.is_full())
+        {
+            handed += 1;
+            let Self {
+                submitted,
+                asked,
+                refused: refuses,
+            } = self;
+            // Whether those behind it are still to be asked for.
+            let first_to_wait = *asked == 0 && !*refuses && !submitted.is_empty();
+            *asked = asked.checked_sub(1).unwrap_or_default();
+            if read.buf.is_full() {
+                // Brought with one before it, or wanting no byte.
+                on_done(ReadDone {
+                    tag: read.tag,
+                    buf: read.buf,
+                    result: Ok(()),
+                });
+                continue;
+            }
+            let told = if !first_to_wait {
+                None
+            } else if read.buf.filled() == 0 {
+                read_held_run(&mut read, submitted)
+            } else {
+                // Brought in part, with one before it: it waits for the rest.
+                Some(false)
+            };
+            let QueuedRead {
+                tag,
+                file,
+                offset,
+                mut buf,
+            } = read;
+            let size = buf.capacity() as u64;
+            let mut ask = |refused: bool| {
+                // A system that cannot say what it holds would be asked at
+                // every read, held or not.
+                *refuses = refused;
+                if !refused {
+                    crate::file::ask_ahead_of(
+                        (&file, offset, size),
+                        submitted
+                            .iter()
+                            .map(|read| (&read.file, read.offset, read.buf.capacity() as u64)),
+                    );
+                    *asked = submitted.len();
+                }
+            };
+            let result = if buf.is_full() {
+                // Brought just now, with those right behind it.
+                Ok(())
+            } else if let Some(refused) = told {
+                ask(refused);
+                buf.read_from(file.as_ref(), offset)
+            } else if first_to_wait {
+                buf.read_from_or(file.as_ref(), offset, ask)
+            } else {
+                buf.read_from(file.as_ref(), offset)
+            };
+            on_done(ReadDone { tag, buf, result });
+        }
+    }
 }
 
 /// The [`ReadQueue`] of a backend that cannot take reads while others are in

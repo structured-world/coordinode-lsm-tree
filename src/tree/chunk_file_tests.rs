@@ -6,8 +6,59 @@ use super::chunk_order_tests::{ctx_for, tasks_for};
 use super::data_stage::ChunkRead;
 use super::read_job::{Job, JobDone, ReadWork};
 use crate::fs::{Fs, FsFile, FsOpenOptions, StdFs};
-use crate::{AbstractTree, Config, SequenceNumberCounter, value::InternalValue};
+use crate::{AbstractTree, Config, SequenceNumberCounter, value::KeyVersion};
 use alloc::sync::Arc;
+
+/// A chunk reads a table through the file its stages left open: it asks for no
+/// second open of it, and hands its read out on that file.
+#[test]
+fn a_chunk_of_a_table_whose_stages_left_its_file_open_opens_none() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let any = Config::new(
+        &folder,
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .open()?;
+    let crate::AnyTree::Standard(tree) = &any else {
+        panic!("a standard tree");
+    };
+    tree.insert("a", "value", 0);
+    tree.flush_active_memtable(0)?;
+
+    let version = tree.current_version();
+    let Some(level) = version.level(0) else {
+        panic!("level 0 exists");
+    };
+    let keys = ["a"];
+    let (mut tasks, task_keys) = tasks_for(level, b"a")?;
+    let [task] = tasks.as_mut_slice() else {
+        panic!("one block, in the table holding the key");
+    };
+    let left_open = task.table.open_file()?;
+    task.file = Some(Arc::clone(&left_open));
+
+    let mut carried = None;
+    let mut work = ReadWork::new();
+    let (mut chunk, asked) = ChunkRead::start(
+        &tasks,
+        &task_keys,
+        &[TaskBlock::Read],
+        &keys,
+        &mut carried,
+        &mut work,
+    )?;
+    assert_eq!(asked, 0, "no job is counted");
+    assert!(work.jobs.is_empty(), "no file is asked for");
+    assert_eq!(chunk.take_reads(&tasks, &mut carried, &mut work)?, 1);
+    assert!(
+        work.reads
+            .iter()
+            .all(|read| Arc::ptr_eq(&read.file, &left_open)),
+        "the read goes through the file left open"
+    );
+    Ok(())
+}
 
 /// A chunk that starts on a table other than the one the previous chunk
 /// carried over lets that file go before it asks for its own: the carried
@@ -84,7 +135,7 @@ fn a_chunk_on_another_table_closes_the_carried_file_before_asking_for_its_own() 
         };
         chunk.read(&tasks, &task_keys, read.tag, frame, &mut keep_room);
     }
-    let mut results: Vec<Option<InternalValue>> = alloc::vec![None];
+    let mut results: Vec<Option<KeyVersion>> = alloc::vec![None];
     chunk.finish(&tasks, &mut results, None)?;
     assert!(
         carried

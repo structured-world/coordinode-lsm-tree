@@ -470,6 +470,8 @@ pub(crate) struct ValueRead<'v> {
     pub(crate) offset: u64,
     pub(crate) len: usize,
     pub(crate) record: bool,
+    /// Whether it reads a block, which may hold other values of the batch.
+    pub(crate) in_block: bool,
     /// What a read of the value on its own claims its load as; `None` where
     /// it claims none, and this read then has nobody to share with.
     pub(crate) shared_as: Option<crate::cache::LoadIdentity>,
@@ -518,6 +520,10 @@ pub(crate) struct BlobSource {
     /// the device under the tree rewards, by the tree's runtime config when
     /// the read began.
     pub(crate) cold: crate::table::util::ColdReads,
+    /// The most threads one read runs on, by the tree's runtime config when
+    /// the read began.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pub(crate) read_threads: usize,
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
@@ -536,6 +542,8 @@ impl BlobSource {
             cache: Arc::clone(cache),
             fill: runtime.blob_cache_fill,
             cold: runtime.cold_reads(),
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            read_threads: runtime.read_threads,
             #[cfg(feature = "metrics")]
             metrics: Arc::clone(metrics),
         }
@@ -599,8 +607,8 @@ impl BlobSource {
         .ok_or_else(missing_indirection_blob)
     }
 
-    /// How a batched read gets the value the indirection `item` stands for in
-    /// `version`: from the cache, by reading the one frame of a blob file
+    /// How a batched read gets the value the indirection `item` of `key` stands
+    /// for in `version`: from the cache, by reading the one frame of a blob file
     /// that holds it, or on its own path through [`Self::value`] (a cell row,
     /// a chunked value, a reference the version does not hold, a malformed
     /// one), which also reports what is wrong with it. Nothing here blocks on
@@ -611,12 +619,13 @@ impl BlobSource {
     pub(crate) fn plan_value<'v>(
         &self,
         version: &'v Version,
-        item: &InternalValue,
+        key: &[u8],
+        item: &crate::value::KeyVersion,
     ) -> ValuePlan<'v> {
         use crate::cache::LoadIdentity;
         use crate::vlog::blob_file::{frame::FrameKind, reader};
 
-        if !item.key.value_type.is_indirection() {
+        if !item.value_type.is_indirection() {
             return ValuePlan::Alone;
         }
         let Ok(indirection) = BlobIndirection::decode_slice(&item.value) else {
@@ -637,7 +646,7 @@ impl BlobSource {
         if let Some(frame) = &cached
             && frame.header.kind != FrameKind::Head
         {
-            return match reader::value_in(frame, vhandle.index, &item.key.user_key) {
+            return match reader::value_in(frame, vhandle.index, key) {
                 Ok(value) => ValuePlan::Ready(value),
                 Err(_) => ValuePlan::Alone,
             };
@@ -652,10 +661,7 @@ impl BlobSource {
                 self.cache
                     .get_blob_record(self.tree_id, vhandle.frame_at(), vhandle.index)
             {
-                return match crate::vlog::blob_file::packed::cached_value(
-                    &record,
-                    &item.key.user_key,
-                ) {
+                return match crate::vlog::blob_file::packed::cached_value(&record, key) {
                     Ok(value) => ValuePlan::Ready(value),
                     Err(_) => ValuePlan::Alone,
                 };
@@ -669,6 +675,7 @@ impl BlobSource {
                 offset,
                 len: len as usize,
                 record: true,
+                in_block: false,
                 shared_as: Some(LoadIdentity::BlobFrame),
             });
         }
@@ -722,6 +729,10 @@ impl BlobSource {
             offset,
             len,
             record: false,
+            in_block: matches!(
+                indirection.stored,
+                crate::blob_tree::handle::Stored::InBlock(_)
+            ),
             shared_as,
         })
     }
@@ -1035,6 +1046,122 @@ impl BlobSource {
         key: &[u8],
     ) -> Option<UserValue> {
         crate::vlog::blob_file::reader::value_in(frame, index, key).ok()
+    }
+
+    /// The value of `key` that `read` reads through `file`, if the system
+    /// holds all of it in memory: read without waiting, and decoded, cached
+    /// and shared as a queued read of it is. A read that fails or does not
+    /// check out is `None` too, for the queued one to meet it again. A block read
+    /// is left in `block`, for the other values of the batch in it: the cache
+    /// may not keep it.
+    pub(crate) fn value_in_memory(
+        &self,
+        version: &Version,
+        key: &[u8],
+        read: &ValueRead<'_>,
+        file: &dyn crate::fs::FsFile,
+        held: &mut crate::held_reads::HeldReads,
+        block: &mut Option<crate::vlog::accessor::HeldFrame>,
+    ) -> Option<UserValue> {
+        let timer = Self::time_read(read);
+        let bytes = held.read(
+            self.cache.held_streak(),
+            self.cold.solid,
+            file,
+            read.offset,
+            read.len,
+            crate::slice::UnfilledSlice::recycled,
+        )?;
+        self.finish_in_memory(version, key, read, &bytes, timer, block)
+    }
+
+    /// [`Self::value_in_memory`] for a large value, read into what `memory`
+    /// makes: asking whether the system holds it is a small part of its read.
+    /// Not for a value in a block, which this does not hand back.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pub(crate) fn large_value_in_memory(
+        &self,
+        version: &Version,
+        key: &[u8],
+        read: &ValueRead<'_>,
+        file: &dyn crate::fs::FsFile,
+        memory: impl FnOnce() -> crate::slice::UnfilledSlice,
+    ) -> Option<UserValue> {
+        let timer = Self::time_read(read);
+        let bytes = crate::file::read_if_held(file, read.offset, read.len, |_| memory())?;
+        self.finish_in_memory(version, key, read, &bytes, timer, &mut None)
+    }
+
+    /// Times `read` from here on, for the estimate that decides whether misses
+    /// share loads: one that nobody shares is not timed, as a single read of
+    /// its value is not.
+    #[inline]
+    fn time_read(read: &ValueRead<'_>) -> Option<crate::inflight::LoadTimer> {
+        read.shared_as.map(|_| crate::Cache::time_load())
+    }
+
+    /// The value of `key` out of `bytes`, which `read` read out of memory. A
+    /// block goes to `block`, not back with the value: most values lie in none,
+    /// and the pair would be copied for each of them.
+    #[inline]
+    fn finish_in_memory(
+        &self,
+        version: &Version,
+        key: &[u8],
+        read: &ValueRead<'_>,
+        bytes: &crate::Slice,
+        timer: Option<crate::inflight::LoadTimer>,
+        block: &mut Option<crate::vlog::accessor::HeldFrame>,
+    ) -> Option<UserValue> {
+        self.count_issued(version, read);
+        let Some(timer) = timer else {
+            return self.finish_unshared(version, key, read.value_at(), bytes);
+        };
+        let lead = match self.claim_read(read) {
+            ValueTurn::Read(lead) => lead,
+            // The bytes are here: nothing is left to wait on another read for.
+            ValueTurn::Later(_) => None,
+        };
+        let (value, frame) = self
+            .finish_value(version, key, read.value_at(), bytes, lead)
+            .ok()?;
+        self.cache.record_batch_poll(timer, 1);
+        if read.in_block {
+            *block = frame;
+        }
+        value
+    }
+
+    /// [`Self::finish_value`] for bytes nobody shares and the cache does not
+    /// keep: a value alone in its frame is taken out of it where it is
+    /// decoded, with no frame handed on.
+    #[inline]
+    fn finish_unshared(
+        &self,
+        version: &Version,
+        key: &[u8],
+        read: ValueAt<'_>,
+        bytes: &crate::Slice,
+    ) -> Option<UserValue> {
+        use crate::vlog::blob_file::reader;
+
+        let (start, end) = read.blob_file.frame_span(read.vhandle.frame)?;
+        if bytes.len() as u64 != end - start {
+            // A head and the chunks after it.
+            return self.finish_value(version, key, read, bytes, None).ok()?.0;
+        }
+        let mut decoded = 0;
+        let frame =
+            reader::Reader::decode_at(read.blob_file, read.vhandle.frame, bytes, &mut decoded);
+        Accessor::new(
+            &version.blob_files,
+            self.fill,
+            #[cfg(feature = "metrics")]
+            Some(&self.metrics),
+        )
+        .count_decoded(decoded);
+        // A head read alone holds no value: it is read on its own path.
+        reader::value_in(&frame.ok()?, read.vhandle.index, key).ok()
     }
 
     /// Counts the read of `read`'s record as issued.

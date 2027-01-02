@@ -78,7 +78,6 @@ pub mod filter;
 pub(crate) mod packed;
 pub mod params;
 
-mod prefetch;
 pub(crate) mod threshold;
 pub(crate) mod wire;
 

@@ -221,13 +221,13 @@ fn checksum_with_zeroed_extents_is_that_of_the_punched_file() -> crate::Result<(
     Ok(())
 }
 
-/// A read of more than the device takes at once tells before any of it is
-/// brought in when the page cache does not hold it: asked to read without
-/// waiting, the kernel read a cold 2 MiB from the device, for 9 ms. Held, it is
-/// read and nothing is told.
+/// A read of more than the device takes at once that is to be made only if the
+/// page cache holds it neither waits for the device nor brings any of it in
+/// when it does not: asked to read without waiting, the kernel read a cold
+/// 2 MiB from the device, for 9 ms. Held, it is read either way.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_large_cold_read_tells_before_the_device_is_asked() -> crate::Result<()> {
+fn a_large_cold_read_that_is_not_to_wait_leaves_the_device_alone() -> crate::Result<()> {
     const LEN: usize = 2 << 20;
 
     // On the disk under the build's own folder: a memory file system keeps
@@ -251,13 +251,67 @@ fn a_large_cold_read_tells_before_the_device_is_asked() -> crate::Result<()> {
     };
 
     assert_eq!(held(), 0, "the case under test: nothing is held");
+    assert!(read_if_held(&file, 0, LEN, UnfilledSlice::new).is_none());
+    assert_eq!(held(), 0, "nothing was read");
+
     let mut when_told = None;
     let read = read_exact_or(&file, 0, LEN, |refused| when_told = Some((refused, held())))?;
     assert_eq!(when_told, Some((false, 0)), "told before anything was read");
     assert_eq!(*read, bytes[..]);
 
-    let read = read_exact_or(&file, 0, LEN, |_| panic!("nothing to wait for"))?;
+    let Some(read) = read_if_held(&file, 0, LEN, UnfilledSlice::new) else {
+        panic!("the read before left it in the page cache");
+    };
     assert_eq!(*read, bytes[..]);
+    read_exact_or(&file, 0, LEN, |_| panic!("nothing to wait for"))?;
+    Ok(())
+}
+
+/// Reads that lie one after another are asked for as one, in pieces the device
+/// takes at once; the read about to wait is not asked for alone, and nothing
+/// past the largest file position is.
+#[test]
+fn reads_ahead_are_asked_for_by_stretch_and_in_pieces() -> crate::Result<()> {
+    use crate::fs::{FaultFs, Fs, FsOpenOptions};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ahead.bin");
+    std::fs::write(&path, [1; 4_096])?;
+    let fs = FaultFs::new(StdFs);
+    let injector = fs.injector();
+    let file: Arc<dyn FsFile> = Arc::from(fs.open(&path, &FsOpenOptions::new().read(true))?);
+    let asked = |waiting: (u64, u64), reads: &[(u64, u64)]| {
+        injector.clear();
+        ask_ahead_of(
+            (&file, waiting.0, waiting.1),
+            reads.iter().map(|&(offset, size)| (&file, offset, size)),
+        );
+        injector.prefetches_for("ahead.bin")
+    };
+    assert_eq!(asked((0, 100), &[]), [], "it is read at once");
+    assert_eq!(asked((0, 100), &[(100, 50)]), [(0, 150)]);
+    assert_eq!(
+        asked((0, 100), &[(200, 50), (250, 50), (400, 9)]),
+        [(200, 100), (400, 9)]
+    );
+
+    injector.clear();
+    ask_ahead(&*file, 10, ASK_PIECE + 5);
+    assert_eq!(
+        injector.prefetches_for("ahead.bin"),
+        [(10, ASK_PIECE), (10 + ASK_PIECE, 5)]
+    );
+
+    // In memory, where no system refuses so high an offset itself.
+    let fs = FaultFs::new(crate::fs::MemFs::new());
+    let injector = fs.injector();
+    let options = FsOpenOptions::new().write(true).create(true);
+    let file = fs.open(std::path::Path::new("/high"), &options)?;
+    ask_ahead(&*file, u64::MAX - ASK_PIECE + 1, ASK_PIECE + 5);
+    assert_eq!(
+        injector.prefetches_for("high"),
+        [(u64::MAX - ASK_PIECE + 1, ASK_PIECE)]
+    );
     Ok(())
 }
 

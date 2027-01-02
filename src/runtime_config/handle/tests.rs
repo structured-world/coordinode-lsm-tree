@@ -314,6 +314,8 @@ fn the_cold_reads_word_follows_the_published_strategy_and_threads() {
     for strategy in [
         IoStrategy::for_scheduler(true).on_device(Some(false)),
         IoStrategy::for_scheduler(false).on_device(Some(true)),
+        // Differs from the one before by the device alone.
+        IoStrategy::for_scheduler(false).on_device(Some(false)),
         IoStrategy::NONE,
     ] {
         handle.set_io_strategy(strategy);

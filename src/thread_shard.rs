@@ -18,6 +18,16 @@ std::thread_local! {
     static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+/// Gives the calling thread, which has not asked for its shard yet, that of the
+/// thread it works for: what it leaves there is found by the one that stays.
+#[cfg(target_os = "linux")]
+pub(crate) fn work_in(shard: usize) {
+    SHARD.with(|own| {
+        debug_assert_eq!(own.get(), usize::MAX, "a thread keeps its shard");
+        own.set(shard);
+    });
+}
+
 /// The calling thread's shard, below [`SHARDS`], the same for its whole life.
 pub(crate) fn this_threads_shard() -> usize {
     SHARD.with(|shard| {

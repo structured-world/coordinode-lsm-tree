@@ -100,7 +100,7 @@ fn partitions(table: &Table) -> crate::Result<Vec<(UserKey, FilterBlock)>> {
         let handle = index.handle(at).expect("a partition below the count");
         let end = index.end_key(at).expect("a partition below the count");
         let block = table.load_block(
-            &handle,
+            handle,
             BlockType::Filter,
             CompressionType::None,
             #[cfg(zstd_any)]

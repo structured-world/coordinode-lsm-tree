@@ -4,17 +4,18 @@
 //! The data blocks a batched read plans for a key batch.
 
 use super::BlockHandle;
-use alloc::vec::Vec;
+use smallvec::SmallVec;
 
 /// The data blocks planned for a key batch in key order, each with the
 /// positions (into the batch) of the keys it reads. The positions of every
 /// block share one list, each block ending its run of them, so a plan
-/// allocates twice however many blocks it holds, not once per block.
+/// allocates at most twice however many blocks it holds, and not at all for
+/// one key: in a large tree the keys of a batch rarely share a table.
 #[derive(Debug, Default)]
 pub(crate) struct PlannedBlocks {
     /// Each block, with the end of its run in `positions`.
-    blocks: Vec<(BlockHandle, usize)>,
-    positions: Vec<usize>,
+    blocks: SmallVec<(BlockHandle, usize), 1>,
+    positions: SmallVec<usize, 2>,
 }
 
 impl PlannedBlocks {

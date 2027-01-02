@@ -339,6 +339,55 @@ fn multi_get_blob_tree_duplicate_keys_missing_to_disk_match_per_key_get() -> lsm
     Ok(())
 }
 
+/// Joins what it merges, and counts how often it is asked to.
+#[derive(Default)]
+struct CountedJoin(std::sync::atomic::AtomicUsize);
+
+impl MergeOperator for CountedJoin {
+    fn merge(
+        &self,
+        _key: &[u8],
+        base: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> lsm_tree::Result<UserValue> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parts: Vec<_> = base.into_iter().chain(operands.iter().copied()).collect();
+        Ok(parts.concat().into())
+    }
+}
+
+/// A key asked again takes the value merged for it: once every place it was
+/// asked at walked its operands and merged them anew.
+#[test]
+fn multi_get_repeated_key_with_operands_is_merged_once() -> lsm_tree::Result<()> {
+    for separated in [false, true] {
+        let folder = get_tmp_folder();
+        let operator = Arc::new(CountedJoin::default());
+        let tree = Config::new(
+            &folder,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_kv_separation(separated.then(KvSeparationOptions::default))
+        .with_merge_operator(Some(operator.clone()))
+        .open()?;
+        tree.insert("a", "base", 0);
+        tree.insert("b", "plain", 0);
+        tree.flush_active_memtable(0)?;
+        tree.merge("a", "+1", 1);
+        tree.flush_active_memtable(0)?;
+
+        let merges = || operator.0.load(std::sync::atomic::Ordering::Relaxed);
+        let before = merges();
+        let found = tree.multi_get(["a", "b", "a", "c", "a"], SeqNo::MAX)?;
+        let found: Vec<_> = found.iter().map(Option::as_deref).collect();
+        let merged = Some(&b"base+1"[..]);
+        assert_eq!(found, [merged, Some(b"plain"), merged, None, merged]);
+        assert_eq!(merges() - before, 1, "separated {separated}");
+    }
+    Ok(())
+}
+
 #[test]
 fn multi_get_with_range_tombstones() -> lsm_tree::Result<()> {
     let folder = get_tmp_folder();

@@ -10,7 +10,14 @@
 //! version its context holds for the whole read and never opens, reads or
 //! waits itself.
 
+// Reading what the page cache holds without waiting is Linux's alone.
+#[cfg(all(feature = "std", target_os = "linux"))]
+mod large;
+#[cfg(all(test, feature = "std", target_os = "linux"))]
+mod tests;
+
 use super::Tree;
+use super::key_order::Twin;
 use super::read_job::{
     BlockRequest, Job, JobDone, MergeLocated, ReadCtx, ReadMachine, ReadSink, TableAt, Values,
 };
@@ -19,6 +26,7 @@ use crate::blob_tree::{ValuePlan, ValueRead, ValueTurn};
 use crate::fs::FsFile;
 use crate::range::{MergeTable, MergeWalk, TableFilter};
 use crate::table::BlockHandle;
+use crate::value::KeyVersion;
 use crate::{InternalValue, Table, UserValue};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -28,7 +36,7 @@ use alloc::vec::Vec;
 /// indirection, the record to read and the blob file it is in.
 struct BlobRead<'a> {
     idx: usize,
-    item: InternalValue,
+    item: KeyVersion,
     read: ValueRead<'a>,
     /// The slot of its blob file in [`MultiGetRead::blob_files`].
     slot: usize,
@@ -37,6 +45,35 @@ struct BlobRead<'a> {
     /// [`MultiGetRead::waiters`], [`NO_WAITER`] for none.
     waiters: u32,
 }
+
+/// The reads of separated values the system holds in memory, made where the
+/// values are planned.
+struct MemoryValues {
+    on: bool,
+    /// The blob file last read.
+    file: Option<(crate::vlog::BlobFileId, Arc<dyn FsFile>)>,
+    /// The block last read of each blob file, by its frame, for the other
+    /// values of the batch in it: the cache may not keep it. The one before it
+    /// is of no more use, as values are asked for in key order and a blob file
+    /// keeps them so.
+    blocks: crate::HashMap<crate::vlog::BlobFileId, (u32, crate::vlog::accessor::HeldFrame)>,
+    held: crate::held_reads::HeldReads,
+}
+
+impl MemoryValues {
+    /// The value of `key` that `read` reads, if it lies in a block read before.
+    fn in_block_read(&self, key: &[u8], read: &ValueRead<'_>) -> Option<UserValue> {
+        let (frame, block) = self.blocks.get(&read.vhandle.blob_file_id)?;
+        if *frame != read.vhandle.frame {
+            return None;
+        }
+        crate::blob_tree::BlobSource::value_in_frame(block, read.vhandle.index, key)
+    }
+}
+
+/// The large values of a batch planned and not read yet, to be read together.
+#[cfg(all(feature = "std", target_os = "linux"))]
+type LargeReads<'a> = Vec<large::LargeRead<'a>>;
 
 /// The end of a chain of [`Waiter`]s.
 const NO_WAITER: u32 = u32::MAX;
@@ -47,7 +84,7 @@ const NO_WAITER: u32 = u32::MAX;
 /// once rather than per frame.
 struct Waiter {
     idx: usize,
-    item: InternalValue,
+    item: KeyVersion,
     index: u16,
     next: u32,
 }
@@ -126,13 +163,18 @@ enum LostAnswer {
 pub(super) struct MultiGetRead<'a, K> {
     ctx: &'a ReadCtx<K>,
     /// Each key's newest version, from the memtables or the levels.
-    entries: Vec<Option<InternalValue>>,
-    /// `(duplicate index, representative index)` of keys asked more than
-    /// once: the representative alone is read, and its value handed to each
-    /// duplicate once the read is over.
-    duplicates: Vec<(usize, usize)>,
+    entries: Vec<Option<KeyVersion>>,
     /// The read of the levels, while it goes on.
     tables: Option<TablesRead<'a, K>>,
+    /// The keys asked again, which the levels are not read for.
+    twins: Vec<Twin>,
+    /// The key indices the levels are read for, in key order, where separated
+    /// values may be read by them and the keys were asked in another order or
+    /// some of them twice.
+    /// A blob file keeps its values in key order, so reads made in it go
+    /// forward through the file: measured on values of 1 and 4 KiB the page
+    /// cache holds, each then takes 0.5 us less in the kernel.
+    by_key: Vec<usize>,
     /// Whether every entry was turned into a value or handed out as a job.
     resolved: bool,
     results: Vec<Option<UserValue>>,
@@ -155,7 +197,7 @@ pub(super) struct MultiGetRead<'a, K> {
     file_waits: VecDeque<FileWait>,
     /// Values whose read failed or did not check out, to read on their own
     /// path, which reports what is wrong as a single read would.
-    alone: Vec<(usize, InternalValue)>,
+    alone: Vec<(usize, KeyVersion)>,
     /// Values another read has in flight or has cached since they were
     /// planned, each with its hold on that read, to take from it, waiting for
     /// it if need be, once nothing else of this one is out: a read waiting
@@ -180,11 +222,12 @@ pub(super) struct MultiGetRead<'a, K> {
     merge_room: Option<u64>,
     /// Value reads whose blob file is open, by tag, not yet handed out.
     blobs_ready: VecDeque<usize>,
-    /// The tag of the read queued for each blob frame, by its file and number:
-    /// a value in a frame another value of the batch reads waits on that read.
-    /// Asked only while the values are planned, before any read is back, so
-    /// nothing is taken out of it.
-    frames_out: crate::HashMap<(crate::vlog::BlobFileId, u32), usize>,
+    /// The tag of the read queued for each blob frame, by its file and number,
+    /// or for one record of it, by the record's index too: a value another
+    /// read of the batch brings waits on that read. Asked only while the
+    /// values are planned, before any read is back, so nothing is taken out
+    /// of it.
+    frames_out: crate::HashMap<(crate::vlog::BlobFileId, u32, Option<u16>), usize>,
     /// The values waiting on another value's read, chained per read from
     /// [`BlobRead::waiters`]; `None` once taken.
     waiters: Vec<Option<Waiter>>,
@@ -212,8 +255,7 @@ pub(crate) const BLOB_WINDOW: usize = 8 << 20;
 
 impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     /// The multi-get of `ctx`'s keys: the memtables are read here, and the
-    /// keys they do not hold are sorted under the read's comparator for the
-    /// levels.
+    /// keys they do not hold are left for the levels, in key order.
     #[expect(
         clippy::indexing_slicing,
         reason = "indices are generated from 0..n, always in bounds"
@@ -222,42 +264,41 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let keys = &ctx.keys;
         let n = keys.len();
         let super_version = &ctx.super_version;
-        let comparator = ctx.comparator.as_ref();
-        // The memtables first, unsorted: a lookup there is O(log n) per key
-        // regardless of order, so a batch they answer whole skips the sort and
-        // the hashing.
-        let mut entries: Vec<Option<InternalValue>> = alloc::vec![None; n];
-        let mut remaining: Vec<usize> = Vec::with_capacity(n);
+        // The memtables first: a batch they answer whole skips the hashing.
+        let mut entries: Vec<Option<KeyVersion>> = alloc::vec![None; n];
+        let mut remaining: Vec<(usize, u64)> = Vec::with_capacity(n);
         for idx in 0..n {
             let key = keys[idx].as_ref();
             if let Some(entry) = super_version.active_memtable.get(key, ctx.seqno) {
-                entries[idx] = Some(entry);
+                entries[idx] = Some(entry.into());
                 continue;
             }
             if let Some(entry) =
                 Tree::get_internal_entry_from_sealed_memtables(super_version, key, ctx.seqno)
             {
-                entries[idx] = Some(entry);
+                entries[idx] = Some(entry.into());
                 continue;
             }
-            remaining.push(idx);
+            remaining.push((idx, crate::hash::hash64(key)));
         }
 
-        let mut duplicates = Vec::new();
-        let tables = (!remaining.is_empty()).then(|| {
-            remaining.sort_by(|&a, &b| comparator.compare(keys[a].as_ref(), keys[b].as_ref()));
-            // The levels take strictly sorted, unique keys: an equal key asked
-            // again is answered from its representative.
-            let (miss_keys, dups) = Tree::dedup_sorted_miss_keys(&remaining, keys, comparator);
-            duplicates = dups;
-            TablesRead::new(ctx, miss_keys)
-        });
+        let twins = super::key_order::sort_unique(&mut remaining, keys, ctx.comparator.as_ref());
+        // Where a key is asked again its one read comes first all the same.
+        let in_order = matches!(ctx.values, Values::Inline)
+            || (twins.is_empty() && remaining.is_sorted_by_key(|&(idx, _)| idx));
+        let by_key = if in_order {
+            Vec::new()
+        } else {
+            remaining.iter().map(|&(idx, _)| idx).collect()
+        };
+        let tables = (!remaining.is_empty()).then(|| TablesRead::new(ctx, remaining));
 
         Self {
             ctx,
             entries,
-            duplicates,
             tables,
+            twins,
+            by_key,
             resolved: false,
             results: alloc::vec![None; n],
             jobs: 0,
@@ -339,7 +380,8 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 cache: &source.cache,
                 file,
                 offset: pending.read.offset,
-                buf: crate::fs::QueuedBuf::new(len),
+                buf: crate::fs::QueuedBuf::recycled(len),
+                parts: crate::file::parts_of(len, source.cold),
             });
             self.blob_bytes_out += len;
             self.blob_reads_out += 1;
@@ -364,9 +406,11 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let mut next = pending.waiters;
         while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
             next = waiter.next;
-            self.later.push((waiter.idx, waiter.item, shared.clone()));
+            let item = waiter.item.into_entry(self.ctx.key(waiter.idx));
+            self.later.push((waiter.idx, item, shared.clone()));
         }
-        self.later.push((pending.idx, pending.item, shared.clone()));
+        let item = pending.item.into_entry(self.ctx.key(pending.idx));
+        self.later.push((pending.idx, item, shared.clone()));
         self.blob_file_read_over(pending.slot);
     }
 
@@ -395,41 +439,47 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         // Asked once for the batch: each key would take the memtable's lock
         // and walk every level to find there is none.
         let holds_range_tombstones = Tree::holds_range_tombstones(&ctx.super_version);
-        let answered_elsewhere = ctx
-            .version()
-            .holds_damaged_ranges()
-            .then(|| self.duplicate_keys());
-        for idx in 0..self.entries.len() {
-            if let Some(answered_elsewhere) = &answered_elsewhere
-                && !answered_elsewhere[idx]
-                && let Some(lost) = self.lost_answer(idx)
-            {
-                self.entries[idx] = None;
-                self.jobs += 1;
-                match lost {
-                    LostAnswer::Damaged(error) => self.value_done(idx, Err(error)),
-                    LostAnswer::Merge => out.job(Job::Merge { idx }),
-                }
-                continue;
+        if ctx.version().holds_damaged_ranges() {
+            self.answer_lost(out);
+        }
+        let mut in_memory = MemoryValues {
+            on: out.reads_in_memory(),
+            file: None,
+            blocks: crate::HashMap::default(),
+            held: crate::held_reads::HeldReads::default(),
+        };
+        // Then the keys the first pass leaves out: those the memtables
+        // answered. Nothing was found of those asked again (see `answer`).
+        let mut left = self.entries.len();
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        let mut large = LargeReads::new();
+        let by_key = core::mem::take(&mut self.by_key);
+        let first = by_key.len();
+        for (at, idx) in by_key.into_iter().chain(0..self.entries.len()).enumerate() {
+            if at == first {
+                #[cfg(all(feature = "std", target_os = "linux"))]
+                self.read_large(core::mem::take(&mut large), left, &mut in_memory);
             }
             let Some(entry) = self.entries[idx].take() else {
                 continue;
             };
-            if entry.is_tombstone() {
+            let unseen = left;
+            left -= 1;
+            if entry.value_type.is_tombstone() {
                 continue;
             }
             if holds_range_tombstones
                 && Tree::is_suppressed_by_range_tombstones(
                     &ctx.super_version,
                     ctx.key(idx),
-                    entry.key.seqno,
+                    entry.seqno,
                     ctx.seqno,
                     ctx.comparator.as_ref(),
                 )
             {
                 continue;
             }
-            if entry.key.value_type.is_merge_operand() {
+            if entry.value_type.is_merge_operand() {
                 // Without a merge operator the operand is the value, as a
                 // single-key read returns it. Operands are stored inline in a
                 // blob tree too, so the merge result is a plain value.
@@ -455,9 +505,10 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 }
                 continue;
             }
-            if entry.key.value_type.is_damaged() {
+            if entry.value_type.is_damaged() {
                 self.jobs += 1;
-                self.value_done(idx, Err(entry.key.damaged()));
+                let lost = entry.into_entry(ctx.key(idx)).key.damaged();
+                self.value_done(idx, Err(lost));
                 continue;
             }
             // A cell row resolves its references from the value log as an
@@ -466,34 +517,122 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 self.results[idx] = Some(entry.value);
                 continue;
             };
-            if !entry.key.value_type.is_indirection() && !entry.key.value_type.is_cell_row() {
+            if !entry.value_type.is_indirection() && !entry.value_type.is_cell_row() {
                 self.results[idx] = Some(entry.value);
                 continue;
             }
-            match source.plan_value(ctx.version(), &entry) {
+            match source.plan_value(ctx.version(), ctx.key(idx), &entry) {
                 ValuePlan::Ready(value) => self.results[idx] = Some(value),
                 ValuePlan::Alone => {
-                    out.job(Job::Blob { idx, item: entry });
+                    out.job(Job::Blob {
+                        idx,
+                        item: entry.into_entry(ctx.key(idx)),
+                    });
                     self.jobs += 1;
                 }
-                ValuePlan::Read(read) => self.queue_blob(idx, entry, read),
+                ValuePlan::Read(read) => {
+                    if read.in_block
+                        && let Some(value) = in_memory.in_block_read(ctx.key(idx), &read)
+                    {
+                        self.results[idx] = Some(value);
+                        continue;
+                    }
+                    // A block is read here, however large: put off, it would be
+                    // read for each of its values.
+                    #[cfg(all(feature = "std", target_os = "linux"))]
+                    if in_memory.on && !read.in_block && read.len >= large::MIN_LEN {
+                        large.push(large::LargeRead {
+                            idx,
+                            key: ctx.key(idx),
+                            item: entry,
+                            read,
+                        });
+                        continue;
+                    }
+                    if in_memory.on
+                        && let Some(value) = self.value_in_memory(idx, &read, &mut in_memory)
+                    {
+                        self.results[idx] = Some(value);
+                    } else {
+                        self.queue_blob(idx, entry, read, unseen);
+                    }
+                }
             }
+        }
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        self.read_large(large, left, &mut in_memory);
+    }
+
+    /// Takes the values of `large` the system holds in memory and queues the
+    /// rest. One not to be had so turns `reads` off, as a small one does. At
+    /// most `unseen` more values of the batch are still to be queued.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    fn read_large(&mut self, large: LargeReads<'a>, unseen: usize, reads: &mut MemoryValues) {
+        let ctx = self.ctx;
+        let Values::Blob(source) = &ctx.values else {
+            return;
+        };
+        if large.is_empty() {
+            return;
+        }
+        let values = if reads.on {
+            large::values_in_memory(source, ctx.version(), &large)
+        } else {
+            alloc::vec![None; large.len()]
+        };
+        let mut left = unseen + large.len();
+        for (large, value) in large.into_iter().zip(values) {
+            if value.is_none() {
+                reads.on = false;
+                self.queue_blob(large.idx, large.item, large.read, left);
+            } else if let Some(result) = self.results.get_mut(large.idx) {
+                *result = value;
+            }
+            left -= 1;
         }
     }
 
-    /// By key index, whether the key was asked before and is answered from its
-    /// representative.
-    #[cold]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "a duplicate is an index of a key of the batch"
-    )]
-    fn duplicate_keys(&self) -> Vec<bool> {
-        let mut duplicate = alloc::vec![false; self.entries.len()];
-        for &(idx, _) in &self.duplicates {
-            duplicate[idx] = true;
+    /// The values, once every key read has its own: a key asked again takes it
+    /// from there, so nothing is read, merged or decoded for it twice.
+    fn answer(&mut self) -> Vec<Option<UserValue>> {
+        for twin in &self.twins {
+            let value = self.results.get(twin.read_as).cloned().flatten();
+            if let Some(result) = self.results.get_mut(twin.idx) {
+                *result = value;
+            }
         }
-        duplicate
+        core::mem::take(&mut self.results)
+    }
+
+    /// Answers each key a version lost to damage stands in the way of, and
+    /// takes the version found of it. Ahead of every value of the batch: once
+    /// a version is taken, its key looks like one nothing was found of.
+    #[cold]
+    #[inline(never)]
+    fn answer_lost(&mut self, out: &mut impl ReadSink<'a>) {
+        let mut again = alloc::vec![false; self.entries.len()];
+        for twin in &self.twins {
+            if let Some(again) = again.get_mut(twin.idx) {
+                *again = true;
+            }
+        }
+        for (idx, again) in again.into_iter().enumerate() {
+            // Its one read answers for it, and nothing was found of it here.
+            if again {
+                continue;
+            }
+            let Some(lost) = self.lost_answer(idx) else {
+                continue;
+            };
+            if let Some(entry) = self.entries.get_mut(idx) {
+                *entry = None;
+            }
+            self.jobs += 1;
+            match lost {
+                LostAnswer::Damaged(error) => self.value_done(idx, Err(error)),
+                LostAnswer::Merge => out.job(Job::Merge { idx }),
+            }
+        }
     }
 
     /// What answers the key at `idx` in place of the version found of it, when
@@ -512,31 +651,80 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         )?;
         match self.entries.get(idx).and_then(Option::as_ref) {
             // The operands go down to a base, which may be the lost version.
-            Some(entry)
-                if entry.key.value_type.is_merge_operand() && ctx.merge_operator.is_some() =>
-            {
+            Some(entry) if entry.value_type.is_merge_operand() && ctx.merge_operator.is_some() => {
                 Some(LostAnswer::Merge)
             }
-            Some(entry) if entry.key.seqno > newest_lost => None,
+            Some(entry) if entry.seqno > newest_lost => None,
             _ => Some(LostAnswer::Damaged(super::lost_versions::damaged(range))),
         }
     }
 
+    /// The value of the key at `idx`, if the system holds what `read` reads of
+    /// it in memory: nothing is waited for then, and where each read of a queue
+    /// is a call of its own there is nothing to gain by queueing it. The first
+    /// value not to be had so turns `reads` off, as the others mostly are not
+    /// either.
+    #[inline(never)]
+    fn value_in_memory(
+        &self,
+        idx: usize,
+        read: &ValueRead<'a>,
+        reads: &mut MemoryValues,
+    ) -> Option<UserValue> {
+        reads.on = false;
+        let Values::Blob(source) = &self.ctx.values else {
+            return None;
+        };
+        // A large value is read in parts if some of it is on the device, and
+        // the part copied before that is found out would be copied again.
+        if read.blob_file.0.fs.reads_by_descriptor()
+            || crate::file::may_split(read.len, source.cold)
+        {
+            return None;
+        }
+        let id = read.vhandle.blob_file_id;
+        if !matches!(&reads.file, Some((of, _)) if *of == id) {
+            // The one held is let go before another is asked for.
+            reads.file = None;
+            reads.file = Some((id, source.open_blob_file(read.blob_file).ok()?));
+        }
+        let (_, file) = reads.file.as_ref()?;
+        let mut block = None;
+        let value = source.value_in_memory(
+            self.ctx.version(),
+            self.ctx.key(idx),
+            read,
+            file.as_ref(),
+            &mut reads.held,
+            &mut block,
+        )?;
+        if let Some(block) = block {
+            reads.blocks.insert(id, (read.vhandle.frame, block));
+        }
+        reads.on = true;
+        Some(value)
+    }
+
     /// Queues `read` for the value `item`, the newest version of the key at
     /// `idx`, stands for: with the read of the same frame another value of
-    /// the batch asked for, or as one of its own once its file is open.
+    /// the batch asked for, or as one of its own once its file is open. At
+    /// most `unseen` values of the batch, this one among them, are still to be
+    /// queued.
     // Out of line: inlined into the loop over the keys it cost a batch whose
     // values are all in memory 12 instructions a key.
     #[inline(never)]
-    fn queue_blob(&mut self, idx: usize, item: InternalValue, read: ValueRead<'a>) {
+    fn queue_blob(&mut self, idx: usize, item: KeyVersion, read: ValueRead<'a>, unseen: usize) {
         self.jobs += 1;
-        // A record holds the value of one key alone, so no other key of the
-        // batch asks for it.
-        let frame = (!read.record).then_some((read.vhandle.blob_file_id, read.vhandle.frame));
+        // A record holds one value of its frame alone: no other is taken from
+        // its read.
+        let frame = (
+            read.vhandle.blob_file_id,
+            read.vhandle.frame,
+            read.record.then_some(read.vhandle.index),
+        );
         // A batch of more waiters than a chain can number reads the rest each
         // on its own read.
-        if let Some(frame) = &frame
-            && let Some(&tag) = self.frames_out.get(frame)
+        if let Some(&tag) = self.frames_out.get(&frame)
             && let Some(Some(ValueReadOut::Blob(first))) = self.reads.get_mut(tag)
             && let Ok(at) = u32::try_from(self.waiters.len())
             && at != NO_WAITER
@@ -550,9 +738,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             first.waiters = at;
             return;
         }
-        if let Some(frame) = frame {
-            self.frames_out.insert(frame, self.reads.len());
-        }
+        self.frames_out.insert(frame, self.reads.len());
         let id = read.vhandle.blob_file_id;
         let held = self.blob_files.iter().position(|slot| slot.id == id);
         let slot = held.unwrap_or_else(|| {
@@ -575,7 +761,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         if self.reads.capacity() == 0 {
             // Room for a read of every key not looked at yet: growing it would
             // copy every read queued so far.
-            self.reads.reserve(self.entries.len() - idx);
+            self.reads.reserve(unseen);
         }
         self.reads.push(Some(ValueReadOut::Blob(BlobRead {
             idx,
@@ -618,6 +804,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             return;
         };
         let mut issued = 0usize;
+        let ready = self.blobs_ready.len();
         for (tag, pending) in self.reads.iter().enumerate() {
             let Some(ValueReadOut::Blob(pending)) = pending else {
                 continue;
@@ -627,6 +814,14 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             }
             self.blobs_ready.push_back(tag);
             issued += 1;
+        }
+        // In the order they lie in the file, whatever order the keys were
+        // asked in: values next to each other are then read as one.
+        if let Some(of_file) = self.blobs_ready.make_contiguous().get_mut(ready..) {
+            of_file.sort_unstable_by_key(|&tag| match self.reads.get(tag) {
+                Some(Some(ValueReadOut::Blob(pending))) => pending.read.offset,
+                _ => 0,
+            });
         }
         // Held until its last read is back.
         if let Some(held) = self.blob_files.get_mut(slot) {
@@ -680,7 +875,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             (Values::Blob(source), Some(frame)) => source
                 .finish_value(
                     self.ctx.version(),
-                    &pending.item.key.user_key,
+                    self.ctx.key(pending.idx),
                     pending.read.value_at(),
                     &frame,
                     lead,
@@ -702,7 +897,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                     let finished = match &self.ctx.values {
                         Values::Blob(source) => source.finish_offered(
                             self.ctx.version(),
-                            &pending.item.key.user_key,
+                            self.ctx.key(pending.idx),
                             pending.read.value_at(),
                             &bytes,
                             lead,
@@ -740,12 +935,9 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let mut next = pending.waiters;
         while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
             next = waiter.next;
+            let key = self.ctx.key(waiter.idx);
             let ready = decoded.as_ref().and_then(|frame| {
-                crate::blob_tree::BlobSource::value_in_frame(
-                    frame,
-                    waiter.index,
-                    &waiter.item.key.user_key,
-                )
+                crate::blob_tree::BlobSource::value_in_frame(frame, waiter.index, key)
             });
             match ready {
                 Some(value) => self.value_done(waiter.idx, Ok(Some(value))),
@@ -974,6 +1166,7 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
                 offset: *handle.offset(),
                 // Its size is checked above.
                 buf: crate::fs::QueuedBuf::new(handle.size() as usize),
+                parts: table.read_parts(handle.size() as usize),
             });
             self.merge_bytes_out += size;
             self.merge_blocks_out.insert(place, tag);
@@ -1123,13 +1316,21 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
         if !self.resolved {
             self.resolved = true;
             self.resolve(out);
+            // Every value was at hand: nothing below has work, as each piece
+            // of it is counted among the jobs.
+            if self.jobs == 0 && self.failure.is_none() {
+                return Some(Ok(self.answer()));
+            }
         }
         if !self.offered.is_empty() {
             self.take_back_offered();
         }
         // Counted among the jobs already, as the reads they replace were.
         for (idx, item) in self.alone.drain(..) {
-            out.job(Job::Blob { idx, item });
+            out.job(Job::Blob {
+                idx,
+                item: item.into_entry(self.ctx.key(idx)),
+            });
         }
         self.move_merges(out);
         self.open_files(out);
@@ -1148,9 +1349,7 @@ impl<'a, K: AsRef<[u8]>> ReadMachine<'a> for MultiGetRead<'a, K> {
         if let Some((_, error)) = self.failure.take() {
             return Some(Err(error));
         }
-        // A key asked again answers its representative's value, read once.
-        Tree::fan_out_duplicates(&self.duplicates, &mut self.results);
-        Some(Ok(core::mem::take(&mut self.results)))
+        Some(Ok(self.answer()))
     }
 
     fn job_done<S: ReadSink<'a>>(&mut self, done: JobDone, out: &mut S) {

@@ -18,14 +18,14 @@ impl UnfilledSlice {
         Self(unsafe { ByteView::with_size_unzeroed(len) })
     }
 
-    /// [`Self::new`] in the memory of a value an earlier read handed out and
-    /// its caller let go of.
-    fn recycled(len: usize) -> Self {
+    /// [`Self::new`] for a value of a batched read, in the memory of one an
+    /// earlier batch handed out and its caller let go of.
+    pub(crate) fn recycled(len: usize) -> Self {
         // SAFETY: as in `new`.
         Self(unsafe { ByteView::with_size_recycled(len) })
     }
 
-    /// [`Self::new`] for a value. One of a page or more is recycled:
+    /// [`Self::new`] for a value read alone. One of a page or more is recycled:
     /// the allocator may give its memory back to the system, and the next read
     /// then waits for as much to be zeroed. It does for a large value each time
     /// (10 values of 128 KiB out of the page cache took 1.4 ms so, against 0.24
@@ -82,6 +82,28 @@ impl UnfilledSlice {
     pub(crate) unsafe fn assume_filled(mut self) -> Slice {
         self.0.update_prefix();
         Slice(self.0)
+    }
+}
+
+/// Memory set aside for an [`UnfilledSlice`] of a batch, not touched yet.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub(crate) struct ReservedSlice(crate::byteview::ReservedView);
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+impl ReservedSlice {
+    /// Memory for slices of `lens` bytes, in their order: what earlier batches
+    /// left first, then new. The new lies in huge pages the slices share, where
+    /// the system has them, if the slices are to be let go of `together`.
+    pub(crate) fn for_batch(lens: impl Iterator<Item = usize>, together: bool) -> Vec<Self> {
+        ByteView::reserve(lens, together)
+            .into_iter()
+            .map(Self)
+            .collect()
+    }
+
+    pub(crate) fn open(self) -> UnfilledSlice {
+        // SAFETY: as in `UnfilledSlice::new`.
+        UnfilledSlice(unsafe { self.0.open() })
     }
 }
 
