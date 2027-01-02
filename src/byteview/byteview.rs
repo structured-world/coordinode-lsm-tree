@@ -18,19 +18,21 @@ pub(crate) const INLINE_SIZE: usize = 16;
 
 const PREFIX_SIZE: usize = 4;
 
-/// Set in a reference count whose memory came from [`recycle::take`]: it goes
-/// back there with the last reference, to the shard named from
-/// [`HOME_SHIFT`] up. No count reaches either.
-const RECYCLED: u64 = 1 << 63;
+/// One reference in a header's word, whose low byte says where the memory goes
+/// with the last one: 0 for the allocator, or [`RECYCLED`] and a
+/// [`recycle::Home`].
+///
+/// The references lie above that byte so that one comparison tells whether
+/// others are left, whatever it holds. Every row a scan reads drops views that
+/// are not the last; only the last has to ask where the memory goes.
+const REFERENCE: u64 = 1 << 8;
 
-/// Where a recycled allocation's count names its [`recycle::Home`].
-const HOME_SHIFT: u32 = 56;
-
-/// The references themselves.
-const COUNT: u64 = (1 << HOME_SHIFT) - 1;
+/// Set in the low byte of memory that came from [`recycle::take`].
+const RECYCLED: u64 = 1 << 7;
 
 #[repr(C)]
 pub(super) struct HeapAllocationHeader {
+    /// The references, each [`REFERENCE`], above the byte described there.
     ref_count: AtomicU64,
 }
 
@@ -102,7 +104,7 @@ impl Clone for ByteView {
         if !self.is_inline() {
             self.get_heap_region()
                 .ref_count
-                .fetch_add(1, Ordering::Release);
+                .fetch_add(REFERENCE, Ordering::Release);
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::add(&crate::diagnostics::REFS_UP, 1);
         }
@@ -122,15 +124,15 @@ impl Drop for ByteView {
 
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::add(&crate::diagnostics::REFS_DOWN, 1);
-        let before = heap_region.ref_count.fetch_sub(1, Ordering::AcqRel);
-        if before & RECYCLED != 0 {
-            self.let_go_recycled(before);
-            return;
-        }
-        if before != 1 {
+        let before = heap_region.ref_count.fetch_sub(REFERENCE, Ordering::AcqRel);
+        if before >= 2 * REFERENCE {
             return;
         }
 
+        if before & RECYCLED != 0 {
+            self.recycle(before);
+            return;
+        }
         unsafe {
             let header_size = core::mem::size_of::<HeapAllocationHeader>();
             let alignment = core::mem::align_of::<HeapAllocationHeader>();
@@ -282,9 +284,7 @@ impl ByteView {
         // SAFETY: the view is not inline, so its heap variant is active.
         let long = unsafe { &*self.trailer.long };
         let size = core::mem::size_of::<HeapAllocationHeader>() + long.original_len as usize;
-        // Relaxed: all but the count is set before the view exists.
-        let count = self.get_heap_region().ref_count.load(Ordering::Relaxed);
-        let size = if count & RECYCLED != 0 {
+        let size = if self.is_recycled() {
             recycle::capacity(size)
         } else {
             size
@@ -292,17 +292,13 @@ impl ByteView {
         Some((long.heap.addr(), size))
     }
 
-    /// Ends the drop of a view in recycled memory whose count was `before`:
-    /// the last one gives the memory back.
+    /// Ends the drop of the last view in recycled memory, whose header's word
+    /// was `before`: gives the memory back.
     ///
-    /// Out of line, for the drop to stay small enough to be inlined: every
-    /// single read drops a few views, and none of its own is recycled.
+    /// Out of line, for the drop to stay small enough to be inlined.
     #[cold]
     #[inline(never)]
-    fn let_go_recycled(&self, before: u64) {
-        if before & COUNT != 1 {
-            return;
-        }
+    fn recycle(&self, before: u64) {
         // SAFETY: a recycled view is on the heap, this was its last reference,
         // and `with_size_recycled` took the memory for this very size and
         // wrote where from.
@@ -317,10 +313,11 @@ impl ByteView {
         }
     }
 
-    /// Where the memory of a recycled view of this reference `count` goes back
-    /// to.
-    fn home_of(count: u64) -> recycle::Home {
-        ((count & !RECYCLED) >> HOME_SHIFT) as recycle::Home
+    /// Where the memory of a recycled view goes back to, by its header's
+    /// `word`.
+    fn home_of(word: u64) -> recycle::Home {
+        // Below `RECYCLED`, so it fits.
+        (word & (RECYCLED - 1)) as recycle::Home
     }
 
     /// Whether the view's memory goes to a later read of a value once freed
@@ -489,7 +486,7 @@ impl ByteView {
                 // Set ref count
                 let heap_region = heap_ptr as *const HeapAllocationHeader;
                 let heap_region = &*heap_region;
-                heap_region.ref_count.store(1, Ordering::Release);
+                heap_region.ref_count.store(REFERENCE, Ordering::Release);
 
                 Self {
                     trailer: Trailer {
@@ -550,7 +547,7 @@ impl ByteView {
                 // Set ref count
                 let heap_region = heap_ptr as *const HeapAllocationHeader;
                 let heap_region = &*heap_region;
-                heap_region.ref_count.store(1, Ordering::Release);
+                heap_region.ref_count.store(REFERENCE, Ordering::Release);
 
                 Self {
                     trailer: Trailer {
@@ -609,7 +606,7 @@ impl ByteView {
         unsafe {
             heap.cast::<HeapAllocationHeader>()
                 .write(HeapAllocationHeader {
-                    ref_count: AtomicU64::new(RECYCLED | u64::from(home) << HOME_SHIFT | 1),
+                    ref_count: AtomicU64::new(REFERENCE | RECYCLED | u64::from(home)),
                 });
         }
         Self {
@@ -709,7 +706,7 @@ impl ByteView {
         // header.
         unsafe {
             let heap_region = &*heap_ptr.cast::<HeapAllocationHeader>();
-            heap_region.ref_count.store(1, Ordering::Release);
+            heap_region.ref_count.store(REFERENCE, Ordering::Release);
             heap_ptr.add(HEADER_SIZE)
         }
     }
@@ -739,7 +736,7 @@ impl ByteView {
         let heap_region = unsafe { &*data_base.sub(HEADER_SIZE).cast::<HeapAllocationHeader>() };
         // Acquire pairs with the release of the last view's decrement, so the
         // bytes it read are done with before the region is written again.
-        heap_region.ref_count.load(Ordering::Acquire) == 1
+        heap_region.ref_count.load(Ordering::Acquire) == REFERENCE
     }
 
     pub(crate) unsafe fn shared_heap_release(data_base: *const u8, data_len: u32) {
@@ -753,7 +750,8 @@ impl ByteView {
 
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::add(&crate::diagnostics::REFS_DOWN, 1);
-        if heap_region.ref_count.fetch_sub(1, Ordering::AcqRel) != 1 {
+        let before = heap_region.ref_count.fetch_sub(REFERENCE, Ordering::AcqRel);
+        if before != REFERENCE {
             return;
         }
 
@@ -810,7 +808,9 @@ impl ByteView {
         // right below it and holds a live reference per the caller contract.
         let heap_ptr = unsafe { data_base.sub(HEADER_SIZE) };
         let heap_region = unsafe { &*heap_ptr.cast::<HeapAllocationHeader>() };
-        heap_region.ref_count.fetch_add(1, Ordering::Release);
+        heap_region
+            .ref_count
+            .fetch_add(REFERENCE, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::add(&crate::diagnostics::REFS_UP, 1);
 
@@ -920,7 +920,7 @@ impl ByteView {
         if self.is_inline() {
             1
         } else {
-            self.get_heap_region().ref_count.load(Ordering::Acquire) & COUNT
+            self.get_heap_region().ref_count.load(Ordering::Acquire) / REFERENCE
         }
     }
 
@@ -1006,7 +1006,9 @@ impl ByteView {
         } else {
             // IMPORTANT: Increase ref count
             let heap_region = self.get_heap_region();
-            heap_region.ref_count.fetch_add(1, Ordering::Release);
+            heap_region
+                .ref_count
+                .fetch_add(REFERENCE, Ordering::Release);
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::add(&crate::diagnostics::REFS_UP, 1);
 
