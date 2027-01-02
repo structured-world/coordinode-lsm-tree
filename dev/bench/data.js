@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798886144239,
+  "lastUpdate": 1798886148955,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -174102,6 +174102,96 @@ window.BENCHMARK_DATA = {
           {
             "name": "leveled-sustained / size-only / flush and compaction steps total",
             "value": 1.07099495,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f811bc6e9c707d8234176bbe0b7f333b73ead327",
+          "message": "perf(memtable): filter entries before building them (#1217)\n\n## Summary\n\n- Walks over a memtable decide on an entry's seqno, and on its key where\na scope asks, in place, and build an `InternalValue` only for the\nentries they keep.\n- Reads that pass most of a memtable over are 3 to 5.4 times faster;\nreads that keep every entry, and point reads, are as fast as before or\nslightly faster.\n\n## Changes\n\n- `Memtable::range_internal` is replaced by `range_entries`, which\nyields skiplist entries and walks from both ends, so no caller builds\nentries it drops.\n- A skiplist entry holds its node's header, found once: deciding on an\nentry and then building it reads the same header.\n- Building an entry reads the header's fields before it makes the key,\nfinds the value's length and bytes with one arena lookup, and has the\nkey and value readers inlined into it.\n- Converted walks: `scan_since_seqno`, `scan_since_seqno_in_range`,\n`columnar_scan`, `approximate_range_stats`,\n`approximate_range_cardinality`, merge point reads and the check for\nlost versions.\n- The `memtable_walks` benchmark covers walks that keep 1% of the\nentries and walks that keep all of them.\n- The tight-space power-loss sweeps are split into four tests each,\nwhich share the same points. A single test walked every point in one\nthread and could pass the 120 s limit on a loaded machine.\n\nNo public API, configuration or on-disk format changes.\n\n## Measurement\n\n`memtable_walks` and the memtable point reads of the `memtable`\nbenchmark, this PR against `main`: 100,000 entries with 100-byte values\n(the merge cases: one key, about 1,000 operands; the point reads:\n1,000,000 entries). One Linux x86-64 host, fat LTO, one codegen unit.\nEach case is 12 pairs of starts, 24 for the point reads, the side that\ngoes first alternating. Times are medians; the change is the median of\nthe per-pair ratios.\n\n| Case | `main` | This PR | Change | Pairs where this PR is faster |\n|---|---|---|---|---|\n| `scan_since_active_1pct` | 4.98 ms | 1.49 ms | 3.3x faster | 12 of 12\n|\n| `scan_since_sealed_1pct` | 5.70 ms | 1.19 ms | 4.8x faster | 12 of 12\n|\n| `range_stats_1pct` | 4.34 ms | 0.80 ms | 5.4x faster | 12 of 12 |\n| `range_cardinality_1pct` | 8.47 ms | 1.59 ms | 5.3x faster | 12 of 12\n|\n| `columnar_scan_1pct` | 5.50 ms | 1.72 ms | 3.2x faster | 12 of 12 |\n| `merge_get_below_1000_newer` | 51.3 µs | 17.4 µs | 3.0x faster | 12 of\n12 |\n| `scan_since_active_all` | 104.7 ms | 104.0 ms | -0.2% | 6 of 12 |\n| `scan_since_sealed_all` | 98.0 ms | 98.4 ms | +0.1% | 6 of 12 |\n| `columnar_scan_all` | 30.1 ms | 29.1 ms | -3.1% | 9 of 12 |\n| `merge_get_of_1000_operands` | 116.9 µs | 113.3 µs | -3.9% | 11 of 12\n|\n| `memtable get many` | 2.29 µs | 2.24 µs | -0.4% | 12 of 24 |\n| `memtable get miss many` | 2.15 µs | 2.18 µs | +0.5% | 11 of 24 |\n\nThe two `scan_since_*_all` cases and the point reads are unchanged\nwithin the spread of the pairs. The point reads were measured before the\nsealed walk of `scan_since_seqno` became a plain loop, which they do not\nrun.\n\n## Testing\n\nCI runs the test suite and the lints on Linux, macOS and Windows, and\nthe no-std check. New tests check that entries read in place match the\nbuilt ones from both ends of a range, and that rows past the snapshot\nare not counted in a cardinality estimate.\n\nCloses #1176\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Improvements**\n* Range-based reads now traverse entries more directly while preserving\nsnapshot visibility and sequence filtering across statistics,\ncardinality estimates, change capture, and columnar scans.\n* Memtable range results can be traversed in either direction, with\nentry values and range boundaries preserved.\n* Recovery-test coverage now distributes interruption scenarios across\ntest runs while continuing to check recovery behavior.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-02T10:48:54+02:00",
+          "tree_id": "327e3b87f16911660bf49c664082c5f1c3bb011d",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/f811bc6e9c707d8234176bbe0b7f333b73ead327"
+        },
+        "date": 1798886147605,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "mixed-layout / row-updates-over-columnar-base-scan time to first batch",
+            "value": 662.645,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 21101705 B | decoded: 20648351 B | copied: 14931016 B | materialized: 14931016 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 170.343159ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-one-segment time to first batch",
+            "value": 299.64599999999996,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 28670793 B | decoded: 28158666 B | copied: 0 B | materialized: 27755176 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 219.273237ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / columnar-scan-overlap-8 time to first batch",
+            "value": 1298.5169999999998,
+            "unit": "us",
+            "extra": "keys: 100000 | rows: 100000 | read: 29836368 B | decoded: 29096640 B | copied: 27755168 B | materialized: 27755168 B | payload useful: 0 B | payload incidental: 0 B | blob prefetched: 0 B | elapsed: 251.244225ms\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P50",
+            "value": 6090.505,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "mixed-layout / cells-scan-under-compaction scan P99",
+            "value": 21934.655000000002,
+            "unit": "us",
+            "extra": "keys: 10000 | scans: 40\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / read p99",
+            "value": 28.399,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction step p99",
+            "value": 56.229887,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / aligned / flush and compaction steps total",
+            "value": 0.428881651,
+            "unit": "s",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 57\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / read p99",
+            "value": 26.911,
+            "unit": "us",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction step p99",
+            "value": 58.687487,
+            "unit": "ms",
+            "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
+          },
+          {
+            "name": "leveled-sustained / size-only / flush and compaction steps total",
+            "value": 0.425957507,
             "unit": "s",
             "extra": "num: 200000 | value_size: 100 | flushes: 23 | merges: 19\niterations: 3"
           }
