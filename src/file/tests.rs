@@ -297,14 +297,20 @@ fn reads_ahead_are_asked_for_by_stretch_and_in_pieces() -> crate::Result<()> {
 
     injector.clear();
     ask_ahead(&*file, 10, ASK_PIECE + 5);
-    ask_ahead(&*file, u64::MAX - ASK_PIECE + 1, ASK_PIECE + 5);
     assert_eq!(
         injector.prefetches_for("ahead.bin"),
-        [
-            (10, ASK_PIECE),
-            (10 + ASK_PIECE, 5),
-            (u64::MAX - ASK_PIECE + 1, ASK_PIECE)
-        ]
+        [(10, ASK_PIECE), (10 + ASK_PIECE, 5)]
+    );
+
+    // In memory, where no system refuses so high an offset itself.
+    let fs = FaultFs::new(crate::fs::MemFs::new());
+    let injector = fs.injector();
+    let options = FsOpenOptions::new().write(true).create(true);
+    let file = fs.open(std::path::Path::new("/high"), &options)?;
+    ask_ahead(&*file, u64::MAX - ASK_PIECE + 1, ASK_PIECE + 5);
+    assert_eq!(
+        injector.prefetches_for("high"),
+        [(u64::MAX - ASK_PIECE + 1, ASK_PIECE)]
     );
     Ok(())
 }

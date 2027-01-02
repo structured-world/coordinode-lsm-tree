@@ -1060,8 +1060,8 @@ fn a_cached_block_that_does_not_decode_fails_the_batch_as_it_fails_the_get() -> 
 }
 
 /// A locator whose first layer is sound and whose second is not tells the keys
-/// of the first; one it bumped to the second fails the batch as it fails the
-/// single read.
+/// of the first; one it bumped to the second fails a batch read key by key as
+/// it fails the single read, and is found through the index by a larger one.
 #[test]
 fn a_locator_damaged_past_its_first_layer_fails_the_keys_it_bumped() -> crate::Result<()> {
     use crate::table::filter::ribbon::burr::wire::HEADER_LEN;
@@ -1100,12 +1100,24 @@ fn a_locator_damaged_past_its_first_layer_fails_the_keys_it_bumped() -> crate::R
     let of_gets: Vec<_> = (0..MANY).map(|i| tree.get(key(i), SeqNo::MAX)).collect();
     let bumped = of_gets.iter().filter(|got| got.is_err()).count();
     assert!(bumped > 0 && bumped < of_gets.len() / 2, "{bumped} bumped");
-    // Each beside one that is told, both with what the reads above cached.
-    let Some(told) = (0..).zip(&of_gets).find(|(_, got)| got.is_ok()) else {
-        panic!("a key of the first layer");
-    };
+    // Each beside keys that are told, all with what the reads above cached.
+    let told: Vec<String> = (0..)
+        .zip(&of_gets)
+        .filter(|(_, got)| got.is_ok())
+        .map(|(i, _)| key(i))
+        .take(2)
+        .collect();
     for (i, got) in (0..).zip(&of_gets).filter(|(_, got)| got.is_err()).take(40) {
-        let mut keys = [key(told.0), key(i)];
+        // Three keys are read in stages: a table whose locator fails one is
+        // planned through its index instead, which finds every key.
+        let mut keys = told.clone();
+        keys.push(key(i));
+        for (key, found) in keys.iter().zip(tree.multi_get(&keys, SeqNo::MAX)?) {
+            assert_eq!(found.as_deref(), Some(key.as_bytes()), "beside key {i}");
+        }
+
+        // Two are read one by one, and fail as the single read does.
+        keys.remove(0);
         keys.sort();
         let of_batch = tree.multi_get(&keys, SeqNo::MAX);
         assert!(

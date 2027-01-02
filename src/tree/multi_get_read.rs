@@ -895,12 +895,6 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
     ) {
         self.blob_bytes_out -= pending.read.len;
         self.blob_file_read_over(pending.slot);
-        // For the same key asked again: a value read as its record alone, or
-        // in chunks, leaves no frame to take it out of.
-        let ctx = self.ctx;
-        let again = (pending.waiters != NO_WAITER)
-            .then(|| Some((ctx.key(pending.idx), value.clone()?)))
-            .flatten();
         match value {
             Some(value) => self.value_done(pending.idx, Ok(Some(value))),
             None => self.alone.push((pending.idx, pending.item)),
@@ -911,15 +905,10 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
         let mut next = pending.waiters;
         while let Some(waiter) = self.waiters.get_mut(next as usize).and_then(Option::take) {
             next = waiter.next;
-            let key = ctx.key(waiter.idx);
-            let ready = match &again {
-                Some((of, value)) if waiter.index == pending.read.vhandle.index && *of == key => {
-                    Some(value.clone())
-                }
-                _ => decoded.as_ref().and_then(|frame| {
-                    crate::blob_tree::BlobSource::value_in_frame(frame, waiter.index, key)
-                }),
-            };
+            let key = self.ctx.key(waiter.idx);
+            let ready = decoded.as_ref().and_then(|frame| {
+                crate::blob_tree::BlobSource::value_in_frame(frame, waiter.index, key)
+            });
             match ready {
                 Some(value) => self.value_done(waiter.idx, Ok(Some(value))),
                 None => self.alone.push((waiter.idx, waiter.item)),
