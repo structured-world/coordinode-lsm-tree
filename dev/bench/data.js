@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798886148955,
+  "lastUpdate": 1798893423542,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -108670,6 +108670,102 @@ window.BENCHMARK_DATA = {
             "value": 379201.00895074214,
             "unit": "ops/sec",
             "extra": "P50: 2.2us | P99: 7.8us | P99.9: 45.9us\nthreads: 1 | elapsed: 0.53s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "90c36db9efdc822ac934f9e4411bd9eaf64837c0",
+          "message": "docs: replace wallet links with foundation funding (#1219)\n\n## Summary\n\nLink the README and GitHub Sponsor button to the same donation page.\nThe repository identifies the referral source only.\nRemove the previous payment instructions and QR assets.\n\nThe destination is [Structured\nWorld](https://sw.foundation/donate?repo=structured-world%2Fcoordinode-lsm-tree).\nMerge after the donation page is live.\n\n## Verification\n\n- Parsed the funding configuration and checked the README destination.\n- Checked that the referral opens the general donation page in the\nproduction build and leaves payment details unchanged.\n- Checked the changed files for obsolete wallet instructions and QR\nreferences.\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Documentation**\n* Updated the project’s funding information to link to Structured\nWorld’s donation page.\n* Replaced the previous USDT donation address and QR code with the new\nfunding link.\n* **Chores**\n  * Added a custom funding link for the repository.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-02T12:51:13+02:00",
+          "tree_id": "caa19b1c7cf9bba107fbb5ac4f6e8b4000fe68f3",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/90c36db9efdc822ac934f9e4411bd9eaf64837c0"
+        },
+        "date": 1798893422270,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 149767.61067937026,
+            "unit": "ops/sec",
+            "extra": "P50: 0.5us | P99: 14.5us | P99.9: 26.7us\nthreads: 1 | elapsed: 3.57s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3143518.6649249895,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.9us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 928973.129823809,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 1.9us | P99.9: 12.2us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 475154.31735250383,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 6.8us | P99.9: 28.5us\nthreads: 1 | elapsed: 0.42s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3370676.041999837,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 1.8us | P99.9: 11.2us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 326036.5893616905,
+            "unit": "ops/sec",
+            "extra": "P50: 2.6us | P99: 7.4us | P99.9: 15.4us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 190787.8502427788,
+            "unit": "ops/sec",
+            "extra": "P50: 4.5us | P99: 9.8us | P99.9: 22.2us\nthreads: 1 | elapsed: 1.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 647345.2976230694,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.8us | P99.9: 12.5us\nthreads: 1 | elapsed: 0.31s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 509886.77986997896,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 2.2us | P99.9: 12.8us\nthreads: 1 | elapsed: 0.39s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 948770.658644988,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.0us | P99.9: 11.7us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 955145.671558719,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.7us | P99.9: 1.6us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 329902.6590863613,
+            "unit": "ops/sec",
+            "extra": "P50: 2.0us | P99: 16.8us | P99.9: 144.1us\nthreads: 1 | elapsed: 0.61s | num: 200000 | iterations: 3"
           }
         ]
       }
