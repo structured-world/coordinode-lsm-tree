@@ -3273,12 +3273,13 @@ impl Tree {
             // The walk is bounded by internal keys; the user bounds decide at
             // their own key, whatever version sits there. So few entries of
             // the window fail them that each is built first: its key is then
-            // found once.
-            for entry in memtable
-                .range_entries(memtable_keys.clone())
-                .filter(|entry| in_window(entry.seqno()))
-                .map(|entry| entry.internal_value())
-            {
+            // found once. A plain loop: the same walk as a `filter` and a
+            // `map` takes longer over the entries it passes.
+            for entry in memtable.range_entries(memtable_keys.clone()) {
+                if !in_window(entry.seqno()) {
+                    continue;
+                }
+                let entry = entry.internal_value();
                 if in_key_range(&entry.key.user_key) {
                     source.push(Self::map_event(entry, version, &resolve_indirection)?);
                 }
