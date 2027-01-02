@@ -1250,44 +1250,41 @@ fn a_prefix_skipping_search_stops_where_a_walk_of_each_level_does() {
     for k in &stored {
         map.insert(&make_key(k, 5), make_value(b"v"));
     }
-    // The first node at or after `target` in a walk of `level`, or UNSET.
-    let walk_ge = |target: &InternalKey, level: usize| {
-        let mut node = map.next_at(map.head, level);
-        while node != UNSET && map.compare_key(node, target) == CmpOrdering::Less {
-            node = map.next_at(node, level);
+    let mut targets: Vec<InternalKey> = probes
+        .iter()
+        .flat_map(|probe| [1, 5, 9].map(|seqno| make_key(probe, seqno)))
+        .collect();
+    targets.sort();
+    // The first node of each level at or after the target, or UNSET. A node
+    // before one target is before every later one, so one walk of a level
+    // serves them all.
+    let mut walked: [_; MAX_HEIGHT] = core::array::from_fn(|level| map.next_at(map.head, level));
+    for target in &targets {
+        for (level, node) in walked.iter_mut().enumerate() {
+            while *node != UNSET && map.compare_key(*node, target) == CmpOrdering::Less {
+                *node = map.next_at(*node, level);
+            }
         }
-        node
-    };
-    for probe in &probes {
-        for seqno in [1, 5, 9] {
-            let target = make_key(probe, seqno);
 
-            let (mut preds, mut succs) = ([map.head; MAX_HEIGHT], [UNSET; MAX_HEIGHT]);
-            map.find_splice(&target, &mut preds, &mut succs);
-            let height = map.height.load(Ordering::Acquire);
-            for (level, &succ) in succs.iter().enumerate().take(height) {
-                assert_eq!(
-                    succ,
-                    walk_ge(&target, level),
-                    "find_splice level {level} for {probe:?}/{seqno}"
-                );
-            }
-
-            for level in 0..MAX_HEIGHT {
-                let (mut preds, mut succs) = ([map.head; MAX_HEIGHT], [UNSET; MAX_HEIGHT]);
-                map.find_splice_for_level(&target, &mut preds, &mut succs, level);
-                assert_eq!(
-                    succs[level],
-                    walk_ge(&target, level),
-                    "find_splice_for_level {level} for {probe:?}/{seqno}"
-                );
-            }
-
+        let (mut preds, mut succs) = ([map.head; MAX_HEIGHT], [UNSET; MAX_HEIGHT]);
+        map.find_splice(target, &mut preds, &mut succs);
+        let height = map.height.load(Ordering::Acquire);
+        for (level, &succ) in succs.iter().enumerate().take(height) {
             assert_eq!(
-                map.seek_ge(&target),
-                walk_ge(&target, 0),
-                "seek_ge for {probe:?}/{seqno}"
+                succ, walked[level],
+                "find_splice level {level} for {target:?}"
             );
         }
+
+        for (level, &expected) in walked.iter().enumerate() {
+            let (mut preds, mut succs) = ([map.head; MAX_HEIGHT], [UNSET; MAX_HEIGHT]);
+            map.find_splice_for_level(target, &mut preds, &mut succs, level);
+            assert_eq!(
+                succs[level], expected,
+                "find_splice_for_level {level} for {target:?}"
+            );
+        }
+
+        assert_eq!(map.seek_ge(target), walked[0], "seek_ge for {target:?}");
     }
 }

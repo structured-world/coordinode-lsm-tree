@@ -20,7 +20,7 @@ use crate::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use core::ops::RangeBounds;
+use core::ops::{Bound, RangeBounds};
 use core::sync::atomic::AtomicBool;
 use portable_atomic::AtomicU64;
 // `parking_lot::RwLock` (std: small, userspace fast-path, no poisoning) /
@@ -623,10 +623,49 @@ impl Memtable {
         }
     }
 
-    /// Returns all range tombstones in sorted order (for flush).
+    /// Returns all range tombstones in sorted order (for flush). A read takes
+    /// those it needs from [`Self::for_each_range_tombstone_in`] instead.
     pub(crate) fn range_tombstones_sorted(&self) -> Vec<RangeTombstone> {
         self.range_tombstones_if_any()
             .map_or_else(Vec::new, |tombstones| tombstones.iter_sorted())
+    }
+
+    /// Hands `visit` the range tombstones `window` meets, in sorted order,
+    /// each where it lies.
+    ///
+    /// The lock is held throughout, so `visit` only takes what it needs; a
+    /// walk that runs a caller's code between tombstones goes by
+    /// [`Self::next_range_tombstone_in`].
+    pub(crate) fn for_each_range_tombstone_in(
+        &self,
+        window: &crate::changed_in_range::Window<'_>,
+        visit: impl FnMut(&RangeTombstone),
+    ) {
+        if let Some(tombstones) = self.range_tombstones_if_any() {
+            tombstones.for_each_in(window, visit);
+        }
+    }
+
+    /// [`Self::for_each_range_tombstone_in`] of the tombstones over `bounds`
+    /// that a read at `read_seqno` sees.
+    pub(crate) fn for_each_visible_range_tombstone(
+        &self,
+        (lo, hi): (Bound<&[u8]>, Bound<&[u8]>),
+        read_seqno: SeqNo,
+        visit: impl FnMut(&RangeTombstone),
+    ) {
+        // A read at seqno 0 sees nothing.
+        let Some(last) = read_seqno.checked_sub(1) else {
+            return;
+        };
+        let window = crate::changed_in_range::Window {
+            lo,
+            hi,
+            from: 0,
+            last,
+            comparator: self.comparator.as_ref(),
+        };
+        self.for_each_range_tombstone_in(&window, visit);
     }
 
     /// The first range tombstone after `after` in the tree's order, or the

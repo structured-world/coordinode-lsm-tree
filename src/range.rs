@@ -857,46 +857,7 @@ impl TreeIter {
             }
 
             // The memtables' tombstones; their rows become sources further down.
-            for memtable in lock.version.sealed_memtables.iter() {
-                all_range_tombstones.extend(
-                    memtable
-                        .range_tombstones_sorted()
-                        .into_iter()
-                        .filter(|rt| {
-                            range_tombstone_overlaps_bounds(
-                                rt,
-                                &user_range,
-                                lock.comparator.as_ref(),
-                            )
-                        })
-                        .map(|rt| (rt, seqno)),
-                );
-            }
-            all_range_tombstones.extend(
-                lock.version
-                    .active_memtable
-                    .range_tombstones_sorted()
-                    .into_iter()
-                    .filter(|rt| {
-                        range_tombstone_overlaps_bounds(rt, &user_range, lock.comparator.as_ref())
-                    })
-                    .map(|rt| (rt, seqno)),
-            );
-
-            if let Some((mt, eph_seqno)) = &lock.ephemeral {
-                all_range_tombstones.extend(
-                    mt.range_tombstones_sorted()
-                        .into_iter()
-                        .filter(|rt| {
-                            range_tombstone_overlaps_bounds(
-                                rt,
-                                &user_range,
-                                lock.comparator.as_ref(),
-                            )
-                        })
-                        .map(|rt| (rt, *eph_seqno)),
-                );
-            }
+            collect_memtable_tombstones(lock, scan_bounds, seqno, &mut all_range_tombstones);
 
             // Deduplicate: MultiWriter rotation copies the same RTs into each
             // output table, so collected tombstones can contain duplicates.
@@ -1137,6 +1098,29 @@ struct CollectedSources {
     union: UserBounds,
 }
 
+/// Adds to `into` the range tombstones of the memtables of `state` over
+/// `bounds` that a scan at `seqno` sees, each with its source's cutoff: the
+/// ephemeral memtable has one of its own.
+fn collect_memtable_tombstones(
+    state: &IterState,
+    bounds: ScanBounds<'_>,
+    seqno: SeqNo,
+    into: &mut Vec<(RangeTombstone, SeqNo)>,
+) {
+    let version = &state.version;
+    let memtables = version
+        .sealed_memtables
+        .iter()
+        .chain([&version.active_memtable])
+        .map(|memtable| (memtable, seqno))
+        .chain(state.ephemeral.iter().map(|(mt, cutoff)| (mt, *cutoff)));
+    for (memtable, cutoff) in memtables {
+        memtable.for_each_visible_range_tombstone(bounds, cutoff, |rt| {
+            into.push((rt.clone(), cutoff));
+        });
+    }
+}
+
 /// Phase 1: collect every source overlapping `union` once. The table-skip
 /// optimization and the prefix/key-hash sub-filtering used by
 /// [`TreeIter::create_range`] are intentionally omitted: this is a plain range
@@ -1199,23 +1183,7 @@ fn collect_sources(state: &IterState, union: UserBounds, seqno: SeqNo) -> Collec
         }
     }
 
-    let mut collect_mt_rts = |iter: alloc::vec::Vec<RangeTombstone>, cutoff: SeqNo| {
-        rts.extend(
-            iter.into_iter()
-                .filter(|rt| range_tombstone_overlaps_bounds(rt, &union, state.comparator.as_ref()))
-                .map(|rt| (rt, cutoff)),
-        );
-    };
-    for memtable in state.version.sealed_memtables.iter() {
-        collect_mt_rts(memtable.range_tombstones_sorted(), seqno);
-    }
-    collect_mt_rts(
-        state.version.active_memtable.range_tombstones_sorted(),
-        seqno,
-    );
-    if let Some((mt, eph_seqno)) = &state.ephemeral {
-        collect_mt_rts(mt.range_tombstones_sorted(), *eph_seqno);
-    }
+    collect_memtable_tombstones(state, bounds_ref, seqno, &mut rts);
 
     rts.sort_by(|a, b| a.0.cmp_with_comparator(&b.0, state.comparator.as_ref()));
     rts.dedup_by(|a, b| {

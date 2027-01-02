@@ -141,6 +141,116 @@ fn iter_sorted_multiple() {
     assert_eq!(sorted[2].start.as_ref(), b"m");
 }
 
+/// Over every window of small bounds and seqnos, inverted ones included, the
+/// walk hands out what a look at each tombstone keeps, in order, and the walk
+/// one step at a time the same. A subtree left out wrongly would lose a
+/// deletion, and bring deleted rows back.
+#[test]
+fn for_each_in_any_window_matches_a_look_at_each_tombstone() {
+    use core::ops::Bound::{Excluded, Included, Unbounded};
+
+    let mut tree = IntervalTree::new();
+    // Overlapping spans of several lengths, seqnos out of step with the keys,
+    // and starts shared by tombstones of different seqnos and ends.
+    for i in 0_u8..40 {
+        let start = i.wrapping_mul(7) % 10;
+        let end = start + 1 + i % 4;
+        tree.insert(rt(&[start], &[end], u64::from(i.wrapping_mul(13) % 8)));
+    }
+    let all = tree.iter_sorted();
+    let comparator = crate::comparator::default_comparator();
+
+    let keys: Vec<[u8; 1]> = (0..14).map(|key| [key]).collect();
+    let bounds: Vec<core::ops::Bound<&[u8]>> = core::iter::once(Unbounded)
+        .chain(
+            keys.iter()
+                .flat_map(|key| [Included(key.as_slice()), Excluded(key.as_slice())]),
+        )
+        .collect();
+    let seqnos = [(0, SeqNo::MAX), (0, 3), (3, 5), (7, 7), (8, 20), (5, 3)];
+
+    for &lo in &bounds {
+        for &hi in &bounds {
+            for (from, last) in seqnos {
+                let window = Window {
+                    lo,
+                    hi,
+                    from,
+                    last,
+                    comparator: comparator.as_ref(),
+                };
+                let expected: Vec<_> = all
+                    .iter()
+                    .filter(|tombstone| window.meets_tombstone(tombstone))
+                    .cloned()
+                    .collect();
+
+                let mut walked = Vec::new();
+                tree.for_each_in(&window, |tombstone| walked.push(tombstone.clone()));
+                assert_eq!(walked, expected, "{lo:?} to {hi:?} at {from} to {last}");
+
+                let stepped: Vec<_> = core::iter::successors(tree.next_in(None, &window), |met| {
+                    tree.next_in(Some(met), &window)
+                })
+                .collect();
+                assert_eq!(stepped, expected, "{lo:?} to {hi:?} at {from} to {last}");
+            }
+        }
+    }
+}
+
+/// A narrow window over many tombstones looks at few of them, and the first
+/// step of a wide one no further than the first: the cost of a read does not
+/// grow with the deletions elsewhere in the memtable.
+#[test]
+fn for_each_in_narrow_window_looks_at_few_tombstones() {
+    use core::ops::Bound;
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Counting(AtomicUsize);
+
+    impl crate::comparator::UserComparator for Counting {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+            self.0.fetch_add(1, Relaxed);
+            a.cmp(b)
+        }
+    }
+
+    let key = |i: u32| i.to_be_bytes();
+    let mut tree = IntervalTree::new();
+    for i in 0..4_096 {
+        tree.insert(rt(&key(i * 2), &key(i * 2 + 1), u64::from(i)));
+    }
+
+    let counting = Counting(AtomicUsize::new(0));
+    let (lo, hi) = (key(4_000), key(4_004));
+    let narrow = Window {
+        lo: Bound::Included(&lo),
+        hi: Bound::Excluded(&hi),
+        from: 0,
+        last: SeqNo::MAX,
+        comparator: &counting,
+    };
+    let mut met = Vec::new();
+    tree.for_each_in(&narrow, |tombstone| met.push(tombstone.seqno));
+    assert_eq!(met, [2_000, 2_001]);
+    let compared = counting.0.swap(0, Relaxed);
+    assert!(compared < 100, "{compared} comparisons for 2 of 4096");
+
+    let wide = Window {
+        lo: Bound::Included(&[]),
+        hi: Bound::Unbounded,
+        ..narrow
+    };
+    assert_eq!(tree.next_in(None, &wide).unwrap().seqno, 0);
+    let compared = counting.0.load(Relaxed);
+    assert!(compared < 100, "{compared} comparisons for the first");
+}
+
 #[test]
 fn avl_balance_maintained() {
     let mut tree = IntervalTree::new();

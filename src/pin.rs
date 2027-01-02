@@ -27,7 +27,7 @@ use crate::{
     version::Version,
 };
 use alloc::sync::Arc;
-use core::iter::Peekable;
+use core::{iter::Peekable, ops::Bound};
 use std::io::Read;
 
 /// What a [`PinnedVersion::layout`] starts with.
@@ -350,16 +350,21 @@ impl PinnedVersion {
     /// [`seqno`](Self::seqno).
     #[must_use]
     pub fn memtable_range_tombstones(&self) -> Vec<PinnedRangeTombstone> {
-        self.sealed
-            .iter()
-            .flat_map(|memtable| memtable.range_tombstones_sorted())
-            .filter(|tombstone| tombstone.seqno < self.seqno)
-            .map(|tombstone| PinnedRangeTombstone {
-                start: tombstone.start,
-                end: tombstone.end,
-                seqno: tombstone.seqno,
-            })
-            .collect()
+        let mut tombstones = Vec::new();
+        for memtable in self.sealed.iter() {
+            memtable.for_each_visible_range_tombstone(
+                (Bound::Unbounded, Bound::Unbounded),
+                self.seqno,
+                |tombstone| {
+                    tombstones.push(PinnedRangeTombstone {
+                        start: tombstone.start.clone(),
+                        end: tombstone.end.clone(),
+                        seqno: tombstone.seqno,
+                    });
+                },
+            );
+        }
+        tombstones
     }
 }
 

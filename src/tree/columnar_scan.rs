@@ -295,19 +295,18 @@ impl ScanDeletions {
         seqno: SeqNo,
         cmp: &dyn UserComparator,
     ) -> crate::Result<Self> {
-        let in_range = |rt: &crate::range_tombstone::RangeTombstone| {
-            crate::range::range_tombstone_overlaps_bounds(rt, bounds, cmp)
-        };
+        let keys = (
+            bounds.0.as_ref().map(AsRef::as_ref),
+            bounds.1.as_ref().map(AsRef::as_ref),
+        );
         let mut ahead: Vec<DeletionSource> = Vec::new();
         for memtable in core::iter::once(&super_version.active_memtable)
             .chain(super_version.sealed_memtables.iter())
         {
-            let seen: alloc::collections::VecDeque<Deletion> = memtable
-                .range_tombstones_sorted()
-                .into_iter()
-                .filter(|rt| rt.seqno < seqno && in_range(rt))
-                .map(|rt| (rt.start, rt.end, rt.seqno))
-                .collect();
+            let mut seen = alloc::collections::VecDeque::<Deletion>::new();
+            memtable.for_each_visible_range_tombstone(keys, seqno, |rt| {
+                seen.push_back((rt.start.clone(), rt.end.clone(), rt.seqno));
+            });
             if !seen.is_empty() {
                 ahead.push(DeletionSource::Memtable(seen));
             }
