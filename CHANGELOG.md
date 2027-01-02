@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.3.0](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.2.1...v8.3.0) - 2027-01-02
+
+### Added
+
+- *(compaction)* salvage damaged blocks and mark what was lost ([#1209](https://github.com/structured-world/coordinode-lsm-tree/pull/1209))
+- *(table)* record what was lost and fail reads of it ([#1211](https://github.com/structured-world/coordinode-lsm-tree/pull/1211))
+- *(ingest)* check a replacing ingestion's files before its install ([#1207](https://github.com/structured-world/coordinode-lsm-tree/pull/1207))
+- *(repair)* put one damaged file back from an intact copy ([#1205](https://github.com/structured-world/coordinode-lsm-tree/pull/1205))
+
+### Documentation
+
+- replace wallet links with foundation funding ([#1219](https://github.com/structured-world/coordinode-lsm-tree/pull/1219))
+
+### Performance
+
+- *(memtable)* filter entries before building them ([#1217](https://github.com/structured-world/coordinode-lsm-tree/pull/1217))
+- *(read)* make a single get and the read of a large value cheaper ([#1215](https://github.com/structured-world/coordinode-lsm-tree/pull/1215))
+- *(ingest)* hold the read back of a verified finish to the compaction rate ([#1213](https://github.com/structured-world/coordinode-lsm-tree/pull/1213))
+
 ## [8.2.1](https://github.com/structured-world/coordinode-lsm-tree/compare/v8.2.0...v8.2.1) - 2026-12-29
 
 ### Fixed
