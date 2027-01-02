@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798849929746,
+  "lastUpdate": 1798886138764,
   "repoUrl": "https://github.com/structured-world/coordinode-lsm-tree",
   "entries": {
     "lsm-tree db_bench costs 6.x": [
@@ -108574,6 +108574,102 @@ window.BENCHMARK_DATA = {
             "value": 285567.539490953,
             "unit": "ops/sec",
             "extra": "P50: 2.5us | P99: 24.1us | P99.9: 142.5us\nthreads: 1 | elapsed: 0.70s | num: 200000 | iterations: 3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f811bc6e9c707d8234176bbe0b7f333b73ead327",
+          "message": "perf(memtable): filter entries before building them (#1217)\n\n## Summary\n\n- Walks over a memtable decide on an entry's seqno, and on its key where\na scope asks, in place, and build an `InternalValue` only for the\nentries they keep.\n- Reads that pass most of a memtable over are 3 to 5.4 times faster;\nreads that keep every entry, and point reads, are as fast as before or\nslightly faster.\n\n## Changes\n\n- `Memtable::range_internal` is replaced by `range_entries`, which\nyields skiplist entries and walks from both ends, so no caller builds\nentries it drops.\n- A skiplist entry holds its node's header, found once: deciding on an\nentry and then building it reads the same header.\n- Building an entry reads the header's fields before it makes the key,\nfinds the value's length and bytes with one arena lookup, and has the\nkey and value readers inlined into it.\n- Converted walks: `scan_since_seqno`, `scan_since_seqno_in_range`,\n`columnar_scan`, `approximate_range_stats`,\n`approximate_range_cardinality`, merge point reads and the check for\nlost versions.\n- The `memtable_walks` benchmark covers walks that keep 1% of the\nentries and walks that keep all of them.\n- The tight-space power-loss sweeps are split into four tests each,\nwhich share the same points. A single test walked every point in one\nthread and could pass the 120 s limit on a loaded machine.\n\nNo public API, configuration or on-disk format changes.\n\n## Measurement\n\n`memtable_walks` and the memtable point reads of the `memtable`\nbenchmark, this PR against `main`: 100,000 entries with 100-byte values\n(the merge cases: one key, about 1,000 operands; the point reads:\n1,000,000 entries). One Linux x86-64 host, fat LTO, one codegen unit.\nEach case is 12 pairs of starts, 24 for the point reads, the side that\ngoes first alternating. Times are medians; the change is the median of\nthe per-pair ratios.\n\n| Case | `main` | This PR | Change | Pairs where this PR is faster |\n|---|---|---|---|---|\n| `scan_since_active_1pct` | 4.98 ms | 1.49 ms | 3.3x faster | 12 of 12\n|\n| `scan_since_sealed_1pct` | 5.70 ms | 1.19 ms | 4.8x faster | 12 of 12\n|\n| `range_stats_1pct` | 4.34 ms | 0.80 ms | 5.4x faster | 12 of 12 |\n| `range_cardinality_1pct` | 8.47 ms | 1.59 ms | 5.3x faster | 12 of 12\n|\n| `columnar_scan_1pct` | 5.50 ms | 1.72 ms | 3.2x faster | 12 of 12 |\n| `merge_get_below_1000_newer` | 51.3 µs | 17.4 µs | 3.0x faster | 12 of\n12 |\n| `scan_since_active_all` | 104.7 ms | 104.0 ms | -0.2% | 6 of 12 |\n| `scan_since_sealed_all` | 98.0 ms | 98.4 ms | +0.1% | 6 of 12 |\n| `columnar_scan_all` | 30.1 ms | 29.1 ms | -3.1% | 9 of 12 |\n| `merge_get_of_1000_operands` | 116.9 µs | 113.3 µs | -3.9% | 11 of 12\n|\n| `memtable get many` | 2.29 µs | 2.24 µs | -0.4% | 12 of 24 |\n| `memtable get miss many` | 2.15 µs | 2.18 µs | +0.5% | 11 of 24 |\n\nThe two `scan_since_*_all` cases and the point reads are unchanged\nwithin the spread of the pairs. The point reads were measured before the\nsealed walk of `scan_since_seqno` became a plain loop, which they do not\nrun.\n\n## Testing\n\nCI runs the test suite and the lints on Linux, macOS and Windows, and\nthe no-std check. New tests check that entries read in place match the\nbuilt ones from both ends of a range, and that rows past the snapshot\nare not counted in a cardinality estimate.\n\nCloses #1176\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Improvements**\n* Range-based reads now traverse entries more directly while preserving\nsnapshot visibility and sequence filtering across statistics,\ncardinality estimates, change capture, and columnar scans.\n* Memtable range results can be traversed in either direction, with\nentry values and range boundaries preserved.\n* Recovery-test coverage now distributes interruption scenarios across\ntest runs while continuing to check recovery behavior.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2027-01-02T10:48:54+02:00",
+          "tree_id": "327e3b87f16911660bf49c664082c5f1c3bb011d",
+          "url": "https://github.com/structured-world/coordinode-lsm-tree/commit/f811bc6e9c707d8234176bbe0b7f333b73ead327"
+        },
+        "date": 1798886137430,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "lifecycle-zstd22",
+            "value": 149411.46810431176,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 14.8us | P99.9: 26.7us\nthreads: 1 | elapsed: 3.58s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillseq",
+            "value": 3100179.47869056,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 0.6us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "fillrandom",
+            "value": 899721.6657043843,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.4us | P99.9: 12.0us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readrandom",
+            "value": 446098.5192654081,
+            "unit": "ops/sec",
+            "extra": "P50: 2.1us | P99: 7.1us | P99.9: 35.9us\nthreads: 1 | elapsed: 0.45s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readseq",
+            "value": 3288412.0355288587,
+            "unit": "ops/sec",
+            "extra": "P50: 0.2us | P99: 1.8us | P99.9: 11.5us\nthreads: 1 | elapsed: 0.06s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "seekrandom",
+            "value": 318910.4595086892,
+            "unit": "ops/sec",
+            "extra": "P50: 2.7us | P99: 7.6us | P99.9: 15.8us\nthreads: 1 | elapsed: 0.63s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "prefixscan",
+            "value": 190805.53372949603,
+            "unit": "ops/sec",
+            "extra": "P50: 4.5us | P99: 9.6us | P99.9: 20.4us\nthreads: 1 | elapsed: 1.05s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangechanged",
+            "value": 645831.8783952048,
+            "unit": "ops/sec",
+            "extra": "P50: 1.5us | P99: 1.8us | P99.9: 12.1us\nthreads: 1 | elapsed: 0.31s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "rangeunchanged",
+            "value": 508853.2126530269,
+            "unit": "ops/sec",
+            "extra": "P50: 1.9us | P99: 2.2us | P99.9: 13.0us\nthreads: 1 | elapsed: 0.39s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "overwrite",
+            "value": 912147.5320553272,
+            "unit": "ops/sec",
+            "extra": "P50: 0.9us | P99: 2.2us | P99.9: 11.9us\nthreads: 1 | elapsed: 0.22s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "mergerandom",
+            "value": 973078.9628375598,
+            "unit": "ops/sec",
+            "extra": "P50: 0.4us | P99: 0.5us | P99.9: 0.8us\nthreads: 1 | elapsed: 0.21s | num: 200000 | iterations: 3"
+          },
+          {
+            "name": "readwhilewriting",
+            "value": 379201.00895074214,
+            "unit": "ops/sec",
+            "extra": "P50: 2.2us | P99: 7.8us | P99.9: 45.9us\nthreads: 1 | elapsed: 0.53s | num: 200000 | iterations: 3"
           }
         ]
       }
