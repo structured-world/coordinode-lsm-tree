@@ -258,7 +258,8 @@ fn the_work_of_a_compressed_value_is_its_read_and_its_decompressing() -> crate::
 fn a_batch_of_compressed_values_lies_in_the_memory_of_the_one_before() -> crate::Result<()> {
     // Within what is kept between batches, and work for more than one thread.
     const FEW: usize = 8;
-    const { assert!(FEW * LEN < crate::DEFAULT_READ_BUFFER_SIZE && (FEW - 1) * LEN > 2 * MIN_SHARE) };
+    const { assert!(FEW * LEN < crate::DEFAULT_READ_BUFFER_SIZE) };
+    const { assert!(((FEW - 1) * LEN) as u64 > 2 * MIN_SHARE) };
     let folder = crate::table::tests::build_disk_folder()?;
     let tree = write_as(folder.path(), crate::CompressionType::Lz4)?;
     if !tells(&tree)? {
