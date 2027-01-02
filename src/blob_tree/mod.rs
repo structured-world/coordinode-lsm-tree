@@ -1051,9 +1051,9 @@ impl BlobSource {
     /// The value of `key` that `read` reads through `file`, if the system
     /// holds all of it in memory: read without waiting, and decoded, cached
     /// and shared as a queued read of it is. A read that fails or does not
-    /// check out is `None` too, for the queued one to meet it again. The block
-    /// read comes back beside the value, for the other values of the batch in
-    /// it: the cache may not keep it.
+    /// check out is `None` too, for the queued one to meet it again. A block read
+    /// is left in `block`, for the other values of the batch in it: the cache
+    /// may not keep it.
     pub(crate) fn value_in_memory(
         &self,
         version: &Version,
@@ -1061,7 +1061,8 @@ impl BlobSource {
         read: &ValueRead<'_>,
         file: &dyn crate::fs::FsFile,
         held: &mut crate::held_reads::HeldReads,
-    ) -> Option<(UserValue, Option<crate::vlog::accessor::HeldFrame>)> {
+        block: &mut Option<crate::vlog::accessor::HeldFrame>,
+    ) -> Option<UserValue> {
         let timer = Self::time_read(read);
         let bytes = held.read(
             self.cache.held_streak(),
@@ -1071,7 +1072,7 @@ impl BlobSource {
             read.len,
             crate::slice::UnfilledSlice::recycled,
         )?;
-        self.finish_in_memory(version, key, read, &bytes, timer)
+        self.finish_in_memory(version, key, read, &bytes, timer, block)
     }
 
     /// [`Self::value_in_memory`] for a large value, read into what `memory`
@@ -1088,8 +1089,7 @@ impl BlobSource {
     ) -> Option<UserValue> {
         let timer = Self::time_read(read);
         let bytes = crate::file::read_if_held(file, read.offset, read.len, |_| memory())?;
-        let (value, _) = self.finish_in_memory(version, key, read, &bytes, timer)?;
-        Some(value)
+        self.finish_in_memory(version, key, read, &bytes, timer, &mut None)
     }
 
     /// Times `read` from here on, for the estimate that decides whether misses
@@ -1100,8 +1100,9 @@ impl BlobSource {
         read.shared_as.map(|_| crate::Cache::time_load())
     }
 
-    /// The value of `key` out of `bytes`, which `read` read out of memory, and
-    /// the frame it lies in as [`Self::finish_value`] hands it back.
+    /// The value of `key` out of `bytes`, which `read` read out of memory. A
+    /// block goes to `block`, not back with the value: most values lie in none,
+    /// and the pair would be copied for each of them.
     #[inline]
     fn finish_in_memory(
         &self,
@@ -1110,11 +1111,11 @@ impl BlobSource {
         read: &ValueRead<'_>,
         bytes: &crate::Slice,
         timer: Option<crate::inflight::LoadTimer>,
-    ) -> Option<(UserValue, Option<crate::vlog::accessor::HeldFrame>)> {
+        block: &mut Option<crate::vlog::accessor::HeldFrame>,
+    ) -> Option<UserValue> {
         self.count_issued(version, read);
         let Some(timer) = timer else {
-            let value = self.finish_unshared(version, key, read.value_at(), bytes)?;
-            return Some((value, None));
+            return self.finish_unshared(version, key, read.value_at(), bytes);
         };
         let lead = match self.claim_read(read) {
             ValueTurn::Read(lead) => lead,
@@ -1125,7 +1126,10 @@ impl BlobSource {
             .finish_value(version, key, read.value_at(), bytes, lead)
             .ok()?;
         self.cache.record_batch_poll(timer, 1);
-        Some((value?, frame))
+        if read.in_block {
+            *block = frame;
+        }
+        value
     }
 
     /// [`Self::finish_value`] for bytes nobody shares and the cache does not

@@ -685,16 +685,16 @@ impl<'a, K: AsRef<[u8]>> MultiGetRead<'a, K> {
             reads.file = Some((id, source.open_blob_file(read.blob_file).ok()?));
         }
         let (_, file) = reads.file.as_ref()?;
-        let (value, frame) = source.value_in_memory(
+        let mut block = None;
+        let value = source.value_in_memory(
             self.ctx.version(),
             self.ctx.key(idx),
             read,
             file.as_ref(),
             &mut reads.held,
+            &mut block,
         )?;
-        if read.in_block
-            && let Some(block) = frame
-        {
+        if let Some(block) = block {
             reads.blocks.insert(read.vhandle.frame_at(), block);
         }
         reads.on = true;
